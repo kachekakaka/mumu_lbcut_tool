@@ -19,6 +19,28 @@ DOUYIN_PACKAGE = "com.ss.android.ugc.aweme"
 FAST_IDENTITY_TRIES = 6
 FAST_IDENTITY_INTERVAL_SEC = 1.0
 
+_FOCUS_WINDOW = re.compile(r'^\s*mCurrentFocus=Window\{(\w+) u\d+ ([\w.$]+/[\w.$]+)\}', re.M)
+_FOCUS_APP = re.compile(r'^\s*mFocusedApp=ActivityRecord\{(\w+) u\d+ ([\w.$]+/[\w.$]+) t(\d+)\b', re.M)
+
+
+def _component_parts(component):
+    package, activity = component.split('/', 1)
+    return package, package + activity if activity.startswith('.') else activity
+
+
+def _live_focus(display):
+    windows = _FOCUS_WINDOW.findall(display)
+    apps = _FOCUS_APP.findall(display)
+    if len(windows) != 1 or len(apps) != 1:
+        return None
+    window_id, window_component = windows[0]
+    token, component, task = apps[0]
+    package, activity = _component_parts(component)
+    if (package != DOUYIN_PACKAGE or not activity.endswith('.LivePlayActivity')
+            or _component_parts(window_component) != (package, activity)):
+        return None
+    return token, component, task, window_id
+
 
 class WorkerNavigator:
     """负责通过 ADB 执行抖音直播间的秒级唤起、原地自愈刷新及权限放行。"""
@@ -86,20 +108,10 @@ class WorkerNavigator:
             return cached[1], cached[2]
 
         package = activity = None
-        out = self._adb("shell", "dumpsys", "window", "windows")
-        match = re.search(r"mCurrentFocus=.*?([a-zA-Z0-9._]+/[a-zA-Z0-9._]+)", out)
-        if match:
-            component = match.group(1)
-        else:
-            out = self._adb("shell", "dumpsys", "activity", "activities")
-            match = re.search(
-                r"(?:topResumedActivity|mResumedActivity|ResumedActivity).*?ActivityRecord\{.*?\s+([a-zA-Z0-9._]+/[a-zA-Z0-9._]+)",
-                out,
-            )
-            component = match.group(1) if match else None
-        if component:
-            package, activity_name = component.split("/", 1)
-            activity = package + activity_name if activity_name.startswith(".") else activity_name
+        out = self._adb("shell", "dumpsys", "window", "displays")
+        windows = _FOCUS_WINDOW.findall(out)
+        if len(windows) == 1:
+            package, activity = _component_parts(windows[0][1])
         self._focus_snapshot_cache = (time.monotonic(), package, activity)
         return package, activity
 
@@ -193,6 +205,15 @@ class WorkerNavigator:
                 for name, row in self._probe_metrics.items()
             }
         return {"adb": self.adb_client.metrics_snapshot(), "probes": probes}
+
+    def capture_subject_sample(self):
+        from PIL import Image
+        import numpy as np
+        frame = self._capture_frame_array()
+        if frame is None:
+            return None
+        image = Image.fromarray(frame).convert("L").resize((160, 288))
+        return np.asarray(image, dtype=np.float32)[43:187, 8:152]
 
     def _capture_frame_array(self):
         """通过 ADB 直接从内存截帧解码为 RGB 图像矩阵，并记录耗时。"""
@@ -624,22 +645,24 @@ class WorkerNavigator:
 
     def inspect_live_surface(self, timeout_sec=3.0):
         """后台只读探针：读取窗口焦点，不等待页面空闲；不点击，不修改主导航的截止时间。"""
-        from src.worker.live_overlay import classify_live_surface
+        from src.worker.live_overlay import classify_live_surface, parse_focus
         deadline = time.monotonic() + timeout_sec
-        texts = {}
-        for target in ('displays', 'windows'):
+        def read(target):
             remaining = deadline - time.monotonic()
-            texts[target] = ''
             if remaining < .2:
-                break
+                return ''
             try:
                 result = self.adb_client.run_adb('shell', 'dumpsys', 'window', target,
                                                  timeout=max(.001,remaining-.2), check=False)
                 if result.exit_code == 0:
-                    texts[target] = result.stdout or ''
+                    return result.stdout or ''
             except Exception as exc:
                 logger.debug('窗口状态不可读取: %s', exc)
-        surface = classify_live_surface(texts.get('windows', ''), texts.get('displays', ''))
+            return ''
+        display = read('displays')
+        focus_id, _, _ = parse_focus(display)
+        window = read(focus_id) if focus_id and re.fullmatch('[0-9a-fA-F]+', focus_id) else ''
+        surface = classify_live_surface(window, display)
         return {'activity': surface.activity, 'overlay': surface.overlay,
                 'markers': list(surface.markers), 'ui_available': surface.available,
                 'observed_at': time.time()}
@@ -648,25 +671,22 @@ class WorkerNavigator:
         """运行期只读观察：独立预算，无点击、缓存和主导航状态写入。"""
         from src.worker.runtime_identity import IdentityObservation
         started, wall = time.monotonic(), time.time()
-        def read(target):
+        def read(service, target):
             remaining = deadline - time.monotonic()
             if stop_requested() or remaining <= 0:
                 raise TimeoutError('identity_probe_deadline')
-            result = self.adb_client.run_adb('shell', 'dumpsys', 'activity', target,
+            result = self.adb_client.run_adb('shell', 'dumpsys', service, target,
                                             timeout=max(.001,remaining-.2), check=False)
             if result.exit_code:
                 raise RuntimeError('identity_probe_failed')
             return result.stdout or ''
-        def context(text):
-            match = re.search(r'(?:topResumedActivity|mResumedActivity|ResumedActivity).*?ActivityRecord\{(\S+)\s+u\d+\s+(\S+)\s+t(\d+)', text)
-            return match.groups() if match else None
         evidence, reason = None, 'room_evidence_unavailable'
         try:
-            before = context(read('activities'))
-            if before and 'LivePlayActivity' in before[1]:
-                # top 还转储后台桌面等任务；只请求实际前台组件，并限定任务及实例。
-                top = read(before[1])
-                after = context(read('activities'))
+            before = _live_focus(read('window', 'displays'))
+            if before:
+                # 仅查询前台直播组件，前后两次窗口、Activity 实例及任务必须相同。
+                top = read('activity', before[1])
+                after = _live_focus(read('window', 'displays'))
                 if before == after:
                     blocks=re.split(r'(?=^TASK\s)',top,flags=re.MULTILINE)
                     blocks=[block for block in blocks if re.search(r'^TASK[^\n]*\bid='+re.escape(before[2])+r'\b',block)]
@@ -680,7 +700,7 @@ class WorkerNavigator:
                 else:
                     reason = 'page_changed'
             else:
-                reason = 'page_changed' if before else 'page_probe_unavailable'
+                reason = 'page_probe_unavailable'
         except Exception as exc:
             reason = 'identity_probe_timeout' if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)) else 'identity_probe_failed'
         finished = time.monotonic()

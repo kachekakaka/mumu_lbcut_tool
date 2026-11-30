@@ -41,6 +41,7 @@ def test_white_gallery_loading_is_not_a_confirmed_login():
     pipe.monitor.set_value(250)
     for tick in (0.,1.):
         pipe.get_current_file_size_mb.return_value=10+tick
+        pipe.media_time.return_value=tick
         dog.check_once(tick)
     assert dog.snapshot().login_blocked is False
     assert not any(a.reason in ('login_prompt_detected','login_blocked') for a in actions)

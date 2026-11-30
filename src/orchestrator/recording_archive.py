@@ -104,7 +104,7 @@ def task_directory(job):
 
 
 def location(store, job, index):
-    return store.row("""SELECT s.archive_state,s.session_index,s.archive_path,s.archive_identity,s.raw_path,s.file_path,s.status,
+    return store.row("""SELECT s.archive_state,s.session_index,s.archive_path,s.archive_identity,s.raw_path,s.terminal_path,s.file_path,s.status,
         j.id,j.recording_root,r.recording_directory,r.recording_root AS session_root
         FROM segments s JOIN jobs j ON j.id=s.job_id LEFT JOIN recording_sessions r
             ON r.target_id=j.target_id AND r.session_key=j.session_key

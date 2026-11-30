@@ -130,6 +130,7 @@ async function stop(job: Job) {
       <el-table-column label="状态" min-width="100">
         <template #default="{ row }">
           <el-tag :type="jobStatusType(row.status)" size="small">{{ jobStatusLabel(row.status) }}</el-tag>
+          <div v-if="row.wait_reason">{{ row.wait_reason }} · 已等待 {{ row.wait_sec }} 秒 {{ row.wait_detail }}</div>
         </template>
       </el-table-column>
       <el-table-column label="实际开录" min-width="130">

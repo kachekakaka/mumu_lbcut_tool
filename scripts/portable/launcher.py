@@ -1,6 +1,6 @@
 """Windows 便携录播控制台的启动和自检入口。"""
 import argparse
-from contextlib import closing
+from contextlib import closing, contextmanager, nullcontext
 import ctypes
 from ctypes import wintypes
 from importlib import import_module
@@ -8,12 +8,12 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
-import time
-from urllib.request import ProxyHandler, build_opener
+import threading
 import uuid
 
 
@@ -229,49 +229,98 @@ def workspace_for(bundle, home, recordings_override=None):
     return data, upload, path
 
 
-def start_upload(bundle, data, settings):
-    upload_bundle = bundle / "上传"
-    runtime = upload_bundle / "runtime/pythonw.exe"
-    values = read_settings(settings)
-    expected = values.get("upload_deployment")
-    if expected is not None and (not isinstance(expected, str) or str(uuid.UUID(expected, version=4)) != expected):
-        raise ValueError(f"上传部署编号损坏，请恢复 {settings}")
-    args = [str(runtime), "-B", "-X", "utf8", "-m", "upload_platform.portable_window",
-            "--bundle", str(upload_bundle), "--data-dir", str(data)]
-    if expected:
+def upload_control(action, bundle, data, expected):
+    args = [str(bundle / "runtime/python.exe"), "-B", "-X", "utf8", "-m",
+            "upload_platform.portable_control", action, "--bundle", str(bundle), "--data-dir", str(data)]
+    if expected is not None:
         args += ["--expected-deployment", expected]
     env = {key: value for key, value in os.environ.items() if not key.upper().startswith("PYTHON")}
-    process = subprocess.Popen(args, cwd=upload_bundle, env=env)
-    home = Path(os.environ["LOCALAPPDATA"]) / "fileUploadPlatform" / "MuMu"
-    opener = build_opener(ProxyHandler({}))
-    until = time.monotonic() + 45
-    while time.monotonic() < until and process.poll() is None:
+    proc = subprocess.run(args, cwd=bundle, env=env, creationflags=subprocess.CREATE_NO_WINDOW,
+                          stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8")
+    try:
+        result = json.loads(proc.stdout)
+    except ValueError as exc:
+        raise RuntimeError(f"上传后台未返回 JSON（退出码 {proc.returncode}）：{proc.stderr.strip()}") from exc
+    if not isinstance(result, dict) or result.get("version") != 1:
+        raise ValueError("无法识别上传后台的命令回执")
+    if proc.returncode or result.get("ok") is not True:
+        log = result.get("control_log") or result.get("log_dir")
+        raise RuntimeError(f"{result.get('message') or '上传命令失败'}（退出码 {proc.returncode}）"
+                           + (f"\n命令日志：{log}" if log else ""))
+    deployment = result.get("deployment_id")
+    if (not isinstance(deployment, str) or str(uuid.UUID(deployment, version=4)) != deployment
+            or (expected is not None and expected != deployment) or Path(result.get("data_dir") or "") != data):
+        raise ValueError("上传后台回执与当前工作区或部署编号不符")
+    statuses = ("started", "reused", "repaired") if action == "start" else ("stopped", "already_stopped")
+    if result.get("status") not in statuses:
+        raise ValueError("无法确认上传后台的启停状态")
+    return result
+
+
+@contextmanager
+def defer_console_stop():
+    """让无窗口子进程完成启停和回执交接，再处理终端退出请求。"""
+    requested = []
+    previous = {}
+    try:
+        for sig in (signal.SIGINT, signal.SIGBREAK):
+            previous[sig] = signal.signal(sig, lambda signum, frame: requested.append(signum))
+        yield requested
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+@contextmanager
+def upload_session(bundle, data, settings):
+    lock = threading.Lock()
+    closing = False
+    first_deployment = None
+    owned = None
+
+    def start():
+        nonlocal first_deployment, owned
+        if not lock.acquire(blocking=False):
+            raise RuntimeError("上传后台正在启停，请稍后重试")
         try:
-            with opener.open("http://127.0.0.1:8765/api/v1/system/health", timeout=1) as response:
-                health = json.load(response)
-            deployment = health["deployment_id"]
-            if (not isinstance(deployment, str) or str(uuid.UUID(deployment, version=4)) != deployment
-                    or expected and expected != deployment):
-                raise ValueError(f"本机上传平台正在使用其他部署，请核对：{data}")
-            server, worker = (json.loads((home / (role + ".json")).read_text(encoding="utf-8"))
-                              for role in ("server", "worker"))
-            if not all(isinstance(record, dict) for record in (server, worker)):
-                raise ValueError(f"上传平台启动记录损坏：{home}")
-            for record in (server, worker):
-                if record.get("deployment_id") == deployment and Path(record.get("data") or "") != data:
-                    raise ValueError(f"上传平台数据目录冲突：{record.get('data')}\n请求目录：{data}")
-            if (health.get("api") == health.get("database") == "ready"
-                    and all(record.get("deployment_id") == deployment and Path(record.get("data") or "") == data
-                            for record in (server, worker))
-                    and any(row["active"] and row["id"] == worker["worker_id"] and row["pid"] == worker["pid"]
-                            for row in health["workers"])):
-                if not expected:
-                    atomic_settings(settings, {**values, "upload_deployment": deployment})
-                return
-        except (OSError, KeyError, json.JSONDecodeError):
-            pass
-        time.sleep(.25)
-    raise RuntimeError(f"上传平台未就绪，请查看上传启动窗口\n上传数据目录：{data}")
+            if closing:
+                raise RuntimeError("整合包正在退出")
+            values = read_settings(settings)
+            expected = values.get("upload_deployment")
+            if expected is not None and (not isinstance(expected, str) or str(uuid.UUID(expected, version=4)) != expected):
+                raise ValueError(f"上传部署编号损坏，请恢复 {settings}")
+            if first_deployment and expected is not None and expected != first_deployment:
+                raise ValueError(f"工作区上传绑定已变更，请核对 {settings}")
+            result = upload_control("start", bundle, data, expected or first_deployment)
+            deployment = result["deployment_id"]
+            if first_deployment is None:
+                if result["status"] == "started":
+                    if sorted(result.get("started_roles", [])) != ["server", "worker"]:
+                        raise ValueError("上传后台回执未确认本次启动了两个进程")
+                    owned = deployment
+                first_deployment = deployment
+            if expected is None:
+                atomic_settings(settings, {**values, "upload_deployment": deployment})
+            return result["message"]
+        finally:
+            lock.release()
+
+    try:
+        with defer_console_stop() as interrupted:
+            try:
+                print(start(), flush=True)
+            except (OSError, RuntimeError, ValueError, TypeError) as exc:
+                print(f"上传平台暂不可用：{exc}", file=sys.stderr, flush=True)
+        if interrupted:
+            raise KeyboardInterrupt
+        yield start
+    finally:
+        with defer_console_stop(), lock:
+            closing = True
+            if owned is not None:
+                print("正在等待本次启动的上传后台收尾…", flush=True)
+                result = upload_control("stop", bundle, data, owned)
+                print(result["message"], flush=True)
 
 
 def main():
@@ -305,19 +354,18 @@ def main():
                 print("已取消选择工作目录。")
                 return 0
             data, upload, output = workspace
-            if args.combined:
-                try:
-                    start_upload(bundle, upload, data / "settings.json")
-                except (OSError, RuntimeError, ValueError, TypeError) as exc:
-                    print(f"上传平台暂不可用：{exc}", file=sys.stderr)
-            os.environ["MUMU_LBCUT_INSTANCE_LOCK_DIR"] = str(home / "instance-locks")
-            print(f"录像目录 {output}\n运行数据 {data}\n"
-                  "控制台 http://127.0.0.1:8000/\n按 Ctrl+C 平滑停止，等待尾片保存。", flush=True)
-            return run(["run", "--data-dir", str(data), "--output-dir", str(output),
-                        "--static-root", str(WEB), "--open-browser", "--require-local-tools",
-                        "--segment-duration", str(args.segment_duration)])
+            session = upload_session(bundle / "上传", upload, data / "settings.json") if args.combined else nullcontext()
+            with session as retry_upload:
+                os.environ["MUMU_LBCUT_INSTANCE_LOCK_DIR"] = str(home / "instance-locks")
+                print(f"录像目录 {output}\n运行数据 {data}\n"
+                      "控制台 http://127.0.0.1:8000/\n按 Ctrl+C 平滑停止，等待尾片保存。", flush=True)
+                return run(["run", "--data-dir", str(data), "--output-dir", str(output),
+                            "--static-root", str(WEB), "--open-browser", "--require-local-tools",
+                            "--segment-duration", str(args.segment_duration)], retry_upload=retry_upload)
+    except KeyboardInterrupt:
+        return 0
     except (OSError, ValueError, RuntimeError, KeyError, ImportError, subprocess.SubprocessError) as exc:
-        print(f"启动失败：{exc}", file=sys.stderr)
+        print(f"运行或收尾失败：{exc}", file=sys.stderr)
         return 1
 
 

@@ -1,5 +1,6 @@
 """录像流画面采样与队列动作验证：后台不直接操作导航或管线，录制期不截图。"""
 from unittest.mock import Mock
+from itertools import count
 
 from src.worker.watchdog import StallWatchdog
 from src.worker.state_machine import ActionType
@@ -10,6 +11,8 @@ def build_dog():
     pipe = Mock()
     pipe.is_recording.return_value = True
     pipe.get_current_file_size_mb.return_value = 10.0
+    # 默认媒体时间随采样推进；各用例独立控制文件大小、视频帧或页面。
+    pipe.media_time.side_effect = count()
     pipe.monitor = FakeStreamMonitor()
     nav = Mock()
     nav.get_current_focus_activity.return_value = 'com.ss.android.ugc.aweme.LivePlayActivity'

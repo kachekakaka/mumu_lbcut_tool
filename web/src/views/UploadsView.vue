@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { useRoute } from 'vue-router'
-import { onLocalConsole, request } from '../api/segmentUploads'
+import type { RouteLocationNormalizedLoaded } from 'vue-router'
+import { request } from '../api/segmentUploads'
 import UploadPanel from '../components/UploadPanel.vue'
 
-const route = useRoute()
-const page = computed(() => route.meta.uploadPage as 'accounts' | 'works' | 'tasks')
-const taskId = computed(() => typeof route.params.taskId === 'string' ? route.params.taskId : undefined)
+const props = defineProps<{ uploadRoute: RouteLocationNormalizedLoaded; active: boolean }>()
+const page = computed(() => props.uploadRoute.meta.uploadPage as 'overview' | 'accounts' | 'works' | 'tasks')
+const taskId = computed(() => typeof props.uploadRoute.params.taskId === 'string' ? props.uploadRoute.params.taskId : undefined)
+const workId = computed(() => typeof props.uploadRoute.params.workId === 'string' ? props.uploadRoute.params.workId : undefined)
 
 function refreshTask(id: string) {
   void request('/tasks/' + id).catch(() => undefined)
@@ -14,10 +15,5 @@ function refreshTask(id: string) {
 </script>
 
 <template>
-  <div v-if="onLocalConsole()" class="toolbar">
-    <router-link to="/accounts">账号</router-link>
-    <router-link to="/uploads/works">作品</router-link>
-    <router-link to="/uploads/tasks">上传任务</router-link>
-  </div>
-  <UploadPanel :page="page" :task-id="taskId" @task-updated="refreshTask" />
+  <UploadPanel :page="page" :task-id="taskId" :work-id="workId" :active="active" @task-updated="refreshTask" />
 </template>

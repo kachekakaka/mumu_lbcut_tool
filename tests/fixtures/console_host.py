@@ -52,6 +52,11 @@ if args.browser != 'real':
 
 class Pool:
     def refresh(self):
+        return []
+
+
+class Host(Scheduler):
+    def __init__(self, *a, **kw):
         if args.mode == 'init_wait':
             (args.root / 'init-entered').touch()
             deadline = time.monotonic() + 30
@@ -61,11 +66,6 @@ class Pool:
                 time.sleep(.02)
         if args.mode == 'init_failure':
             raise RuntimeError('合成初始化失败')
-        return []
-
-
-class Host(Scheduler):
-    def __init__(self, *a, **kw):
         self.count = 0
         queries = QueryProcesses(child_command=[sys.executable, str(Path(__file__).with_name('console_query_child.py'))])
         super().__init__(*a, **kw, pool=Pool(), query_executor=queries, auto_scan=False)

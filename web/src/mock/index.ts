@@ -1,12 +1,13 @@
 // 开发模拟数据：仅在 `npm run dev:mock`（或 VITE_MOCK=1）时加载，构建时禁止启用。
 // 上传字段只用于检验上传界面的显示与隐藏，不代表后端契约。
 import { ApiError, type RequestOptions, type Response } from '../api/client'
-import type { Command, Instance, Job, Segment, Target } from '../api/types'
+import type { Command, DiagnosticState, Instance, Job, Segment, Target } from '../api/types'
 import { disableInstanceReason, visibleOverviewInstances } from '../instances'
 
 const now = () => Date.now() / 1000
 const t0 = now()
 let seq = 100
+const diagnosticStates = new Map<string, DiagnosticState>()
 const nextId = (prefix: string) => `${prefix}${(++seq).toString(16).padStart(6, '0')}${Math.random().toString(16).slice(2, 10)}`
 
 function target(id: string, raw: string, nickname: string | null, extra: Partial<Target> = {}): Target {
@@ -245,6 +246,18 @@ function route(method: string, path: string, options: RequestOptions): Response<
       && (!q.from_time || j.created_at >= Number(q.from_time)) && (!q.to_time || j.created_at < Number(q.to_time)))
     return { status: 200, data: page(list, q) }
   }
+  if (['GET', 'PUT'].includes(method) && (m = path.match(/^\/api\/jobs\/([^/]+)\/diagnostics$/))) {
+    const j = jobs.find(x => x.id === decodeURIComponent(m![1]))
+    if (!j || !['starting', 'running'].includes(j.status)) throw new ApiError(409, 'diagnostics_unconfirmed', '状态待确认')
+    const state = diagnosticStates.get(j.id) ?? { run_id: j.id, enabled: false, revision: 0, problem: '', dropped: {} }
+    if (method === 'PUT' && body.run_id === state.run_id && typeof body.enabled === 'boolean'
+      && typeof body.revision === 'number' && body.revision > state.revision) {
+      state.enabled = body.enabled
+      state.revision = body.revision
+    }
+    diagnosticStates.set(j.id, state)
+    return {status: 200, data: {...state}}
+  }
   if (method === 'GET' && (m = path.match(/^\/api\/jobs\/([^/]+)\/log$/))) {
     const j = jobs.find((x) => x.id === decodeURIComponent(m![1]))
     if (!j) throw new ApiError(404, 'job_not_found', '任务不存在')
@@ -256,17 +269,28 @@ function route(method: string, path: string, options: RequestOptions): Response<
   if (method === 'GET' && (m = path.match(/^\/api\/jobs\/([^/]+)$/))) {
     const j = jobs.find((x) => x.id === decodeURIComponent(m![1]))
     if (!j) throw new ApiError(404, 'job_not_found', '任务不存在')
-    return { status: 200, data: { ...j, recent_events: [
+    return { status: 200, data: { ...j, diagnostics: diagnosticStates.get(j.id) ?? null, recent_events: [
       { event_id: 'e1', event: 'room_navigation', timestamp: t0 - 3580, received_at: t0 - 3580, action: 'enter', reason: { code: 'uid_matched', detail: null }, phase: 'verify', attempt: 1 },
       { event_id: 'e2', event: 'stall_detected', timestamp: t0 - 2000, received_at: t0 - 2000, action: null, reason: { code: 'video_frozen', detail: null }, phase: null, attempt: null },
       { event_id: 'e3', event: 'some_future_event', timestamp: null, received_at: t0 - 1000, action: null, reason: null, phase: null, attempt: null },
     ] } }
   }
-  if (method === 'GET' && path === '/api/segments') {
+  if (method === 'GET' && (path === '/api/segments' || path === '/api/segment-groups')) {
+    const time = (s: Segment) => s.started_at ?? s.created_at
     const list = segments.filter((s) => (!q.target_id || s.target_id === q.target_id) && (!q.job_id || s.job_id === q.job_id)
       && (!q.status || s.status === q.status)
+      && (!q.from_time || time(s) >= Number(q.from_time)) && (!q.to_time || time(s) < Number(q.to_time))
       && (bool(q.has_quality_flags) === undefined || (s.quality_flags.length > 0) === bool(q.has_quality_flags))
       && (!q.upload_status || s.upload?.status === q.upload_status))
+    if (path === '/api/segment-groups') {
+      const groups = jobs.flatMap(job => {
+        const children = list.filter(s => s.job_id === job.id).sort((a, b) => a.segment_index - b.segment_index)
+        if (!children.length) return []
+        return [{ job_id: job.id, status: job.status, started_at: job.started_at, nickname: job.nickname,
+          target_id: job.target_id, target_raw: job.target_raw, segments: children, latest: Math.max(...children.map(time)) }]
+      }).sort((a, b) => b.latest - a.latest || b.job_id.localeCompare(a.job_id))
+      return { status: 200, data: page(groups, q) }
+    }
     return { status: 200, data: page(list, q) }
   }
   if (method === 'GET' && (m = path.match(/^\/api\/commands\/([^/]+)$/))) {

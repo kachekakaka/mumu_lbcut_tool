@@ -176,7 +176,7 @@ def main():
             unpack(archive, upload_stage)
         (upload,) = upload_stage.iterdir()
         if not all((upload / path).is_file() for path in (
-            "runtime/pythonw.exe", "release.json", "启动上传平台.cmd",
+            "runtime/python.exe", "release.json", "runtime/Lib/site-packages/upload_platform/portable_control.py",
         )):
             raise ValueError(f"上传 ZIP 不是完整的 Windows 便携包：{args.upload_zip}")
         upload.rename(package / "上传")

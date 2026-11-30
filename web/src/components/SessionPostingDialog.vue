@@ -177,7 +177,7 @@ onUnmounted(() => { clearInterval(timer); generation++ })
       </el-table-column>
     </el-table>
     <el-dialog v-model="accountsOpen" title="上传平台账号" width="min(960px, 96vw)" append-to-body destroy-on-close>
-      <UploadPanel v-if="accountsOpen" page="accounts" @account-updated="refreshAccounts" />
+      <UploadPanel v-if="accountsOpen" page="accounts" compact @account-updated="refreshAccounts" />
     </el-dialog>
   </el-dialog>
 </template>

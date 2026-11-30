@@ -57,13 +57,13 @@ export interface Arrangement {
   problem: string | null
 }
 
-export async function request<T>(path: string, body?: unknown): Promise<T> {
+export async function request<T>(path: string, body?: unknown, timeout = 45000): Promise<T> {
   if (!onLocalConsole()) throw new Error('请在录制机打开 http://127.0.0.1:8000')
   const response = await fetch('/api/uploads' + path, {
     method: body === undefined ? 'GET' : 'POST',
     headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
-    signal: AbortSignal.timeout(45000),
+    signal: AbortSignal.timeout(timeout),
     cache: 'no-store',
   })
   const data = await response.json()

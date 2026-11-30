@@ -5,6 +5,7 @@ import logging
 import os
 from pathlib import Path
 import queue
+import subprocess
 import sys
 import threading
 import time
@@ -26,6 +27,7 @@ logger = logging.getLogger(__name__)
 # 旧主控遗留的 Worker 写 stdout 失败后会自行封口退出（心跳间隔 3 秒）；超过此时限才转人工对账。
 OLD_WORKER_EXIT_WAIT_SEC = 120.0
 OLD_WORKER_PROBE_INTERVAL_SEC = 2.0
+INSTANCE_STARTUP_RETRY_SEC = 5.0
 LOGIN_CHECK_WINDOW_SEC = 120.0
 LOGIN_REASONS = {"login_prompt_detected", "login_blocked"}
 
@@ -152,11 +154,14 @@ class Scheduler:
         self._scan_requested = []
         self._next_scan = 0.0
         self._refresh_future, self._refresh_started = None, 0.0
+        self.discovered_instance_count: int | None = None
+        self._next_refresh = 0.0
         self._force_refresh = False
         self._boots = {}
         self._boot_stop = threading.Event()
         self._waiting_exit = {}
         self._login_checks = {}
+        self._admissions = {}
         self._title_queries = {}
         self._next_waiting_probe = 0.0
         self._shutdown = False
@@ -171,8 +176,8 @@ class Scheduler:
                 db.execute("""UPDATE recording_sessions SET title_step=CASE
                     WHEN title_step='fallback_query' THEN 'done' ELSE 'opening_done' END
                     WHERE title_step IN ('opening_wait','opening_query','fallback_query')""")
-            self.store.sync_instances(self.pool.refresh(), self.clock(), preset=self.preset, clear_booting=True)
             self.reconcile()
+            self._start_instance_refresh()
         except BaseException:
             try:
                 if self.room_queries:
@@ -216,6 +221,11 @@ class Scheduler:
                 self._event_pending = None
                 continue
             self.store.record_event(job_id, event, self.clock())
+            if event["event"] == "adb_admission" and job_id in self._handles:
+                handle = self._handles[job_id]
+                token = event.get("token")
+                if token and event.get("session_key") == handle.spec.session_key:
+                    self._admissions[job_id] = (token, self.clock())
             login_notice = (event.get("event") == "stall_detected" or
                             (event.get("event") == "capture_startup" and event.get("action") == "rejected"))
             if login_notice and event.get("reason") in LOGIN_REASONS:
@@ -269,6 +279,7 @@ class Scheduler:
                 self._closing[job_id] = self._stoppers.submit(handle.wait, 10.0)
 
     def _forget_worker(self, job_id):
+        self._admissions.pop(job_id, None)
         job = self.store.row("SELECT exit_code FROM jobs WHERE id=?", (job_id,))
         if job and job["exit_code"] == 20:
             self._force_refresh = True
@@ -278,6 +289,7 @@ class Scheduler:
         self._replay_contexts.pop(job_id, None)
 
     def _stop_job(self, job_id: str, reason: str):
+        self._admissions.pop(job_id, None)
         self.store.request_stop(job_id, reason)
         if job_id in self._handles and job_id not in self._closing:
             self._closing[job_id] = self._stoppers.submit(self._handles[job_id].stop, 60.0)
@@ -315,6 +327,9 @@ class Scheduler:
 
     def _query_results(self):
         for source, meta, subject, result in self.observations.collect():
+            if source == "verify" and isinstance(subject, tuple):
+                self._admission_result(meta, *subject, result)
+                continue
             if source == "verify":
                 self._verifying.pop(subject, None)
             if source == "manual":
@@ -338,6 +353,39 @@ class Scheduler:
                 self.store.defer_start(subject, self.clock(), "prelaunch_not_confirmed_live")
             else:
                 self._launch(job, target, result.room, meta["observed_at"])
+
+    def _check_admissions(self):
+        for job_id, (token, due) in list(self._admissions.items()):
+            if self.clock() < due:
+                continue
+            target = self.store.row("""SELECT t.* FROM targets t JOIN jobs j ON j.target_id=t.id
+                WHERE j.id=? AND j.status='starting' AND j.session_key=t.session_key AND t.enabled=1""", (job_id,))
+            if not target or job_id not in self._handles:
+                self._admissions.pop(job_id, None)
+            else:
+                self.observations.dispatch("verify", target, (job_id, token))
+
+    def _admission_result(self, meta, job_id, token, result):
+        waiting = self._admissions.get(job_id)
+        if not waiting or token != waiting[0] or self._shutdown:
+            return
+        self._admissions[job_id] = (token, self.clock() + max(1, self.ended_interval))
+        handle = self._handles.get(job_id)
+        with self.store.transaction():
+            job = self.store.row("SELECT * FROM jobs WHERE id=?", (job_id,))
+            if not handle or not job or job["status"] != "starting" or job["stop_reason"]:
+                return
+            if not self.store.apply_observation(meta, result.room, self.ended_interval):
+                return
+            target = self.store.row("SELECT * FROM targets WHERE id=?", (job["target_id"],))
+            slot = self.store.row("SELECT job_id FROM instances WHERE vmindex=?", (job["vmindex"],))
+            if (result.error or result.room.status != RoomStatus.LIVE or not slot or slot["job_id"] != job_id
+                    or not target["enabled"] or target["session_key"] != job["session_key"]
+                    or self._identity_reason(target) or result.room.room_id != job["room_id"]
+                    or result.room.anchor_uid != handle.spec.expected_anchor_uid):
+                return
+        if handle.admit(token):
+            self._admissions.pop(job_id, None)
 
     def _session_titles(self):
         now = self.clock()
@@ -471,12 +519,9 @@ class Scheduler:
         if self.auto_scan and not self._scan_requested and now >= self._next_scan and not self._shutdown:
             self._scan_requested = [t["id"] for t in self.store.rows("SELECT id FROM targets WHERE enabled=1 ORDER BY created_at,id")]
             self._next_scan = now + self.scan_interval
-            if self._refresh_future is None:
-                self._refresh_started = now
-                self._refresh_future = self._queries.submit(self.pool.refresh)
         for target_id in list(self._scan_requested):
             target = self.store.row("SELECT * FROM targets WHERE id=? AND enabled=1", (target_id,))
-            if ("login", target_id) in self.observations.pending:
+            if ("login", target_id) in self.observations.pending or ("verify", target_id) in self.observations.pending:
                 # 本轮已由优先复核接手，避免紧随其后的周期查询使优先结果过期。
                 self._scan_requested.remove(target_id)
                 continue
@@ -497,23 +542,39 @@ class Scheduler:
                 ok = False
             finish_fn(vmindex, ok, self.clock())
 
+    def _start_instance_refresh(self):
+        self._refresh_started = self.clock()
+        self._refresh_future = self._queries.submit(self.pool.refresh)
+        self._force_refresh = False
+        self._next_refresh = self._refresh_started + self.scan_interval
+
     def _instances(self):
         """收取实例刷新和自动开机结果，按需刷新掉线实例状态。"""
         if self._refresh_future and self._refresh_future.done():
+            first = self.discovered_instance_count is None
             try:
                 slots = self._refresh_future.result()
+            except subprocess.TimeoutExpired:
+                if first:
+                    self._next_refresh = self.clock() + INSTANCE_STARTUP_RETRY_SEC
+                logger.warning("MuMu 实例查询超时，保留已有实例记录")
             except Exception:
+                if first:
+                    raise
                 logger.exception("实例查询失败，保留原状态")
             else:
-                self.store.sync_instances(slots, self._refresh_started)
+                self.store.sync_instances(slots, self.clock() if first else self._refresh_started,
+                                          preset=self.preset if first else None, clear_booting=first)
+                self.discovered_instance_count = len(slots)
             self._refresh_future = None
         self._collect_instance_futures(self._boots, self.store.finish_boot, "自动开机")
-        if self._shutdown:
+        if self._shutdown or self._refresh_future is not None:
             return
-        if self._force_refresh and self._refresh_future is None:
-            self._force_refresh = False
-            self._refresh_started = self.clock()
-            self._refresh_future = self._queries.submit(self.pool.refresh)
+        due = self.clock() >= self._next_refresh
+        if self.discovered_instance_count is not None:
+            due = self._force_refresh or (self.auto_scan and due)
+        if due:
+            self._start_instance_refresh()
 
     def _reconcile_targets(self):
         now = self.clock()
@@ -560,7 +621,7 @@ class Scheduler:
             if job["id"] not in self._handles and job["id"] not in self._waiting_exit and job["id"] not in self._replays:
                 self._verifying.pop(job["id"], None)
                 self.store.finish_job(job["id"], 0, now, True, "cancelled_before_launch")
-        if self._shutdown:
+        if self._shutdown or self.discovered_instance_count is None:
             return
         # 被新观测淘汰的启动复核留在 starting，下轮重新获取有界查询槽位。
         for job in self.store.rows("SELECT * FROM jobs WHERE status='starting' AND pid IS NULL AND event_log_path IS NULL ORDER BY created_at,rowid"):
@@ -620,7 +681,8 @@ class Scheduler:
             web_rid=room.web_rid, expected_anchor_uid=getattr(room, "anchor_uid", None),
             allow_unconfirmed_identity=bool(target["allow_unconfirmed"]), job_id=job_id,
             event_log_path=journal, log_path=journal.with_suffix(".log"), segment_duration_sec=self.segment_duration,
-            navigation_timeout_sec=self.navigation_timeout, require_local_tools=self.require_local_tools)
+            navigation_timeout_sec=self.navigation_timeout, require_local_tools=self.require_local_tools,
+            session_key=job["session_key"])
         # 先保存启动意图和产物关联，覆盖 Popen 后写 PID 前的异常窗口。
         with self.store.transaction() as db:
             saved = db.execute("""UPDATE jobs SET room_id=?,event_log_path=?,launch_intent_at=?,recording_root=?
@@ -740,6 +802,12 @@ class Scheduler:
         self.store.finish_worker(job_id, self.clock(), process_code, context)
         self._forget_worker(job_id)
 
+    def diagnostic_control(self, job_id, **options):
+        handle = self._handles.get(job_id)
+        if handle and not self._shutdown and job_id not in self._closing:
+            return handle.diagnostic_control(**options)
+        return None
+
     def tick(self):
         self._collect()
         recording_archive.publish(self.store)
@@ -747,6 +815,7 @@ class Scheduler:
             return
         self._commands()
         self._query_results()
+        self._check_admissions()
         self._check_login_status()
         for job in self.store.rows("SELECT id FROM jobs WHERE reconcile_requested=1"):
             self.reconcile(job["id"])

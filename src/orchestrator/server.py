@@ -1,5 +1,6 @@
 """统一服务：预留监听资源后启动调度线程，lifespan 负责等待平滑收尾。"""
 import asyncio
+from collections.abc import Callable
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 import ipaddress
@@ -40,6 +41,7 @@ class ServerConfig:
     static_root: Path = REPO_ROOT / "web" / "dist"
     open_browser: bool = False
     require_local_tools: bool = False
+    retry_upload: Callable[[], str] | None = None
 
     def validate(self):
         from src.worker.room_locator import validate_navigation_timeout
@@ -140,8 +142,10 @@ class Runtime:
 
     def system(self):
         return dict(scheduler_running=self.state == "running" and bool(self.thread and self.thread.is_alive()),
+                    discovered_instance_count=self.scheduler.discovered_instance_count if self.scheduler else None,
                     service_state=self.state, last_tick_at=self.last_tick_at, server_time=time.time(),
-                    upload_enabled=False, service_version=SERVICE_VERSION, api_version=1,
+                    upload_enabled=False, upload_retry_available=self.config.retry_upload is not None,
+                    service_version=SERVICE_VERSION, api_version=1,
                     statistics_timezone="Asia/Shanghai", frontend_available=(self.config.static_root / "index.html").is_file())
 
 

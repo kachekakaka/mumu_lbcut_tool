@@ -533,12 +533,24 @@ class Store:
                     WHERE id=? RETURNING worker_run_id""", (run_id, job_id)).fetchone()
                 if row[0] != run_id:
                     return
-            if kind == "heartbeat":
+            if kind in ("heartbeat", "room_identity_check", "worker_stopped"):
                 old = json.loads(db.execute("SELECT heartbeat_json FROM jobs WHERE id=?", (job_id,)).fetchone()[0] or "{}")
+                # 身份事件和终态可先于下一次心跳。仅合并任务快照，保留真实心跳时间。
+                seq = event.get("event_seq", 0)
+                last_seq = old.get("snapshot_seq", 0)
                 numeric = [event.get(k) for k in ("elapsed_sec", "fps")]
                 valid = all(v is None or (type(v) in (int, float) and 0 <= v < 2**63) for v in numeric)
-                if valid and stamp >= old.get("timestamp", 0):
-                    db.execute("UPDATE jobs SET heartbeat_json=? WHERE id=?", (json.dumps(dict(event, timestamp=stamp), ensure_ascii=False), job_id))
+                snapshot = dict(old)
+                if kind == "heartbeat" and valid and stamp >= old.get("timestamp", 0):
+                    snapshot.update(event, timestamp=stamp)
+                for name in set(event) | set(old):
+                    if name.startswith(("room_identity_", "room_evidence_")) or name == "diagnostics":
+                        source = event if seq >= last_seq and name in event else old
+                        if name in source:
+                            snapshot[name] = source[name]
+                snapshot["snapshot_seq"] = max(seq, last_seq)
+                if snapshot != old:
+                    db.execute("UPDATE jobs SET heartbeat_json=? WHERE id=?", (json.dumps(snapshot, ensure_ascii=False), job_id))
             if kind in ("segment_started", "segment_finished", "segment_aborted", "segment_quality_warning"):
                 idx = int(event["segment_index"])
                 old = db.execute("SELECT * FROM segments WHERE job_id=? AND segment_index=?", (job_id, idx)).fetchone()

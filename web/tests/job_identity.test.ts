@@ -6,10 +6,34 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 import JobDetail from '../src/components/JobDetail.vue'
 import { api } from '../src/api'
 import { tick } from '../src/poller'
+import { fmtTime } from '../src/format'
 import type { JobDetail as Job, Segment } from '../src/api/types'
 
 enableAutoUnmount(afterEach)
-vi.mock('../src/api', () => ({ api: { job: vi.fn(), segments: vi.fn() } }))
+vi.mock('../src/api', () => ({ api: { job: vi.fn(), segments: vi.fn(), diagnostics: vi.fn(), setDiagnostics: vi.fn() } }))
+
+it('详细开关等 Worker 确认，丢失回执后重新读取；核对和确认时间分别展示', async () => {
+  const job = { id: 'diag', status: 'running', room_identity_checked_at: 1200,
+    room_identity_confirmed_at: 1100, recent_events: [] } as unknown as Job
+  const state = { run_id: 'run1', enabled: false, revision: 0, problem: '', dropped: {} }
+  vi.mocked(api.job).mockResolvedValue(job)
+  vi.mocked(api.segments).mockResolvedValue({items: [], limit: 20, offset: 0, total: 0, generated_at: 1200})
+  vi.mocked(api.diagnostics).mockResolvedValue(state)
+  vi.mocked(api.setDiagnostics).mockRejectedValueOnce(new Error('回执超时'))
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: { template: '<div/>' } }] })
+  const wrapper = mount(JobDetail, { props: {jobId: 'diag'}, global: {plugins: [ElementPlus, router]} })
+  await flushPromises()
+  expect(wrapper.text()).toContain(fmtTime(1200))
+  expect(wrapper.text()).toContain(fmtTime(1100))
+  await wrapper.findComponent({name: 'ElSwitch'}).vm.$emit('change', true)
+  await flushPromises()
+  expect(api.setDiagnostics).toHaveBeenCalledWith('diag', state, true)
+  expect(wrapper.text()).toContain('状态待确认')
+  vi.mocked(api.diagnostics).mockResolvedValue({...state, revision: 1, enabled: true})
+  tick.value++
+  await flushPromises()
+  expect(wrapper.findComponent({name: 'ElSwitch'}).props('modelValue')).toBe(true)
+})
 
 it('身份仅表示最近报告；已完成切片刷新后仍显示迟到的错房风险', async () => {
   const job = {

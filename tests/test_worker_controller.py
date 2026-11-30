@@ -121,7 +121,7 @@ def test_real_watchdog_freeze_actions_reach_controller_and_budget(monkeypatch, t
     assert all(not p.alive for p in h.pipelines)
 
 
-def test_static_picture_is_marked_and_relocated_once_per_episode(monkeypatch, tmp_path, valid_media):
+def test_static_picture_checked_readonly_while_frames_continue(monkeypatch, tmp_path, valid_media):
     from worker_harness import FakeStreamMonitor
     holder = {}
     class Scripted(FakeStreamMonitor):
@@ -140,15 +140,11 @@ def test_static_picture_is_marked_and_relocated_once_per_episode(monkeypatch, tm
     events = h.events()
     assert_paired(events)
     stalls = [e for e in events if e['event'] == 'stall_detected']
-    assert [e['reason'] for e in stalls] == ['static_picture_timeout', 'static_picture_timeout']
-    assert [e['action'] for e in stalls] == ['relocate_target'] * 2
-    # 第一次重新定位后画面仍静止：继续录制并标记，直到画面恢复变化后才重新计时。
-    first, second = (p.begin for p in h.pipelines[1:])
-    assert 1120 <= first < 1150 and second >= 1270
+    assert not stalls
     marked = {e['segment_index'] for e in events
               if e['event'] == 'segment_quality_warning' and e['flag'] == 'static_picture'}
     assert len(marked) >= 4
-    assert len(h.pipelines) == 3
+    assert len(h.pipelines) == 1
 
 
 def test_device_offline_during_recovery_exits_20(monkeypatch, tmp_path, valid_media):

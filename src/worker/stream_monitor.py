@@ -270,6 +270,7 @@ class StreamMonitor:
         self._no_frame_floor = None
         self._need_join = True
         self._frame_times = deque()
+        self.first_video_at = None
         self._events = deque(maxlen=200)
         self._lock = threading.RLock()
         self._stop = threading.Event()
@@ -428,6 +429,8 @@ class StreamMonitor:
             if analyzer is not self.analyzer:
                 return
             analyzer.frames += 1
+            if self.first_video_at is None:
+                self.first_video_at = now
             if analyzer.first_frame_at is None:
                 analyzer.first_frame_at = now
             if self.available_since is None and not self.unavailable:

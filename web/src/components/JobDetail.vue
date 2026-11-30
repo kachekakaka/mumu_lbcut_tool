@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
 import { api } from '../api'
-import type { JobDetail, Segment } from '../api/types'
+import type { DiagnosticState, JobDetail, Segment } from '../api/types'
 import { fmtDuration, fmtFps, fmtTime } from '../format'
 import { endText, heartbeatAge, jobName, STALE_HEARTBEAT_SEC } from '../jobs'
 import { eventLabel, identityLabel, identityType, jobStatusLabel, jobStatusType, reasonLabel } from '../labels'
@@ -19,6 +19,25 @@ const segPage = ref(1)
 const SEG_SIZE = 20
 const error = ref('')
 let busy = false
+const diagnostic = ref<DiagnosticState | null>(null)
+const controlling = ref(false)
+let controlGeneration = 0
+
+async function control(enabled?: boolean) {
+  const generation = ++controlGeneration
+  const id = props.jobId
+  controlling.value = true
+  try {
+    const result = enabled !== undefined && diagnostic.value
+      ? await api.setDiagnostics(id, diagnostic.value, enabled)
+      : await api.diagnostics(id)
+    if (generation === controlGeneration) diagnostic.value = result
+  } catch {
+    if (generation === controlGeneration) diagnostic.value = null
+  } finally {
+    if (generation === controlGeneration) controlling.value = false
+  }
+}
 
 async function load() {
   if (busy) return
@@ -31,6 +50,8 @@ async function load() {
     ])
     if (jobId !== props.jobId) return
     job.value = detail
+    if (['starting', 'running'].includes(detail.status) && !controlling.value &&
+        (!diagnostic.value || (detail.diagnostics?.revision ?? 0) > diagnostic.value.revision)) void control()
     segments.value = page.items
     segTotal.value = page.total
     error.value = ''
@@ -42,6 +63,9 @@ async function load() {
 }
 
 watch(() => props.jobId, () => {
+  controlGeneration++
+  diagnostic.value = null
+  controlling.value = false
   job.value = null
   segments.value = []
   segPage.value = 1
@@ -76,7 +100,18 @@ watch([tick, segPage], () => void load())
           <div v-if="job.room_identity_stale" class="warn-text">确认依据已过期或尚未取得</div>
           <div v-if="job.room_identity_reason">{{ reasonLabel({ code: job.room_identity_reason, detail: null }) }}</div>
         </el-descriptions-item>
+        <el-descriptions-item label="最近核对">{{ fmtTime(job.room_identity_checked_at) }}</el-descriptions-item>
         <el-descriptions-item label="最近确认身份">{{ fmtTime(job.room_identity_confirmed_at) }}</el-descriptions-item>
+        <el-descriptions-item v-if="['starting', 'running'].includes(job.status)" label="详细日志">
+          <el-switch v-if="diagnostic" :model-value="diagnostic.enabled" :disabled="controlling"
+            @change="control($event === true)" />
+          <span v-else>状态待确认</span>
+        </el-descriptions-item>
+        <el-descriptions-item v-if="job.diagnostics?.problem" label="日志提示">
+          {{ job.diagnostics.problem }}
+          （缺失明细 {{ job.diagnostics.dropped.detail ?? 0 }} 条，摘要 {{ job.diagnostics.dropped.summary ?? 0 }} 条，
+          错误 {{ job.diagnostics.dropped.error ?? 0 }} 条）
+        </el-descriptions-item>
         <el-descriptions-item label="报告时证据年龄">{{ fmtDuration(job.room_identity_age_sec) }}</el-descriptions-item>
         <el-descriptions-item label="最近心跳">
           {{ fmtTime(job.heartbeat_at) }}

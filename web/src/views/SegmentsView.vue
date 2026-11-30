@@ -2,8 +2,9 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { api } from '../api'
-import type { Segment, Target } from '../api/types'
-import { SEGMENT_STATUS } from '../labels'
+import type { SegmentGroup, Target } from '../api/types'
+import { jobStatusLabel, jobStatusType, SEGMENT_STATUS } from '../labels'
+import { fmtTime, shortId } from '../format'
 import { boolParam, PAGE_SIZES, rangeParams, usePager } from '../pager'
 import { refreshNow, usePageLoader } from '../poller'
 import { arrangementStatus, onLocalConsole, segmentKey, segmentUploads } from '../api/segmentUploads'
@@ -21,7 +22,19 @@ const filters = reactive({
 })
 const focusIndex = computed(() => (route.query.focus ? Number(route.query.focus) : null))
 const focusJob = computed(() => filters.job_id)
-const items = ref<Segment[]>([])
+const groups = ref<SegmentGroup[]>([])
+const expansion = reactive(new Map<string, boolean>())
+function expanded(group: SegmentGroup) {
+  return expansion.get(group.job_id) ?? (
+    ['starting', 'running', 'stopping'].includes(group.status) ||
+    (focusJob.value === group.job_id && focusIndex.value !== null)
+  )
+}
+const visibleSegments = computed(() => groups.value.filter(expanded).flatMap(group => group.segments))
+function toggle(group: SegmentGroup) {
+  expansion.set(group.job_id, !expanded(group))
+  void loadUploads()
+}
 const targetOptions = ref<Target[]>([])
 const { page, size, total, query, fit } = usePager()
 const local = ref(onLocalConsole())
@@ -34,16 +47,18 @@ async function loadUploads() {
   if (!local.value) return
   lastUploadLoad = Date.now()
   const generation = ++uploadGeneration
-  const rows = items.value
+  const rows = visibleSegments.value
   if (!rows.length) {
     uploads.value = {}
     return
   }
   try {
-    const { items: arrangements } = await segmentUploads.list(rows)
-    if (generation !== uploadGeneration) return
     const grouped: Record<string, Arrangement[]> = {}
-    for (const record of arrangements) (grouped[segmentKey(record)] ??= []).push(record)
+    for (let start = 0; start < rows.length; start += 100) {
+      const batch = await segmentUploads.list(rows.slice(start, start + 100))
+      if (generation !== uploadGeneration) return
+      for (const record of batch.items) (grouped[segmentKey(record)] ??= []).push(record)
+    }
     uploads.value = grouped
   } catch {
     // 投递查询独立于公开切片列表，断线时保留最近结果。
@@ -52,7 +67,7 @@ async function loadUploads() {
 onUnmounted(() => { uploadGeneration++ })
 
 usePageLoader(async () => {
-  const p = await api.segments({
+  const p = await api.segmentGroups({
     ...query(),
     target_id: filters.target_id || undefined,
     job_id: filters.job_id.trim() || undefined,
@@ -60,10 +75,10 @@ usePageLoader(async () => {
     has_quality_flags: boolParam(filters.has_quality_flags),
     ...rangeParams(filters.range),
   })
-  const changed = p.items.map(segmentKey).join() !== items.value.map(segmentKey).join()
-  items.value = p.items
+  const oldKeys = visibleSegments.value.map(segmentKey).join()
+  groups.value = p.items
   fit(p)
-  if (changed || Date.now() - lastUploadLoad >= 5000) void loadUploads()
+  if (oldKeys !== visibleSegments.value.map(segmentKey).join() || Date.now() - lastUploadLoad >= 5000) void loadUploads()
 })
 watch(filters, () => {
   page.value = 1
@@ -87,7 +102,7 @@ onMounted(loadTargets)
         <el-option v-for="t in targetOptions" :key="t.id" :label="t.nickname || t.raw" :value="t.id" />
       </el-select>
       <el-input v-model="filters.job_id" placeholder="任务 ID" clearable size="small" style="width: 200px" />
-      <el-select v-model="filters.status" placeholder="全部状态" clearable size="small" style="width: 110px">
+      <el-select v-model="filters.status" placeholder="切片状态" clearable size="small" style="width: 110px">
         <el-option v-for="(label, key) in SEGMENT_STATUS" :key="key" :label="label" :value="key" />
       </el-select>
       <el-select v-model="filters.has_quality_flags" placeholder="质量标记" clearable size="small" style="width: 120px">
@@ -104,7 +119,20 @@ onMounted(loadTargets)
       />
     </div>
     <el-alert v-if="!local" title="请在录制机打开 http://127.0.0.1:8000 安排上传" type="info" :closable="false" />
-    <SegmentTable :items="items" :upload-enabled="local" :focus-job="focusJob" :focus-index="focusIndex">
+    <el-empty v-if="!groups.length" description="暂无匹配的切片" />
+    <section v-for="group in groups" :key="group.job_id" class="segment-group">
+      <div class="group-heading">
+        <button type="button" class="group-toggle" :aria-expanded="expanded(group)" @click="toggle(group)">
+          <span class="chevron" aria-hidden="true">›</span>
+          <strong>{{ group.nickname || group.target_raw || group.target_id }}</strong>
+          <el-tag :type="jobStatusType(group.status)" size="small">{{ jobStatusLabel(group.status) }}</el-tag>
+          <span>{{ group.segments.length }} 个切片</span>
+        </button>
+        <span class="group-time">任务开始 {{ fmtTime(group.started_at) }}</span>
+        <router-link :to="{ path: '/jobs', query: { job: group.job_id } }">任务 {{ shortId(group.job_id) }}</router-link>
+      </div>
+      <SegmentTable v-if="expanded(group)" :items="group.segments" grouped :show-job="false"
+        :upload-enabled="local" :focus-job="focusJob" :focus-index="focusIndex">
       <template #upload="{ row }">
         <template v-if="uploads[segmentKey(row)]?.length">
           <div v-for="record in uploads[segmentKey(row)]" :key="record.id">
@@ -117,8 +145,39 @@ onMounted(loadTargets)
         <el-button v-else-if="row.status === 'finished' && row.started_at !== null && row.file_path" link type="primary" size="small" @click="uploadDialog?.show(row)">安排上传</el-button>
         <span v-else>—</span>
       </template>
-    </SegmentTable>
+      </SegmentTable>
+    </section>
     <SegmentUploadDialog v-if="local" ref="uploadDialog" @changed="loadUploads" />
-    <el-pagination v-model:current-page="page" v-model:page-size="size" :total="total" :page-sizes="PAGE_SIZES" layout="total, sizes, prev, pager, next" small />
+    <el-pagination v-model:current-page="page" v-model:page-size="size" :total="total" :page-sizes="PAGE_SIZES" layout="slot, sizes, prev, pager, next" small>
+      <span>共 {{ total }} 个任务</span>
+    </el-pagination>
   </div>
 </template>
+
+<style scoped>
+.segment-group {
+  margin-bottom: 8px;
+  background: var(--el-bg-color);
+  border: 1px solid var(--el-border-color-light);
+  border-radius: 4px;
+}
+.group-heading, .group-toggle {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+.group-heading { padding: 8px 12px; font-size: 14px; }
+.group-toggle {
+  padding: 4px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.group-toggle:hover { color: var(--el-color-primary); }
+.chevron { font-size: 20px; line-height: 1; }
+.group-toggle[aria-expanded="true"] .chevron { transform: rotate(90deg); }
+.group-time { color: var(--el-text-color-secondary); }
+</style>

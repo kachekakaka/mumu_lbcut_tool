@@ -69,15 +69,19 @@ class TestRuntime:
         pass
 
 
-@contextmanager
 def live_http(store, root):
-    import uvicorn
     from src.orchestrator.server import create_app, ServerConfig
     app = create_app(ServerConfig(store.path.parent, root, [1001]), TestRuntime(store))
+    return serve_http(app, lifespan="off")
+
+
+@contextmanager
+def serve_http(app, lifespan="on"):
+    import uvicorn
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
     sock.listen(128)
-    server = uvicorn.Server(uvicorn.Config(app, lifespan="off", log_level="error"))
+    server = uvicorn.Server(uvicorn.Config(app, lifespan=lifespan, log_level="error"))
     thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]})
     thread.start()
     try:

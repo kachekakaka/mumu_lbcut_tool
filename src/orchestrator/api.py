@@ -40,6 +40,13 @@ class InstanceUpdate(StrictModel):
     enabled: StrictBool
 
 
+class DiagnosticSetting(StrictModel):
+    enabled: StrictBool
+    run_id: str = Field(min_length=1, max_length=128)
+    revision: int = Field(strict=True, gt=0, le=2**53-1)
+    request_id: UUID
+
+
 class StopTarget(StrictModel):
     session_key: str = Field(min_length=1, max_length=2048, pattern=r"\S")
 
@@ -154,6 +161,9 @@ class RecoveryContextResponse(StrictModel):
 
 
 class JobResponse(StrictModel):
+    wait_reason: str | None = None
+    wait_sec: int = 0
+    wait_detail: str | None = None
     id: str
     target_id: str
     nickname: str | None
@@ -194,6 +204,7 @@ class EventResponse(StrictModel):
 
 
 class JobDetailResponse(JobResponse):
+    diagnostics: dict | None = None
     recent_events: list[EventResponse]
 
 
@@ -203,6 +214,7 @@ class QualityResponse(StrictModel):
 
 
 class SegmentResponse(StrictModel):
+    file_hint: str | None = None
     job_id: str
     target_id: str
     nickname: str | None
@@ -219,6 +231,16 @@ class SegmentResponse(StrictModel):
     ended_at: float | None
     updated_at: float
     quality_flags: list[QualityResponse]
+
+
+class SegmentGroupResponse(StrictModel):
+    job_id: str
+    status: str
+    started_at: float | None
+    target_id: str
+    nickname: str | None
+    target_raw: str | None
+    segments: list[SegmentResponse]
 
 
 class CommandResponse(StrictModel):
@@ -336,6 +358,7 @@ def install_api(app: FastAPI, runtime):
 
     for kind, model, response in (("targets", Targets, TargetResponse), ("instances", Instances, InstanceResponse), ("jobs", Jobs, JobResponse), ("segments", Segments, SegmentResponse)):
         list_route(kind, model, response)
+    list_route("segment-groups", Segments, SegmentGroupResponse)
 
     @router.get("/jobs/{key}", response_model=JobDetailResponse)
     def job(key: str, request: Request):
@@ -345,6 +368,21 @@ def install_api(app: FastAPI, runtime):
     @router.get("/jobs/{key}/log", response_model=LogResponse)
     def log(key: str, request: Request):
         return query().log(key, **parameters(request, LogQuery))
+
+    def diagnostic_state(key, **options):
+        scheduler = runtime.scheduler
+        result = scheduler.diagnostic_control(key, **options) if scheduler else None
+        if result is None:
+            raise ControlError("diagnostics_unconfirmed", "当前 Worker 的详细日志状态待确认", 409)
+        return {k: result[k] for k in ('run_id', 'enabled', 'revision', 'problem', 'dropped')}
+
+    @router.get("/jobs/{key}/diagnostics")
+    def read_diagnostics(key: str):
+        return diagnostic_state(key)
+
+    @router.put("/jobs/{key}/diagnostics")
+    def set_diagnostics(key: str, body: DiagnosticSetting):
+        return diagnostic_state(key, **body.model_dump(mode='json'))
 
     @router.get("/commands/{key}", response_model=CommandResponse)
     def command(key: str, request: Request):
@@ -393,14 +431,17 @@ def install_api(app: FastAPI, runtime):
         parameters(request, Empty)
         return submit("reconcile", body.job_id or "", body.model_dump(), idempotency_key)
 
-    @router.post("/segments/{job_id}/{segment_index}/open-folder", response_model=OpenFolderResponse)
-    def open_segment_folder(job_id: str, segment_index: Annotated[int, Path(ge=0)], request: Request, body: Empty | None = Body(default=None)):
-        parameters(request, Empty)
-        seg = query().segment(job_id, segment_index)
-        file_path_raw = seg.get("file_path")
-        if not file_path_raw:
-            raise ControlError("segment_file_not_ready", "切片文件尚未落盘", 404)
+    def resolve_segment_path(job_id, segment_index, *, open_folder=False):
         location = recording_archive.location(runtime.store, job_id, segment_index)
+        if not location:
+            raise ControlError("segment_not_found", "切片记录不存在", 404)
+        raw = location["status"] == "started" or (
+            location["status"] == "aborted" and location["archive_state"] not in ("published", "archived"))
+        file_path_raw = location["file_path"]
+        if raw and not file_path_raw:
+            file_path_raw = location["raw_path"] or location["terminal_path"]
+        if not file_path_raw:
+            raise ControlError("segment_file_not_ready", "切片文件尚不可用", 404)
         output_root = FilePath(location["recording_root"] or runtime.config.output_dir)
         file_path = FilePath(file_path_raw)
         if not output_root.is_dir():
@@ -408,7 +449,7 @@ def install_api(app: FastAPI, runtime):
         if not recording_archive.stable(file_path) or not file_path.is_relative_to(output_root):
             raise ControlError("path_forbidden", "切片路径不在录像输出目录内", 403)
         if location["recording_root"]:
-            if seg["status"] == "started":
+            if raw:
                 with runtime.store.read_snapshot() as db:
                     job = recording_archive.admitted_job(db, job_id)
                 try:
@@ -423,11 +464,29 @@ def install_api(app: FastAPI, runtime):
                   or location["archive_state"] not in ("published", "archived")):
                 raise ControlError("path_forbidden", "切片路径与场次归档记录不符", 403)
         if file_path.is_file():
-            revealed = True
-        elif file_path.parent.is_dir():
-            revealed = False
-        else:
-            raise ControlError("folder_not_found", f"切片所在目录不存在：{file_path.parent}", 404)
+            if location["archive_identity"]:
+                import json
+                try:
+                    matches = recording_archive.identity(file_path) == json.loads(location["archive_identity"])
+                except (OSError, ValueError):
+                    matches = False
+                if not matches:
+                    raise ControlError("segment_file_not_ready", "切片文件已变化，无法核对原文件", 409)
+            return file_path, True
+        if open_folder and not location["recording_root"] and location["status"] != "aborted" and file_path.parent.is_dir():
+            return file_path, False
+        raise ControlError("folder_not_found", f"切片文件不可用：{file_path}", 404)
+
+    @router.get("/segments/{job_id}/{segment_index}/file")
+    def segment_file(job_id: str, segment_index: Annotated[int, Path(ge=0)], request: Request):
+        parameters(request, Empty)
+        path, _ = resolve_segment_path(job_id, segment_index)
+        return {"file_path": str(path)}
+
+    @router.post("/segments/{job_id}/{segment_index}/open-folder", response_model=OpenFolderResponse)
+    def open_segment_folder(job_id: str, segment_index: Annotated[int, Path(ge=0)], request: Request, body: Empty | None = Body(default=None)):
+        parameters(request, Empty)
+        file_path, revealed = resolve_segment_path(job_id, segment_index, open_folder=True)
         try:
             reveal_in_file_manager(file_path if revealed else file_path.parent, is_file=revealed)
         except Exception as exc:

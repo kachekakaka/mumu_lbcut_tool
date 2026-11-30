@@ -87,6 +87,9 @@ def job_object(row):
                 "room_identity_confirmed_at", "room_identity_age_sec", "room_identity_stale", "room_identity_reason"):
         data[key] = heartbeat.get(key)
     data["heartbeat_at"] = heartbeat.get("timestamp")
+    if row["status"] in ("starting", "running", "stopping") and heartbeat.get("wait_reason"):
+        data.update(wait_reason=heartbeat["wait_reason"], wait_sec=heartbeat.get("wait_sec", 0),
+                    wait_detail=heartbeat.get("wait_detail", ""))
     data["reconcile_requested"] = bool(data["reconcile_requested"])
     data["recovery_context"] = recovery_context(row)
     return data
@@ -108,6 +111,9 @@ def segment_object(row):
     data["reason"] = reason_object(data["reason"])
     if row["status"] == "started":
         data["file_path"] = row["file_path"] or row["raw_path"]
+    if row["status"] == "aborted" and not data["file_path"]:
+        if row["raw_path"] or row["terminal_path"]:
+            data["file_hint"] = "待归档" if row["archive_state"] == "pending" else "待核对"
     data["quality_flags"] = quality_flags(json.loads(row["risk_json"] or "[]"))
     return data
 
@@ -122,6 +128,26 @@ def page(db, sql, params, order, convert, limit, offset, now):
     total = db.execute(f"SELECT count(*) FROM ({sql})", params).fetchone()[0]
     items = [convert(r) for r in db.execute(sql + " ORDER BY " + order + " LIMIT ? OFFSET ?", (*params, limit, offset))]
     return dict(items=items, total=total, limit=limit, offset=offset, generated_at=now)
+
+
+def segment_group_page(db, where, values, limit, offset, now):
+    # 先按任务分页，再在同一个快照里取回这一页的匹配切片。
+    summary = """SELECT s.job_id,j.status,j.started_at,j.target_id,t.nickname,t.raw target_raw,
+        MAX(COALESCE(s.started_at,s.created_at)) latest
+        FROM segments s JOIN jobs j ON j.id=s.job_id LEFT JOIN targets t ON t.id=j.target_id"""
+    def group(row):
+        return dict(fields(row, "job_id,status,started_at,target_id,nickname,target_raw"), segments=[])
+
+    result = page(db, summary + where + " GROUP BY s.job_id", values, "latest DESC,s.job_id DESC",
+                  group, limit, offset, now)
+    groups = {item["job_id"]: item for item in result["items"]}
+    if groups:
+        placeholders = ",".join("?" for _ in groups)
+        sql = SEGMENT_SQL + where + (" AND " if where else " WHERE ")
+        sql += f"s.job_id IN ({placeholders}) ORDER BY s.job_id,s.segment_index"
+        for row in db.execute(sql, (*values, *groups)):
+            groups[row["job_id"]]["segments"].append(segment_object(row))
+    return result
 
 
 class Queries:
@@ -171,9 +197,11 @@ class Queries:
         for key, op in (("from_time", ">="), ("to_time", "<")):
             if filters.get(key) is not None:
                 condition(("j.created_at" if kind == "jobs" else "COALESCE(s.started_at,s.created_at)") + op + "?", filters[key])
-        sql += " WHERE " + " AND ".join(conditions) if conditions else ""
+        where = " WHERE " + " AND ".join(conditions) if conditions else ""
         with self.store.read_snapshot() as db:
-            return page(db, sql, values, order, convert, limit, offset, self.clock())
+            if kind == "segment-groups":
+                return segment_group_page(db, where, values, limit, offset, self.clock())
+            return page(db, sql + where, values, order, convert, limit, offset, self.clock())
 
     def command(self, key):
         with self.store.read_snapshot() as db:
@@ -195,6 +223,7 @@ class Queries:
             if not row:
                 raise ControlError("job_not_found", "任务不存在", 404)
             data = job_object(row)
+            data["diagnostics"] = json.loads(row["heartbeat_json"] or "{}").get("diagnostics")
             events = db.execute("SELECT * FROM events WHERE job_id=? AND kind<>'heartbeat' AND kind NOT LIKE 'segment_%' ORDER BY received_at DESC,id DESC LIMIT 50", (key,))
             data["recent_events"] = []
             for event in events:

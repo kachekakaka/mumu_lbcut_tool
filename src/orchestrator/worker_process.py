@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from typing import Callable
 
 import psutil
@@ -32,6 +33,11 @@ class WorkerProcessHandle:
         self.proc: subprocess.Popen | None = None
         self._stdout_thread = self._stderr_thread = self._callback_thread = None
         self._lock = threading.Lock()
+        self._stdin_lock = threading.Lock()
+        self._diagnostic_lock = threading.Lock()
+        self._diagnostic_request = None
+        self._diagnostic_reply = None
+        self._diagnostic_ready = threading.Event()
         self._finished_segments: list[str] = []
         self._latest_heartbeat = self._started_event = self._terminal_event = None
         self._stderr_lines: deque[str] = deque(maxlen=200)
@@ -72,6 +78,7 @@ class WorkerProcessHandle:
         if self.spec.require_local_tools:
             cmd.append("--require-local-tools")
         for flag, value in (("--window-pos-x", self.spec.window_pos_x),
+                            ("--session-key", self.spec.session_key),
                             ("--window-pos-y", self.spec.window_pos_y),
                             ("--target-kind", self.spec.target_kind),
                             ("--web-rid", self.spec.web_rid),
@@ -89,6 +96,7 @@ class WorkerProcessHandle:
         self.command = cmd
         try:
             self.proc = subprocess.Popen(cmd, cwd=str(REPO_ROOT), env=env,
+                stdin=subprocess.PIPE if self.spec.session_key else None,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                 encoding="utf-8", errors="replace",
                 creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)
@@ -118,6 +126,14 @@ class WorkerProcessHandle:
                     continue
                 try:
                     event = json.loads(raw)
+                    if isinstance(event, dict) and event.get("control") == "diagnostics":
+                        with self._lock:
+                            if (self._diagnostic_request and event.get('request_id') == self._diagnostic_request
+                                    and event.get('job_id') == self.spec.job_id and self._started_event
+                                    and event.get('run_id') == self._started_event.get('run_id')):
+                                self._diagnostic_reply = event
+                                self._diagnostic_ready.set()
+                        continue
                     if not isinstance(event, dict) or "event" not in event:
                         raise ValueError("事件必须为带 event 的对象")
                 except (ValueError, TypeError):
@@ -214,6 +230,8 @@ class WorkerProcessHandle:
             return -1
         deadline = time.monotonic() + timeout if timeout is not None else None
         code = self.proc.wait(timeout=timeout)
+        if getattr(self.proc, "stdin", None):
+            self.proc.stdin.close()
         for thread in (self._stdout_thread, self._stderr_thread, self._callback_thread):
             if thread:
                 remaining = max(0.0, deadline - time.monotonic()) if deadline else 5.0
@@ -221,6 +239,45 @@ class WorkerProcessHandle:
         if not self.events_complete:
             raise EventStreamIncomplete("事件流收尾未完成: " + ";".join(self.event_errors))
         return code
+
+    def admit(self, token: str) -> bool:
+        """只向本句柄的 Worker 发送本轮开录许可。"""
+        return self._send([self.spec.job_id, self.spec.session_key, token])
+
+    def _send(self, message):
+        if self._stop_requested or not self.is_alive() or not self.proc.stdin:
+            return False
+        try:
+            with self._stdin_lock:
+                self.proc.stdin.write(json.dumps(message) + "\n")
+                self.proc.stdin.flush()
+            return True
+        except (OSError, ValueError):
+            return False
+
+    def diagnostic_control(self, *, run_id=None, enabled=None, revision=None, request_id=None):
+        # 每个句柄最多一个在途请求，等待回执时不占用 stdin 或事件排空线程。
+        if not self._diagnostic_lock.acquire(timeout=.25):
+            return None
+        try:
+            with self._lock:
+                actual = (self._started_event or {}).get('run_id')
+                if not actual or (enabled is not None and run_id != actual):
+                    return None
+                request_id = request_id or uuid.uuid4().hex
+                self._diagnostic_request = request_id
+                self._diagnostic_reply = None
+                self._diagnostic_ready.clear()
+            message = dict(control='diagnostics', run_id=actual, job_id=self.spec.job_id, request_id=request_id)
+            if enabled is not None:
+                message.update(enabled=enabled, revision=revision)
+            if self._send(message) and self._diagnostic_ready.wait(1.5):
+                return self._diagnostic_reply
+            return None
+        finally:
+            with self._lock:
+                self._diagnostic_request = None
+            self._diagnostic_lock.release()
 
     def request_stop(self) -> None:
         """登记停止意图；只有控制通道就绪才发送，stop() 负责有界等待。"""
@@ -250,7 +307,15 @@ class WorkerProcessHandle:
                     raise subprocess.TimeoutExpired(self.command or "worker_start", timeout_sec)
                 self._control_ready.wait(timeout=min(.05, remaining))
             self.request_stop()
-            return self.wait(timeout=max(0.01, deadline - time.monotonic()))
+            while True:
+                try:
+                    return self.wait(timeout=max(0.01, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    heartbeat = self.latest_heartbeat or {}
+                    if (heartbeat.get("wait_reason") != "正在等待旧采集退出"
+                            or time.time() - heartbeat.get("timestamp", 0) > max(5, self.spec.heartbeat_interval_sec * 3)):
+                        raise
+                    deadline = time.monotonic() + max(5, self.spec.heartbeat_interval_sec * 3)
         except subprocess.TimeoutExpired:
             self.forced_stop = True
             # 只处理这个句柄创建的进程树，禁止按进程名全局终止。

@@ -8,6 +8,8 @@ import sys
 import time
 import uuid
 import threading
+import subprocess
+from queue import Empty, Queue
 from collections import deque
 
 from src.mvp.dep_manager import DependencyManager
@@ -15,13 +17,14 @@ from src.mvp.mumu_client import MuMuClient
 from src.worker.events import (
     WorkerEventEmitter,
     WorkerStartedEvent,
-    HeartbeatEvent,
+    HeartbeatEvent, AdmissionEvent,
     LoginBlockedEvent,
     WorkerStoppedEvent, WorkerFailedEvent, RoomNavigationEvent,
 )
 from src.worker.state_machine import WorkerState, WorkerStateMachine, GenerationActionDispatcher
 from src.worker.navigator import WorkerNavigator, DOUYIN_PACKAGE
 from src.worker.adb_client import AdbDeviceClient
+from src.worker import diagnostics
 from src.worker.resolver import clean_room_target
 from src.worker.naming_lock import WorkerInstanceLock, LockAcquisitionError
 from src.worker.identity_verifier import IdentityStatus
@@ -67,6 +70,7 @@ class WorkerConfig:
     navigation_timeout_sec: float = 300.0  # 从目标定位到开录就绪的总时限
     event_log_path: Path | None = None     # 事件 stdout 断开（主控已退出）后改写到此日志
     require_local_tools: bool = False
+    session_key: str | None = None
 
 
 class WorkerController:
@@ -103,6 +107,9 @@ class WorkerController:
         self._task_start_mono = time.monotonic()
         self._last_wait_heartbeat = 0.0
         self._resources_stopped = False
+        self._wait_reason = ""
+        self._admission_replies = None
+        self._wait_since = 0.0
 
         # 当前采集会话同步过来的切片位置
         self.current_segment_index: int = 0
@@ -154,6 +161,8 @@ class WorkerController:
             self.state_machine.transition_to(WorkerState.STOPPED)
         if code:
             self.emitter.emit(WorkerFailedEvent(exit_code=code, reason=self._failure_reason or "worker_failed"))
+        if diagnostics.current:
+            diagnostics.current.finish_task()
         self.emitter.emit(WorkerStoppedEvent(exit_code=code,
             reason=self._failure_reason or (self._stop_reason if self.stop_requested else "completed"),
             had_segment_errors=self._had_segment_errors))
@@ -164,6 +173,8 @@ class WorkerController:
 
     def _run_inner(self) -> int:
         """主执行流程，返回进程退出码。"""
+        if self.config.session_key and self._admission_replies is None:
+            self._admission_replies = self._open_admission_channel()
         self.emitter.emit(WorkerStartedEvent(
             vmindex=self.config.vmindex,
             target=self.config.target,
@@ -206,22 +217,23 @@ class WorkerController:
 
             mumu = MuMuClient(adb_exe=adb_exe)
             self._device_manager = mumu
-            mumu.require_instance(self.config.vmindex, stop_event=self.stop_event, prepare_main=True)
-            launched = mumu.launch_player(self.config.vmindex, stop_event=self.stop_event)
-            if self.stop_requested:
-                return EXIT_SUCCESS
-            if not launched:
-                logger.error(f"启动 MuMu 实例 {self.config.vmindex} 失败！")
-                return EXIT_DEVICE_UNAVAILABLE
-
-            serial = mumu.confirmed_serial(self.config.vmindex, stop_event=self.stop_event)
-            serial = mumu.connect_adb(self.config.vmindex, serial=serial, stop_event=self.stop_event)
+            if self.config.session_key:
+                serial = self._wait_for_admission(mumu, adb_exe)
+            else:
+                mumu.require_instance(self.config.vmindex, stop_event=self.stop_event, prepare_main=True)
+                if not mumu.launch_player(self.config.vmindex, stop_event=self.stop_event):
+                    return EXIT_SUCCESS if self.stop_requested else EXIT_DEVICE_UNAVAILABLE
+                if self.stop_requested:
+                    return EXIT_SUCCESS
+                serial = mumu.confirmed_serial(self.config.vmindex, stop_event=self.stop_event)
+                serial = mumu.connect_adb(self.config.vmindex, serial=serial, stop_event=self.stop_event)
             if self.stop_requested:
                 return EXIT_SUCCESS
             if not serial:
                 logger.error("建立 ADB 连接失败！")
                 return EXIT_DEVICE_UNAVAILABLE
-            mumu.verify_serial(self.config.vmindex, serial, stop_event=self.stop_event)
+            if not self.config.session_key:
+                mumu.verify_serial(self.config.vmindex, serial, stop_event=self.stop_event)
 
             # 录播底层调优：拦截 Windows 声卡外放静音 + 禁用后台动态降频 + 灵活窗口模式 (foreground/bottom/offscreen/hidden)
             try:
@@ -245,11 +257,17 @@ class WorkerController:
                 logger.warning(f"设置模拟器录播环境调优异常 (不影响录制): {e}")
 
             mumu.check_stop(self.stop_event)
-            mumu.verify_serial(self.config.vmindex, serial, stop_event=self.stop_event)
+            try:
+                mumu.verify_serial(self.config.vmindex, serial, stop_event=self.stop_event)
+            except (ValueError, RuntimeError, subprocess.TimeoutExpired):
+                if not self.config.session_key:
+                    raise
+                serial = self._wait_for_admission(mumu, adb_exe)
             self._cleanup_device = AdbDeviceClient(serial, adb_exe=adb_exe)
             # 先找到实际目标画面，再开录；无 UI UID 时主动读取当前房间的资料跳转证据。
             self._navigator = WorkerNavigator(serial=serial, adb_exe=adb_exe)
             self._navigator.configure_target(self.config.target_kind, self.config.web_rid)
+            mumu.check_stop(self.stop_event)
             landing = self._locate_target_room()
             if self.stop_requested:
                 return EXIT_SUCCESS
@@ -273,6 +291,101 @@ class WorkerController:
             return False
         self._recovery_times.append(now)
         return True
+
+    def wait_status(self, reason, detail=""):
+        now = time.monotonic()
+        if self._wait_reason != reason:
+            self._wait_since = now
+            self._last_wait_heartbeat = 0
+        self._wait_reason = reason
+        if now - self._last_wait_heartbeat >= self.config.heartbeat_interval_sec:
+            self.emitter.emit(HeartbeatEvent(status=self.state_machine.state.value.lower(),
+                elapsed_sec=int(now-self._task_start_mono),
+                wait_reason=reason, wait_sec=int(now-self._wait_since), wait_detail=detail))
+            self._last_wait_heartbeat = now
+
+    def _open_admission_channel(self):
+        replies = Queue()
+        def read_replies():
+            try:
+                # 使用独立文件对象，解释器退出时不占用 sys.stdin 的缓冲锁。
+                with os.fdopen(os.dup(sys.stdin.fileno()), encoding="utf8") as stream:
+                    for line in stream:
+                        self._control_line(line, replies)
+            finally:
+                self.request_stop("admission_channel_closed")
+        threading.Thread(target=read_replies, daemon=True, name="admission-reader").start()
+        return replies
+
+    def _control_line(self, line, replies):
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            return
+        if isinstance(msg, list):
+            if len(msg) == 3 and msg[:2] == [self.config.job_id, self.config.session_key]:
+                replies.put(msg)
+            return
+        if not isinstance(msg, dict) or msg.get('control') != 'diagnostics':
+            return
+        diag = diagnostics.current
+        if (not diag or self.stop_requested or msg.get('job_id') != self.config.job_id
+                or msg.get('run_id') != self.run_id or not isinstance(msg.get('request_id'), str)):
+            return
+        if 'enabled' in msg:
+            if type(msg['enabled']) is not bool or type(msg.get('revision')) is not int:
+                return
+            state = diag.configure(msg['enabled'], msg['revision'])
+        else:
+            state = diag.state()
+        self.emitter.control_reply(dict(control='diagnostics', job_id=self.config.job_id,
+            run_id=self.run_id, request_id=msg['request_id'], **state))
+
+    def _wait_for_admission(self, mumu, adb_exe):
+        if self._admission_replies is None:
+            self._admission_replies = self._open_admission_channel()
+        replies = self._admission_replies
+        token = ""
+        bound = None
+        while not self.stop_requested:
+            phase = "等待 MuMu 报告 ADB 地址"
+            try:
+                serial = mumu.confirmed_serial(self.config.vmindex, stop_event=self.stop_event)
+                device = AdbDeviceClient(serial, adb_exe=adb_exe)
+                if bound != serial:
+                    token = ""
+                    bound = serial
+                phase = "等待 ADB 连接"
+                if not device.is_device_ready():
+                    token = ""
+                    self.wait_status(phase, serial)
+                    phase = "等待 MuMu 报告 ADB 地址"
+                    mumu.verify_serial(self.config.vmindex, serial, stop_event=self.stop_event)
+                    phase = "等待 ADB 连接"
+                    if not device.ensure_connected():
+                        raise RuntimeError(f"{serial} 尚未在线")
+                if not token:
+                    token = uuid.uuid4().hex
+                    self.emitter.emit(AdmissionEvent(session_key=self.config.session_key, token=token))
+                self.wait_status("等待确认本场直播")
+                try:
+                    reply = replies.get(timeout=1)
+                except Empty:
+                    continue
+                if reply == [self.config.job_id, self.config.session_key, token]:
+                    phase = "等待 MuMu 报告 ADB 地址"
+                    mumu.verify_serial(self.config.vmindex, serial, stop_event=self.stop_event)
+                    if device.is_device_ready() and not self.stop_requested:
+                        self.wait_status("")
+                        return serial
+                    token = ""
+            except InterruptedError:
+                raise
+            except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+                token = ""
+                self.wait_status(phase, str(exc))
+                self.stop_event.wait(2)
+        raise InterruptedError("开录等待已停止")
 
     def _pipeline_wait_tick(self) -> bool:
         """管线短轮询期间仍响应停止、输出真实状态，不运行新的切片动作。"""

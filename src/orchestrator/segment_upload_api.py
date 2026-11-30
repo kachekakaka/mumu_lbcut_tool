@@ -82,9 +82,23 @@ def install_uploads(app, config, runtime, platform=None):
         response.headers["X-Content-Type-Options"] = "nosniff"
         return response
 
+    @router.post("/retry")
+    async def retry_upload():
+        service.require_writable()
+        if config.retry_upload is None:
+            raise BridgeError("unavailable", "当前控制台未由整合包管理上传后台", 409)
+        try:
+            message = await asyncio.to_thread(config.retry_upload)
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+            raise BridgeError("upload_start_failed", str(exc), 503) from exc
+        return {"message": message}
+
     @router.get("/panel")
-    async def panel(page: Literal["accounts", "works", "tasks"], task_id: UUID | None = None):
-        route = page
+    async def panel(page: Literal["overview", "accounts", "works", "tasks"], task_id: UUID | None = None,
+                    work_id: UUID | None = None, compact: bool = False):
+        if compact and page != "accounts":
+            raise BridgeError("invalid_request", "单页模式仅用于管理投稿账号", 422)
+        route = page if compact else "app/" + page
         deployment = service.expected_deployment()
         await service.core.binding(deployment)
         if task_id:
@@ -97,8 +111,12 @@ def install_uploads(app, config, runtime, platform=None):
                 raise BridgeError("task_not_found", "找不到这个本机交付任务", 404)
             service.expected_deployment(row["deployment"])
             route += "/" + task
+        if work_id:
+            if page != "works":
+                raise BridgeError("invalid_request", "请打开作品页面", 422)
+            route += "/" + str(work_id)
         await service.core.panel(route)
-        return {"ready": True, "deployment": deployment}
+        return {"ready": True, "deployment": deployment, "path": "/embed/" + route}
 
     @router.get("/segment-uploads")
     async def summaries(keys: Annotated[list[SegmentKey], Query(min_length=1, max_length=200)]):

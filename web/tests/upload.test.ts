@@ -12,7 +12,7 @@ const stubs = vi.hoisted(() => ({
   loader: null as null | (() => Promise<void>),
 }))
 
-vi.mock('../src/api', () => ({ api: { segments: stubs.segments, targets: stubs.targets } }))
+vi.mock('../src/api', () => ({ api: { segmentGroups: stubs.segments, targets: stubs.targets } }))
 vi.mock('../src/api/segmentUploads', async (original) => ({
   ...await original<typeof import('../src/api/segmentUploads')>(),
   onLocalConsole: () => window.location.origin === 'http://127.0.0.1:8000',
@@ -45,10 +45,12 @@ const saved: Arrangement = {
   problem: null, rejected: false, can_revise: false, can_continue: false,
 }
 
-async function render(hostname: string) {
+const group = { job_id: segment.job_id, status: 'running', started_at: 0, target_id: 't1',
+  nickname: segment.nickname, target_raw: segment.target_raw, segments: [segment, conflicted] }
+async function render(hostname: string, items = [group]) {
   vi.stubGlobal('location', { hostname, pathname: '/', origin: 'http://' + hostname + ':8000' })
   stubs.targets.mockResolvedValue({ items: [] })
-  stubs.segments.mockResolvedValue({ items: [segment, conflicted], total: 2, offset: 0, limit: 50 })
+  stubs.segments.mockResolvedValue({ items, total: items.length, offset: 0, limit: 50 })
   const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/:p(.*)', component: { template: '<div/>' } }] })
   await router.push('/')
   const wrapper = mount(SegmentsView, {
@@ -63,6 +65,26 @@ async function render(hostname: string) {
 }
 
 describe('上传显示', () => {
+  it('按任务展开，手动选择在轮询时保留，新片进入所属任务', async () => {
+    const history = { ...group, status: 'finished', job_id: 'old', segments: [{ ...segment, job_id: 'old' }] }
+    const wrapper = await render('192.168.0.7', [group, history])
+    const buttons = wrapper.findAll('.group-toggle')
+    expect(buttons.map(b => b.attributes('aria-expanded'))).toEqual(['true', 'false'])
+    expect(wrapper.text()).toContain('共 2 个任务')
+    expect(wrapper.text()).toContain('切片 001')
+    expect(wrapper.text()).toContain('复制路径')
+    expect(wrapper.text()).not.toContain(segment.file_path)
+    await buttons[0].trigger('click')
+    await buttons[1].trigger('click')
+    stubs.segments.mockResolvedValue({ items: [history, { ...group, segments: [...group.segments, { ...segment, segment_index: 3 }] }], total: 2 })
+    await stubs.loader?.()
+    await flushPromises()
+    const refreshed = wrapper.findAll('.group-toggle')
+    expect(refreshed.map(b => b.attributes('aria-expanded'))).toEqual(['true', 'false'])
+    expect(refreshed[1].text()).toContain('3 个切片')
+    await refreshed[1].trigger('click')
+    expect(wrapper.findAll('.segment-group')[1].text()).toContain('切片 003')
+  })
   it('远端切片页隐藏本机投递详情，质量标记仍可读', async () => {
     const wrapper = await render('192.168.0.7')
     expect(wrapper.text()).toContain('质量标记')

@@ -66,3 +66,4 @@ class WorkerLaunchSpec:
     event_log_path: Path | None = None
     log_path: Path | None = None
     require_local_tools: bool = False
+    session_key: str | None = None

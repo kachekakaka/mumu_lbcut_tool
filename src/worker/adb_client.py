@@ -7,6 +7,7 @@ import threading
 from typing import Optional
 
 from src.mvp.config import get_adb_exe
+from src.worker import diagnostics
 from src.mvp.ui_dump import UI_DUMP_COMMAND
 from src.worker.executor import (
     run_command,
@@ -121,6 +122,13 @@ class AdbDeviceClient:
         kind = self._command_kind(args)
         started = time.monotonic()
         status = "ok"
+        diag = diagnostics.current
+        token = None
+        if diag and kind in {"activity_probe", "window_probe"}:
+            group = kind
+            if kind == 'window_probe':
+                group = '窗口焦点' if args[-1] == 'displays' else '窗口详情'
+            token = diag.begin(self.serial, group, ' '.join(args[2:])[:160])
         try:
             result = run_command(cmd, timeout=timeout, check=check, cwd=self.adb_exe.parent,
                                  kill_tree_on_timeout=False)
@@ -128,10 +136,13 @@ class AdbDeviceClient:
                 status = "error"
             return result
         except Exception as exc:
-            status = "timeout" if "timeout" in type(exc).__name__.lower() else "error"
+            status = "timeout" if isinstance(exc, TimeoutError) else "error"
             raise
         finally:
-            self._record_command(kind, (time.monotonic()-started)*1000.0, status)
+            elapsed_ms = (time.monotonic()-started)*1000.0
+            if token is not None:
+                diag.finish(token, status, elapsed_ms)
+            self._record_command(kind, elapsed_ms, status)
 
     def force_stop_package(self, package: str, timeout: float = 4.0) -> None:
         """只关闭本设备上的指定应用；失败交给调用方记录，不重开首页。"""

@@ -39,7 +39,7 @@ def apply(store, key):
 
 def test_all_empty_reads_and_errors(api):
     client, store, runtime, config = api
-    for path in ('targets', 'jobs', 'segments', 'instances'):
+    for path in ('targets', 'jobs', 'segments', 'segment-groups', 'instances'):
         response = client.get('/api/' + path)
         assert response.status_code == 200, response.text
         assert response.json()['items'] == [] and response.json()['total'] == 0
@@ -171,6 +171,30 @@ def test_segment_times_quality_alerts_and_beijing_day(api):
     started = client.get('/api/segments?status=started').json()['items'][0]
     assert started['file_path'] == 'active.ts'
     assert client.get(f'/api/segments?from_time={midnight}&to_time={midnight+10}').json()['total'] == 1
+
+
+def test_segment_groups_page_by_job_and_filter_children(api):
+    client, store, _, _ = api
+    target, old = seed(store)
+    with store.transaction() as db:
+        db.execute("UPDATE jobs SET status='finished',started_at=4,ended_at=20 WHERE id=?", (old,))
+    current = store.create_pending(target, 22)
+    for job, indices in ((old, [1]), (current, [2, 1, 3])):
+        for index in indices:
+            stamp = (25 if job == current else 5) + index
+            store.record_event(job, dict(event='segment_started', segment_index=index, timestamp=stamp,
+                                         file_path=f'{index}.mp4'), stamp)
+    store.record_event(current, dict(event='segment_quality_warning', segment_index=2, timestamp=50,
+                                     flag='test_flag', suspected_start_time=27), 50)
+    first = client.get('/api/segment-groups?limit=1').json()
+    assert first['total'] == 2 and len(first['items']) == 1
+    group = first['items'][0]
+    assert group['job_id'] == current and [s['segment_index'] for s in group['segments']] == [1, 2, 3]
+    second = client.get('/api/segment-groups?limit=1&offset=1').json()['items'][0]
+    assert (second['job_id'], second['started_at'], second['status']) == (old, 4, 'finished')
+    params = dict(target_id=target, job_id=current, status='started', from_time=27, to_time=28, has_quality_flags='true')
+    filtered = client.get('/api/segment-groups', params=params).json()
+    assert filtered['total'] == 1 and filtered['items'][0]['segments'] == [group['segments'][1]]
 
 
 def test_runtime_identity_projection_late_risk_and_capability_stop(api):

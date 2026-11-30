@@ -127,3 +127,48 @@ def test_pipe_cancel_without_producer_releases_thread(tmp_path):
     bridge=NamedPipeBridge();bridge.start(io.BytesIO());bridge.cancel.set()
     assert bridge.join(2)
     assert bridge.done.is_set()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="使用 Windows 录制管线")
+@pytest.mark.parametrize("clip", ["静止", "有声无画", "视频中途停住", "有视频轨但无首帧"])
+def test_restart_with_real_media(tmp_path, media_tools, clip):
+    """实时送入静态 H.264 帧与 AAC，检查真实解码首帧和封装进度。"""
+    ff = str(media_tools.ffmpeg)
+    source = tmp_path / "sample.mkv"
+    command = [ff, "-v", "error", "-f", "lavfi", "-i", "sine=frequency=900:sample_rate=24000:duration=18"]
+    if clip != "有声无画":
+        duration = 3 if clip == "视频中途停住" else 18
+        command += ["-f", "lavfi", "-i", f"color=c=gray:size=128x80:rate=12:duration={duration}",
+                    "-map","1:v","-c:v","libx264","-tune","zerolatency","-g","12"]
+    command += ["-map","0:a","-c:a","aac",str(source)]
+    subprocess.run(command, check=True, capture_output=True, timeout=30)
+    def producer(name, directory):
+        drop = ["-bsf:v", "noise=drop=1", "-max_interleave_delta", "100000"] if clip == "有视频轨但无首帧" else []
+        return subprocess.Popen([ff,"-loglevel","error","-y","-re","-i",str(source),
+            "-map","0","-c","copy",*drop,"-cluster_time_limit","250","-flush_packets","1","-f","matroska",name],
+            stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,encoding="utf8",
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+    pipe = ContinuousPipeline("合成",tmp_path/"out","scrcpy.exe","adb.exe",5,ff,producer_factory=producer)
+    pipe.verify_restart = True
+    samples = []
+    def tick():
+        if pipe.monitor:
+            samples.append((time.monotonic(), pipe.monitor.first_video_at, pipe.monitor.frame_seq, pipe.media_time()))
+        return True
+    pipe.wait_hook = tick
+    try:
+        if clip == "静止":
+            pipe.start(timeout_sec=8)
+            assert time.monotonic() - pipe.monitor.first_video_at >= 10
+            assert pipe.monitor.frame_seq >= 50 and pipe.media_time() >= 8
+        elif clip == "有视频轨但无首帧":
+            with pytest.raises(TimeoutError, match="首个视频帧"):
+                pipe.start(timeout_sec=5)
+            assert pipe.bridge.bytes_forwarded > 0 and not any(s[2] for s in samples)
+        else:
+            with pytest.raises((TimeoutError, RuntimeError)):
+                pipe.start(timeout_sec=8)
+            assert any(s[1] is not None for s in samples) == (clip == "视频中途停住")
+    finally:
+        pipe.stop()
+        (tmp_path/"restart-samples.json").write_text(json.dumps(samples),encoding="utf8")

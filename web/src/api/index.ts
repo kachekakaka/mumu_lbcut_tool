@@ -1,5 +1,7 @@
 import { request, type Query } from './client'
-import type { Command, Instance, Job, JobDetail, JobLog, OpenFolderResponse, Overview, Page, Receipt, Segment, SystemInfo, Target } from './types'
+import type { DiagnosticState } from './types'
+import { newRequestId } from '../ids'
+import type { Command, Instance, Job, JobDetail, JobLog, OpenFolderResponse, Overview, Page, Receipt, Segment, SegmentGroup, SystemInfo, Target } from './types'
 
 const get = <T>(path: string, query?: Query) => request<T>('GET', path, { query }).then((r) => r.data)
 const id = (value: string) => encodeURIComponent(value)
@@ -15,8 +17,14 @@ export const api = {
   targets: (q: Query) => get<Page<Target>>('/api/targets', q),
   jobs: (q: Query) => get<Page<Job>>('/api/jobs', q),
   job: (jobId: string) => get<JobDetail>(`/api/jobs/${id(jobId)}`),
+  diagnostics: (jobId: string) => get<DiagnosticState>(`/api/jobs/${id(jobId)}/diagnostics`),
+  setDiagnostics: (jobId: string, state: DiagnosticState, enabled: boolean) =>
+    request<DiagnosticState>('PUT', `/api/jobs/${id(jobId)}/diagnostics`, {
+      body: { enabled, run_id: state.run_id, revision: state.revision + 1, request_id: newRequestId() },
+    }).then(r => r.data),
   jobLog: (jobId: string, lines: number) => get<JobLog>(`/api/jobs/${id(jobId)}/log`, { lines }),
   segments: (q: Query) => get<Page<Segment>>('/api/segments', q),
+  segmentGroups: (q: Query) => get<Page<SegmentGroup>>('/api/segment-groups', q),
   command: (commandId: string, signal?: AbortSignal) =>
     request<Command>('GET', `/api/commands/${id(commandId)}`, { signal }).then((r) => r.data),
 
@@ -33,4 +41,6 @@ export const api = {
   stopJob: (jobId: string, requestId: string) => write('POST', `/api/jobs/${id(jobId)}/stop`, requestId, {}),
   openSegmentFolder: (jobId: string, segmentIndex: number) =>
     request<OpenFolderResponse>('POST', `/api/segments/${id(jobId)}/${segmentIndex}/open-folder`, { timeoutMs: 10000 }).then((r) => r.data),
+  segmentPath: (jobId: string, segmentIndex: number) =>
+    request<{file_path: string}>('GET', `/api/segments/${id(jobId)}/${segmentIndex}/file`).then(r => r.data.file_path),
 }

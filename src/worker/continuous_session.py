@@ -18,6 +18,7 @@ from src.worker.segment_verifier import finalize_segment
 from src.worker.state_machine import WorkerState, ActionType
 from src.worker.watchdog import StallWatchdog
 from src.worker.runtime_identity import RuntimeIdentity, OBSERVATION_BUDGET, SAMPLE_INTERVAL, MAX_AGE
+from src.worker import diagnostics
 from src.worker.identity_verifier import IdentityStatus
 from src.worker.events import RoomIdentityCheckEvent
 
@@ -60,6 +61,22 @@ class CaptureStartupEvent(BaseWorkerEvent):
 
 class StartupSurfaceChanged(RuntimeError):
     """准备阶段页面失效，必须停止临时采集后重新导航。"""
+
+
+@dataclass
+class IdentityRisk:
+    lower: float
+    wall: float
+    upper: float | None = None
+    mismatch: bool = False
+
+    def overlaps(self, start, end, *, unresolved):
+        if end is not None and end < self.lower:
+            return False
+        if self.upper is None:
+            return True
+        # 新开片尚无 CSV 时间戳；封口或中止时再判定已结束的风险区间。
+        return unresolved if start is None else start <= self.upper
 
 
 @dataclass
@@ -115,7 +132,9 @@ class ContinuousSession:
         self.low_frame_rate=False
         self.frame_rate_ok_since=None
         self.on_live_page=False
-        self.static_relocated=False
+        self.next_static_probe = 0.0
+        self.static_samples = []
+        self.static_future = None
         self.media_done=0.0
         self.limit_reached=False
         self.epoch_accepted=False
@@ -132,7 +151,8 @@ class ContinuousSession:
         self.identity_media_highwater=None
         self.identity_invalid_timeline=set()
         self.identity_risks={}
-        self.identity_boundary_pending=False
+        self.reported_confirmation = False
+        self.epoch_start_mono=0.0
         self.preparation_deadline=None
 
     def identity_context(self):
@@ -152,47 +172,64 @@ class ContinuousSession:
         checkpoint=self.identity_checkpoint
         self.identity_media_position()
         lower=checkpoint[1] if checkpoint and checkpoint[0]==self.epoch and self.epoch not in self.identity_invalid_timeline else 0.0
-        risk=self.identity_risks.setdefault(self.epoch,dict(
-            lower=lower,wall=self.identity.confirmed_at or getattr(self.pipe,'capture_launch_at',time.time()),
-            flags=set(),marked=set()))
-        prior_flags = len(risk['flags'])
-        risk['flags'].add('identity_unconfirmed')
-        if mismatch:risk['flags'].add('identity_mismatch')
-        if len(risk['flags']) != prior_flags or lower < risk['lower']:
-            risk['lower'] = min(lower, risk['lower'])
+        risks=self.identity_risks.setdefault(self.epoch, [])
+        if not risks or risks[-1].upper is not None:
+            risks.append(IdentityRisk(lower, self.identity.confirmed_at or getattr(self.pipe,'capture_launch_at',time.time()), mismatch=mismatch))
             self.apply_identity_risks(epoch=self.epoch)
+        elif lower < risks[-1].lower or (mismatch and not risks[-1].mismatch):
+            risks[-1].lower=min(risks[-1].lower, lower)
+            risks[-1].mismatch |= mismatch
+            self.apply_identity_risks(epoch=self.epoch)
+
+    def invalidate_identity_timeline(self):
+        if self.epoch not in self.identity_invalid_timeline:
+            self.identity_invalid_timeline.add(self.epoch)
+            if self.epoch in self.identity_risks:
+                self.apply_identity_risks(epoch=self.epoch)
 
     def identity_media_position(self):
         """进度缺失、非有限值或回退时整代保守标记，不继续使用旧下界。"""
         if not self.pipe:return 0.0
         media=self.pipe.media_time()
+        if media is None and self.identity_media_highwater is None:
+            return 0.0  # 首次进度尚未到达，下界只能从本次采集起点算。
         if media is None or not math.isfinite(media) or media<0:
-            self.identity_invalid_timeline.add(self.epoch)
+            self.invalidate_identity_timeline()
             return 0.0
         if self.identity_media_highwater is not None and media<self.identity_media_highwater:
-            self.identity_invalid_timeline.add(self.epoch)
+            self.invalidate_identity_timeline()
         self.identity_media_highwater=max(media,self.identity_media_highwater or 0.0)
         return media
 
-    def apply_identity_risks(self, indices=None, epoch=None):
+    def overlapping_risks(self, index, row, unresolved=False):
+        epoch = row['epoch']
+        start = row.get('start_pts')
+        if start is None and unresolved:
+            # 中止原片可能始终没有时间戳，此时用前一片起点保守排除早已结束的风险。
+            previous = self.ledger.get(index-1)
+            if previous and previous['epoch'] == epoch:
+                start = previous.get('start_pts')
+        for risk in self.identity_risks.get(epoch, ()):
+            if epoch in self.identity_invalid_timeline or risk.overlaps(
+                    start, row.get('end_pts'), unresolved=unresolved or row.get('closed', False)):
+                yield risk
+
+    def apply_identity_risks(self, indices=None, epoch=None, unresolved=False):
         if indices is None:
             entries = ((idx, row) for idx, row in self.ledger.items()
                        if epoch is None or row['epoch'] == epoch)
         else:
             entries = ((idx, self.ledger[idx]) for idx in indices)
         for index,row in entries:
-            risk=self.identity_risks.get(row['epoch'])
-            if not risk:continue
-            if row['epoch'] in self.identity_invalid_timeline:risk['lower']=0.0
-            end=row.get('end_pts')
-            if end is not None and end < risk['lower']:continue
-            row['identity_context']=dict(row.get('identity_context',{}),room_identity_status='unconfirmed')
-            for flag in sorted(risk['flags']):
-                key=(index,flag)
-                if key in risk['marked']:continue
-                risk['marked'].add(key)
-                self.c.emitter.emit(SegmentQualityWarningEvent(segment_index=index,flag=flag,
-                    suspected_start_time=risk['wall']),context=row['identity_context'])
+            for risk in self.overlapping_risks(index, row, unresolved):
+                row.setdefault('identity_context', {})['room_identity_status']='unconfirmed'
+                marked=row.setdefault('identity_flags', set())
+                flags=('identity_unconfirmed','identity_mismatch') if risk.mismatch else ('identity_unconfirmed',)
+                for flag in flags:
+                    if flag in marked:continue
+                    marked.add(flag)
+                    self.c.emitter.emit(SegmentQualityWarningEvent(segment_index=index,flag=flag,
+                        suspected_start_time=risk.wall),context=row['identity_context'])
 
     def emit_identity_observation(self, observation, action, accepted=True, request=None):
         evidence=observation.evidence
@@ -211,10 +248,18 @@ class ContinuousSession:
         if result=='suspect':self.mark_identity_risk(self.identity.status==IdentityStatus.MISMATCH)
         if result in ('confirmed','recovered'):
             self.identity_checkpoint=(self.epoch,media or 0.0)
-            if self.epoch_accepted and not self.epoch_ended and self.epoch in self.identity_risks:
-                self.identity_boundary_pending=True
+            if result=='recovered' and self.epoch_accepted and not self.epoch_ended and self.epoch in self.identity_risks:
+                # 分装进度可能落后于现场；把采集启动以来的实际经过时间也计入上界。
+                self.identity_risks[self.epoch][-1].upper=max(
+                    self.identity_media_position(), self.clock()-self.epoch_start_mono)
         self.identity_context()
-        if result!='sample':self.emit_identity_observation(observation,result)
+        if diagnostics.current:
+            diagnostics.current.identity(result, (observation.finished - observation.started) * 1000,
+                                         self.identity.checked_at)
+        if result != 'sample' and (result != 'confirmed' or not self.reported_confirmation):
+            self.emit_identity_observation(observation, result)
+        if result in ('recovered', 'confirmed'):
+            self.reported_confirmation = True
 
     def check_identity_gate(self):
         """准备阶段过期复核，不发布正式片段，不消耗运行期恢复额度。"""
@@ -268,8 +313,6 @@ class ContinuousSession:
         if stopping or c.stop_requested:return False
         if reason:
             self.recover(reason,True);return True
-        if self.identity_boundary_pending:
-            self.recover('identity_risk_boundary_reset',False);return True
         if self.identity_future is None and self.clock()>=self.identity.next_at:
             self.identity_token+=1
             token=self.identity_token
@@ -291,6 +334,7 @@ class ContinuousSession:
 
     def device_lost(self):
         c=self.c
+        log.error('设备已确认断连 serial=%s', self.serial)
         c._failure_reason='device_offline'
         c._exit_code=EXIT_DEVICE_UNAVAILABLE
         c._fatal_error=True
@@ -301,7 +345,7 @@ class ContinuousSession:
         total=self.c.config.total_duration_sec
         return max(0.0,total-self.media_done) if total else None
 
-    def start_epoch(self):
+    def start_epoch(self, local_restart=False):
         """启动期间持续复核页面；最多三轮准备，不消耗运行期恢复次数。"""
         c=self.c
         self.preparation_deadline=None
@@ -314,12 +358,14 @@ class ContinuousSession:
             try:
                 self._check_startup_surface('before_capture')
                 if not self.check_identity_gate():return False
-                self._start_prepared_epoch()
+                self._start_prepared_epoch(local_restart)
                 return True
             except StartupSurfaceChanged as exc:
                 self.startup_reason=str(exc)
                 self.end_epoch()
                 if c.stop_requested:return False
+                if local_restart:
+                    raise
                 if not self.device_online():
                     self.device_lost();return False
                 if attempt==3:
@@ -376,7 +422,7 @@ class ContinuousSession:
             self.pipe.wait_hook=self.c._pipeline_wait_tick
             raise
 
-    def _start_prepared_epoch(self):
+    def _start_prepared_epoch(self, local_restart=False):
         c=self.c
         if c.stop_requested:raise InterruptedError('停止后禁止启动采集')
         self.epoch+=1
@@ -403,8 +449,11 @@ class ContinuousSession:
                 'anchor_uid': c.config.expected_anchor_uid, 'generation': c.current_generation_id,
             }
         c._pipeline=self.pipe
+        self.pipe.verify_restart = local_restart
+        self.pipe.stop_wait_hook = lambda: c.wait_status("正在等待旧采集退出")
         self.next_startup_probe=self.clock()
         self.pipe.wait_hook=self._startup_wait_tick
+        self.epoch_start_mono=self.clock()
         self.pipe.start()
         self.pipe.wait_hook=c._pipeline_wait_tick
         self._check_startup_surface('before_recording')
@@ -412,6 +461,7 @@ class ContinuousSession:
         if self.identity.status==IdentityStatus.VERIFIED and self.epoch in self.identity_risks:
             raise StartupSurfaceChanged('startup_identity_risk_boundary_reset')
         self.epoch_accepted=True
+        self.on_live_page=True
         if getattr(self.pipe, 'capture_identity', None) and self.identity.status == IdentityStatus.VERIFIED:
             with (self.pipe.directory / 'capture.verified').open('x', encoding='ascii') as stream:
                 stream.write(str(self.pipe.first_media_observed_at))
@@ -437,7 +487,6 @@ class ContinuousSession:
 
     def sync(self, ending=False, final=False, interrupted=''):
         if not self.pipe:return
-        was_invalid = self.epoch in self.identity_invalid_timeline
         self.identity_media_position()
         c=self.c
         fragments=self.pipe.fragment_updates(full=ending)
@@ -450,14 +499,14 @@ class ContinuousSession:
                 fragments.insert(0,self.held_fragment)
             self.held_fragment=None
         if getattr(self.pipe,'timeline_invalid',False):
-            self.identity_invalid_timeline.add(self.epoch)
+            self.invalidate_identity_timeline()
         for f in fragments:
             if f.index not in self.ledger:
                 self.ledger[f.index]={'path':f.path,'terminal':False,'submitted':False,
                     'epoch':self.epoch,'generation':c.current_generation_id,'wall':time.time(),
-                    'identity_context':self.identity.context(self.clock())}
-                risk=self.identity_risks.get(self.epoch)
-                if risk and (self.epoch in self.identity_invalid_timeline or f.end_pts is None or f.end_pts>=risk['lower']):
+                    'identity_context':self.identity.context(self.clock()),
+                    'start_pts':f.start_pts,'end_pts':f.end_pts,'closed':f.closed}
+                if any(self.overlapping_risks(f.index, self.ledger[f.index])):
                     self.ledger[f.index]['identity_context']['room_identity_status']='unconfirmed'
                 c.emitter.emit(SegmentStartedEvent(segment_index=f.index,file_path=str(f.path),
                     target_duration_sec=c.config.segment_duration_sec),context=self.ledger[f.index]['identity_context'])
@@ -466,16 +515,12 @@ class ContinuousSession:
             row['start_pts'],row['end_pts']=f.start_pts,f.end_pts
             if f.closed and (f.start_pts is None or f.end_pts is None or not math.isfinite(f.start_pts)
                              or not math.isfinite(f.end_pts) or f.start_pts<0 or f.end_pts<f.start_pts):
-                self.identity_invalid_timeline.add(self.epoch)
+                self.invalidate_identity_timeline()
             c.current_segment_index=max(c.current_segment_index,f.index)
             c._highest_segment_index=max(c._highest_segment_index,f.index)
             if f.index==latest:c.current_file_path=f.path
-        risk=self.identity_risks.get(self.epoch)
-        if risk:
-            if self.epoch in self.identity_invalid_timeline and (not was_invalid or risk['lower']>0):
-                self.apply_identity_risks(epoch=self.epoch)
-            else:
-                self.apply_identity_risks(f.index for f in fragments)
+        if self.epoch in self.identity_risks:
+            self.apply_identity_risks(f.index for f in fragments)
         for f in fragments:
             row=self.ledger[f.index]
             if row['terminal'] or row['submitted']:continue
@@ -498,6 +543,7 @@ class ContinuousSession:
     def abort(self,index,reason):
         row=self.ledger[index]
         if row['terminal']:return
+        self.apply_identity_risks([index], unresolved=True)
         self.c.emitter.emit(SegmentAbortedEvent(segment_index=index,file_path=str(row['path']),reason=reason),
                             context=row.get('identity_context'))
         row['terminal']=True
@@ -532,6 +578,8 @@ class ContinuousSession:
         if not self.pipe or self.epoch_ended:return
         self.pipe.wait_hook=c._pipeline_wait_tick
         ok=self.pipe.stop(timeout_sec=max(.001,8-(self.clock()-stop_started)))
+        if c._wait_reason == "正在等待旧采集退出":
+            c.wait_status("")
         if not self.epoch_accepted:
             self.epoch_ended=True
             c.emitter.emit(CaptureStartupEvent(action='discarded',phase='cleanup',attempt=self.startup_attempt,
@@ -540,7 +588,8 @@ class ContinuousSession:
                 capture_launch_at=getattr(self.pipe,'capture_launch_at',0.0),
                 first_media_observed_at=getattr(self.pipe,'first_media_observed_at',0.0)),
                 context={'room_identity_status':'unconfirmed'} if self.epoch in self.identity_risks else None)
-            if not ok:raise RuntimeError('准备阶段采集收尾失败: '+self.pipe.failure_details())
+            if not ok and self.pipe.is_recording():
+                raise RuntimeError('准备阶段采集收尾失败: '+self.pipe.failure_details())
             return
         self.media_done+=self.pipe.media_time() or 0.0
         reason=interrupted or ('' if ok else 'capture_or_muxer_exit_failed')
@@ -562,6 +611,7 @@ class ContinuousSession:
             reason=self.identity.recovery_reason(self.clock()) or 'runtime_identity_conflict_unresolved'
         self.invalidate_identity_probe()
         if reason.startswith('runtime_identity'):
+            log.error('身份核对触发录制恢复 reason=%s', reason)
             self.mark_identity_risk(reason=='runtime_identity_mismatch')
         # 身份到期先停止采集，不能被 ADB 在线查询延长；其他恢复保留离线优先判定。
         online_checked=not reason.startswith('runtime_identity')
@@ -577,7 +627,6 @@ class ContinuousSession:
             generation_id=c.current_generation_id,sample_started_at=decided_at,
             duration_sec=max(0,time.time()-decided_at),stop_decided_at=decided_at,
             capture_stopped_at=getattr(self.pipe,'capture_stopped_at',time.time())))
-        self.identity_boundary_pending=False
         if c.stop_requested:return False
         if not online_checked and not self.device_online():
             self.device_lost();return False
@@ -585,6 +634,19 @@ class ContinuousSession:
         if remaining is not None and remaining<1:
             self.limit_reached=True
             return False
+        local_restart = reason in ("file_progress_stalled", "video_frozen", "static_capture_mismatch") and not relocate
+        if local_restart:
+            try:
+                if not self.start_epoch(local_restart=True):return False
+            except InterruptedError:
+                return False
+            except (TimeoutError, RuntimeError) as exc:
+                log.warning("原地恢复未成功，收尾后重新进房：%s", exc)
+                self.end_epoch(interrupted=str(exc))
+                if c.stop_requested:return False
+                relocate = True
+                action = 'relocate_target'
+        if c.stop_requested:return False
         if relocate:
             self.identity_checkpoint=None
             landing=c._locate_target_room()
@@ -596,7 +658,7 @@ class ContinuousSession:
                 c._failure_reason=landing.reason;c._fatal_error=True;c.request_stop();return False
         self.bad_pages=0
         try:
-            if not self.start_epoch():return False
+            if (not local_restart or relocate) and not self.start_epoch():return False
         except InterruptedError:
             return False
         except Exception as exc:
@@ -657,14 +719,37 @@ class ContinuousSession:
         return snap.picture_static_sec if snap else 0.0
 
     def check_static_picture(self):
-        """有帧但画面不变：满 2 分钟且确认仍在直播页时重新定位一次；画面恢复变化后才重新计。"""
+        """持续静止时比对三次只读截图，录像仍静止才处理。"""
         snap=self.watchdog_snapshot()
         if snap is None:return
-        if snap.video_motion is not None and not snap.picture_static_sec and not snap.video_frozen_sec:
-            self.static_relocated=False
-        elif snap.picture_static_sec>=STATIC_RELOCATE_SEC and not self.static_relocated and self.on_live_page:
-            self.static_relocated=True
-            self.recover('static_picture_timeout',True)
+        now = self.clock()
+        eligible = snap.picture_static_sec >= STATIC_RELOCATE_SEC and self.on_live_page
+        if self.static_future is not None and self.static_future.done():
+            try:
+                sample = self.static_future.result()
+            except Exception:
+                sample = None
+            self.static_future = None
+            if eligible and self.static_generation == self.epoch and sample is not None:
+                self.static_samples.append(sample)
+                if len(self.static_samples) == 3:
+                    import numpy as np
+                    moving = all(np.abs(b-a).mean() > 4 for a,b in zip(self.static_samples,self.static_samples[1:]))
+                    self.static_samples.clear()
+                    self.next_static_probe = now + STATIC_RELOCATE_SEC
+                    if moving:
+                        log.warning("画面静止复查：连续三次截图中主体区域两次变化，录像静止 %.1f 秒", snap.picture_static_sec)
+                        self.recover('static_capture_mismatch',False)
+                    return
+            else:
+                self.static_samples.clear()
+                self.next_static_probe = now + STATIC_RELOCATE_SEC
+        if not eligible:
+            self.static_samples.clear()
+        elif self.static_future is None and now >= self.next_static_probe:
+            self.next_static_probe = now + 2
+            self.static_generation = self.epoch
+            self.static_future = self.probes.submit(self.c._navigator.capture_subject_sample)
 
     def heartbeat_fps(self):
         monitor=getattr(self.pipe,'monitor',None)
@@ -765,7 +850,11 @@ class ContinuousSession:
                     continue
                 for action in c.action_dispatcher.drain_actions():
                     if c.stop_requested:break
-                    if action.action_type==ActionType.FATAL_STOP:
+                    if action.reason in ('file_progress_stalled','video_frozen'):
+                        diag = getattr(self.pipe, 'progress_details', None)
+                        if diag:log.warning('采集停滞：%s', diag())
+                        self.recover(action.reason, self.identity.status != IdentityStatus.VERIFIED or not self.on_live_page)
+                    elif action.action_type==ActionType.FATAL_STOP:
                         # 遮挡/登录提示先尝试定位恢复，恢复预算耗尽才停止。
                         self.recover(action.reason,True)
                     elif action.action_type==ActionType.RESTART_SEGMENT:

@@ -1,0 +1,272 @@
+"""T26 隔离故障验收，使用真实放行、恢复、封口代码和独立任务目录。"""
+import subprocess
+from types import SimpleNamespace
+from queue import Empty
+
+import pytest
+
+from src.mvp.room_resolver import RoomStatus
+from src.worker.continuous_pipeline import ContinuousPipeline
+from src.worker.continuous_session import ContinuousSession
+from test_scheduler_integration import system, observe, pump
+from worker_harness import FakeClock, build_worker, assert_paired
+
+
+@pytest.mark.parametrize("video", ["static", "audio_only", "frames_stop"])
+def test_restart_observation(video):
+    clock = FakeClock()
+    start = clock.now
+    monitor = SimpleNamespace(first_video_at=None)
+    def view():
+        elapsed = clock.now - start
+        if video != "audio_only":
+            monitor.first_video_at = start
+        frames = min(elapsed, 3) if video == "frames_stop" else elapsed
+        return SimpleNamespace(available=True, frame_seq=int(frames*4)+1)
+    monitor.view = view
+    pipe = SimpleNamespace(monitor=monitor, wait_hook=None, is_recording=lambda: True,
+                           media_time=lambda: clock.now-start)
+    if video == "static":
+        ContinuousPipeline.observe_restart(pipe, start+5, clock.monotonic, clock.sleep)
+        assert clock.now-start == 10
+    else:
+        with pytest.raises(TimeoutError, match="首个视频帧" if video=="audio_only" else "停止增长"):
+            ContinuousPipeline.observe_restart(pipe, start+5, clock.monotonic, clock.sleep)
+
+
+@pytest.mark.parametrize("outcome", ["首帧超时", "推进后停滞", "stop", "ended", "退出后停止", "退出后下播", "resume", "已离房"])
+def test_stall_recovery_keeps_task(monkeypatch, tmp_path, valid_media, outcome):
+    from src.worker.naming_lock import WorkerInstanceLock, LockAcquisitionError
+    h = build_worker(monkeypatch, tmp_path, valid_media, total=7, segment=30)
+    controller = h.controller
+    releases = []
+    release = WorkerInstanceLock.release
+    def count_release(lock):
+        releases.append(lock.vmindex)
+        return release(lock)
+    monkeypatch.setattr(WorkerInstanceLock, "release", count_release)
+    rooms = []
+    locate = controller._locate_target_room
+    def record_location():
+        rooms.append(h.clock.now)
+        return locate()
+    monkeypatch.setattr(controller, "_locate_target_room", record_location)
+    start = h.pipeline_type.start
+    def open_capture(pipe):
+        assert all(not other.alive for other in h.pipelines if other is not pipe)
+        start(pipe)
+        if pipe.verify_restart:
+            clock = FakeClock()
+            first = clock.now
+            sample = SimpleNamespace(first_video_at=None if outcome == "首帧超时" else first)
+            sample.view = lambda: SimpleNamespace(available=outcome != "首帧超时",
+                frame_seq=int(4 * (min(3, clock.now-first) if outcome == "推进后停滞" else clock.now-first)))
+            probe = SimpleNamespace(monitor=sample, is_recording=lambda: True,
+                                    wait_hook=None, media_time=lambda: clock.now-first)
+            ContinuousPipeline.observe_restart(probe, first+5, clock.monotonic, clock.sleep)
+    monkeypatch.setattr(h.pipeline_type, "start", open_capture)
+    end = h.pipeline_type.stop
+    def stop(pipe, *args, **kw):
+        if pipe.epoch == 1 and not pipe.stopped:
+            class LateExit:
+                code = None
+                polls = 0
+                def kill(self): pass
+                def poll(self): return self.code
+                def wait(self, timeout):
+                    if timeout < .5:
+                        raise subprocess.TimeoutExpired("测试采集", timeout)
+                    if self.polls < 2:
+                        with pytest.raises(LockAcquisitionError):
+                            WorkerInstanceLock(controller.config.lock_dir, controller.config.vmindex).acquire()
+                        assert pipe.rows and all(path.is_file() for path in pipe.rows.values())
+                        self.polls += 1
+                        h.clock.sleep(1)
+                        raise subprocess.TimeoutExpired("测试采集", timeout)
+                    if outcome in ("stop", "ended"):
+                        controller.request_stop("manual_stop" if outcome=="stop" else "anchor_offline")
+                    assert len(h.pipelines) == 1
+                    self.code = 0
+            ContinuousPipeline._wait_killed(pipe, LateExit(), 0)
+            if outcome in ("退出后停止", "退出后下播"):
+                controller.request_stop("manual_stop" if outcome == "退出后停止" else "anchor_offline")
+        return end(pipe, *args, **kw)
+    monkeypatch.setattr(h.pipeline_type, "stop", stop)
+    sync = ContinuousSession.check_stream_quality
+    def inject(session):
+        sync(session)
+        if session.epoch == 1 and session.clock()-session.started > 1:
+            from src.worker.state_machine import ActionType, PipelineAction
+            session.on_live_page = outcome != "已离房"
+            for _ in range(2):
+                controller.action_dispatcher.post_action(PipelineAction(
+                    ActionType.IN_PLACE_HEAL, controller.current_generation_id, "file_progress_stalled"))
+    monkeypatch.setattr(ContinuousSession, "check_stream_quality", inject)
+    code=controller.run()
+    events=h.events()
+    waits = [e["wait_sec"] for e in events if e.get("wait_reason") == "正在等待旧采集退出"]
+    assert waits[:3] == [0, 1, 2]
+    assert releases == [controller.config.vmindex]
+    assert len({e["job_id"] for e in events})==1
+    assert_paired(events)
+    if outcome in ("stop", "ended", "退出后停止", "退出后下播"):
+        assert len(h.pipelines)==len(rooms)==1
+        assert not any(e["event"]=="stall_healed" for e in events)
+    else:
+        assert code==0
+        assert len(rooms)==(1 if outcome=="resume" else 2)
+        assert sum(p.verify_restart for p in h.pipelines)==int(outcome != "已离房")
+        assert len([e for e in events if e["event"]=="stall_healed"])==1
+        assert any(e["event"]=="segment_finished" for e in events)
+
+
+def test_static_comparison_requests_one_restart(monkeypatch, tmp_path, valid_media):
+    import numpy as np
+    from test_worker_controller import tick_watchdog
+    from worker_harness import FakeStreamMonitor
+    holder = {}
+    h = build_worker(monkeypatch, tmp_path, valid_media, total=155, segment=60,
+                     watchdog_factory=tick_watchdog(holder,lambda h: FakeStreamMonitor()))
+    holder["h"] = h
+    samples = []
+    def sample(navigator):
+        samples.append(h.clock.now)
+        return np.full((144,144),40 * len(samples),dtype=np.float32)
+    monkeypatch.setattr(h.navigator_type, "capture_subject_sample", sample)
+    assert h.controller.run() == 0
+    assert len(samples) == 3 and samples[0] >= 1120
+    assert [e["reason"] for e in h.events() if e["event"]=="stall_detected"] == ["static_capture_mismatch"]
+    assert sum(p.verify_restart for p in h.pipelines)==1
+
+
+@pytest.mark.parametrize("race", ["stop", "ended", "new_wait", "unknown"])
+def test_admission_orders(system, race):
+    e=system
+    e.child_options["record"]=False
+    target=e.store.add_target("A", now=e.clock())
+    observe(e, {"A": RoomStatus.LIVE})
+    pump(e, lambda: bool(e.children))
+    child=e.children[0]
+    job=child.spec.job_id
+    admitted=[]
+    child.admit=lambda token: admitted.append(token) or True
+    def ready(token):
+        child.emit("adb_admission", session_key=child.spec.session_key, token=token)
+        e.scheduler._collect()
+        e.scheduler._check_admissions()
+    ready("old")
+    if race=="stop":
+        e.store.request_stop(job, "manual_stop")
+    elif race=="ended":
+        observe(e, {"A":RoomStatus.ENDED})
+        observe(e, {"A":RoomStatus.ENDED})
+        e.scheduler._reconcile_targets()
+    elif race=="new_wait":
+        ready("new")
+    else:
+        observe(e, {"A":RoomStatus.UNKNOWN})
+    e.scheduler._query_results()
+    assert not admitted
+    if race in ("new_wait","unknown"):
+        observe(e, {"A":RoomStatus.LIVE})
+        e.clock.advance(5)
+        e.scheduler._check_admissions()
+        e.scheduler._query_results()
+        e.scheduler._query_results()
+        assert admitted==(["new"] if race=="new_wait" else ["old"])
+    assert len(e.store.rows("SELECT id FROM jobs"))==1
+
+
+@pytest.mark.parametrize("stage", ["在线", "地址迟报", "端口迟通", "地址冲突", "掉线重连"])
+def test_adb_wait_records_once(monkeypatch, tmp_path, valid_media, stage):
+    from src.mvp.mumu_client import MuMuClient
+    import src.worker.controller as cm
+    h = build_worker(monkeypatch, tmp_path, valid_media, total=2)
+    c = h.controller
+    c.config.session_key = "本场"
+    c.config.vmindex = 1
+    manager = cm.MuMuClient()
+    port = 16416
+    serial = f"127.0.0.1:{port}"
+    probes, connections, replies = [], [], []
+
+    def players():
+        probes.append(1)
+        details = dict(index=1, adb_host_ip="127.0.0.1", adb_port=port, is_android_started=True)
+        if len(probes) <= 2 and stage == "地址迟报":
+            details["adb_port"] = None
+        if len(probes) <= 2 and stage == "地址冲突":
+            return {"1": details, "2": dict(details, index=2)}
+        return {"1": details}
+
+    manager.get_all_players = players
+    manager.confirmed_serial = lambda i, **kw: MuMuClient.confirmed_serial(manager, i, **kw)
+    manager.verify_serial = lambda i, s, **kw: MuMuClient.verify_serial(manager, i, s, **kw)
+    monkeypatch.setattr(cm, "MuMuClient", lambda **kw: manager)
+
+    def online(device):
+        assert device.serial == serial
+        return ((stage != "端口迟通" or len(connections) >= 2)
+                and (stage != "掉线重连" or len(replies) != 1 or bool(connections)))
+
+    def connect(device):
+        connections.append(device.serial)
+        return online(device)
+
+    monkeypatch.setattr(cm.AdbDeviceClient, "is_device_ready", online)
+    monkeypatch.setattr(cm.AdbDeviceClient, "ensure_connected", connect)
+    monkeypatch.setattr(c.stop_event, "wait", h.clock.sleep)
+
+    class Channel:
+        def get(self, timeout):
+            token = [e["token"] for e in h.events() if e["event"] == "adb_admission"][-1]
+            replies.append(token)
+            if stage == "掉线重连":
+                if len(replies) == 1:
+                    raise Empty
+                if len(replies) == 2:
+                    token = replies[0]
+            return [c.config.job_id, c.config.session_key, token]
+
+    monkeypatch.setattr(c, "_open_admission_channel", Channel)
+    assert c.run() == 0
+    events = h.events()
+    waits = [e.get("wait_reason") for e in events]
+    if stage in ("地址迟报", "地址冲突"):
+        assert "等待 MuMu 报告 ADB 地址" in waits
+    if stage in ("端口迟通", "掉线重连"):
+        assert connections and "等待 ADB 连接" in waits
+    else:
+        assert not connections and "等待 ADB 连接" not in waits
+    if stage == "掉线重连":
+        assert len(replies) == 3 and replies[0] != replies[1] == replies[2]
+    assert len(h.pipelines) == len({e["job_id"] for e in events}) == 1
+    assert any(e["event"] == "segment_finished" for e in events)
+
+
+@pytest.mark.parametrize("phase", ["地址", "连接", "场次"])
+@pytest.mark.parametrize("reason", ["manual_stop", "anchor_offline"])
+def test_cancel_each_adb_wait(monkeypatch, tmp_path, valid_media, phase, reason):
+    import src.worker.controller as cm
+    h = build_worker(monkeypatch, tmp_path, valid_media)
+    c = h.controller
+    c.config.session_key = "本场"
+    manager = cm.MuMuClient()
+    manager.check_stop = lambda event: None
+    def serial(*args, **kw):
+        if phase == "地址":
+            raise ValueError("地址尚未报告")
+        return "127.0.0.1:16416"
+    manager.confirmed_serial = serial
+    monkeypatch.setattr(cm, "MuMuClient", lambda **kw: manager)
+    monkeypatch.setattr(cm.AdbDeviceClient, "is_device_ready", lambda self: phase != "连接")
+    monkeypatch.setattr(cm.AdbDeviceClient, "ensure_connected", lambda self: False)
+    monkeypatch.setattr(c.stop_event, "wait", lambda seconds: c.request_stop(reason))
+    class Late:
+        def get(self, timeout):
+            c.request_stop(reason)
+            return [c.config.job_id, c.config.session_key, h.events()[-2]["token"]]
+    monkeypatch.setattr(c, "_open_admission_channel", Late)
+    assert c.run() == 0
+    assert not h.pipelines and not c._navigator
+    assert h.events()[-1]["reason"] == reason

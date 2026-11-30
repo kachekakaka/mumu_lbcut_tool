@@ -5,7 +5,7 @@
 
 画面冻结（流分析核实没有新帧，或文件停止增长）按分级投递恢复动作；画面静止（仍有新帧
 但画面中部几乎不变，例如平台提示页、主播长时间不动）只计时，由采集会话打标记并决定是否
-重新定位一次。
+对照模拟器截图。
 """
 from dataclasses import dataclass
 import logging
@@ -60,6 +60,8 @@ class StallWatchdog:
     def _reset(self):
         self._previous_roi = None
         self._last_size_mb = None
+        self._last_media = None
+        self._media_stall_since = None
         self._stall_start_time = None
         self._frozen_since = None
         self._static_since = None
@@ -162,6 +164,16 @@ class StallWatchdog:
         else:
             self._stall_start_time = None
         self._last_size_mb = size
+        media_clock = getattr(self.pipeline, "media_time", None)
+        if media_clock:
+            media = media_clock()
+            if media is None or self._last_media is not None and media <= self._last_media:
+                if self._media_stall_since is None:
+                    self._media_stall_since = now
+            else:
+                self._media_stall_since = None
+            if media is not None:
+                self._last_media = media
 
         if now - self._last_visual_probe_time >= self.visual_probe_interval_sec:
             self._last_visual_probe_time = now
@@ -178,6 +190,8 @@ class StallWatchdog:
 
         frozen = now - self._frozen_since if self._frozen_since is not None else 0.0
         stalled = now - self._stall_start_time if self._stall_start_time is not None else 0.0
+        if self._media_stall_since is not None:
+            stalled = max(stalled, now - self._media_stall_since)
         static = now - self._static_since if self._static_since is not None else 0.0
         snapshot = WatchdogSnapshot(gen, now, self._motion, frozen, stalled,
                                     self._visual_stall_count > 0, static)

@@ -77,7 +77,8 @@ def test_starved_probe_expires_without_future_and_override_remains_unconfirmed()
 def test_readonly_probe_checks_context_and_never_touches_navigation_state():
     nav=WorkerNavigator.__new__(WorkerNavigator)
     nav._operation_deadline=123
-    live='topResumedActivity=ActivityRecord{aa u0 com.ss.android.ugc.aweme/.live.LivePlayActivity t9}'
+    live=('mCurrentFocus=Window{13b u0 com.ss.android.ugc.aweme/com.ss.android.ugc.aweme.live.LivePlayActivity}\n'
+          'mFocusedApp=ActivityRecord{aa u0 com.ss.android.ugc.aweme/.live.LivePlayActivity t9}')
     dump=f'TASK app id=9\n  ACTIVITY com.ss.android.ugc.aweme/.live.LivePlayActivity aa\n mArguments=Bundle[{{live_backend_roomid={A}, is_LiveRoomFragment=true, live.intent.extra.USER_ID={UID}}}]'
     replies=iter([live,dump,live])
     calls=[]
@@ -87,14 +88,45 @@ def test_readonly_probe_checks_context_and_never_touches_navigation_state():
     nav.adb_client=SimpleNamespace(run_adb=run)
     result=nav.inspect_live_identity(time.monotonic()+3)
     assert result.evidence.room_id==A and nav._operation_deadline==123
-    assert all(args[:3]==('shell','dumpsys','activity') for args,kw in calls)
-    assert calls[1][0][-1]=='com.ss.android.ugc.aweme/.live.LivePlayActivity'
+    assert [args[2:] for args,kw in calls]==[
+        ('window','displays'),('activity','com.ss.android.ugc.aweme/.live.LivePlayActivity'),('window','displays')]
     replies=iter([live,dump,live.replace('aa u0','bb u0')])
     assert nav.inspect_live_identity(time.monotonic()+3).evidence is None
     replies=iter([live,dump.replace('id=9','id=8'),live])
     assert nav.inspect_live_identity(time.monotonic()+3).evidence is None
     replies=iter([live,dump.replace('LivePlayActivity aa','LivePlayActivity bb'),live])
     assert nav.inspect_live_identity(time.monotonic()+3).evidence is None
+    replies=iter([live,dump,live.replace('13b','123')])
+    assert nav.inspect_live_identity(time.monotonic()+3).reason=='page_changed'
+    for display in ('', live.replace('Window{13b', 'null #'), live.replace('u0 com.ss', 'u0 other', 1)):
+        calls.clear()
+        replies=iter([display])
+        assert nav.inspect_live_identity(time.monotonic()+3).evidence is None
+        assert [args[2:] for args,kw in calls]==[('window','displays')]
+
+
+def test_failed_window_query_logs_start_and_end(monkeypatch, tmp_path):
+    from src.worker import adb_client, diagnostics
+    exe = tmp_path / 'adb.exe'
+    exe.touch()
+    client = adb_client.AdbDeviceClient('127.0.0.1:16416', exe)
+    def timed_out(*args, **kwargs):
+        raise TimeoutError('测试超时')
+    monkeypatch.setattr(adb_client, 'run_command', timed_out)
+    lines = []
+    diag = diagnostics.TaskDiagnostics('job', 1, sink=lines.append)
+    monkeypatch.setattr(diagnostics, 'current', diag)
+    diag.configure(True, 1)
+    try:
+        with pytest.raises(TimeoutError):
+            client.run_adb('shell', 'dumpsys', 'window', 'displays')
+    finally:
+        diag.finish_task()
+    start, = [line for line in lines if '查询开始' in line]
+    end, = [line for line in lines if '查询结束' in line]
+    assert 'serial=127.0.0.1:16416 target=window displays' in start
+    assert start.split('查询开始 ')[1].split(' job=')[0] in end
+    assert ' end=' in end and 'status=timeout' in end
 
 
 def test_same_activity_wrong_room_is_recovered_and_finished_slice_backmarked(monkeypatch,tmp_path,valid_media):
@@ -131,7 +163,7 @@ def test_profile_success_but_runtime_probe_unavailable_stops_before_capture(monk
     assert h.events()[-1]['reason']=='runtime_identity_probe_unavailable'
 
 
-def test_short_missing_then_matches_closes_risk_boundary_once(monkeypatch,tmp_path,valid_media):
+def test_short_missing_then_matches_keeps_recording_and_limits_flagged_clips(monkeypatch,tmp_path,valid_media):
     from worker_harness import build_worker,assert_paired
     h=build_worker(monkeypatch,tmp_path,valid_media,total=35,segment=2)
     original=h.navigator_type.inspect_live_identity
@@ -145,10 +177,66 @@ def test_short_missing_then_matches_closes_risk_boundary_once(monkeypatch,tmp_pa
     monkeypatch.setattr(h.navigator_type,'inspect_live_identity',inspect)
     assert h.controller.run()==0
     events=h.events();assert_paired(events)
-    assert len(h.pipelines)==2
-    assert sum(e['event']=='stall_detected' and e['reason']=='identity_risk_boundary_reset' for e in events)==1
+    assert len(h.pipelines)==1
+    assert not any(e['event'] in ('stall_detected','segment_aborted') for e in events)
+    assert any(e['event']=='room_identity_check' and e['action']=='recovered' for e in events)
     risks=[e for e in events if e['event']=='segment_quality_warning' and e['flag']=='identity_unconfirmed']
-    assert risks and all(e['segment_index']<h.pipelines[1].base for e in risks)
+    last=max(e['segment_index'] for e in events if e['event']=='segment_finished')
+    assert risks and max(e['segment_index'] for e in risks)<last
+    assert len({e['segment_index'] for e in risks})==len(risks)
+
+
+def test_persistent_loss_waits_from_first_missing_observation(monkeypatch,tmp_path,valid_media):
+    from worker_harness import build_worker, assert_paired
+    h=build_worker(monkeypatch,tmp_path,valid_media,total=65,segment=10)
+    inspect=h.navigator_type.inspect_live_identity
+    def missing(self,*args):
+        o=inspect(self,*args)
+        if len(h.pipelines)==1 and not h.pipelines[0].stopped and h.pipelines[0].span()>10:
+            return IdentityObservation(None,'identity_probe_timeout',o.started,o.finished,o.wall_started)
+        return o
+    monkeypatch.setattr(h.navigator_type,'inspect_live_identity',missing)
+    assert h.controller.run()==0
+    events=h.events()
+    assert_paired(events)
+    suspect=next(e for e in events if e['event']=='room_identity_check' and e['action']=='suspect')
+    recoveries=[e for e in events if e['event']=='stall_detected']
+    assert len(recoveries)==1 and recoveries[0]['reason']=='runtime_identity_unavailable'
+    assert recoveries[0]['action']=='relocate_target'
+    capture=h.pipelines[0]
+    stopped_at=capture.capture_launch_at+capture.span()
+    assert 30<=stopped_at-suspect['sample_finished_at']<32
+
+
+def test_two_timeouts_do_not_mark_healthy_gap_or_tail_with_lagging_mux(monkeypatch,tmp_path,valid_media):
+    from dataclasses import replace
+    from worker_harness import build_worker, assert_paired
+    h=build_worker(monkeypatch,tmp_path,valid_media,total=92,segment=5)
+    inspect=h.navigator_type.inspect_live_identity
+    periods=iter((16,61))
+    next_timeout=[next(periods)]
+    failed_at=[]
+    def sometimes_missing(self,*args):
+        o=inspect(self,*args)
+        if h.pipelines and h.pipelines[0].span()>=next_timeout[0]:
+            failed_at.append(h.pipelines[0].span())
+            next_timeout[0]=next(periods,float('inf'))
+            return IdentityObservation(None,'identity_probe_timeout',o.started,o.finished,o.wall_started)
+        return o
+    monkeypatch.setattr(h.navigator_type,'inspect_live_identity',sometimes_missing)
+    monkeypatch.setattr(h.pipeline_type,'media_time',lambda self:max(0,self.span()-6))
+    updates=h.pipeline_type.fragment_updates
+    def late_pts(self,full=False):
+        return [f if f.closed else replace(f,start_pts=None,end_pts=None) for f in updates(self,full)]
+    monkeypatch.setattr(h.pipeline_type,'fragment_updates',late_pts)
+    assert h.controller.run()==0
+    events=h.events()
+    terminals=assert_paired(events)
+    assert len(h.pipelines)==1 and len(failed_at)==2
+    assert all(e['event']=='segment_finished' for e in terminals)
+    flagged={e['segment_index'] for e in events if e['event']=='segment_quality_warning' and e['flag']=='identity_unconfirmed'}
+    assert all(int(t//5)+1 in flagged for t in failed_at)
+    assert 8 not in flagged and terminals[-1]['segment_index'] not in flagged
 
 
 def test_aged_landing_rechecks_before_first_recording_event(monkeypatch,tmp_path,valid_media):

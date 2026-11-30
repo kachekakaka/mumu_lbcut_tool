@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { useRoute } from 'vue-router'
+import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
+import { useRoute, useRouter, type RouteLocationNormalizedLoaded } from 'vue-router'
 import { fmtTime } from './format'
 import { isActiveOperation } from './commands'
 import { useMobile } from './mobile'
@@ -9,6 +9,12 @@ import { ops } from './operations'
 import OperationsDrawer from './components/OperationsDrawer.vue'
 
 const route = useRoute()
+const router = useRouter()
+const uploadRoute = shallowRef<RouteLocationNormalizedLoaded>()
+const showingUploads = computed(() => Boolean(route.meta.uploadPage))
+watch(router.currentRoute, current => {
+  if (current.meta.uploadPage) uploadRoute.value = current
+}, { immediate: true })
 const mobile = useMobile()
 const opsOpen = ref(false)
 const activeOps = computed(() => ops.list.filter(isActiveOperation).length)
@@ -20,7 +26,7 @@ const NAV = [
   { path: '/targets', label: '主播' },
   { path: '/jobs', label: '任务' },
   { path: '/segments', label: '切片' },
-  { path: '/accounts', label: '上传平台' },
+  { path: '/uploads', label: '上传平台' },
 ]
 
 const serviceWarning = computed(() => {
@@ -79,7 +85,10 @@ onUnmounted(() => {
         </el-menu>
         <el-alert v-if="pageError" type="error" :closable="false" show-icon :title="`数据读取失败：${pageError}`" />
         <el-alert v-if="!canControl && connection.ok === true && !serviceWarning" type="warning" :closable="false" title="服务状态未知，操作已禁用" />
-        <router-view />
+        <router-view v-if="!showingUploads" />
+        <div v-if="uploadRoute" v-show="showingUploads">
+          <router-view :route="uploadRoute" :upload-route="uploadRoute" :active="showingUploads" />
+        </div>
       </el-main>
     </el-container>
     <OperationsDrawer v-model="opsOpen" />

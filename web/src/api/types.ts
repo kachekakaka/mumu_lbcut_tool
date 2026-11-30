@@ -10,10 +10,12 @@ export interface Page<T> {
 
 export interface SystemInfo {
   scheduler_running: boolean
+  discovered_instance_count: number | null
   service_state: string
   last_tick_at: number | null
   server_time: number
   upload_enabled: boolean
+  upload_retry_available?: boolean
   service_version: string
   api_version: number
   statistics_timezone: string
@@ -89,6 +91,9 @@ export interface Target {
 }
 
 export interface Job {
+  wait_reason?: string | null
+  wait_sec?: number
+  wait_detail?: string | null
   id: string
   target_id: string
   nickname: string | null
@@ -134,7 +139,16 @@ export interface JobEvent {
 
 export interface JobDetail extends Job {
   recent_events: JobEvent[]
+  diagnostics?: DiagnosticSnapshot | null
 }
+
+export interface DiagnosticSnapshot {
+  enabled: boolean
+  revision: number
+  problem: string
+  dropped: Record<string, number>
+}
+export interface DiagnosticState extends DiagnosticSnapshot { run_id: string }
 
 export interface QualityFlag {
   flag: string | null
@@ -150,6 +164,7 @@ export interface MockUploadState {
 }
 
 export interface Segment {
+  file_hint?: string | null
   job_id: string
   target_id: string
   nickname: string | null
@@ -167,6 +182,16 @@ export interface Segment {
   updated_at: number
   quality_flags: QualityFlag[]
   upload?: MockUploadState
+}
+
+export interface SegmentGroup {
+  job_id: string
+  status: string
+  started_at: number | null
+  target_id: string
+  nickname: string | null
+  target_raw: string | null
+  segments: Segment[]
 }
 
 export interface JobLog {

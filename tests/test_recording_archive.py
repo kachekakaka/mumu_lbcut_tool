@@ -116,6 +116,48 @@ def test_same_name_same_minute_and_rename_keep_distinct_directories(tmp_path):
     store.close()
 
 
+def test_aborted_file_actions_follow_archive_even_with_old_list(tmp_path, monkeypatch):
+    import requests
+    from console_helpers import live_http
+    from test_session_deliveries import emit
+
+    store = Store(tmp_path / "data.sqlite3")
+    root = tmp_path / "录像"
+    revealed = []
+    monkeypatch.setattr("src.orchestrator.api.reveal_in_file_manager",
+                        lambda path, *, is_file: revealed.append((path, is_file)))
+    try:
+        target = store.add_target("live-a")
+        job = add_job(store, target, room(), STARTED)
+        source = capture(store, job, root) / "part_000001.mp4"
+        start_clip(store, job, 1, source, STARTED)
+        emit(store, job, "segment_aborted", STARTED+1, segment_index=1, file_path=str(source),
+             room_identity_status="verified", reason="file_progress_stalled")
+        with live_http(store, root) as base:
+            item = requests.get(base+"/api/segment-groups",timeout=5).json()["items"][0]["segments"][0]
+            assert item["file_hint"] == "待归档" and item["status"] == "aborted"
+            url = f"{base}/api/segments/{job}/1"
+            def locate(expected):
+                assert requests.get(url+"/file",timeout=5).json()["file_path"] == str(expected)
+                assert requests.post(url+"/open-folder",json={},timeout=5).json()["revealed"]
+                assert revealed[-1] == (expected, True)
+            locate(source)
+            finish_worker(store, job, STARTED+2)
+            archive.publish(store)
+            final = Path(archive.location(store, job, 1)["archive_path"])
+            assert not source.exists()
+            locate(final)
+            final.rename(final.with_suffix(".moved"))
+            assert requests.get(url+"/file",timeout=5).status_code == 404
+            assert requests.post(url+"/open-folder",json={},timeout=5).status_code == 404
+            final.write_bytes(b"unrelated recording")
+            assert requests.get(url+"/file",timeout=5).status_code == 409
+            assert requests.post(url+"/open-folder",json={},timeout=5).status_code == 409
+            assert len(revealed) == 2
+    finally:
+        store.close()
+
+
 def test_replay_waits_for_old_writer_and_uses_saved_normal_terminal_event(tmp_path):
     database, root = tmp_path / "data.sqlite3", tmp_path / "录像"
     store = Store(database)

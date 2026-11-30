@@ -147,6 +147,80 @@ while not marker.exists():
 
 
 @pytest.mark.skipif(os.name != 'nt', reason='覆盖 Windows 真实 Worker 和停录信号')
+def test_console_starts_during_manager_timeout_and_resumes_queued_job(tmp_path, monkeypatch, valid_media):
+    from types import SimpleNamespace
+    import httpx
+    from console_helpers import ImmediateQueries, observe_room, serve_http
+    from src.mvp import mumu_client
+    from src.mvp.command import run_client
+    from src.mvp.room_resolver import ResolvedRoom, RoomStatus
+    from src.orchestrator.instance_pool import InstancePool
+    from src.orchestrator.scheduler import Scheduler
+    from src.orchestrator.server import create_app, Runtime, ServerConfig
+    from src.orchestrator.storage import Store
+
+    install_child_boundary(monkeypatch, tmp_path, valid_media)
+    config = ServerConfig(tmp_path / 'state', tmp_path / 'recordings', [1, 2], static_root=tmp_path / 'web')
+    config.static_root.mkdir()
+    (config.static_root / 'index.html').write_text('测试控制台', encoding='utf-8')
+    room = ResolvedRoom('11', RoomStatus.LIVE, room_id='7700000000000000011', anchor_uid='900001')
+    store = Store(config.data_dir / 'orchestrator.sqlite3')
+    try:
+        with store.transaction() as db:
+            db.execute("INSERT INTO instances(vmindex,name,status,enabled,updated_at) VALUES(1,'旧实例','idle',1,1)")
+        target = store.add_target('11', allow_unconfirmed=True)
+        observe_room(store, target, room, time.time())
+        job = store.create_pending(target, time.time())
+    finally:
+        store.close()
+
+    # 第一次让真实命令读取器等满 5 秒；第二次返回的在线实例与旧库不同。
+    entered, timed_out = threading.Event(), threading.Event()
+    attempts = []
+    def manager_command(cmd, *, timeout, cwd):
+        assert cmd[1:] == ['info', '-v', 'all'] and timeout == 5
+        attempts.append(time.monotonic())
+        if len(attempts) == 1:
+            entered.set()
+            try:
+                return run_client([sys.executable, '-c', 'import time; time.sleep(60)'], timeout=timeout, cwd=cwd)
+            except subprocess.TimeoutExpired:
+                timed_out.set()
+                raise
+        return subprocess.CompletedProcess(cmd, 0, '{"2":{"is_android_started":true}}', '')
+
+    monkeypatch.setattr(mumu_client, 'run_client', manager_command)
+    pool = InstancePool(mumu_client.MuMuClient(Path(sys.executable), Path(sys.executable)))
+    queries = ImmediateQueries(SimpleNamespace(resolve=lambda _: room))
+    def factory(*args, **kwargs):
+        return Scheduler(*args, **kwargs, pool=pool, auto_scan=False, query_executor=queries)
+
+    runtime = Runtime(config, factory)
+    with serve_http(create_app(config, runtime)) as url, httpx.Client(base_url=url, trust_env=False) as client:
+        assert entered.wait(2) and not timed_out.is_set()
+        assert client.get('/instances').text == '测试控制台'
+        def check_waiting():
+            system = client.get('/api/system').json()
+            assert system['scheduler_running'] and system['discovered_instance_count'] is None
+            assert client.get('/api/instances').json()['items'][0]['name'] == '旧实例'
+            pending, = client.get('/api/jobs').json()['items']
+            assert (pending['id'], pending['status'], pending['vmindex']) == (job, 'pending', None)
+        check_waiting()
+        assert timed_out.wait(7)
+        check_waiting()
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            segments = client.get('/api/segments').json()['items']
+            if segments:
+                break
+            time.sleep(.05)
+        assert len(attempts) == 2 and attempts[1] - attempts[0] >= 10
+        assert client.get('/api/system').json()['discovered_instance_count'] == 1
+        running, = client.get('/api/jobs').json()['items']
+        assert (running['id'], running['status'], running['vmindex']) == (job, 'running', 2)
+        assert len(segments) == 1 and segments[0]['job_id'] == job
+
+
 def test_restart_holds_pidless_worker_through_replay_and_settlement(tmp_path, monkeypatch, valid_media):
     import sqlite3
     from types import SimpleNamespace

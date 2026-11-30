@@ -1,12 +1,12 @@
 """录播 Worker 独立子进程 CLI 入口。"""
 import argparse
-import atexit
 import logging
 from pathlib import Path
 import signal
 import sys
 
 from src.worker.controller import WorkerConfig, WorkerController
+from src.worker import diagnostics
 from src.worker.room_locator import validate_navigation_timeout, validate_expected_identity
 
 # 日志输出至 stderr，确保 stdout 仅有纯净的 NDJSON 事件流
@@ -77,6 +77,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--web-rid", default=None, help="内部场次 ID 的网页入口备用值")
     parser.add_argument("--expected-anchor-uid", default=None, help="独立解析的主播 UID，不是 room_id")
     parser.add_argument("--job-id", default=None, help="调度任务关联标识")
+    parser.add_argument("--session-key", help="调度场次标识，启用开录前放行管道")
     parser.add_argument('--require-local-tools', action='store_true', help='仅使用已部署采集工具，缺失时拒绝自动下载')
     parser.add_argument("--event-log", default=None,
                         help="事件日志路径：stdout 断开（调度主控已退出）后事件改为追加到此文件，并平滑封口退出")
@@ -144,6 +145,7 @@ def main(argv: list[str] | None = None) -> int:
         web_rid=args.web_rid,
         expected_anchor_uid=args.expected_anchor_uid,
         job_id=args.job_id,
+        session_key=args.session_key,
         output_dir=Path(args.output_dir),
         segment_duration_sec=args.segment_duration,
         total_duration_sec=args.total_duration,
@@ -158,15 +160,6 @@ def main(argv: list[str] | None = None) -> int:
         require_local_tools=args.require_local_tools,
     )
 
-    log_handler = None
-    if args.log_file:
-        # 由 Worker 自己写文件：主控被强杀后 stderr 管道失效，封口阶段的日志仍需保留。
-        Path(args.log_file).parent.mkdir(parents=True, exist_ok=True)
-        log_handler = logging.FileHandler(args.log_file, encoding="utf-8")
-        log_handler.setFormatter(logging.Formatter(
-            "[%(asctime)s] [%(levelname)s] (Worker) %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
-        logging.getLogger().addHandler(log_handler)
-
     controller = WorkerController(config=config)
 
     # 绑定信号处理器
@@ -179,12 +172,18 @@ def main(argv: list[str] | None = None) -> int:
     if hasattr(signal, "SIGBREAK"):
         signal.signal(signal.SIGBREAK, _signal_handler)
 
+    root = logging.getLogger()
+    previous = root.handlers[:]
+    handler = diagnostics.TaskDiagnostics(args.job_id or controller.run_id, args.vmindex, args.log_file)
+    diagnostics.current = handler
+    root.handlers[:] = [handler]
     try:
         return controller.run()
     finally:
-        if log_handler:
-            logging.getLogger().removeHandler(log_handler)
-            log_handler.close()
+        handler.finish_task()
+        root.handlers[:] = previous
+        diagnostics.current = None
+        handler.close()
 
 
 if __name__ == "__main__":

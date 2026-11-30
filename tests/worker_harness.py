@@ -192,6 +192,8 @@ def build_worker(monkeypatch, tmp_path, valid_media, *, total=4, segment=2,
             return gate
         def get_current_focus_activity(self):
             return 'com.ss.android.ugc.aweme.LivePlayActivity'
+        def capture_subject_sample(self):
+            return np.full((144, 144), 80, np.float32)
         def inspect_live_surface(self, **kwargs):
             return {'activity': 'com.ss.android.ugc.aweme.LivePlayActivity', 'overlay': None,
                     'ui_available': True, 'observed_at': time.time()}

@@ -104,9 +104,17 @@ def system(tmp_path):
 
 
 def new_scheduler(env):
-    return Scheduler(env.store, env.tmp / 'recordings', [1, 2], pool=env.pool,
+    scheduler = Scheduler(env.store, env.tmp / 'recordings', [1, 2], pool=env.pool,
         query_executor=ImmediateQueries(env.network), handle_factory=env.factory, clock=env.clock,
         ended_interval_sec=1, auto_scan=False, process_probe=lambda job: 'absent')
+    wait_for_first_snapshot(scheduler)
+    return scheduler
+
+
+def wait_for_first_snapshot(scheduler):
+    """准备依赖实例记录的夹具，只收取首次查询，不推进排队任务。"""
+    scheduler._refresh_future.result(timeout=3)
+    scheduler._instances()
 
 def observe(env, values):
     env.clock.advance(2)
@@ -591,6 +599,7 @@ def test_online_stop_and_replay_use_same_evidence_rules(tmp_path, issue):
         scheduler = Scheduler(store, tmp_path / mode / 'out', [1], pool=pool,
                               query_executor=ImmediateQueries(network), auto_scan=False,
                               process_probe=lambda job: 'absent')
+        wait_for_first_snapshot(scheduler)
         target = store.add_target('A', now=1)
         with store.transaction() as db:
             db.execute("UPDATE targets SET session_key='s' WHERE id=?", (target,))
@@ -827,6 +836,7 @@ def test_dynamic_instance_discovery_defaults_disabled_and_cleans_removed_ghost(t
         clock=clock, ended_interval_sec=1, auto_scan=True, process_probe=lambda job: 'absent',
     )
     try:
+        wait_for_first_snapshot(scheduler)
         rows = {r['vmindex']: r for r in store.rows('SELECT * FROM instances ORDER BY vmindex')}
         assert set(rows) == {2, 3}
         assert (rows[2]['status'], rows[2]['enabled']) == ('idle', 0)
@@ -909,6 +919,7 @@ def make_boot_env(tmp_path, vms, preset=(1, 2), auto_scan=False):
         handle_factory=lambda **kw: children.append(Child(**kw)) or children[-1],
         clock=clock, ended_interval_sec=1, auto_scan=auto_scan, process_probe=lambda job: 'absent',
     )
+    wait_for_first_snapshot(env.scheduler)
     return env
 
 
@@ -925,7 +936,8 @@ def test_on_demand_boot_starts_offline_enabled_and_keeps_idle_after_finish(tmp_p
         e.boot_gate[1] = gate1
         target_a = e.store.add_target('A', now=e.clock())
         observe(e, {'A': RoomStatus.LIVE})
-        pump(e, lambda: row(e, 'SELECT status FROM instances WHERE vmindex=1')['status'] == 'booting')
+        # 状态先落库，线程池稍后才进入 boot_instance；等到两者就绪再检查调用归属。
+        pump(e, lambda: bool(e.boot_calls) and row(e, 'SELECT status FROM instances WHERE vmindex=1')['status'] == 'booting')
         assert e.boot_calls == [1]
         assert row(e, 'SELECT status FROM instances WHERE vmindex=2')['status'] == 'offline'
         assert row(e, 'SELECT attempts FROM targets WHERE id=?', target_a)['attempts'] == 0
@@ -1067,6 +1079,7 @@ def test_booting_survives_pending_cancel_and_recovers_stale_booting_on_restart(t
             handle_factory=lambda **kw: e.children.append(Child(**kw)) or e.children[-1],
             clock=e.clock, ended_interval_sec=1, auto_scan=False, process_probe=lambda job: 'absent',
         )
+        wait_for_first_snapshot(e.scheduler)
         vm1 = row(e, 'SELECT * FROM instances WHERE vmindex=1')
         assert (vm1['status'], vm1['reason']) == ('offline', 'android_not_started')
     finally:
@@ -1109,6 +1122,7 @@ def test_restart_with_same_preset_keeps_boot_backoff(tmp_path):
         e.scheduler.close()
         e.scheduler = Scheduler(e.store, tmp_path / 'recordings', [1], pool=e.pool,
                                 query_executor=ImmediateQueries(e.network), clock=e.clock, auto_scan=False)
+        wait_for_first_snapshot(e.scheduler)
         assert row(e, 'SELECT boot_attempts,boot_retry_at FROM instances WHERE vmindex=1') == before
         e.scheduler.tick()
         assert e.boot_calls == [1]
@@ -1134,6 +1148,44 @@ def test_failed_instance_snapshot_keeps_enabled_and_disabled_rows(system, monkey
     pump(e, lambda: e.scheduler._refresh_future is None)
     assert e.store.rows('SELECT * FROM instances ORDER BY vmindex') == before
     assert '实例查询失败，保留原状态' in caplog.text
+
+
+def test_initial_timeouts_retry_without_scans_and_empty_result_keeps_queue(tmp_path):
+    import subprocess
+
+    e = make_boot_env(tmp_path, {1: False}, preset=[1])
+    attempts = []
+    def refresh():
+        attempts.append(e.clock())
+        if len(attempts) <= 2:
+            raise subprocess.TimeoutExpired('MuMuManager info -v all', 5)
+        return []
+
+    try:
+        e.scheduler.close()
+        target = e.store.add_target('A', now=e.clock())
+        observe(e, {'A': RoomStatus.LIVE})
+        job = e.store.create_pending(target, e.clock())
+        e.pool.refresh = refresh
+        e.scheduler = Scheduler(e.store, tmp_path / 'recordings', [1], pool=e.pool,
+                                query_executor=ImmediateQueries(e.network), clock=e.clock, auto_scan=False)
+        for attempt in (1, 2):
+            pump(e, lambda: len(attempts) == attempt and e.scheduler._refresh_future is None)
+            assert e.scheduler.discovered_instance_count is None
+            assert row(e, 'SELECT reason FROM instances WHERE vmindex=1')['reason'] == 'android_not_started'
+            assert not e.scheduler._boots and not e.boot_calls
+            assert job_status(e, job) == 'pending'
+            e.clock.advance(4)
+            e.scheduler.tick()
+            assert e.scheduler._refresh_future is None
+            e.clock.advance(1)
+        pump(e, lambda: e.scheduler.discovered_instance_count == 0)
+        assert len(attempts) == 3
+        assert row(e, 'SELECT enabled,reason FROM instances WHERE vmindex=1') == dict(enabled=1, reason='not_discovered')
+        assert job_status(e, job) == 'pending' and not e.boot_calls
+    finally:
+        e.scheduler.close()
+        e.store.close()
 
 
 def test_close_waits_for_boot_before_releasing_host_lease(tmp_path):
@@ -1176,6 +1228,7 @@ def test_close_waits_for_boot_before_releasing_host_lease(tmp_path):
         lease.close()
         e.scheduler = Scheduler(e.store, tmp_path / 'recordings', [1], pool=e.pool,
                                 query_executor=ImmediateQueries(e.network), clock=e.clock, auto_scan=False)
+        wait_for_first_snapshot(e.scheduler)
         assert row(e, 'SELECT reason FROM instances WHERE vmindex=1')['reason'] == 'android_not_started'
     finally:
         finish.set()

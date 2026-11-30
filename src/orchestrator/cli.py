@@ -59,7 +59,7 @@ def build_parser():
     return parser
 
 
-def main(argv=None) -> int:
+def main(argv=None, *, retry_upload=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -71,7 +71,7 @@ def main(argv=None) -> int:
             config = ServerConfig(args.data_dir.resolve(), args.output_dir.resolve(), instances,
                 host=args.host, port=args.port, scan_interval=args.scan_interval, segment_duration=args.segment_duration,
                 navigation_timeout=args.navigation_timeout, max_runtime=args.max_runtime,
-                open_browser=args.open_browser, require_local_tools=args.require_local_tools)
+                open_browser=args.open_browser, require_local_tools=args.require_local_tools, retry_upload=retry_upload)
             if args.static_root is not None:
                 config.static_root = args.static_root.resolve()
             return run_server(config)

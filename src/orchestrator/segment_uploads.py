@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import re
 import time
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from . import recording_archive
 from .queries import Queries
@@ -48,9 +48,13 @@ class SegmentUploads:
             deployment = None
         except (OSError, ValueError, AttributeError) as exc:
             raise BridgeError("binding", f"无法读取工作区的上传绑定：{path}") from exc
-        if not deployment:
-            raise BridgeError("binding", f"此 MuMu 工作区尚未绑定上传平台：{path}")
-        deployment = identifier(deployment)
+        if deployment is None:
+            raise BridgeError("binding", f"此 MuMu 工作区尚未绑定上传平台，请在整合包中重试上传后台：{path}")
+        try:
+            if str(UUID(deployment, version=4)) != deployment:
+                raise ValueError()
+        except (ValueError, TypeError, AttributeError):
+            raise BridgeError("binding", f"工作区保存的上传部署编号无效，请核对原工作区设置：{path}") from None
         if requested is not None and requested != deployment:
             raise BridgeError("binding", "此安排属于其他上传部署，请核对原单")
         return deployment

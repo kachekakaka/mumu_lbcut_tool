@@ -154,6 +154,7 @@ def test_worker_cli_passes_configured_timeout_to_controller(monkeypatch,tmp_path
     import src.worker.cli as cli
     configs=[]
     class Controller:
+        run_id = 'standalone-test-run'
         def __init__(self,config):configs.append(config)
         def run(self):return 0
         def request_stop(self):pass

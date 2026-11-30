@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { reactive, ref, watch } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { api } from '../api'
 import type { Instance } from '../api/types'
 import { fmtTime, shortId } from '../format'
@@ -7,11 +7,17 @@ import { disableInstanceReason, hostPowerHint } from '../instances'
 import { INSTANCE_STATUS, instanceReasonLabel, instanceStatusLabel, instanceStatusType } from '../labels'
 import { ops } from '../operations'
 import { boolParam, PAGE_SIZES, usePager } from '../pager'
-import { canControl, refreshNow, usePageLoader } from '../poller'
+import { canControl, connection, refreshNow, usePageLoader } from '../poller'
 
 const filters = reactive({ status: '', enabled: '' })
 const items = ref<Instance[]>([])
 const { page, size, total, query, fit } = usePager()
+const discovered = computed(() => connection.system?.discovered_instance_count)
+const waiting = computed(() => discovered.value === null)
+const emptyText = computed(() => {
+  if (discovered.value == null) return '正在读取实例列表'
+  return discovered.value === 0 ? '未发现实例' : '没有符合条件的实例'
+})
 
 usePageLoader(async () => {
   const p = await api.instances({
@@ -41,6 +47,11 @@ function toggleEnabled(row: Instance) {
 
 <template>
   <div>
+    <el-alert v-if="waiting" type="info" :closable="false"
+      title="正在等待 MuMu 响应，将自动重试。"
+      :description="items.length ? '下表为上次记录，取得本次实例列表后才会分配录制任务。' : undefined" />
+    <el-alert v-else-if="discovered === 0 && items.length" type="info" :closable="false"
+      title="未发现实例。下表保留了已有的实例记录。" />
     <div class="toolbar">
       <el-select v-model="filters.enabled" placeholder="参与录播" clearable size="small" style="width: 120px">
         <el-option label="仅已启用" value="true" />
@@ -51,7 +62,7 @@ function toggleEnabled(row: Instance) {
       </el-select>
       <span class="muted">勾选“参与录播”后调度器才会向该模拟器派发任务，修改立即持久化</span>
     </div>
-    <el-table :data="items" row-key="vmindex" size="small" stripe empty-text="暂无实例">
+    <el-table :data="items" row-key="vmindex" size="small" stripe :empty-text="emptyText">
       <el-table-column prop="vmindex" label="编号" width="70" />
       <el-table-column prop="name" label="名称" min-width="120" />
       <el-table-column label="参与录播" width="95">

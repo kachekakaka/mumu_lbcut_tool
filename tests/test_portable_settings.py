@@ -1,7 +1,10 @@
 """便携包首次选择、重开、丢库与拒写目录的离线回归。"""
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from unittest.mock import patch
+from threading import Event
+from unittest.mock import Mock, patch
+from uuid import uuid4
 
 import pytest
 
@@ -66,3 +69,92 @@ def test_offline_corrupt_and_overlapping_directories(tmp_path):
     pointer.write_text("{", encoding="utf-8")
     with pytest.raises(ValueError, match="workspace.json"):
         launcher.workspace_for(bundle, home)
+
+
+@pytest.mark.parametrize(("status", "roles"), [
+    ("started", ["server", "worker"]), ("reused", []), ("repaired", ["worker"]),
+])
+def test_combined_shutdown_owns_only_a_full_start(tmp_path, status, roles):
+    settings = tmp_path / "settings.json"
+    settings.write_text('{"recordings":"existing"}', encoding="utf-8")
+    deployment = str(uuid4())
+    started = dict(status=status, deployment_id=deployment, started_roles=roles, message="就绪")
+    with patch.object(launcher, "upload_control", side_effect=[started, {"message": "已退出"}]) as control:
+        with pytest.raises(RuntimeError, match="录播失败"):
+            with launcher.upload_session(tmp_path, tmp_path, settings):
+                assert json.loads(settings.read_text(encoding="utf-8")) == {
+                    "recordings": "existing", "upload_deployment": deployment}
+                raise RuntimeError("录播失败")
+        assert control.call_args_list[0].args == ("start", tmp_path, tmp_path, None)
+        if status == "started":
+            assert control.call_args_list[1].args == ("stop", tmp_path, tmp_path, deployment)
+        else:
+            assert control.call_count == 1
+
+
+def test_conflict_preserves_binding_and_allows_recording(tmp_path, capsys):
+    settings = tmp_path / "settings.json"
+    deployment = str(uuid4())
+    settings.write_text(json.dumps({"upload_deployment": deployment}), encoding="utf-8")
+    original = settings.read_bytes()
+    with patch.object(launcher, "upload_control", side_effect=RuntimeError("其他工作区（退出码 4）")) as control:
+        with launcher.upload_session(tmp_path, tmp_path, settings):
+            assert settings.read_bytes() == original
+        control.assert_called_once_with("start", tmp_path, tmp_path, deployment)
+    assert "其他工作区" in capsys.readouterr().err
+
+
+def test_retry_upload_through_console_keeps_scheduler_running(tmp_path):
+    from fastapi.testclient import TestClient
+    from src.orchestrator.server import Runtime, ServerConfig, create_app
+    from upload_platform_fixture import Platform
+
+    platform = Platform()
+    data = tmp_path / "runtime"
+    data.mkdir()
+    settings = data / "settings.json"
+    settings.write_text("{}", encoding="utf-8")
+    started = dict(status="started", deployment_id=platform.deployment,
+                   started_roles=["server", "worker"], message="上传后台已就绪")
+    entered, release, ticking = Event(), Event(), Event()
+    calls = []
+
+    def control(action, bundle, upload, expected):
+        calls.append((action, expected))
+        if len(calls) == 1:
+            raise RuntimeError("模拟首次写入 server.json 失败")
+        if len(calls) == 2:
+            entered.set()
+            assert release.wait(10)
+            return started
+        return dict(started, status="reused", started_roles=[])
+
+    with patch.object(launcher, "upload_control", side_effect=control):
+        with launcher.upload_session(tmp_path, tmp_path / "upload", settings) as retry:
+            config = ServerConfig(data, tmp_path / "recordings", retry_upload=retry)
+            scheduler = Mock(discovered_instance_count=0)
+            scheduler.tick.side_effect = ticking.set
+            runtime = Runtime(config, scheduler_factory=Mock(return_value=scheduler))
+            app = create_app(config, runtime, platform=platform.client)
+            with TestClient(app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 5111)) as client:
+                thread = runtime.thread
+                panel = "/api/uploads/panel?page=overview"
+                path = "/api/uploads/retry"
+                assert client.get(panel).json()["code"] == "binding"
+                assert client.post(path, json={}, headers={"Origin": "http://unrelated.test"}).status_code == 403
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    pending = pool.submit(client.post, path, json={})
+                    try:
+                        assert entered.wait(5)
+                        ticking.clear()
+                        assert ticking.wait(3)
+                        assert client.get("/api/system").json()["scheduler_running"]
+                        assert "正在启停" in client.post(path, json={}).json()["message"]
+                    finally:
+                        release.set()
+                    assert pending.result().json()["message"] == started["message"]
+                assert client.get(panel).json()["deployment"] == platform.deployment
+                assert client.post(path, json={}).status_code == 200
+                assert json.loads(settings.read_text(encoding="utf-8"))["upload_deployment"] == platform.deployment
+                assert runtime.thread is thread and thread.is_alive()
+        assert calls == [("start", None), ("start", None), ("start", platform.deployment), ("stop", platform.deployment)]

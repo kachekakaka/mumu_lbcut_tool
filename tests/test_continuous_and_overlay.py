@@ -234,7 +234,8 @@ def test_recording_iteration_avoids_history_when_media_is_unchanged(monkeypatch,
             return super().__getitem__(key)
     session.ledger = NoHistory({row.index: dict(epoch=2, terminal=row.closed) for row in seeded})
     pipeline._fragments = NoHistory(pipeline._fragments)
-    session.identity_risks[2] = dict(lower=1.0, wall=1.0, flags={'identity_unconfirmed'}, marked=set())
+    from src.worker.continuous_session import IdentityRisk
+    session.identity_risks[2] = [IdentityRisk(lower=1.0, wall=1.0)]
     session.start_epoch = lambda: True
     session.poll_identity = lambda **kw: False
     session.poll_surface = lambda: None

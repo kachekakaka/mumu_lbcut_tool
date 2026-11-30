@@ -8,6 +8,7 @@ import threading
 import time
 from typing import Callable, TextIO
 import uuid
+from src.worker import diagnostics
 
 
 @dataclass
@@ -52,6 +53,16 @@ class HeartbeatEvent(BaseWorkerEvent):
     status: str = "recording"
     room_identity_status: str = "unconfirmed"
     video_motion: float | None = None
+    wait_reason: str = ""
+    wait_sec: int = 0
+    wait_detail: str = ""
+
+
+@dataclass
+class AdmissionEvent(BaseWorkerEvent):
+    event: str = "adb_admission"
+    session_key: str = ""
+    token: str = ""
 
 
 @dataclass
@@ -180,6 +191,14 @@ class WorkerEventEmitter:
         self._recent: deque[str] = deque(maxlen=self.RECENT_LIMIT)
         self._lock = threading.Lock()
         self._event_seq = 0
+        self._terminal = False
+
+    def control_reply(self, payload):
+        """与事件共用 stdout 写锁；控制回执不分配事件序号、不进入回放。"""
+        with self._lock:
+            if not self._terminal and not self.stream_lost:
+                self.stream.write(json.dumps(payload) + "\n")
+                self.stream.flush()
 
     def set_context(self, **values):
         with self._lock:
@@ -192,8 +211,12 @@ class WorkerEventEmitter:
         """发射单行 JSON。"""
         lost_now = False
         with self._lock:
+            if event_obj.event == 'worker_stopped':
+                self._terminal = True
             self._event_seq += 1
             payload = {**self.context, **(context or {}), **asdict(event_obj), "event_seq": self._event_seq}
+            if diagnostics.current and event_obj.event in ('heartbeat', 'worker_stopped'):
+                payload['diagnostics'] = diagnostics.current.state()
             line = json.dumps(payload, ensure_ascii=False) + "\n"
             if not self.stream_lost:
                 try:

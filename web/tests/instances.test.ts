@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import ElementPlus from 'element-plus'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { api } from '../src/api'
+import { refreshNow } from '../src/poller'
 import type { Instance } from '../src/api/types'
 import {
   disableInstanceReason, disabledInstanceCount, hostPowerHint, visibleOverviewInstances,
@@ -21,6 +22,36 @@ function inst(extra: Partial<Instance> = {}): Instance {
 }
 
 describe('实例界面规则', () => {
+  it('等待时标记上次记录，刷新后区分空列表和已发现的实例', async () => {
+    const system = vi.spyOn(api, 'system')
+    const state = { scheduler_running: true, service_state: 'running', last_tick_at: 1, server_time: 1,
+      upload_enabled: false, service_version: 'test', api_version: 1, statistics_timezone: 'Asia/Shanghai',
+      frontend_available: true }
+    system.mockResolvedValue({ ...state, discovered_instance_count: null })
+    const page = { items: [inst()], total: 1, limit: 50, offset: 0, generated_at: 1 }
+    const instances = vi.spyOn(api, 'instances').mockResolvedValue(page)
+    const view = mount(InstancesView, { global: { plugins: [ElementPlus], stubs: { RouterLink: true } } })
+    try {
+      await flushPromises()
+      expect(view.text()).toContain('正在等待 MuMu 响应')
+      expect(view.text()).toContain('上次记录')
+      system.mockResolvedValue({ ...state, discovered_instance_count: 0 })
+      instances.mockResolvedValue({ ...page, items: [], total: 0 })
+      await refreshNow()
+      await nextTick()
+      expect(view.text()).toContain('未发现实例')
+      expect(view.text()).not.toContain('正在等待 MuMu')
+      system.mockResolvedValue({ ...state, discovered_instance_count: 1 })
+      instances.mockResolvedValue({ ...page, items: [inst({ name: '新发现的实例' })] })
+      await refreshNow()
+      await nextTick()
+      expect(view.text()).toContain('新发现的实例')
+      expect(view.text()).not.toContain('上次记录')
+    } finally {
+      view.unmount()
+    }
+  })
+
   it('占用、开机、待对账时拒绝直接停用并给出原因', () => {
     expect(disableInstanceReason(inst({ enabled: true, status: 'idle', job_id: null }))).toBe('')
     expect(disableInstanceReason(inst({ enabled: false, status: 'busy', job_id: 'j1' }))).toBe('')

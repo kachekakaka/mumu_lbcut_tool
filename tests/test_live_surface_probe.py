@@ -64,11 +64,12 @@ class FakeAdb:
     def run_adb(self, *args, timeout=5.0, check=False):
         self.calls.append(args)
         assert args[:3] == ('shell', 'dumpsys', 'window'), args
-        displays_text, windows_text = self.states[0]
-        if args[3] == 'windows':
-            self.states.pop(0) if len(self.states) > 1 else None
-            return SimpleNamespace(exit_code=0, stdout=windows_text)
-        return SimpleNamespace(exit_code=0, stdout=displays_text)
+        if args[3] == 'displays':
+            display, self.window = self.states[0]
+            if len(self.states) > 1:
+                self.states.pop(0)
+            return SimpleNamespace(exit_code=0, stdout=display)
+        return SimpleNamespace(exit_code=0, stdout=self.window)
 
 
 def navigator(states):
@@ -86,7 +87,7 @@ def test_inspect_uses_only_window_manager_dumps():
     result = nav.inspect_live_surface()
     assert result['overlay'] == PANEL_WINDOW and result['ui_available']
     assert all('uiautomator' not in ' '.join(c) for c in nav.adb_client.calls)
-    assert len(nav.adb_client.calls) == 2
+    assert [call[-1] for call in nav.adb_client.calls] == ['displays', '121eb68']
 
 
 def test_dismiss_sends_back_only_after_fresh_panel_focus_and_sees_it_gone():
@@ -122,7 +123,7 @@ def test_actual_surface_classification_controls_tail_and_recovery(monkeypatch, t
     from src.worker.state_machine import WorkerState
     from worker_harness import build_worker, assert_paired
     login = 'mFocusedApp=ActivityRecord{1 u0 com.ss.android.ugc.aweme/.account.business.login.DYLoginActivity t83}'
-    states = {'?': ('', ''), 'L': (displays('515af50'), CLEAN), 'O': (displays('x', app=login), CLEAN)}
+    states = {'?': ('', ''), 'L': (displays('515af50'), CLEAN), 'O': (displays('a1', app=login), CLEAN)}
     probe = navigator([states[name] for name in observations])
     harness = build_worker(monkeypatch, tmp_path, valid_media, total=44, segment=60)
     normal = harness.navigator_type.inspect_live_surface

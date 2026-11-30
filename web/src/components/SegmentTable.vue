@@ -11,7 +11,7 @@ import QualityFlags from './QualityFlags.vue'
 import UploadStatus from './UploadStatus.vue'
 
 const props = withDefaults(
-  defineProps<{ items: Segment[]; uploadEnabled: boolean; showJob?: boolean; focusJob?: string; focusIndex?: number | null }>(),
+  defineProps<{ items: Segment[]; uploadEnabled: boolean; grouped?: boolean; showJob?: boolean; focusJob?: string; focusIndex?: number | null }>(),
   { showJob: true, focusJob: '', focusIndex: null },
 )
 
@@ -20,11 +20,18 @@ const rowClass = ({ row }: { row: Segment }) =>
 
 const openingKey = ref<string | null>(null)
 
-async function copyPath(text: string) {
-  if (await copyText(text)) {
+async function copyPath(row: Segment) {
+  let path: string
+  try {
+    path = await api.segmentPath(row.job_id, row.segment_index)
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '切片文件不可用')
+    return
+  }
+  if (await copyText(path)) {
     ElMessage.success('已复制')
   } else {
-    await ElMessageBox.alert(text, '请手动复制', { confirmButtonText: '关闭' }).catch(() => undefined)
+    await ElMessageBox.alert(path, '请手动复制', { confirmButtonText: '关闭' }).catch(() => undefined)
   }
 }
 
@@ -62,7 +69,9 @@ async function handleOpenFolder(row: Segment) {
         <router-link :to="{ path: '/jobs', query: { job: row.job_id } }">{{ shortId(row.job_id) }}</router-link>
       </template>
     </el-table-column>
-    <el-table-column prop="segment_index" label="序号" width="60" />
+    <el-table-column prop="segment_index" :label="grouped ? '切片' : '序号'" :width="grouped ? 92 : 60">
+      <template #default="{ row }">{{ grouped ? '切片 ' + String(row.segment_index).padStart(3, '0') : row.segment_index }}</template>
+    </el-table-column>
     <el-table-column label="状态" width="80">
       <template #default="{ row }">
         <el-tag :type="segmentStatusType(row.status)" size="small">{{ segmentStatusLabel(row.status) }}</el-tag>
@@ -89,12 +98,13 @@ async function handleOpenFolder(row: Segment) {
   <el-table-column v-if="uploadEnabled" label="上传状态" :min-width="$slots.upload ? 172 : 100">
       <template #default="{ row }"><slot name="upload" :row="row"><UploadStatus :upload="row.upload" /></slot></template>
     </el-table-column>
-    <el-table-column label="文件路径" min-width="280">
+    <el-table-column :label="grouped ? '文件' : '文件路径'" :min-width="grouped ? 150 : 280">
       <template #default="{ row }">
-        <div v-if="row.file_path" class="segment-file-actions">
-          <span class="file-path-text" :title="row.file_path">{{ row.file_path }}</span>
+        <div v-if="row.file_path || row.file_hint" class="segment-file-actions">
+          <span v-if="row.file_hint">{{ row.file_hint }}</span>
+          <span v-if="!grouped" class="file-path-text" :title="row.file_path">{{ row.file_path }}</span>
           <div class="action-buttons">
-            <el-button link type="primary" size="small" @click.stop="copyPath(row.file_path)">复制</el-button>
+            <el-button link type="primary" size="small" @click.stop="copyPath(row)">{{ grouped ? '复制路径' : '复制' }}</el-button>
             <el-button
               link
               type="primary"
@@ -107,7 +117,7 @@ async function handleOpenFolder(row: Segment) {
             </el-button>
           </div>
         </div>
-        <span v-else>—</span>
+        <span v-else>{{ row.status === 'aborted' ? '文件不可用' : '—' }}</span>
       </template>
     </el-table-column>
   </el-table>

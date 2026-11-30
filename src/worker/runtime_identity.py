@@ -62,8 +62,9 @@ class RuntimeIdentity:
     def deadline(self):
         if self.allow_unconfirmed:
             return inf if self.conflict_since is None else self.conflict_since+MAX_AGE
-        return min(self.confirmed_mono+MAX_AGE if self.confirmed_mono is not None else inf,
-                   self.issue_since+MAX_AGE if self.issue_since is not None else inf)
+        if self.issue_since is not None:
+            return self.issue_since+MAX_AGE
+        return self.confirmed_mono+MAX_AGE if self.confirmed_mono is not None else inf
 
     def suspect(self, now, reason):
         if self.issue_since is None:
