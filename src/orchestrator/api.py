@@ -161,6 +161,7 @@ class RecoveryContextResponse(StrictModel):
 
 
 class JobResponse(StrictModel):
+    window_check_pending: bool = False
     wait_reason: str | None = None
     wait_sec: int = 0
     wait_detail: str | None = None

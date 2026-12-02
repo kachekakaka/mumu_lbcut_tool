@@ -12,6 +12,22 @@ import type { JobDetail as Job, Segment } from '../src/api/types'
 enableAutoUnmount(afterEach)
 vi.mock('../src/api', () => ({ api: { job: vi.fn(), segments: vi.fn(), diagnostics: vi.fn(), setDiagnostics: vi.fn() } }))
 
+it('录制中的窗口提示在下一次有效报告后消失', async () => {
+  const job = { id: 'window-check', status: 'running', window_check_pending: true,
+    room_identity_status: 'verified', recent_events: [] } as unknown as Job
+  vi.mocked(api.job).mockResolvedValue(job)
+  vi.mocked(api.segments).mockResolvedValue({ items: [], total: 0, limit: 20, offset: 0, generated_at: 10 })
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: { template: '<div/>' } }] })
+  const wrapper = mount(JobDetail, { props: { jobId: job.id }, global: { plugins: [ElementPlus, router] } })
+  await flushPromises()
+  expect(wrapper.text()).toContain('窗口状态待核对')
+  vi.mocked(api.job).mockResolvedValue({ ...job, window_check_pending: false })
+  tick.value++
+  await nextTick()
+  await flushPromises()
+  expect(wrapper.text()).not.toContain('窗口状态待核对')
+})
+
 it('详细开关等 Worker 确认，丢失回执后重新读取；核对和确认时间分别展示', async () => {
   const job = { id: 'diag', status: 'running', room_identity_checked_at: 1200,
     room_identity_confirmed_at: 1100, recent_events: [] } as unknown as Job

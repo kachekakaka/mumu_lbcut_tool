@@ -543,6 +543,7 @@ class Store:
                 snapshot = dict(old)
                 if kind == "heartbeat" and valid and stamp >= old.get("timestamp", 0):
                     snapshot.update(event, timestamp=stamp)
+                    snapshot["window_check_pending"] = event.get("window_check_pending") is True
                 for name in set(event) | set(old):
                     if name.startswith(("room_identity_", "room_evidence_")) or name == "diagnostics":
                         source = event if seq >= last_seq and name in event else old

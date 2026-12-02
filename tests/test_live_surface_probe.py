@@ -115,27 +115,61 @@ def test_panel_that_survives_two_backs_is_failure():
 
 
 @pytest.mark.parametrize('observations, reason', [
-    ('??L', None), ('???L', 'surface_probe_unavailable'), ('OOL', 'runtime_left_live_page'),
-    ('?O?L', None),
+    ('??L', None), ('???L', None), ('??????L', None), ('?' * 15 + 'LL', None),
+    ('OOL', 'runtime_left_live_page'), ('???LOOL', 'runtime_left_live_page'), ('?O?L', None),
 ])
 def test_actual_surface_classification_controls_tail_and_recovery(monkeypatch, tmp_path, valid_media,
                                                                 observations, reason):
     from src.worker.state_machine import WorkerState
-    from worker_harness import build_worker, assert_paired
-    login = 'mFocusedApp=ActivityRecord{1 u0 com.ss.android.ugc.aweme/.account.business.login.DYLoginActivity t83}'
-    states = {'?': ('', ''), 'L': (displays('515af50'), CLEAN), 'O': (displays('a1', app=login), CLEAN)}
+    from test_worker_controller import tick_watchdog
+    from worker_harness import build_worker, assert_paired, FakeStreamMonitor
+    home = displays('515af50').replace('live.LivePlayActivity', 'main.MainActivity')
+    states = {'?': ('', ''), 'L': (displays('515af50'), CLEAN),
+              'O': (home, CLEAN.replace('live.LivePlayActivity', 'main.MainActivity'))}
     probe = navigator([states[name] for name in observations])
-    harness = build_worker(monkeypatch, tmp_path, valid_media, total=44, segment=60)
+    total = 10 * len(observations) + 12
+    holder = {}
+    harness = build_worker(monkeypatch, tmp_path, valid_media, total=total, segment=total+1,
+                           watchdog_factory=tick_watchdog(holder, lambda h: FakeStreamMonitor()))
+    holder['h'] = harness
     normal = harness.navigator_type.inspect_live_surface
+    checks = []
+    samples = []
+    original_sample = harness.navigator_type.capture_subject_sample
+
+    def sample(nav):
+        samples.append(harness.clock.monotonic())
+        return original_sample(nav)
+
     def inspect(nav, **kwargs):
         if harness.controller.state_machine.state == WorkerState.RECORDING:
+            pipe = harness.pipelines[-1]
+            checks.append((harness.clock.monotonic(), pipe.epoch, pipe.monitor.seq))
             return probe.inspect_live_surface()
         return normal(nav, **kwargs)
     monkeypatch.setattr(harness.navigator_type, 'inspect_live_surface', inspect)
+    monkeypatch.setattr(harness.navigator_type, 'capture_subject_sample', sample)
     assert harness.controller.run() == 0
     emitted = harness.events()
+    assert len({e['job_id'] for e in emitted}) == 1
     assert [e['reason'] for e in emitted if e['event'] == 'stall_detected'] == ([reason] if reason else [])
     assert len(harness.pipelines) == (2 if reason else 1)
+    assert not any(e['event'] == 'overlay_recovery' for e in emitted)
+    beats = [e for e in emitted if e['event'] == 'heartbeat' and e['status'] == 'recording']
+    pending = [e for e in beats if e['window_check_pending']]
+    assert bool(pending) == ('???' in observations)
+    if pending:
+        assert all(e['room_identity_status'] == 'verified' and not e['wait_reason'] for e in pending)
+        assert pending[-1]['segment_elapsed_sec'] > pending[0]['segment_elapsed_sec']
+        assert any(e['event_seq'] > pending[-1]['event_seq'] and not e['window_check_pending'] for e in beats)
+    if observations == '??????L':
+        first, readable = checks[0], checks[6]
+        assert readable[0] - first[0] >= 60
+        assert first[1] == readable[1] == 1 and readable[2] > first[2]
+    if observations.startswith('?' * 15):
+        # 静止已超过两分钟，窗口重新可读后才允许启动三次截图复查。
+        first_readable = checks[observations.index('L')][0]
+        assert len(samples) == 3 and samples[0] >= first_readable
     terminals = assert_paired(emitted)
     assert terminals[-1]['event'] == 'segment_finished' and terminals[-1]['is_final']
     if reason is None:

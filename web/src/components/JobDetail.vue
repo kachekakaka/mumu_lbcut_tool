@@ -83,6 +83,7 @@ watch([tick, segPage], () => void load())
         <el-descriptions-item label="主播">{{ jobName(job) }}</el-descriptions-item>
         <el-descriptions-item label="状态">
           <el-tag :type="jobStatusType(job.status)" size="small">{{ jobStatusLabel(job.status) }}</el-tag>
+          <span v-if="job.window_check_pending" class="warn-text">窗口状态待核对</span>
           <span v-if="job.reconcile_requested" class="muted">（已请求对账）</span>
         </el-descriptions-item>
         <el-descriptions-item label="实例">{{ job.vmindex ?? '—' }}</el-descriptions-item>

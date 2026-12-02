@@ -88,6 +88,34 @@ def seed(store):
     return target, job
 
 
+def test_window_check_notice_follows_recording_heartbeat(api):
+    client, store, _, _ = api
+    _, job = seed(store)
+    with store.transaction() as db:
+        db.execute("UPDATE jobs SET status='running' WHERE id=?", (job,))
+
+    def check(pending):
+        detail = client.get('/api/jobs/' + job).json()
+        row = client.get('/api/jobs').json()['items'][0]
+        for data in (detail, row):
+            assert data['window_check_pending'] is pending
+            assert data['wait_reason'] is None and data['recovery_context'] is None
+
+    store.record_event(job, dict(event='heartbeat', timestamp=9), 9)
+    check(False)
+    store.record_event(job, dict(event='heartbeat', timestamp=10, window_check_pending=True), 10)
+    check(True)
+    store.record_event(job, dict(event='heartbeat', timestamp=12), 12)
+    store.record_event(job, dict(event='heartbeat', timestamp=11, window_check_pending=True), 13)
+    check(False)
+    store.record_event(job, dict(event='heartbeat', timestamp=14, window_check_pending=True), 14)
+    store.record_event(job, dict(event='heartbeat', timestamp=15, window_check_pending=False), 15)
+    check(False)
+    store.record_event(job, dict(event='heartbeat', timestamp=16, window_check_pending=True), 16)
+    store.request_stop(job, 'manual_stop')
+    check(False)
+
+
 def test_recovery_causes_survive_cancel_and_recent_event_limit(api):
     client, store, runtime, config = api
     target, job = seed(store)

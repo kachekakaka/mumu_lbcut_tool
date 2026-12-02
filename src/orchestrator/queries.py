@@ -87,6 +87,7 @@ def job_object(row):
                 "room_identity_confirmed_at", "room_identity_age_sec", "room_identity_stale", "room_identity_reason"):
         data[key] = heartbeat.get(key)
     data["heartbeat_at"] = heartbeat.get("timestamp")
+    data["window_check_pending"] = row["status"] == "running" and heartbeat.get("window_check_pending") is True
     if row["status"] in ("starting", "running", "stopping") and heartbeat.get("wait_reason"):
         data.update(wait_reason=heartbeat["wait_reason"], wait_sec=heartbeat.get("wait_sec", 0),
                     wait_detail=heartbeat.get("wait_detail", ""))

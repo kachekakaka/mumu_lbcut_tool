@@ -91,6 +91,7 @@ export interface Target {
 }
 
 export interface Job {
+  window_check_pending?: boolean
   wait_reason?: string | null
   wait_sec?: number
   wait_detail?: string | null

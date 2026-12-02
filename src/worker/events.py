@@ -56,6 +56,7 @@ class HeartbeatEvent(BaseWorkerEvent):
     wait_reason: str = ""
     wait_sec: int = 0
     wait_detail: str = ""
+    window_check_pending: bool = False
 
 
 @dataclass

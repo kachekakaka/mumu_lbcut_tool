@@ -723,7 +723,8 @@ class ContinuousSession:
         snap=self.watchdog_snapshot()
         if snap is None:return
         now = self.clock()
-        eligible = snap.picture_static_sec >= STATIC_RELOCATE_SEC and self.on_live_page
+        eligible = (snap.picture_static_sec >= STATIC_RELOCATE_SEC and self.on_live_page
+                    and self.probe_failures == 0)
         if self.static_future is not None and self.static_future.done():
             try:
                 sample = self.static_future.result()
@@ -767,8 +768,8 @@ class ContinuousSession:
             activity=observation.get('activity','')
             if not activity or not observation.get('ui_available', True):
                 self.bad_pages=0
+                # 失读只影响窗口提示；媒体停滞和身份失证由各自的检查处理。
                 self.probe_failures+=1
-                if self.probe_failures==3:self.recover('surface_probe_unavailable',True)
             elif 'LivePlayActivity' not in activity:
                 self.on_live_page=False
                 self.probe_failures=0
@@ -825,7 +826,6 @@ class ContinuousSession:
                         else:self.recover('overlay_not_recovered',True)
                 elif observation.get('ui_available'):
                     self.last_clear_wall=observation.get('observed_at',time.time())
-        # 窗口状态探针约 0.4 秒且不经渲染链路；连续 3 次读不到前台才重新定位，即约 30 秒。
         if not c.stop_requested and self.surface_future is None and now-self.last_surface>=10:
             self.last_surface=now;self.surface_gen=c.current_generation_id
             self.surface_future=self.probes.submit(c._navigator.inspect_live_surface)
@@ -874,7 +874,8 @@ class ContinuousSession:
                         segment_elapsed_sec=int(self.pipe.get_current_segment_elapsed()),
                         file_size_mb=round(self.pipe.get_current_file_size_mb(),2),status=c.state_machine.state.value.lower(),
                         room_identity_status=c.identity_status.value.lower(),fps=self.heartbeat_fps(),
-                        video_motion=snap.video_motion if snap else None))
+                        video_motion=snap.video_motion if snap else None,
+                        window_check_pending=self.probe_failures >= 3))
                     self.last_heartbeat=now
                 self.sleep(.1)
         finally:
