@@ -75,3 +75,25 @@ def test_same_name_same_size_substitution_is_rejected(tmp_path, capsys):
     assert "本次输入核对通过" in capsys.readouterr().out
     assert "上一版对照失败" in str(failure.value) and "bin/core.dat" in str(failure.value)
     assert staged.is_file() and not output.exists()
+
+
+@pytest.mark.parametrize("exists", [True, False], ids=["damaged", "missing"])
+def test_unreadable_previous_zip_prevents_publication(tmp_path, exists):
+    source = upload_zip(tmp_path, UPLOAD)
+    staged = combined_zip(tmp_path / "work/new.zip", UPLOAD, "test.8")
+    previous = tmp_path / "broken.zip"
+    if exists:
+        previous.write_bytes(b"damaged")
+    output = tmp_path / "dist/new.zip"
+    with pytest.raises(ValueError, match="上一版对照失败") as failure:
+        finish_package(staged, output, source, previous)
+    assert previous.name in str(failure.value) and staged.is_file() and not output.exists()
+
+
+def test_standalone_package_is_published(tmp_path):
+    staged = write_zip(tmp_path / "work/recorder.zip", {"录播/release.json": b"{}"})
+    output = tmp_path / "dist/recorder.zip"
+    finish_package(staged, output)
+    with ZipFile(output) as archive:
+        assert archive.read("录播/release.json") == b"{}"
+    assert not staged.exists()
