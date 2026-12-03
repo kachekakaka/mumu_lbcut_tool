@@ -25,7 +25,7 @@ New-Item -ItemType Directory -Path $TestRoot | Out-Null
 python -m pytest tests -q -p no:cacheprovider --basetemp "$TestRoot/work" --junitxml "$TestRoot/results.xml"
 ```
 
-控制台定向回归可把 `tests` 换为下列测试文件：
+定向回归时，将上面命令中的 `tests` 换为对应文件路径，例如 `tests/test_recording_resume_tail.py`。故障场景可从下表直接进入。
 
 | 文件 | 验证边界 |
 | --- | --- |
@@ -46,20 +46,17 @@ python -m pytest tests -q -p no:cacheprovider --basetemp "$TestRoot/work" --juni
 | `test_pinned_media_tools.py` | 固定路径、旧版与不同构建拒绝、配套配置不一致拒绝、依赖失败前不启动设备；进程执行为替身 |
 | `test_aac_without_keyflag.py` | 独立源 MKV、真实命名管道和分析器重启，逐流比较全部编码包、检查 DTS 和完整解码。负对照包括移除 AAC 兼容参数、传输时丢失或重复媒体块。 |
 | `test_continuous_real_transport.py`、`test_stream_monitor_media.py` | 固定版本真实媒体传输、总时长封口与分析分支重建；循环输入可能有 AAC padding，CSV 相邻端点不替代逐包无漏失校验 |
-| `test_runtime_identity.py` | 运行期双样本、冲突宽限与失证期限、开录证据过期、同 Activity 错房恢复、迟到观察、风险回标与受控边界重建；固定时钟及设备注入不能替代实机时延验收 |
+| [运行期身份](test_runtime_identity.py) | 短暂失证后两次重新匹配，断言仍只有一条采集管线，风险只标到相应切片。持续失证、稳定错房、过期及迟到观察另测。[受控切房实机范围](../docs/证据/验证/20261117-K17运行期周期身份核验实施验证.md#6-限制与收尾要求) |
+| [断线续录与冻结尾片](test_recording_resume_tail.py) · [原任务恢复](test_t26_recovery.py) | 注入设备、进程与时钟，核对冷却后仍是原任务、停止或下播后撤销续录、恢复后的短片及 60 秒尾片边界。台式机另验中断 scrcpy 后续录。[实机注入与隔离验证范围](../docs/证据/验证/20261201-原任务断线续录与尾片判定.md#台式机直播) |
+| [中断文件归档](test_recording_archive.py) · [媒体完整性](test_segment_integrity.py) | 核对跨午夜同场编号、中断文件可读时归档、损坏时保留原件，以及重复归档时保护已有文件。桌面定位的浏览器实测见[T26 逐项验收](../docs/证据/验证/20261130-T26原任务续录与中止切片.md#逐项验收)。 |
+| [任务诊断日志](test_task_diagnostics.py) | 核对按分钟汇总、详细开关、任务与回执归属，以及日志输出阻塞时的录制与停止。[日志分级验证](../docs/证据/验证/20261130-录制任务诊断日志分级.md) |
 | `test_quality_delivery.py`、`test_worker_events.py` | 质量事件编号／无编号重投、日志回放同编号、正常迟到回标、未知／未完成切片完整性异常、原任务与新任务隔离、事务回滚；调度队列不中断由 `test_scheduler_integration.py` 补充 |
 | `test_worker_executor.py`、`test_mumu_client.py`、`test_dep_manager.py` | Windows 独占命令回收树、共享客户端继承管道、无效或失效 HWND、跨进程安装锁、残缺工具与中途退出。 |
 | `test_continuous_and_overlay.py`、`test_live_surface_probe.py` | 实际采集命令参数、空页面探针与尾片、清单增量读取和替换。逐轮统计 32 至 1,024 条历史下的访问量和处理时延。 |
 
 ### 旧测试承接入口
 
-| 精简的旧断言 | 当前入口及会检出的退化 |
-| --- | --- |
-| `StreamEndDetector`、`HealthMonitor` 及旧命名格式 | `test_scheduler_integration.py` 交错未知与确认下播，误停会失败。真实分析与看门狗见 `test_stream_monitor_media.py`、`test_worker_controller.py`，冻结或停涨没触发应有动作会失败。成品隔离以 Controller 两次运行后实际文件可读为准。 |
-| 通过 `shutil.which` 模拟缺 ffprobe、重复短尾与归档保护 | `test_pinned_media_tools.py` 从真实依赖入口移除固定 ffprobe，并核对未启动设备。`test_segment_integrity.py` 用真实 ffprobe 检出无效媒体、接受短尾并保护已存在的成品。 |
-| 源码文本中的采集参数和清理位置 | `test_continuous_and_overlay.py` 截获生产入口的两条命令，缺少 scrcpy 参数或强制帧率会失败。`test_identity_stability.py` 记录实际 ADB 输入，额外点击会失败。 |
-| 多个同义查询阻塞名、顺序拿锁和混合故障集合 | `test_console_query_process.py` 保留无响应与半行两种超时，随后须能查询成功。真正错房由 Controller 入口验证，损坏媒体由固定 ffprobe 验证。两个同时存活的进程争用实例锁见 `test_naming_lock_observability.py`。 |
-| 切片上传状态列 | `web/tests/upload.test.ts` 挂载现行切片页，验证正常片可安排、冲突片保留原单入口及刷新失败保留状态。 |
+追溯旧断言时，从相应的行为测试进入。[未知与确认下播](test_scheduler_integration.py) · [看门狗与采集控制](test_worker_controller.py) · [导航实际输入](test_identity_stability.py) · [两个存活进程争用实例锁](test_naming_lock_observability.py) · [切片上传状态列](../web/tests/upload.test.ts)。媒体和查询进程的覆盖范围见上表，历史收敛结果见[任务、切片与性能验证](../docs/证据/验证/20261119-任务切片资源与性能修复验证.md)。
 
 质量标记的 HTTP 非法时间投影、固定时钟跨 24 小时窗口和任务摘要见 `test_console_api.py` 的 `test_quality_*`。原始风险经存储写入，实际列表请求必须成功；单片是内部查询入口，使用同一响应模型验证，不假定存在单片 GET 接口。历史实施和页面联验结果见 [T20 验证记录](../docs/证据/验证/20261117-T20质量标记去重与汇总实施验证.md)。
 

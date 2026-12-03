@@ -2,9 +2,7 @@
 
 本项目包含 MuMu 单路录播 Worker、SQLite 持久化调度器、控制台 HTTP 后端和网页控制台。调度 CLI 与网页通过 HTTP 查询和控制；调度层负责开下播查询、去重排队和实例分配，Worker 负责本地准入、采集、有限恢复与切片封口。
 
-本机控制台支持[按主播启用整场自动投稿](docs/最小调度运行说明.md#在主播页启用自动投稿)，也可在切片页[预览并确认手动上传](docs/最小调度运行说明.md#在切片页手动安排上传)。日常版已切换到统一上传平台。台式机已完成一场真实自动投稿，用户在 B 站创作中心确认原稿为「仅自己可见」。[整场投稿实测记录](docs/证据/验证/20261120-MuMu整场自动投稿真实使用测试记录.md#2026-11-21-归档复核) · [录像交接验证范围](docs/证据/验证/20261120-MuMu整场自动投稿真实使用测试记录.md#t16-录像交接验证范围)
-
-网页控制台已完成台式机真实录制联调。操作与构建见[调度运行说明](docs/最小调度运行说明.md)，接口见[控制台接口契约](docs/控制台接口契约.md)，页面行为见[控制台页面与交互](docs/设计说明.md#控制台页面与交互)。
+在录制机控制台可以给主播启用整场自动投稿，也可以从切片页预览并确认单片上传。[整场投稿](docs/最小调度运行说明.md#在主播页启用自动投稿) · [手动安排单片](docs/最小调度运行说明.md#在切片页手动安排上传)
 
 运行环境：Windows、Python 3.11、MuMu、scrcpy，以及固定的 Gyan FFmpeg/ffprobe 9.0.2 full build。媒体工具部署见 [运行说明](docs/最小调度运行说明.md#固定媒体工具部署)。Python 运行依赖见 `requirements.txt`，测试依赖见 `requirements-test.txt` 和 [测试入口](tests/README.md)。
 
@@ -14,15 +12,16 @@ Windows x64 整合包解压后双击「启动MuMu.cmd」，首次选择工作目
 
 | 要了解的内容 | 入口 |
 | --- | --- |
-| 协作、授权、实施与验证边界 | [AGENTS.md](AGENTS.md) |
-| 文档结构、各类文档职责、方案创建与归档 | [docs/README.md](docs/README.md) |
-| 当前架构、职责及代码入口 | [设计说明](docs/设计说明.md) |
-| Git 忽略规则 | [.gitignore](.gitignore) |
-| 维护脚本及设备操作边界 | [scripts/README.md](scripts/README.md) |
+| 启动控制台、查找录像、排查断线 | [运行说明](docs/最小调度运行说明.md) |
+| 确认产品行为、核对业务术语 | [需求说明](docs/需求说明.md) · [术语表](CONTEXT.md) |
+| 查实现流程、页面行为或 HTTP 字段 | [设计说明](docs/设计说明.md) · [接口契约](docs/控制台接口契约.md) |
+| 选择测试、查尚未验证的事项 | [测试说明](tests/README.md) · [待办](docs/待办.md) |
+| 使用维护脚本、核对设备操作范围 | [脚本说明](scripts/README.md) |
+| 查协作约定、设计决定和归档依据 | [协作约定](AGENTS.md) · [文档索引](docs/README.md) |
 
 ## 项目目录与文件存放
 
-路径相对仓库根目录解析，不依赖本机固定盘符。标有“按需”的部分为约定位置，尚未创建；不预建空文档或占位目录。
+下图以仓库所在的父目录为起点。仓库内的相对路径按仓库根目录解析。
 
 便携包默认使用解压目录的同级 `mumu_lbcut_tool_dev` 作为工作目录。可另选工作目录和专用录像根。[目录设计决定](docs/adr/0023-recording-workspace-and-session-directories.md)
 
@@ -35,8 +34,8 @@ Windows x64 整合包解压后双击「启动MuMu.cmd」，首次选择工作目
 │  ├─ docs/
 │  │  └─ README.md                  文档结构与生命周期
 │  ├─ web/                         网页控制台源码；web/dist/ 构建结果与 node_modules 不进 Git
-│  ├─ tests/                       测试代码、固定夹具与测试说明（按需）
-│  └─ archive/docs/                归档方案与失效决定（按需）
+│  ├─ tests/                       测试代码、固定夹具与测试说明
+│  └─ archive/docs/                归档方案与失效决定
 └─ mumu_lbcut_tool_dev/             仓外工作目录
    ├─ mumu_lbcut_tool_tmp/          临时文件与测试产物
    └─ mumu_lbcut_tool_dists/        打包产物
@@ -51,7 +50,7 @@ Windows x64 整合包解压后双击「启动MuMu.cmd」，首次选择工作目
 | 包根 `workspace.json` | 指向选定的工作目录，仅保存绝对路径 `dataDirectory`。换包可以复制指针，开发机和制包产物不带指针 |
 | 工作目录 `runtime-console-unified/` | 录播端的调度数据库、录播设置、投稿部署绑定、交付关联与任务日志。源码版用 `run --data-dir` 可指定其他独立目录 |
 | 工作目录 `upload-platform/` | 整合包上传端的数据库、引擎私有状态和上传日志，由上传端管理 |
-| 工作目录 `recordings/` 或指定的录像根 | `_录制中/` 保存采集台账和过程媒体，正式录像为 `<主播>/<场次>/001.mp4`，异常中断原片用 `001-中断.mp4` 等编号 |
+| 工作目录 `recordings/` 或指定的录像根 | `_录制中/` 保存采集台账和过程媒体，已归档录像在 `<主播>/<场次>/`。中断文件的去向见[场次目录决定](docs/adr/0023-recording-workspace-and-session-directories.md) |
 | 正式录像的场次目录 | 安排投稿时生成整场 `upload.yaml` 或手动单片 `投稿/<片号>/upload.yaml`，两者引用本场原视频 |
 | `%LOCALAPPDATA%\MuMuLBCut` | 同一 Windows 用户共享的便携启动锁和实例锁 |
 | `../mumu_lbcut_tool_dev/runtime-console/` | 旧版调度与安排数据，保留原目录 |

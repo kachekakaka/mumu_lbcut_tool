@@ -1,18 +1,19 @@
 # 0010 调度平台架构、容灾切机与切片上传交付契约
 
-为了实现对多台 MuMu 模拟器和多直播间的高可靠并发编排，调度平台（Orchestrator）采用基于 FastAPI 的内嵌 Web 控制台与 RESTful API 的单进程常驻主控架构。采用 SQLite 持久化任务与切片元数据，并支持通过 YAML 批量导入监控主播；调度策略采用先进先出（FIFO）无抢占排队；容灾机制采取“优先切机漂移，原实例后台 ADB 强杀复位；无空闲则原地自愈”；切片产物不执行本地强制物理删除，而是通过标准 HTTP Webhook 契约对接外部上传服务（如 biliup 上传服务），实现录播控制与视频发布的清晰解耦。
+调度平台采用单进程常驻主控、HTTP 控制台、SQLite 台账和先进先出排队。录播负责保留成片并交单，上传平台负责向 B 站投稿。下方保留原设计及后续修订的位置。
 
 ## Status
 accepted（第 1 条的前端形态由 [ADR 0016](0016-console-frontend-separate-build-and-private-network-access.md) 修订；第 4 条“维护态、无空闲实例时原地重试”的容灾处理已由 [ADR 0015](0015-auto-retry-while-live-without-manual-unblock.md) 取代）
 
-本记录保留当时的设计方向，并非各项均已交付：当前没有 YAML 批量导入或 Webhook 上传；上传方向未取消，需另行实施，见 [ADR 0017](0017-console-control-scope-and-session-intent.md)。实例复位职责进一步由 [ADR 0020](0020-worker-cleanup-force-stop-douyin.md) 修订，现行交付边界见[运行说明](../最小调度运行说明.md)。
-
-第 5 条在主播自动投稿流程中采用的交付方式及关闭开关时的行为见 [ADR 0022](0022-per-streamer-session-submission.md)。
+第 2 条的主播 YAML 批量导入仍由[待办 T17](../待办.md#待做)跟踪。第 4 条的应用收尾归 [Worker](0020-worker-cleanup-force-stop-douyin.md)。第 5 条原设想的通用逐片 Webhook 未实施。现行手动单片与自动整场投稿均已使用统一平台提交接口。[整场交付决定](0022-per-streamer-session-submission.md) · [提交契约](../控制台接口契约.md#mumu-向统一平台交单)
 
 ## Context
 随着录播 Worker（执行单元）的成熟，系统需要一套工业级的上层调度平台，解决多模拟器并发分配、开播批量巡检、风控阻断自愈、切片交付等实际运营问题。以往单体录屏软件要么缺乏多开协调，要么直接在录制器内部耦合大文件上传逻辑，导致职责过载且极易因网络或鉴权异常阻塞主录制管线。
 
 ## Decision Details
+
+以下是最初设计，第 1、2、4、5 条的现状见上方修订说明。
+
 1. **形态与交互**：调度平台基于 FastAPI 架构，自带 RESTful HTTP API 与内嵌轻量现代化单页 Web 控制台（单进程统一启动，避免引入 Node.js/Nginx 运维负担），集中提供“模拟器槽位墙、主播监控大厅、录播任务监控、切片与上传记录”四大核心控制面板。
 2. **任务与存储管理**：采用本地 SQLite 单文件数据库记录任务生命周期、切片路径与投递状态；支持从本地 YAML 文件批量导入初始重点监控主播。
 3. **资源调度**：当并发开播主播数超过当前可用模拟器实例上限时，采用先进先出（FIFO）排队机制，绝不强行中断或拆碎正在进行的在播录制。

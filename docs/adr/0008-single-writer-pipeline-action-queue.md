@@ -1,12 +1,12 @@
 # ADR 0008: 采用单写者动作队列解耦录制管线与后台看门狗
 
-- **状态**：Accepted
-- **日期**：2026-11-02（修订于 2026-11-02）
+- **状态**：已接受。单写者、代际校验与出队去重已实现。入队容量上限仍是实现缺口，见[待办 K18](../待办.md#k18-动作队列容量)。
+- 2026-11-02 确定设计，2026-12-03 核对队列容量与切片收尾的实现状态。
 - **决策者**：项目架构设计团队
 - **关联上下文**：
   - [CONTEXT.md](../../CONTEXT.md)
   - [ADR 0005: 录播 Worker 采用 NDJSON 标准事件流作为外部控制契约](0005-ndjson-event-stream-contract.md)
-  - [ADR 0006: 卡顿看门狗采用原地 Intent 刷新与周期切片保障音画同步](0006-stall-watchdog-and-av-sync.md)
+  - [ADR 0006 卡顿看门狗的原地恢复与切片决定](0006-stall-watchdog-and-av-sync.md)
   - [20261102-Worker稳定性加固与异常治理综合方案.md](../../archive/docs/方案/20261102-Worker稳定性加固与异常治理综合方案.md)
 
 ---
@@ -18,12 +18,13 @@
 
 ## 2. 决策内容 (Decision)
 
-实行**录制管线单写者原则（Single-writer Pipeline Pattern）与有界动作队列机制**：
+设计要求录制管线由主线程单独控制，后台通过有界动作队列投递请求。队列上限的实现状态见页首。
+
 1. **控制权独占与非阻塞主循环**：录制管线（`WorkerPipeline`）的所有生命周期操作（创建、切片切换、强制终止）以及外部 NDJSON 切片事件的发射，严格由 Worker 主线程单线程串行执行。所有耗时外部操作（HTTP 查询、截帧、身份读取、ffprobe 校验等）均不得在主线程中执行长等待同步阻塞，必须通过受控后台只读任务或带剩余预算的可轮询调用完成，确保主循环以秒级 tick 可靠感知子进程生命周期；
 2. **纯观察者看门狗与动作队列**：`StallWatchdog` 退化为纯观察者，仅负责周期采样与卡顿研判；当判定需要自愈切片或致命退出时，仅向线程安全的 `queue.Queue` 投递结构化动作请求（如 `ACTION_REFRESH_INTENT`、`ACTION_RECYCLE_SEGMENT`、`ACTION_FATAL_STALL`）；
 3. **代际 ID 强校验与动作去重**：主线程维护单调递增的整数 `generation_id` 并向看门狗发布只读快照。看门狗动作请求必须携带采样时的代际 ID；主线程出队时，旧代际请求（`req.generation_id < self.generation_id`）一律丢弃，同代际内的重复自愈动作进行合并去重；
 4. **严格状态流转与 STOPPING 优先级**：系统状态严格遵循主方案完整迁移矩阵（`PREFLIGHT → RECORDING | STOPPING`、`RECORDING → RECOVERING | STOPPING`、`RECOVERING → RECORDING | STOPPING`、`STOPPING → STOPPED`）。一旦进入 `STOPPING`，所有恢复与新切片启动逻辑被强行阻断；退出事件 reason 严格按主方案契约精确区分，不再混淆未确诊与明确错房、也不再将多种失败笼统归为同一原因；
-5. **幂等清理收尾**：`cleanup()` 过程具备重入幂等保护，确保在任何退出路径下切片终态事件（`segment_finished` 或 `segment_aborted`）恰好发射一次，并对 OS 级别强杀（如 SIGKILL）明确保证边界。
+5. **幂等清理收尾。** 正常收尾时每个已开始切片有一次对应的结束报告。Worker 可报告完成、中止，或用 `segment_tail_candidate` 把冻结尾片交给调度器判定。强杀或断电可能缺少结束报告，重启后按已保存事件对账。[切片终态](../最小调度运行说明.md#持续采集与切片终态) · [重启对账](../最小调度运行说明.md#重启对账)
 
 ## 3. 权衡与后果 (Consequences)
 
