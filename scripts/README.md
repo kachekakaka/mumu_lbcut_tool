@@ -14,6 +14,14 @@ pwsh -NoProfile -File scripts/build_windows_portable.ps1 -Candidate 1
 
 传入提供 `upload_platform.portable_control` 无窗口启停命令的上传便携 ZIP 可制作整合候选，例如在上述命令后加 `-UploadZip $UploadZip`。整合候选文件名以 `-combined.zip` 结尾，由包根的「启动MuMu.cmd」启动。
 
+如果这次要求沿用上一版的上传端，同时传入本次上传包和上一版**实际整合成品**。示例中的两个变量分别指向这两个已有 ZIP，候选号换成尚未使用的编号。
+
+```powershell
+pwsh -NoProfile -File scripts/build_windows_portable.ps1 -Candidate $Candidate -UploadZip $UploadZip -PreviousCombinedZip $PreviousCombinedZip
+```
+
+「本次输入核对通过」表示最终 ZIP 的「上传」目录与本次输入包逐文件、逐字节一致，日志列出输入包名、文件数和上传版本。指定上一版时，还会列出上一版成品文件名和候选号。两次都通过才会打印「已验证沿用上一版」。核对失败时，按日志查相对路径或读取错误，候选 ZIP 留在开头打印的构建目录，成品目录不会收到该候选。
+
 ## 入口与参数
 
 | 入口 | 必需参数 | 用途和执行副作用 |
