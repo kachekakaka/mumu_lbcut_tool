@@ -312,7 +312,7 @@ class WorkerProcessHandle:
                     return self.wait(timeout=max(0.01, deadline - time.monotonic()))
                 except subprocess.TimeoutExpired:
                     heartbeat = self.latest_heartbeat or {}
-                    if (heartbeat.get("wait_reason") != "正在等待旧采集退出"
+                    if (heartbeat.get("wait_reason") not in ("正在等待旧采集退出", "正在校验并保存切片")
                             or time.time() - heartbeat.get("timestamp", 0) > max(5, self.spec.heartbeat_interval_sec * 3)):
                         raise
                     deadline = time.monotonic() + max(5, self.spec.heartbeat_interval_sec * 3)

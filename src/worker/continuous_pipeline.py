@@ -30,6 +30,12 @@ log = logging.getLogger(__name__)
 SEGMENT_TIME_DELTA = 0.05
 
 
+class RecoveryTimeout(TimeoutError):
+    def __init__(self, reason, detail):
+        super().__init__(detail)
+        self.reason = reason
+
+
 class NamedPipeBridge:
     """有界内存的单写者字节桥；不创建长期增长的中间录像文件。"""
     def __init__(self, job_id=None):
@@ -149,6 +155,7 @@ def _parse_fragment_rows(directory, complete):
 
 class ContinuousPipeline:
     """一代采集会话只有一个 scrcpy 和一个 segmenter；故障恢复才另起一代。"""
+    fragmented_output = True
     def __init__(self, serial, output_dir, scrcpy_exe, adb_exe, segment_duration_sec,
                  ffmpeg_exe, max_size=1280, bit_rate='4M', max_fps=None,
                  start_index=1, producer_factory=None, total_duration_sec=0):
@@ -176,6 +183,7 @@ class ContinuousPipeline:
         self._mux_log = None
         self.logs = deque(maxlen=40)
         self.progress = {}
+        self.last_mux_advance = None
         self.command = []
         self._fragments = {}
         self._manifest_id = None
@@ -196,7 +204,7 @@ class ContinuousPipeline:
         self.directory.mkdir(parents=True, exist_ok=False)
         if self.capture_identity:
             with (self.directory / 'capture.json').open('x', encoding='utf-8') as stream:
-                json.dump({**self.capture_identity, 'directory': str(self.directory),
+                json.dump({**self.capture_identity, 'directory': str(self.directory), 'media_format': 'fragmented_mp4',
                            'start_index': self.start_index, 'pattern': 'part_%06d.mp4',
                            'registered_at': time.time()}, stream)
                 stream.flush()
@@ -214,6 +222,7 @@ class ContinuousPipeline:
             '-f','segment','-segment_time',str(self.segment_duration_sec),
             '-segment_time_delta',str(SEGMENT_TIME_DELTA),'-reset_timestamps','1',
             '-segment_start_number',str(self.start_index),'-segment_format','mp4',
+            '-segment_format_options','movflags=+empty_moov+frag_keyframe+default_base_moof',
             '-segment_list',str(self.directory/'segments.csv'),'-segment_list_type','csv',
             '-progress','pipe:1',str(self.directory/'part_%06d.mp4')]
         try:
@@ -226,7 +235,12 @@ class ContinuousPipeline:
                 try:
                     for raw in iter(self._mux.stdout.readline,b''):
                         key,sep,value=raw.decode('utf8','replace').strip().partition('=')
-                        if sep:self.progress[key]=value
+                        if sep:
+                            if key == 'out_time_us' and value.lstrip('-').isdigit():
+                                previous = self.progress.get(key, '0')
+                                if previous.lstrip('-').isdigit() and int(value) > int(previous):
+                                    self.last_mux_advance = time.monotonic()
+                            self.progress[key] = value
                 finally:
                     self._mux.stdout.close()
             self._progress_thread=threading.Thread(target=progress,name='continuous-progress',daemon=True)
@@ -260,15 +274,22 @@ class ContinuousPipeline:
                 if not self.is_recording():
                     raise RuntimeError('连续采集启动失败: '+self.failure_details())
                 if self.verify_restart:
+                    if getattr(self, 'observe_after_admission', False):
+                        first = self.monitor.first_video_at
+                        if first is None:
+                            time.sleep(.05)
+                            continue
+                        self.first_media_observed_at = time.time() - (time.monotonic() - first)
+                        return
                     self.observe_restart(until)
-                    self.first_media_observed_at = time.time()
+                    self.first_media_observed_at = time.time() - (time.monotonic() - self.monitor.first_video_at)
                     return
                 first = self.directory / f'part_{self.start_index:06d}.mp4'
                 if first.is_file() and first.stat().st_size > 1024:
                     self.first_media_observed_at=time.time()
                     return
                 time.sleep(.05)
-            raise TimeoutError('持续采集未在预算内产生可见媒体进度')
+            raise RecoveryTimeout('capture_first_media_timeout', '持续采集未在预算内产生可见媒体进度')
         except BaseException:
             self.stop(timeout_sec=8)
             raise
@@ -282,24 +303,30 @@ class ContinuousPipeline:
                 raise InterruptedError("恢复观察期间收到停止请求")
             now = clock()
             if not self.is_recording():
-                raise RuntimeError("恢复观察期间采集进程已退出")
+                raise RuntimeError("capture_process_exited")
             view = self.monitor.view()
             first = self.monitor.first_video_at
             if first is None or first > first_deadline:
                 if now >= first_deadline:
-                    raise TimeoutError("恢复采集未收到首个视频帧")
+                    raise RecoveryTimeout('capture_first_media_timeout', "恢复采集未收到首个视频帧")
             else:
-                media = self.media_time() or 0.0
-                if view.available and view.frame_seq > previous_seq and media > previous_media:
+                media = self.media_time()
+                if view.available and view.frame_seq > previous_seq and media is not None and media > previous_media:
                     previous_seq, previous_media = view.frame_seq, media
                     last_advance = now
                     advances += 1
                 if now - (first if last_advance is None else last_advance) > 2:
-                    raise TimeoutError("恢复观察期间视频帧或切片时长已停止增长")
+                    if not view.available or media is None or media < previous_media:
+                        reason = 'recovery_progress_unconfirmed'
+                    elif view.frame_seq <= previous_seq:
+                        reason = 'video_frozen'
+                    else:
+                        reason = 'file_progress_stalled'
+                    raise RecoveryTimeout(reason, "恢复观察期间视频帧或切片时长已停止增长")
                 if now >= first + 10:
                     if advances >= 2 and last_advance is not None and now-last_advance <= 2:
                         return
-                    raise TimeoutError("恢复观察结束时视频帧或切片时长已停止增长")
+                    raise RecoveryTimeout('recovery_progress_unconfirmed', "恢复观察结束时视频帧或切片时长已停止增长")
             pause(.25)
 
     def _log_capture_line(self, line):
@@ -449,25 +476,44 @@ class ContinuousPipeline:
 
     def stop(self, timeout_sec=15):
         if self._stopped:return self.get_exit_code()==0
-        deadline=time.monotonic()+timeout_sec
-        graceful_deadline=max(time.monotonic(),deadline-2)
+        started=time.monotonic()
+        deadline=started+timeout_sec
+        capture_killed = mux_killed = False
         # 先停止唯一采集进程，等 MKV 字节桥自然 EOF，再让封装器写完最后一片。
         if self._proc and self._proc.poll() is None:
             self._proc.send_signal(signal.CTRL_BREAK_EVENT if os.name=='nt' else signal.SIGINT)
-        while self._proc and self._proc.poll() is None and time.monotonic()<graceful_deadline:
-            if self.wait_hook:self.wait_hook()
+        while self._proc and self._proc.poll() is None and time.monotonic()<deadline:
+            if self.stop_wait_hook:self.stop_wait_hook()
             time.sleep(.05)
         if self._proc and self._proc.poll() is None:
             self.forced_stop=True
+            capture_killed = True
             self._wait_killed(self._proc, deadline)
+        capture_done = time.monotonic()
+        bridge_deadline = capture_done + 5
         if self.bridge:
-            if not self.bridge.join(max(0,deadline-time.monotonic())):
-                self.forced_stop=True;self.bridge.cancel.set()
+            while not self.bridge.join(.25):
+                if self.stop_wait_hook:self.stop_wait_hook()
+                if time.monotonic() >= bridge_deadline:
+                    self.forced_stop=True;self.bridge.cancel.set()
+                    break
+        drain_done = time.monotonic()
+        # EOF 后独立计时，采集端退出慢不能耗掉分装器的封片时间。
+        mux_deadline = drain_done + 15
         if self._mux:
-            try:self._mux.wait(timeout=max(.001,graceful_deadline-time.monotonic()))
-            except subprocess.TimeoutExpired:
+            while self._mux.poll() is None and time.monotonic() < mux_deadline:
+                if self.stop_wait_hook:self.stop_wait_hook()
+                try:self._mux.wait(timeout=.25)
+                except subprocess.TimeoutExpired:pass
+            if self._mux.poll() is None:
                 self.forced_stop=True
-                self._wait_killed(self._mux, deadline)
+                mux_killed = True
+                self._wait_killed(self._mux, mux_deadline)
+        self.stop_details = dict(capture_stop_sec=round(capture_done-started,3),
+            drain_sec=round(drain_done-capture_done,3), mux_stop_sec=round(time.monotonic()-drain_done,3),
+            bridge_eof=bool(self.bridge and self.bridge.done.is_set() and not self.bridge.error and not self.bridge.cancel.is_set()),
+            capture_killed=capture_killed, mux_killed=mux_killed,
+            capture_exit=self._proc.poll() if self._proc else None, mux_exit=self._mux.poll() if self._mux else None)
         if self.bridge:
             self.bridge.cancel.set()
             while not self.bridge.join(.5):

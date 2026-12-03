@@ -30,12 +30,15 @@ JOB_SQL = """SELECT j.*,t.nickname,t.raw target_raw,
  (SELECT json_group_array(json(payload)) FROM
    (SELECT e.payload FROM events e WHERE e.job_id=j.id
     AND e.rowid >= (SELECT max(start.rowid) FROM events start WHERE start.job_id=j.id AND start.kind='stall_detected')
-    AND e.kind IN ('stall_detected','stall_healed','room_navigation','worker_stopped','worker_failed')
+    AND e.kind IN ('stall_detected','stall_healed','room_navigation','recovery_attempt_failed','worker_stopped','worker_failed')
     ORDER BY e.rowid)) recovery_events_json
  FROM jobs j LEFT JOIN targets t ON t.id=j.target_id"""
 SEGMENT_SQL = """SELECT s.*,j.target_id,t.nickname,t.raw target_raw,
- COALESCE(s.started_at,s.created_at) sort_time
- FROM segments s JOIN jobs j ON j.id=s.job_id LEFT JOIN targets t ON t.id=j.target_id"""
+ COALESCE(s.started_at,s.created_at) sort_time, p.started_at playback_origin,p.job_id IS NULL legacy_clock,
+ CASE WHEN r.confirmed=1 THEN r.resumed_index END resumed_index,r.last_failure retry_failure
+ FROM segments s JOIN jobs j ON j.id=s.job_id LEFT JOIN targets t ON t.id=j.target_id
+ LEFT JOIN segment_playback p ON p.job_id=s.job_id AND p.segment_index=s.segment_index
+ LEFT JOIN segment_recoveries r ON r.job_id=s.job_id AND r.segment_index=s.segment_index"""
 
 
 def fields(row, names):
@@ -64,6 +67,10 @@ def recovery_context(row):
         kind, reason = event.get("event"), event.get("reason")
         if kind == "stall_healed":
             context["outcome"] = "recovered"
+            if event.get("gap_sec") is not None:
+                context.update(gap_sec=event["gap_sec"], gap_estimated=bool(event.get("gap_estimated")))
+        elif kind == 'recovery_attempt_failed':
+            context["last_failure"] = reason_object(reason)
         elif kind == "room_navigation":
             if reason == "cancelled":
                 context["outcome"] = "cancelled"
@@ -101,21 +108,49 @@ def finite_time(value):
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else None
 
 
-def quality_flags(risks):
-    return [{"flag": r.get("flag"), "suspected_start_time": finite_time(r.get("suspected_start_time"))}
-            for r in risks]
+def quality_flags(risks, origin=None, duration=None, approximate=False):
+    result = []
+    for risk in risks:
+        suspected = finite_time(risk.get('suspected_start_time'))
+        trigger = finite_time(risk.get('trigger_time', risk.get('timestamp')))
+        item = dict(flag=risk.get('flag'), suspected_start_time=suspected, triggered_at=trigger)
+        if risk.get('continued') is True:
+            item.update(position_kind='continued', offset_sec=None)
+        else:
+            for kind, stamp in [('start', suspected), ('trigger', trigger)]:
+                if origin is None or stamp is None or stamp <= 0:
+                    continue
+                offset = stamp - origin
+                if offset < 0 or (duration is not None and offset > duration) or (approximate and offset < 1):
+                    continue
+                item.update(position_kind=kind, offset_sec=offset)
+                break
+            else:
+                item.update(position_kind='unknown', offset_sec=None)
+        result.append(item)
+    return result
 
 
 def segment_object(row):
     data = fields(row, "job_id,target_id,nickname,target_raw,segment_index,status,file_path,duration_sec,file_size_mb,is_final,reason,created_at,started_at,ended_at,updated_at")
     data["is_final"] = bool(data["is_final"])
     data["reason"] = reason_object(data["reason"])
-    if row["status"] == "started":
+    if row['status'] == 'tail_pending' and row['retry_failure']:
+        data['retry_failure'] = reason_object(row['retry_failure'])
+    if row["status"] in ("started", "tail_pending"):
         data["file_path"] = row["file_path"] or row["raw_path"]
     if row["status"] == "aborted" and not data["file_path"]:
         if row["raw_path"] or row["terminal_path"]:
             data["file_hint"] = "待归档" if row["archive_state"] == "pending" else "待核对"
-    data["quality_flags"] = quality_flags(json.loads(row["risk_json"] or "[]"))
+    origin = row['playback_origin']
+    approximate = bool(row['legacy_clock'])
+    if (approximate and row['status'] == 'finished' and row['started_at'] and row['ended_at']
+            and row['duration_sec'] and abs(row['ended_at'] - row['started_at'] - row['duration_sec']) <= 3):
+        origin = row['started_at']
+    data["quality_flags"] = quality_flags(json.loads(row["risk_json"] or "[]"), origin, row['duration_sec'], approximate)
+    if (row['resumed_index'] and row['status'] == 'aborted' and row['archive_state'] != 'review'
+            and not any(r['flag'] in ('identity_unconfirmed','identity_mismatch') for r in data['quality_flags'])):
+        data['resumed_index'] = row['resumed_index']
     return data
 
 
@@ -232,6 +267,9 @@ class Queries:
                 item = {k: payload.get(k) for k in ("event_id", "event", "timestamp", "action", "reason", "phase", "attempt")}
                 item["received_at"] = event["received_at"]
                 item["reason"] = reason_object(item["reason"])
+                if (payload.get('event') == 'capture_startup' and payload.get('action') == 'discarded'
+                        and payload.get('room_identity_status') == 'unconfirmed' and payload.get('media_state') != 'empty'):
+                    item['review_directory'] = payload.get('directory')
                 data["recent_events"].append(item)
             return data
 

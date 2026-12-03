@@ -164,6 +164,8 @@ def terminal(db, job_id, index, event, stamp, now):
     interrupted = event["event"] == "segment_aborted"
     try:
         capture = capture_record(job, source.parent)
+        if 'generation_id' in event and event['generation_id'] != capture['generation']:
+            raise ValueError("切片与采集代际不符")
         if (event.get("run_id") != capture["run_id"] or source.name != f"part_{index:06d}.mp4"
                 or index < capture["start_index"]):
             raise ValueError("切片与采集台账不符")
@@ -203,8 +205,23 @@ def first_media(directory):
     return stamp
 
 
-def recover_unfinished(store, job_id, now):
+def prepare_interrupted_files(items):
+    from src.worker.segment_verifier import prepare_recorded_mp4
+    results = {}
+    for path, expected in items.items():
+        try:
+            if identity(path) != expected:
+                raise ValueError("原片已变化")
+            media = prepare_recorded_mp4(path, salvage=True)
+            results[path] = (identity(path), media.duration, media.size_mb, "")
+        except Exception as exc:
+            results[path] = (None, None, None, f"中断片整理失败：{exc}")
+    return results
+
+
+def recover_unfinished(store, job_id, now, prepared=None):
     """须先完成日志重放并确认 Worker 和采集进程都已退出。"""
+    pending = {}
     with store.transaction() as db:
         job = admitted_job(db, job_id)
         if not job or not job["recording_root"]:
@@ -245,6 +262,13 @@ def recover_unfinished(store, job_id, now):
                                for risk in json.loads(clip["risk_json"] or "[]"))
                     ):
                         break
+                    measured = None
+                    if record.get("media_format") == "fragmented_mp4":
+                        measured = (prepared or {}).get(source)
+                        if not measured:
+                            pending[source] = info
+                            index += 1
+                            continue
                     session_ledger.first_segment(db, job_id, stamp, now, True)
                     db.execute("""INSERT OR IGNORE INTO segments(job_id,segment_index,raw_path,created_at,updated_at)
                         VALUES(?,?,?,?,?)""", (job_id, index, str(source), stamp, now))
@@ -254,10 +278,18 @@ def recover_unfinished(store, job_id, now):
                     db.execute("""UPDATE segments SET status='aborted',terminal_path=?,ended_at=?,reason=?
                         WHERE job_id=? AND segment_index=?""",
                                (str(source), now, "缺少终态，待核对", job_id, index))
-                    intent(db, job_id, index, *allocated, source, True)
+                    if measured and (measured[3] or measured[0] != info):
+                        hold(db, job_id, index, measured[3] or "整理结果与原片身份不符")
+                    else:
+                        if measured:
+                            db.execute("UPDATE segments SET duration_sec=?,file_size_mb=? WHERE job_id=? AND segment_index=?",
+                                       (measured[1], measured[2], job_id, index))
+                        intent(db, job_id, index, *allocated, source, True)
                 except (FileNotFoundError, ValueError):
                     break
                 index += 1
+        if pending:
+            return pending
         db.execute("""UPDATE segments SET reason='缺少终态，原片缺失或归属待核对',archive_state='review'
                    WHERE job_id=? AND status='started'""", (job_id,))
 

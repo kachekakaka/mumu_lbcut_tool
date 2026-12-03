@@ -12,21 +12,33 @@ interface GroupedFlag {
   firstTime: number | null
   lastTime: number | null
   tooltip: string
+  position: string
+}
+
+function position(f: QualityFlag) {
+  if (f.position_kind === 'continued') return '从上一片延续'
+  if ((f.position_kind !== 'start' && f.position_kind !== 'trigger') || typeof f.offset_sec !== 'number'
+      || !Number.isFinite(f.offset_sec) || f.offset_sec < 0) return '片内位置未知'
+  const seconds = Math.floor(f.offset_sec)
+  const mmss = [Math.floor(seconds / 60), seconds % 60].map(v => String(v).padStart(2, '0')).join(':')
+  if (f.position_kind === 'trigger') return `本片约 ${mmss} 触发`
+  return f.offset_sec === 0 ? '本片 00:00 开始' : `本片约 ${mmss} 开始`
 }
 
 const groupedFlags = computed<GroupedFlag[]>(() => {
   if (!props.flags || !props.flags.length) return []
-  const map = new Map<string | null, { flag: string | null; times: number[]; count: number }>()
+  const map = new Map<string | null, { flag: string | null; times: number[]; events: QualityFlag[]; count: number }>()
 
   for (const f of props.flags) {
     const key = f.flag
     let item = map.get(key)
     if (!item) {
-      item = { flag: f.flag, times: [], count: 0 }
+      item = { flag: f.flag, times: [], events: [], count: 0 }
       map.set(key, item)
     }
     item.count++
-    if (typeof f.suspected_start_time === 'number' && Number.isFinite(f.suspected_start_time)) {
+    item.events.push(f)
+    if (typeof f.suspected_start_time === 'number' && Number.isFinite(f.suspected_start_time) && f.suspected_start_time > 0) {
       item.times.push(f.suspected_start_time)
     }
   }
@@ -48,6 +60,11 @@ const groupedFlags = computed<GroupedFlag[]>(() => {
     const unknown = item.count - item.times.length
     if (firstTime != null && unknown) tooltip += `；另有 ${unknown} 条疑似开始时间未知`
     tooltip += code
+    for (const event of item.events) {
+      if (event.triggered_at) tooltip += '；触发于 ' + fmtTime(event.triggered_at) + '，' + position(event)
+    }
+    const earliest = item.events.find(e => e.position_kind === 'continued') ??
+      item.events.filter(e => e.offset_sec != null).sort((a,b) => a.offset_sec! - b.offset_sec!)[0]
 
     return {
       flag: item.flag,
@@ -55,6 +72,7 @@ const groupedFlags = computed<GroupedFlag[]>(() => {
       firstTime,
       lastTime,
       tooltip,
+      position: earliest ? position(earliest) : '片内位置未知',
     }
   })
 })
@@ -70,7 +88,7 @@ const groupedFlags = computed<GroupedFlag[]>(() => {
       placement="top"
     >
       <el-tag type="warning" size="small">
-        {{ qualityFlagLabel(g.flag) }}{{ g.count > 1 ? ` · ${g.count} 条` : '' }}
+        {{ qualityFlagLabel(g.flag) }}{{ g.count > 1 ? ` · ${g.count} 条` : '' }} · {{ g.position }}
       </el-tag>
     </el-tooltip>
   </span>

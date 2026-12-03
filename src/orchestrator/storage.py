@@ -13,6 +13,7 @@ from src.mvp.room_resolver import ResolvedRoom
 from src.worker.room_locator import valid_identity_id
 from . import session_ledger
 from . import recording_archive
+from . import recording_tail
 
 
 logger = logging.getLogger(__name__)
@@ -139,7 +140,7 @@ def validate_worker_event(job_id, event):
         or type(event["event_seq"]) is not int or event["event_seq"] < 1
     ):
         raise ValueError("Worker 事件的运行归属或序号无效")
-    if event["event"] in ("segment_started", "segment_finished", "segment_aborted", "segment_quality_warning"):
+    if event["event"] in ("segment_started", "segment_finished", "segment_aborted", "segment_quality_warning", "segment_tail_candidate", "segment_measured"):
         if type(event.get("segment_index")) is not int or not 0 < event["segment_index"] < 2**63:
             raise ValueError("Worker 事件切片编号无效")
         for key in ("file_path", "reason"):
@@ -148,6 +149,15 @@ def validate_worker_event(job_id, event):
         for key in ("duration_sec", "file_size_mb"):
             if event.get(key) is not None and (type(event[key]) not in (int, float) or not abs(event[key]) < 2**63):
                 raise ValueError(f"Worker 事件的 {key} 无效")
+        if event['event'] == 'segment_tail_candidate':
+            if (not event.get('file_path') or type(event.get('generation_id')) is not int
+                    or event['generation_id'] < 1 or not event.get('duration_sec')
+                    or event['duration_sec'] <= 0 or event.get('file_size_mb') is None):
+                raise ValueError('末片校验证据缺失')
+            for key in ('last_media_at', 'last_media_mono', 'detected_at'):
+                value = event.get(key)
+                if value is not None and (type(value) not in (int, float) or not 0 < value < 2**63):
+                    raise ValueError(f'末片时间证据 {key} 无效')
     if event["event"] in ("worker_stopped", "worker_failed"):
         code = event.get("exit_code")
         if code is not None and (type(code) is not int or not -(2**63) <= code < 2**63):
@@ -173,7 +183,7 @@ class Store:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")
         from .segment_upload_store import SCHEMA as DELIVERY_SCHEMA
-        self.db.executescript(SCHEMA + session_ledger.SCHEMA + DELIVERY_SCHEMA + recording_archive.SCHEMA)
+        self.db.executescript(SCHEMA + session_ledger.SCHEMA + DELIVERY_SCHEMA + recording_archive.SCHEMA + recording_tail.SCHEMA)
         self.db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     @contextmanager
@@ -272,6 +282,7 @@ class Store:
                 return False
             db.execute("UPDATE targets SET applied_observation_seq=? WHERE id=?", (meta["seq"], t["id"]))
             self._observe(t["id"], room, meta["observed_at"], ended_interval_sec=ended_interval_sec)
+            recording_tail.observe(db, meta, room, time.time(), time.monotonic(), ended_interval_sec)
             return True
 
     def _observe(self, target_id: str, room: ResolvedRoom, now: float,
@@ -552,11 +563,17 @@ class Store:
                 snapshot["snapshot_seq"] = max(seq, last_seq)
                 if snapshot != old:
                     db.execute("UPDATE jobs SET heartbeat_json=? WHERE id=?", (json.dumps(snapshot, ensure_ascii=False), job_id))
-            if kind in ("segment_started", "segment_finished", "segment_aborted", "segment_quality_warning"):
+            if kind in ("segment_started", "segment_finished", "segment_aborted", "segment_quality_warning", "segment_tail_candidate"):
                 idx = int(event["segment_index"])
                 old = db.execute("SELECT * FROM segments WHERE job_id=? AND segment_index=?", (job_id, idx)).fetchone()
                 db.execute("INSERT OR IGNORE INTO segments(job_id,segment_index,created_at,updated_at) VALUES(?,?,?,?)", (job_id, idx, stamp, stamp))
                 db.execute("UPDATE segments SET updated_at=MAX(updated_at,?) WHERE job_id=? AND segment_index=?", (stamp, job_id, idx))
+                if 'playback_started_at' in event and kind in ('segment_started','segment_finished','segment_tail_candidate'):
+                    origin = event.get('playback_started_at')
+                    origin = origin if type(origin) in (int, float) and 0 < origin < 2**63 else None
+                    db.execute('INSERT INTO segment_playback VALUES(?,?,?) ON CONFLICT(job_id,segment_index) ' +
+                               ('DO NOTHING' if kind=='segment_started' else 'DO UPDATE SET started_at=excluded.started_at'),
+                               (job_id, idx, origin))
                 if kind == "segment_started":
                     db.execute("UPDATE segments SET started=1,raw_path=?,started_at=? WHERE job_id=? AND segment_index=? AND started=0", (event.get("file_path"), stamp, job_id, idx))
                     session_ledger.first_segment(db, job_id, stamp, now, replay)
@@ -566,6 +583,14 @@ class Store:
                         db.execute("UPDATE targets SET attempts=0 WHERE id=(SELECT target_id FROM jobs WHERE id=?)", (job_id,))
                 elif kind == "segment_quality_warning":
                     quality_issue = self._record_quality_warning(db, job_id, idx, old, event, stamp)
+                elif kind == "segment_tail_candidate":
+                    reason = (event['reason'] + ': 续录尝试中断，短片已保存' if event.get('recovery_attempt_failed')
+                              else '文件已保存，正在确认是否下播')
+                    db.execute("""UPDATE segments SET status='tail_pending',duration_sec=?,file_size_mb=?,
+                        terminal_path=?,ended_at=?,reason=?
+                        WHERE job_id=? AND segment_index=? AND status='started'""",
+                        (event['duration_sec'], event['file_size_mb'], event['file_path'], stamp, reason, job_id, idx))
+                    recording_tail.record_resume(db, job_id, event, now)
                 else:
                     status = "finished" if kind == "segment_finished" else "aborted"
                     if old and old["status"] in ("finished", "aborted", "conflicted"):
@@ -585,14 +610,31 @@ class Store:
                         WHERE job_id=? AND segment_index=?""", (status, event.get("file_path"), event.get("duration_sec"),
                         event.get("file_size_mb"), int(bool(event.get("is_final"))), event.get("reason"), stamp, event.get("file_path"), job_id, idx))
                     recording_archive.terminal(db, job_id, idx, event, stamp, now)
+            if kind in ('stall_healed','recovery_attempt_failed'):
+                recording_tail.record_resume(db, job_id, event, now)
+            if kind in ('segment_measured', 'segment_aborted') and run_id:
+                idx = event['segment_index']
+                measured = event if kind == 'segment_measured' else None
+                if measured is None:
+                    saved = db.execute("""SELECT payload FROM events WHERE job_id=? AND kind='segment_measured'
+                        AND json_extract(payload,'$.segment_index')=? AND json_extract(payload,'$.run_id')=?
+                        AND json_extract(payload,'$.file_path')=? ORDER BY rowid LIMIT 1""",
+                        (job_id, idx, run_id, event.get('file_path'))).fetchone()
+                    measured = json.loads(saved[0]) if saved else None
+                if measured and (measured.get('duration_sec') or 0) > 0 and measured.get('room_identity_status') == 'verified':
+                    db.execute("""UPDATE segments SET duration_sec=?,file_size_mb=? WHERE job_id=? AND segment_index=?
+                        AND status='aborted' AND duration_sec IS NULL AND terminal_path=?
+                        AND (raw_path IS NULL OR raw_path=terminal_path)""",
+                        (measured['duration_sec'], measured.get('file_size_mb'), job_id, idx, measured.get('file_path')))
         if quality_issue:
             logger.warning("迟到质量事件收集不完整：job_id=%s event_id=%s segment_index=%s reason=%s",
                            job_id, event.get("event_id"), idx, quality_issue)
+        return True
 
     def _record_quality_warning(self, db, job_id, idx, old, event, stamp):
         """保留每条独立风险；只更新任务结果，不重跑实例释放或目标重试。"""
         risks = json.loads(old["risk_json"]) if old and old["risk_json"] else []
-        risks.append(dict(event, timestamp=stamp))
+        risks.append(dict(event, timestamp=stamp, trigger_time=event.get('timestamp')))
         db.execute("UPDATE segments SET risk_json=? WHERE job_id=? AND segment_index=?",
                    (json.dumps(risks, sort_keys=True, ensure_ascii=False), job_id, idx))
         job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -657,6 +699,7 @@ class Store:
             stamp = evidence.get("timestamp")
             ended = stamp if type(stamp) in (int, float) and abs(stamp) < 2**63 else None
             reason = evidence.get("reason") or ""
+            recording_tail.settle(db, job_id, matching, not problems and not context, now)
             self.finish_job(job_id, code, now, not problems, reason, ended_at=ended,
                             problems=problems, context=context, worker_reason=reason)
 
@@ -677,7 +720,7 @@ class Store:
                 idx = s["segment_index"]
                 if not s["started"]:
                     issues.append(f"切片 {idx} 缺少开始事件")
-                if s["status"] == "started":
+                if s["status"] in ("started", "tail_pending"):
                     issues.append(f"切片 {idx} 缺少终态")
                 elif s["status"] == "conflicted":
                     issues.append(f"切片 {idx} 终态冲突")

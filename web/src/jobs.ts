@@ -16,6 +16,7 @@ export function endText(job: Job): string {
     if (recovery.trigger) parts.push(`中断：${reasonLabel(recovery.trigger)}`)
     if (recovery.last_failure) parts.push(`恢复遇到：${reasonLabel(recovery.last_failure)}`)
     parts.push(`恢复结果：${recoveryOutcomeLabel(recovery.outcome)}`)
+    if (recovery.gap_sec != null) parts.push(`录制空档 ${recovery.gap_estimated ? '约 ' : ''}${recovery.gap_sec.toFixed(1)} 秒`)
   }
   if (job.stop_reason) parts.push(`停止：${stopReasonLabel(job.stop_reason)}`)
   if (job.error_reason) parts.push(`退出：${reasonLabel(job.error_reason)}`)

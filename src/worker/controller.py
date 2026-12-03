@@ -263,10 +263,7 @@ class WorkerController:
                 if not self.config.session_key:
                     raise
                 serial = self._wait_for_admission(mumu, adb_exe)
-            self._cleanup_device = AdbDeviceClient(serial, adb_exe=adb_exe)
-            # 先找到实际目标画面，再开录；无 UI UID 时主动读取当前房间的资料跳转证据。
-            self._navigator = WorkerNavigator(serial=serial, adb_exe=adb_exe)
-            self._navigator.configure_target(self.config.target_kind, self.config.web_rid)
+            self._bind_device(serial, adb_exe)
             mumu.check_stop(self.stop_event)
             landing = self._locate_target_room()
             if self.stop_requested:
@@ -279,18 +276,33 @@ class WorkerController:
         finally:
             self._cleanup(instance_lock)
 
-    def _consume_recovery_budget(self) -> bool:
-        """5 分钟内最多恢复 2 次；不设整场上限，频繁失败交给调度器退避后重开。"""
-        now = time.monotonic()
-        while self._recovery_times and now - self._recovery_times[0] > 300:
-            self._recovery_times.popleft()
-        if len(self._recovery_times) >= 2:
-            self._failure_reason = "recovery_budget_exhausted"
-            self._fatal_error = True
-            self.request_stop()
-            return False
-        self._recovery_times.append(now)
-        return True
+    def _bind_device(self, serial, adb_exe):
+        self._cleanup_device = AdbDeviceClient(serial, adb_exe=adb_exe)
+        self._navigator = WorkerNavigator(serial=serial, adb_exe=adb_exe)
+        self._navigator.configure_target(self.config.target_kind, self.config.web_rid)
+
+    def _consume_recovery_budget(self, on_poll=None) -> bool:
+        """旧采集收尾后等待滚动窗口放行；停止指令可随时唤醒等待。"""
+        while not self.stop_requested:
+            now = time.monotonic()
+            while self._recovery_times and now >= self._recovery_times[0] + 300:
+                self._recovery_times.popleft()
+            if len(self._recovery_times) < 2:
+                self._recovery_times.append(now)
+                return True
+            if not self.config.session_key:
+                # 独立 CLI 没有调度器可复核场次，保留原来的有界退出行为。
+                self._failure_reason = "recovery_budget_exhausted"
+                self._fatal_error = True
+                self.request_stop()
+                return False
+            remaining = self._recovery_times[0] + 300 - now
+            retry = time.strftime("%H:%M:%S", time.localtime(time.time() + remaining))
+            self.wait_status("恢复过于频繁，正在冷却", f"预计 {retry} 再试")
+            if on_poll:
+                on_poll()
+            self.stop_event.wait(min(1, remaining))
+        return False
 
     def wait_status(self, reason, detail=""):
         now = time.monotonic()
@@ -341,13 +353,15 @@ class WorkerController:
         self.emitter.control_reply(dict(control='diagnostics', job_id=self.config.job_id,
             run_id=self.run_id, request_id=msg['request_id'], **state))
 
-    def _wait_for_admission(self, mumu, adb_exe):
+    def _wait_for_admission(self, mumu, adb_exe, *, on_poll=None):
         if self._admission_replies is None:
             self._admission_replies = self._open_admission_channel()
         replies = self._admission_replies
         token = ""
         bound = None
         while not self.stop_requested:
+            if on_poll:
+                on_poll()
             phase = "等待 MuMu 报告 ADB 地址"
             try:
                 serial = mumu.confirmed_serial(self.config.vmindex, stop_event=self.stop_event)

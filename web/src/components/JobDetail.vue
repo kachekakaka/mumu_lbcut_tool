@@ -137,7 +137,9 @@ watch([tick, segPage], () => void load())
           <template #default="{ row }">{{ row.action ?? '—' }}</template>
         </el-table-column>
         <el-table-column label="原因" min-width="140">
-          <template #default="{ row }">{{ reasonLabel(row.reason) }}</template>
+          <template #default="{ row }">{{ reasonLabel(row.reason) }}
+            <div v-if="row.review_directory">身份待核对，原件目录 {{ row.review_directory }}</div>
+          </template>
         </el-table-column>
         <el-table-column label="阶段" min-width="80">
           <template #default="{ row }">{{ row.phase ?? '—' }}</template>

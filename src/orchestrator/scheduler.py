@@ -150,6 +150,8 @@ class Scheduler:
         self._event_pending = None
         self._handles, self._closing, self._verifying = {}, {}, {}
         self._replays = {}
+        self._media_repairs = {}
+        self._media_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="interrupted-mp4")
         self._replay_contexts = {}
         self._scan_requested = []
         self._next_scan = 0.0
@@ -185,6 +187,7 @@ class Scheduler:
             finally:
                 self._queries.shutdown(wait=False, cancel_futures=True)
                 self._stoppers.shutdown(wait=False, cancel_futures=True)
+                self._media_pool.shutdown(wait=False, cancel_futures=True)
                 self._lease.close()
             raise
 
@@ -208,9 +211,7 @@ class Scheduler:
                         self._forget_worker(job_id)
                         self._check_old_worker(self.store.row("SELECT * FROM jobs WHERE id=?", (job_id,)))
                     else:
-                        recording_archive.recover_unfinished(self.store, job_id, self.clock())
-                        self.store.finish_worker(job_id, self.clock(), self._handles[job_id].poll_exit_code())
-                        self._forget_worker(job_id)
+                        self._finish_recording(job_id, self._handles[job_id].poll_exit_code(), "")
                 self._event_pending = None
                 continue
             # 数据库失败时保留当前事件，不静默丢弃；主循环异常会停止本主控创建的 Worker。
@@ -220,7 +221,13 @@ class Scheduler:
                 logger.warning("任务 %s 收到无效 Worker 事件：%s", job_id, exc)
                 self._event_pending = None
                 continue
-            self.store.record_event(job_id, event, self.clock())
+            if not self.store.record_event(job_id, event, self.clock()):
+                self._event_pending = None
+                continue
+            if event["event"] == "stall_detected" and event.get("reason") in ("file_progress_stalled", "video_frozen"):
+                if owner := self.store.row("SELECT target_id FROM jobs WHERE id=?", (job_id,)):
+                    if owner["target_id"] not in self._scan_requested:
+                        self._scan_requested.append(owner["target_id"])
             if event["event"] == "adb_admission" and job_id in self._handles:
                 handle = self._handles[job_id]
                 token = event.get("token")
@@ -238,7 +245,12 @@ class Scheduler:
 
     def _collect(self):
         self._drain_events()
+        for job_id, (future, code, context) in list(self._media_repairs.items()):
+            if future.done():
+                self._finish_recording(job_id, code, context, future.result())
         for job_id, context in list(self._replay_contexts.items()):
+            if job_id in self._media_repairs:
+                continue
             job = self.store.row("SELECT * FROM jobs WHERE id=?", (job_id,))
             if self.process_probe(job) == "absent":
                 self._finish_orphan(job, self._handles[job_id].poll_exit_code(), context)
@@ -359,7 +371,8 @@ class Scheduler:
             if self.clock() < due:
                 continue
             target = self.store.row("""SELECT t.* FROM targets t JOIN jobs j ON j.target_id=t.id
-                WHERE j.id=? AND j.status='starting' AND j.session_key=t.session_key AND t.enabled=1""", (job_id,))
+                WHERE j.id=? AND j.status IN ('starting','running') AND j.stop_reason IS NULL
+                AND j.session_key=t.session_key AND t.enabled=1""", (job_id,))
             if not target or job_id not in self._handles:
                 self._admissions.pop(job_id, None)
             else:
@@ -373,7 +386,7 @@ class Scheduler:
         handle = self._handles.get(job_id)
         with self.store.transaction():
             job = self.store.row("SELECT * FROM jobs WHERE id=?", (job_id,))
-            if not handle or not job or job["status"] != "starting" or job["stop_reason"]:
+            if not handle or not job or job["status"] not in ("starting", "running") or job["stop_reason"]:
                 return
             if not self.store.apply_observation(meta, result.room, self.ended_interval):
                 return
@@ -759,6 +772,8 @@ class Scheduler:
     def _finish_orphan(self, job, process_code=None, context=""):
         """每轮有界补账。坏行按物理行跳过，提交后才推进读取位置。"""
         job_id = job["id"]
+        if job_id in self._media_repairs:
+            return
         if job["recording_root"] and not Path(job["recording_root"]).is_dir():
             reason = f"原录像根不可用：{job['recording_root']}"
             if job["error_reason"] != reason:
@@ -798,8 +813,16 @@ class Scheduler:
             self._replays.pop(job_id, None)
             self._check_old_worker(job)
             return
-        recording_archive.recover_unfinished(self.store, job_id, self.clock())
-        self.store.finish_worker(job_id, self.clock(), process_code, context)
+        self._finish_recording(job_id, process_code, context)
+
+    def _finish_recording(self, job_id, code, context, prepared=None):
+        pending = recording_archive.recover_unfinished(self.store, job_id, self.clock(), prepared)
+        if pending:
+            self._media_repairs[job_id] = (self._media_pool.submit(
+                recording_archive.prepare_interrupted_files, pending), code, context)
+            return
+        self.store.finish_worker(job_id, self.clock(), code, context)
+        self._media_repairs.pop(job_id, None)
         self._forget_worker(job_id)
 
     def diagnostic_control(self, job_id, **options):
@@ -926,6 +949,7 @@ class Scheduler:
                         shutdown_errors.append(str(exc))
                 self._boots.pop(vmindex)
             self._queries.shutdown(wait=False, cancel_futures=True)
+            self._media_pool.shutdown(wait=True, cancel_futures=True)
             self._stoppers.shutdown(wait=False, cancel_futures=True)
             self._lease.close()
             self._closed = True

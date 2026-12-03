@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 import src.worker.stream_monitor as stream_monitor
 from src.worker.continuous_pipeline import ContinuousPipeline,NamedPipeBridge
+from src.worker.segment_verifier import prepare_recorded_mp4
 
 
 @pytest.mark.skipif(os.name!='nt',reason='当前产品传输为 Windows 命名管道')
@@ -47,6 +48,8 @@ def test_realtime_segments_preserve_every_encoded_packet(monkeypatch,tmp_path,va
         assert p.stop(),p.failure_details()
         fragments=p.fragments();assert len(fragments)>=3 and len(before_stop)>=2
         assert all(f.closed for f in fragments)
+        for f in fragments:
+            assert prepare_recorded_mp4(f.path,media_tools.ffprobe).is_valid
         def packets(path,stream):
             data=json.loads(subprocess.check_output([probe,'-v','error','-select_streams',stream,
                 '-show_packets','-show_data','-show_entries','packet=data',

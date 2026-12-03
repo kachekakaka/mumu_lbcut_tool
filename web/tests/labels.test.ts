@@ -52,7 +52,7 @@ describe('中文映射', () => {
     expect(qualityFlagLabel('overlay_live_panel_window')).toBe('遮挡：直播面板')
     expect(qualityFlagLabel('overlay_new_kind')).toBe('遮挡：new_kind')
     expect(qualityFlagLabel('low_frame_rate')).toBe('低帧率')
-    expect(qualityFlagLabel('static_picture')).toBe('画面静止')
+    expect(qualityFlagLabel('static_picture')).toBe('画面疑似静止')
     expect(qualityFlagLabel('visual_check_unavailable')).toBe('画面检查不可用')
     expect(qualityFlagLabel('identity_unconfirmed')).toBe('身份未确认')
     expect(qualityFlagLabel('identity_mismatch')).toBe('可能包含错房画面')

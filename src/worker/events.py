@@ -41,6 +41,7 @@ class SegmentStartedEvent(BaseWorkerEvent):
     segment_index: int = 0
     file_path: str = ""
     target_duration_sec: int = 1800
+    playback_started_at: float | None = None
 
 
 @dataclass
@@ -79,6 +80,28 @@ class StallHealedEvent(BaseWorkerEvent):
     event: str = "stall_healed"
     action: str = "intent_refresh"
     latency_sec: float = 0.0
+    gap_sec: float | None = None
+    gap_estimated: bool = False
+    generation_id: int = 0
+    first_segment_index: int = 0
+    interrupted_indices: tuple[int, ...] = ()
+
+
+@dataclass
+class RecoveryAttemptFailedEvent(BaseWorkerEvent):
+    event: str = 'recovery_attempt_failed'
+    reason: str = ''
+    generation_id: int = 0
+    interrupted_indices: tuple[int, ...] = ()
+
+
+@dataclass
+class SegmentMeasuredEvent(BaseWorkerEvent):
+    event: str = 'segment_measured'
+    segment_index: int = 0
+    file_path: str = ''
+    duration_sec: float = 0.0
+    file_size_mb: float = 0.0
 
 
 @dataclass
@@ -89,6 +112,7 @@ class SegmentFinishedEvent(BaseWorkerEvent):
     duration_sec: int = 0
     file_size_mb: float = 0.0
     is_final: bool = False
+    playback_started_at: float | None = None
 
 
 @dataclass
@@ -97,6 +121,17 @@ class SegmentAbortedEvent(BaseWorkerEvent):
     segment_index: int = 0
     file_path: str = ""
     reason: str = "unknown"
+
+
+@dataclass
+class TailCandidateEvent(SegmentFinishedEvent):
+    event: str = "segment_tail_candidate"
+    generation_id: int = 0
+    reason: str = ""
+    recovery_attempt_failed: bool = False
+    detected_at: float = 0.0
+    last_media_at: float | None = None
+    last_media_mono: float | None = None
 
 
 @dataclass
@@ -134,6 +169,7 @@ class SegmentQualityWarningEvent(BaseWorkerEvent):
     segment_index: int = 0
     flag: str = "identity_unconfirmed"
     suspected_start_time: float = 0.0
+    continued: bool = False
 
 
 @dataclass

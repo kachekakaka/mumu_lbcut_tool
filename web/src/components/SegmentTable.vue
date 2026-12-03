@@ -81,7 +81,8 @@ async function handleOpenFolder(row: Segment) {
       <template #default="{ row }">{{ fmtTime(row.started_at ?? row.created_at) }}</template>
     </el-table-column>
     <el-table-column label="时长" width="80">
-      <template #default="{ row }">{{ fmtDuration(row.duration_sec) }}</template>
+      <template #default="{ row }">{{ fmtDuration(row.status === 'aborted' && row.duration_sec != null
+        ? Math.round(row.duration_sec) : row.duration_sec) }}</template>
     </el-table-column>
     <el-table-column label="大小" width="90">
       <template #default="{ row }">{{ fmtSize(row.file_size_mb) }}</template>
@@ -92,8 +93,12 @@ async function handleOpenFolder(row: Segment) {
     <el-table-column label="质量标记" min-width="140">
       <template #default="{ row }"><QualityFlags :flags="row.quality_flags" /></template>
     </el-table-column>
-    <el-table-column label="中止原因" min-width="110">
-      <template #default="{ row }">{{ row.status === 'aborted' ? reasonLabel(row.reason) : '—' }}</template>
+    <el-table-column label="收尾说明" min-width="110">
+      <template #default="{ row }">
+        <div v-if="row.resumed_index">短片已保存，已从 {{ String(row.resumed_index).padStart(3, '0') }} 续录</div>
+        <div v-if="row.retry_failure">续录尝试中断，原任务正在重试。{{ reasonLabel(row.retry_failure) }}</div>
+        <span v-if="!row.retry_failure || row.reason?.code !== 'unspecified'">{{ row.reason?.code === 'unspecified' ? row.reason.detail : reasonLabel(row.reason) }}</span>
+      </template>
     </el-table-column>
   <el-table-column v-if="uploadEnabled" label="上传状态" :min-width="$slots.upload ? 172 : 100">
       <template #default="{ row }"><slot name="upload" :row="row"><UploadStatus :upload="row.upload" /></slot></template>

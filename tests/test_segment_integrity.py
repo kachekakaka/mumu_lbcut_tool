@@ -136,3 +136,71 @@ def test_archive_conflict_preserves_both_files(tmp_path, valid_media):
     assert not ok and path == raw
     assert raw.read_bytes() == before
     assert target.read_bytes() == b"existing-valuable-recording"
+
+
+def test_salvage_truncated_fragment_and_retry_interrupted_remux(tmp_path,valid_media,media_tools,monkeypatch):
+    import subprocess
+    from src.worker import segment_verifier as verifier
+    raw = tmp_path/'录制中.mp4'
+    subprocess.run([media_tools.ffmpeg,'-v','error','-stream_loop','5','-i',valid_media,
+                    '-c','copy','-movflags','+empty_moov+frag_keyframe+default_base_moof',raw],
+                   check=True,timeout=15)
+    data = raw.read_bytes()
+    # 截断最后一个真实 mdat，只允许读到上一对完整的 moof/mdat。
+    damaged = data[:data.rindex(b'mdat')+17]
+    raw.write_bytes(damaged)
+    with monkeypatch.context() as patch:
+        def interrupt(*args,**kwargs):
+            raise InterruptedError('模拟整理中退出')
+        patch.setattr(verifier,'run_command',interrupt)
+        with pytest.raises(InterruptedError):
+            verifier.prepare_recorded_mp4(raw,media_tools.ffprobe,salvage=True)
+    assert raw.read_bytes()==damaged
+    result = verifier.prepare_recorded_mp4(raw,media_tools.ffprobe,salvage=True)
+    assert result.is_valid and 4 < result.duration < 6
+    assert verifier._fragment_end(raw,False) is None
+    identity=raw.stat().st_ino
+    assert verifier.prepare_recorded_mp4(raw,media_tools.ffprobe,salvage=True).is_valid
+    assert raw.stat().st_ino==identity
+    raw.write_bytes(data[:data.index(b'mdat')+17])
+    with pytest.raises(ValueError,match='完整'):
+        verifier.prepare_recorded_mp4(raw,media_tools.ffprobe,salvage=True)
+    target = tmp_path / "归档.mp4"
+    saved, kept, result = finalize_segment(raw, target, media_tools.ffprobe, fragmented=True, salvage=True)
+    assert not saved and not result.is_valid and "完整" in result.reject_reason
+    assert kept == raw and raw.read_bytes() == data[:data.index(b'mdat')+17]
+    assert not target.exists()
+
+
+def test_fragment_audio_without_key_flags_preserves_every_packet(tmp_path, valid_media, media_tools):
+    """台式机 scrcpy 的 AAC 有音频包，关键帧标记却全部为空。"""
+    import subprocess
+    from src.worker.segment_verifier import prepare_recorded_mp4
+
+    raw = tmp_path / "无音频关键帧标记.mp4"
+    subprocess.run([media_tools.ffmpeg, "-v", "error", "-i", valid_media,
+                    "-map", "0:v:0", "-map", "0:a:0", "-c", "copy",
+                    "-movflags", "+empty_moov+frag_keyframe+default_base_moof", raw], check=True)
+    # 在这份固定双轨样片中，第二轨是 AAC。仅改片段头里的默认非同步标记。
+    data = bytearray(raw.read_bytes())
+    start = 0
+    while (kind := data.find(b"tfhd", start)) >= 0:
+        start = kind + 4
+        size = int.from_bytes(data[kind-4:kind], "big")
+        track_id = int.from_bytes(data[kind+8:kind+12], "big")
+        if track_id == 2:
+            flags = int.from_bytes(data[kind+4:kind+8], "big")
+            assert flags & 0x20
+            last = kind - 4 + size
+            data[last-4:last] = (0x01010000).to_bytes(4, "big")
+    raw.write_bytes(data)
+
+    def audio_packets():
+        output = subprocess.check_output([media_tools.ffprobe, "-v", "error", "-select_streams", "a:0",
+            "-show_packets", "-show_entries", "packet=size,flags", "-of", "json", raw])
+        return json.loads(output)["packets"]
+
+    before = audio_packets()
+    assert before and all("K" not in p["flags"] for p in before)
+    assert prepare_recorded_mp4(raw, media_tools.ffprobe).is_valid
+    assert [p["size"] for p in audio_packets()] == [p["size"] for p in before]

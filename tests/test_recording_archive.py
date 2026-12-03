@@ -195,3 +195,41 @@ def test_replay_waits_for_old_writer_and_uses_saved_normal_terminal_event(tmp_pa
     finally:
         scheduler.close()
         store.close()
+
+
+@pytest.mark.parametrize("readable", [True, False])
+def test_orphan_fragment_repair_before_publication(tmp_path, media_tools, valid_media, readable):
+    import subprocess
+    store = Store(tmp_path/"state.db")
+    try:
+        target = store.add_target("live-a")
+        job = add_job(store, target, room(), STARTED)
+        directory = capture(store, job, tmp_path/"录像")
+        record = directory/"capture.json"
+        record.write_text(json.dumps(dict(json.loads(record.read_text("utf8")), media_format="fragmented_mp4")), "utf8")
+        path = directory/"part_000001.mp4"
+        start_clip(store, job, 1, path, STARTED)
+        subprocess.run([media_tools.ffmpeg,"-v","error","-y","-stream_loop","3","-i",valid_media,
+                        "-c","copy","-movflags","+empty_moov+frag_keyframe",path],check=True,timeout=15)
+        data = path.read_bytes()
+        cut = data.rindex(b'mdat') if readable else data.index(b'mdat')
+        path.write_bytes(data[:cut+12])
+        pending = archive.recover_unfinished(store,job,STARTED+20)
+        assert list(pending) == [path]
+        assert not archive.location(store,job,1)['file_path']
+        verified = archive.prepare_interrupted_files(pending)
+        archive.recover_unfinished(store,job,STARTED+20,verified)
+        store.finish_worker(job,STARTED+20,30)
+        for _ in range(2):
+            archive.recover_unfinished(store,job,STARTED+20)
+            archive.publish(store)
+        row = archive.location(store,job,1)
+        if readable:
+            assert row['archive_state']=='archived'
+            final = Path(row['file_path'])
+            assert final.name == '001-中断.mp4' and list(final.parent.glob('*.mp4'))==[final]
+        else:
+            assert row['archive_state']=='review' and not row['file_path']
+            assert path.read_bytes()==data[:cut+12]
+    finally:
+        store.close()

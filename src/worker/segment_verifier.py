@@ -4,6 +4,7 @@ import json
 import logging
 import math
 import os
+import tempfile
 from pathlib import Path
 from src.mvp.dep_manager import DependencyManager
 
@@ -72,11 +73,93 @@ def verify_segment_file(file_path: Path, min_size_bytes: int = 0,
     return result
 
 
+def _fragment_end(path: Path, salvage: bool) -> int | None:
+    """仅承认完整的 moof + mdat；普通 MP4 表示上次已原子提交，可重复核验。"""
+    size = path.stat().st_size
+    end = 0
+    pending = fragmented = False
+    with path.open("rb") as stream:
+        while stream.tell() < size:
+            offset = stream.tell()
+            header = stream.read(8)
+            if len(header) < 8:
+                break
+            length, kind = int.from_bytes(header[:4], "big"), header[4:]
+            header_size = 8
+            if length == 1:
+                length = int.from_bytes(stream.read(8), "big")
+                header_size = 16
+            if kind == b"moof":
+                fragmented = True
+            if length < header_size or offset + length > size:
+                break
+            if pending:
+                if kind != b"mdat":
+                    break
+                end = offset + length
+            pending = kind == b"moof"
+            stream.seek(offset + length)
+        else:
+            if not pending:
+                return end if fragmented else None
+    if not salvage or not end:
+        raise ValueError("切片尚无可交付的完整音视频，或封口不完整")
+    return end
+
+
+def prepare_recorded_mp4(path, ffprobe_exe=None, *, salvage=False):
+    """同目录校验副本后原子提交。失败和整理途中退出均保留源片。"""
+    original = path.stat()
+    end = _fragment_end(path, salvage)
+    probe = Path(ffprobe_exe or DependencyManager().get_media_tools().ffprobe)
+    ffmpeg = str(probe.with_name("ffmpeg" + probe.suffix))
+    tmp = None
+    try:
+        check_path = path
+        if end is not None:
+            if end == 0:
+                raise ValueError("切片没有完整的媒体片段")
+            with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.stem}-", suffix=".remux.tmp", delete=False) as out:
+                tmp = Path(out.name)
+            # subfile 只向解复用器开放最后一个完整 mdat 以前的字节，含寻址能力。
+            # scrcpy 的 AAC 包可能全部缺少关键帧标记。流复制须从首包保留音频。
+            run_command([ffmpeg, "-nostdin", "-v", "error", "-xerror", "-y", "-end", str(end),
+                         "-i", "subfile:" + str(path.resolve()), "-map", "0:v:0", "-map", "0:a:0",
+                         "-c", "copy", "-copyinkf:a:0", "-f", "mp4", str(tmp)], timeout=180, check=True)
+            check_path = tmp
+        result = verify_segment_file(check_path, ffprobe_exe=probe, require_mp4=True)
+        if not result.is_valid:
+            raise ValueError(result.reject_reason)
+        for offset in (0, max(0, result.duration - 2)):
+            decoded = run_command([ffmpeg, "-nostdin", "-v", "error", "-xerror", "-ss", str(offset),
+                                   "-i", str(check_path), "-t", "2", "-map", "0:v:0", "-map", "0:a:0",
+                                   "-abort_on", "empty_output_stream", "-progress", "pipe:1",
+                                   "-f", "null", "-"], timeout=15, check=True)
+            if not any(int(line.split("=")[1]) > 0 for line in decoded.stdout.splitlines() if line.startswith("frame=")):
+                raise ValueError("切片首尾视频无法解码")
+        after = path.stat()
+        if not os.path.samestat(original, after) or (original.st_size, original.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+            raise ValueError("整理期间原片已变化")
+        if tmp:
+            os.replace(tmp, path)
+        return result
+    finally:
+        if tmp:
+            tmp.unlink(missing_ok=True)
+
+
 def finalize_segment(raw_path: Path, target_path: Path, ffprobe_exe: Path | None = None,
-                     allow_short_tail: bool = False, timeout: float = 8.0):
+                     allow_short_tail: bool = False, timeout: float = 8.0, *, fragmented=False, salvage=False):
     """成功时无覆盖归档；失败保留原始路径和证据，绝不删除已有产物。"""
-    result = verify_segment_file(raw_path, ffprobe_exe=ffprobe_exe,
-                                 allow_short_tail=allow_short_tail, timeout=timeout)
+    if fragmented:
+        try:
+            result = prepare_recorded_mp4(raw_path, ffprobe_exe, salvage=salvage)
+            result.is_short_tail = allow_short_tail
+        except Exception as exc:
+            return False, raw_path, SegmentValidationResult(False, False, False, reject_reason=f"切片整理失败：{exc}")
+    else:
+        result = verify_segment_file(raw_path, ffprobe_exe=ffprobe_exe,
+                                     allow_short_tail=allow_short_tail, timeout=timeout)
     if not result.is_valid:
         return False, raw_path, result
     target_path.parent.mkdir(parents=True, exist_ok=True)

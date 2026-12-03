@@ -194,7 +194,8 @@ def test_segment_times_quality_alerts_and_beijing_day(api):
     assert segments['total'] == 1
     s = segments['items'][0]
     assert s['ended_at'] == midnight + 1 and s['created_at'] == midnight - 10
-    assert s['quality_flags'] == [{'flag': 'future_flag', 'suspected_start_time': midnight-1}]
+    assert s['quality_flags'] == [dict(flag='future_flag', suspected_start_time=midnight-1, triggered_at=midnight,
+                                       position_kind='unknown', offset_sec=None)]
     assert s['duration_sec'] is None and s['file_size_mb'] is None
     started = client.get('/api/segments?status=started').json()['items'][0]
     assert started['file_path'] == 'active.ts'

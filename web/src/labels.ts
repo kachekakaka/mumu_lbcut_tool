@@ -40,7 +40,7 @@ export const ACTIVE_JOB_STATUSES = ['pending', 'starting', 'running', 'stopping'
 export const HISTORY_JOB_STATUSES = ['finished', 'finished_with_warnings', 'failed', 'cancelled']
 export const STOPPABLE_JOB_STATUSES = ['pending', 'starting', 'running']
 
-export const SEGMENT_STATUS: Record<string, string> = { started: '录制中', finished: '完成', aborted: '中止', conflicted: '终态冲突' }
+export const SEGMENT_STATUS: Record<string, string> = { started: '录制中', finished: '完成', aborted: '中止', conflicted: '终态冲突', tail_pending: '待确认' }
 const SEGMENT_TAG: Record<string, TagType> = { started: 'primary', finished: 'success', aborted: 'danger', conflicted: 'danger' }
 
 export const TRUSTED_STATUS: Record<string, string> = { live: '在播', ended: '已下播', unknown: '未知' }
@@ -70,7 +70,8 @@ const IDENTITY_TAG: Record<string, TagType> = { verified: 'success', mismatch: '
 
 export const QUALITY_FLAG: Record<string, string> = {
   low_frame_rate: '低帧率',
-  static_picture: '画面静止',
+  static_picture: '画面疑似静止',
+  terminal_stall: '末段画面卡顿',
   visual_check_unavailable: '画面检查不可用',
   identity_unconfirmed: '身份未确认',
   identity_mismatch: '可能包含错房画面',
@@ -87,6 +88,7 @@ const ALERT_TAG: Record<string, TagType> = {
 
 export const EVENT: Record<string, string> = {
   room_identity_check: '运行期身份核验',
+  recovery_attempt_failed: '续录尝试中断',
   worker_started: 'Worker 启动', room_navigation: '进房导航', stall_detected: '发现卡顿', stall_healed: '卡顿恢复',
   overlay_recovery: '遮挡处理', login_blocked: '登录阻断', stream_ended: '直播流结束', worker_stopped: 'Worker 结束',
   worker_failed: 'Worker 失败', segment_quality_warning: '切片质量标记', login_status_checked: '登录后的开播状态复核',
@@ -231,7 +233,9 @@ export const WORKER_REASON: Record<string, string> = {
   no_recorded_segment: '未录到切片',
   startup_interrupted: '启动被中断',
   startup_gate_exhausted: '开录准备复核次数用尽',
-  startup_left_live_page: '开录准备期间离开直播页',
+  startup_left_live_page: '已离开直播间',
+  recovery_progress_unconfirmed: '续录观察期间未确认持续增长',
+  capture_first_media_timeout: '等待采集首帧超时',
   startup_overlay_detected: '开录准备期间出现遮挡',
   surface_probe_unavailable: '窗口状态检测不可用',
   worker_exception: 'Worker 异常',

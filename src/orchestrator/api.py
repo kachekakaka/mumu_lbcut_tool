@@ -92,7 +92,7 @@ class Jobs(Timed):
 class Segments(Timed):
     target_id: str | None = Field(default=None, max_length=128)
     job_id: str | None = Field(default=None, max_length=128)
-    status: Literal["started", "finished", "aborted", "conflicted"] | None = None
+    status: Literal["started", "finished", "aborted", "conflicted", "tail_pending"] | None = None
     has_quality_flags: bool | None = None
 
 
@@ -160,6 +160,11 @@ class RecoveryContextResponse(StrictModel):
     outcome: Literal["recovering", "recovered", "failed", "cancelled"]
 
 
+class ResumedCaptureResponse(RecoveryContextResponse):
+    gap_sec: float
+    gap_estimated: bool
+
+
 class JobResponse(StrictModel):
     window_check_pending: bool = False
     wait_reason: str | None = None
@@ -178,7 +183,7 @@ class JobResponse(StrictModel):
     exit_code: int | None
     stop_reason: ReasonResponse | None
     error_reason: ReasonResponse | None
-    recovery_context: RecoveryContextResponse | None
+    recovery_context: ResumedCaptureResponse | RecoveryContextResponse | None
     elapsed_sec: float | None
     fps: float | None
     room_identity_status: str | None
@@ -194,6 +199,7 @@ class JobResponse(StrictModel):
 
 
 class EventResponse(StrictModel):
+    review_directory: str | None = None
     event_id: str | None
     event: str
     timestamp: float | None
@@ -212,9 +218,14 @@ class JobDetailResponse(JobResponse):
 class QualityResponse(StrictModel):
     flag: str | None
     suspected_start_time: float | None
+    triggered_at: float | None
+    position_kind: str
+    offset_sec: float | None
 
 
 class SegmentResponse(StrictModel):
+    retry_failure: ReasonResponse | None = None
+    resumed_index: int | None = None
     file_hint: str | None = None
     job_id: str
     target_id: str
@@ -436,7 +447,7 @@ def install_api(app: FastAPI, runtime):
         location = recording_archive.location(runtime.store, job_id, segment_index)
         if not location:
             raise ControlError("segment_not_found", "切片记录不存在", 404)
-        raw = location["status"] == "started" or (
+        raw = location["status"] in ("started", "tail_pending") or (
             location["status"] == "aborted" and location["archive_state"] not in ("published", "archived"))
         file_path_raw = location["file_path"]
         if raw and not file_path_raw:

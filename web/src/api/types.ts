@@ -112,6 +112,8 @@ export interface Job {
     trigger: Reason | null
     last_failure: Reason | null
     outcome: 'recovering' | 'recovered' | 'failed' | 'cancelled'
+    gap_sec?: number | null
+    gap_estimated?: boolean
   } | null
   elapsed_sec: number | null
   fps: number | null
@@ -128,6 +130,7 @@ export interface Job {
 }
 
 export interface JobEvent {
+  review_directory?: string | null
   event_id: string | null
   event: string
   timestamp: number | null
@@ -152,6 +155,9 @@ export interface DiagnosticSnapshot {
 export interface DiagnosticState extends DiagnosticSnapshot { run_id: string }
 
 export interface QualityFlag {
+  triggered_at?: number | null
+  position_kind?: 'start' | 'trigger' | 'continued' | 'unknown'
+  offset_sec?: number | null
   flag: string | null
   suspected_start_time: number | null
 }
@@ -165,6 +171,8 @@ export interface MockUploadState {
 }
 
 export interface Segment {
+  retry_failure?: Reason | null
+  resumed_index?: number | null
   file_hint?: string | null
   job_id: string
   target_id: string
