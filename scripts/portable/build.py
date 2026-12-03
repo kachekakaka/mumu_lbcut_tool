@@ -19,6 +19,7 @@ ROOT = TEMPLATES.parents[1]
 DEV = ROOT.parent / "mumu_lbcut_tool_dev"
 PYTHON = "3.11.9"
 FFMPEG = "ffmpeg-9.0.2-full_build"
+COMBINED_ROOT = "MuMu录播与上传"
 SCRCPY = """scrcpy.exe scrcpy-server adb.exe AdbWinApi.dll AdbWinUsbApi.dll SDL3.dll
 avcodec-63.dll avformat-63.dll avutil-61.dll swresample-7.dll libusb-1.0.dll
 disconnected.png scrcpy.png LICENSE.txt scrcpy-noconsole.vbs open_a_terminal_here.bat""".split()
@@ -126,6 +127,83 @@ def archive_package(stage, path):
             raise ValueError("ZIP 条目或完整性检查失败")
 
 
+def upload_members(archive, *, combined):
+    files = [item for item in archive.infolist() if not item.is_dir()]
+    if combined:
+        prefix = f"{COMBINED_ROOT}/上传/"
+    else:
+        roots = {item.filename.partition("/")[0] for item in files}
+        if len(roots) != 1 or any("/" not in item.filename for item in files):
+            raise ValueError("上传 ZIP 需要唯一包根")
+        prefix = roots.pop() + "/"
+    members = {}
+    for item in files:
+        if item.filename.startswith(prefix):
+            path = item.filename[len(prefix):]
+            if path in members:
+                raise ValueError(f"重复的上传文件 {path}")
+            members[path] = item
+    if not members:
+        raise ValueError(f"没有找到上传文件 {prefix}")
+    return members
+
+
+def compare_upload_files(candidate, actual, source, expected):
+    missing = expected.keys() - actual.keys()
+    extra = actual.keys() - expected.keys()
+    if missing:
+        raise ValueError(f"新成品缺少 {min(missing)}")
+    if extra:
+        raise ValueError(f"新成品多出 {min(extra)}")
+    for path in sorted(expected):
+        if actual[path].file_size != expected[path].file_size:
+            raise ValueError(f"文件长度不同 {path}")
+        with candidate.open(actual[path]) as left, source.open(expected[path]) as right:
+            while True:
+                block = left.read(1024 * 1024)
+                if block != right.read(1024 * 1024):
+                    raise ValueError(f"文件内容不同 {path}")
+                if not block:
+                    break
+
+
+def release_field(archive, entry, key):
+    value = json.loads(archive.read(entry))
+    if not isinstance(value, dict) or not isinstance(value.get(key), str) or not value[key].strip():
+        raise ValueError(f"{entry} 缺少 {key}")
+    return value[key]
+
+
+def check_upload_reference(candidate, members, source_path, *, previous):
+    label = "上一版对照" if previous else "本次输入核对"
+    try:
+        with zipfile.ZipFile(source_path) as source:
+            expected = upload_members(source, combined=previous)
+            compare_upload_files(candidate, members, source, expected)
+            description = source_path.name
+            if previous:
+                name = release_field(source, f"{COMBINED_ROOT}/录播/release.json", "name")
+                description = f"{description} （{name}）"
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile) as exc:
+        raise ValueError(f"{label}失败 {source_path}：{exc}") from exc
+    print(f"{label}通过 {description}，{len(members)} 个文件", flush=True)
+
+
+def finish_package(staged_zip, output, upload_zip=None, previous_combined_zip=None):
+    if upload_zip is not None:
+        with zipfile.ZipFile(staged_zip) as candidate:
+            members = upload_members(candidate, combined=True)
+            check_upload_reference(candidate, members, upload_zip, previous=False)
+            release = release_field(candidate, f"{COMBINED_ROOT}/上传/release.json", "release")
+            print(f"配套上传版本 {release}", flush=True)
+            if previous_combined_zip is not None:
+                check_upload_reference(candidate, members, previous_combined_zip, previous=True)
+                print("已验证沿用上一版", flush=True)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    # 临时目录与产物目录位于同一工作盘。Windows rename 拒绝覆盖并发构建的同名成品。
+    staged_zip.rename(output)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", required=True, type=int)
@@ -133,7 +211,10 @@ def main():
     parser.add_argument("--wheelhouse", type=Path)
     parser.add_argument("--tools-dir", type=Path, default=DEV / "tools")
     parser.add_argument("--upload-zip", type=Path, help="同时制作含指定上传便携包的整合候选")
+    parser.add_argument("--previous-combined-zip", type=Path, help="与指定的上一版整合成品核对上传目录")
     args = parser.parse_args()
+    if args.previous_combined_zip and not args.upload_zip:
+        parser.error("--previous-combined-zip 需要同时传入 --upload-zip")
     if os.name != "nt" or sys.version_info[:2] != (3, 11) or struct.calcsize("P") != 8 or args.candidate < 1:
         parser.error("请使用 Windows x64 Python 3.11 和正数候选号")
     version = json.loads((ROOT / "web/package.json").read_text())["version"]
@@ -145,7 +226,7 @@ def main():
     temp = DEV / "mumu_lbcut_tool_tmp"
     temp.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(dir=temp, prefix=f"T24-build-{args.candidate}-"))
-    package = work / ("MuMu录播与上传" if args.upload_zip else name)
+    package = work / (COMBINED_ROOT if args.upload_zip else name)
     stage = package / "录播" if args.upload_zip else package
     stage.mkdir(parents=True)
     print(f"构建目录 {work}", flush=True)
@@ -182,10 +263,9 @@ def main():
         upload.rename(package / "上传")
         text = (TEMPLATES / "启动MuMu.cmd").read_text(encoding="ascii")
         (package / "启动MuMu.cmd").write_bytes(text.replace("\n", "\r\n").encode("ascii"))
-    archive_package(package, work / output.name)
-    dist.mkdir(parents=True, exist_ok=True)
-    # 临时目录与产物目录位于同一仓外工作盘。Windows rename 拒绝覆盖并发构建的同名成品。
-    (work / output.name).rename(output)
+    staged_zip = work / output.name
+    archive_package(package, staged_zip)
+    finish_package(staged_zip, output, args.upload_zip, args.previous_combined_zip)
     print(f"候选成品 {output}", flush=True)
 
 

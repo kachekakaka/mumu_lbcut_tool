@@ -1,0 +1,33 @@
+name: 制包 ZIP 小样本
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/build_windows_portable.ps1'
+      - 'scripts/portable/build.py'
+      - 'tests/test_portable_build.py'
+      - '.github/workflows/portable-zip-check.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/build_windows_portable.ps1'
+      - 'scripts/portable/build.py'
+      - 'tests/test_portable_build.py'
+      - '.github/workflows/portable-zip-check.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  zip:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements-test.txt
+      - shell: pwsh
+        run: |
+          $testRoot = Join-Path $env:RUNNER_TEMP ('mumu-zip-' + [guid]::NewGuid().ToString('N'))
+          python -m pytest tests/test_portable_build.py -q -p no:cacheprovider --basetemp $testRoot

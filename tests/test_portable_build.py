@@ -1,0 +1,77 @@
+"""用小型 ZIP 验证正式制包的最后一道核对和成品移入。"""
+import json
+from zipfile import ZipFile
+
+import pytest
+
+from scripts.portable.build import COMBINED_ROOT, finish_package
+
+
+UPLOAD = {"release.json": b'{"release":"fixture.6"}', "bin/core.dat": b"abc"}
+
+
+def write_zip(path, files):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with ZipFile(path, "x") as archive:
+        for name, content in files.items():
+            archive.writestr(name, content)
+    return path
+
+
+def upload_zip(directory, files):
+    return write_zip(directory / "upload.zip", {"配套包/" + k: v for k, v in files.items()})
+
+
+def combined_zip(path, files, name):
+    entries = {f"{COMBINED_ROOT}/上传/{k}": v for k, v in files.items()}
+    entries[f"{COMBINED_ROOT}/录播/release.json"] = json.dumps({"name": name, "upload_package": "upload.zip"})
+    return write_zip(path, entries)
+
+
+@pytest.mark.parametrize("reuse", [False, True], ids=["specified", "reuse"])
+def test_matching_upload_is_published(tmp_path, capsys, reuse):
+    source = upload_zip(tmp_path, UPLOAD)
+    staged = combined_zip(tmp_path / "work/new.zip", UPLOAD, "test.8")
+    previous = combined_zip(tmp_path / "prior.zip", UPLOAD, "test.7") if reuse else None
+    output = tmp_path / "dist/new.zip"
+    finish_package(staged, output, source, previous)
+    assert output.is_file() and not staged.exists()
+    log = capsys.readouterr().out
+    assert "本次输入核对通过 upload.zip，2 个文件" in log
+    assert "配套上传版本 fixture.6" in log
+    assert ("已验证沿用上一版" in log) == reuse
+    if reuse:
+        assert "prior.zip （test.7）" in log
+
+
+@pytest.mark.parametrize(("files", "problem"), [
+    ({"release.json": UPLOAD["release.json"]}, "新成品缺少 bin/core.dat"),
+    ({**UPLOAD, "extra": b""}, "新成品多出 extra"),
+    ({**UPLOAD, "bin/core.dat": b"abX"}, "文件内容不同 bin/core.dat"),
+])
+def test_input_difference_keeps_staged_zip(tmp_path, files, problem):
+    source = upload_zip(tmp_path, UPLOAD)
+    staged = combined_zip(tmp_path / "work/new.zip", files, "test.8")
+    output = tmp_path / "dist/new.zip"
+    with pytest.raises(ValueError) as failure:
+        finish_package(staged, output, source)
+    assert "本次输入核对失败" in str(failure.value) and problem in str(failure.value)
+    assert staged.is_file() and not output.exists()
+
+
+def test_same_name_same_size_substitution_is_rejected(tmp_path, capsys):
+    # 差异落在第二个读取块，两个来源 ZIP 同名且等长。
+    prefix = b"A" * (1024 * 1024)
+    old_files = {**UPLOAD, "bin/core.dat": prefix + b"B"}
+    new_files = {**UPLOAD, "bin/core.dat": prefix + b"C"}
+    old_source = upload_zip(tmp_path / "old", old_files)
+    source = upload_zip(tmp_path / "new", new_files)
+    assert source.name == old_source.name and source.stat().st_size == old_source.stat().st_size
+    previous = combined_zip(tmp_path / "previous.zip", old_files, "test.7")
+    staged = combined_zip(tmp_path / "work/new.zip", new_files, "test.8")
+    output = tmp_path / "dist/new.zip"
+    with pytest.raises(ValueError) as failure:
+        finish_package(staged, output, source, previous)
+    assert "本次输入核对通过" in capsys.readouterr().out
+    assert "上一版对照失败" in str(failure.value) and "bin/core.dat" in str(failure.value)
+    assert staged.is_file() and not output.exists()
