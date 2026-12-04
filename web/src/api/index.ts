@@ -39,6 +39,7 @@ export const api = {
   stopTarget: (targetId: string, sessionKey: string, requestId: string) =>
     write('POST', `/api/targets/${id(targetId)}/stop`, requestId, { session_key: sessionKey }),
   stopJob: (jobId: string, requestId: string) => write('POST', `/api/jobs/${id(jobId)}/stop`, requestId, {}),
+  retryArchive: (jobId: string, requestId: string) => write('POST', '/api/reconcile', requestId, { job_id: jobId }),
   openSegmentFolder: (jobId: string, segmentIndex: number) =>
     request<OpenFolderResponse>('POST', `/api/segments/${id(jobId)}/${segmentIndex}/open-folder`, { timeoutMs: 10000 }).then((r) => r.data),
   segmentPath: (jobId: string, segmentIndex: number) =>

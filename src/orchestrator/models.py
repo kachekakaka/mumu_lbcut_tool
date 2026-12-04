@@ -32,6 +32,7 @@ class JobStatus(Enum):
     FINISHED = "finished"      # 正常结束（下播或达到总时长限制）
     FAILED = "failed"          # 异常失败终止
     NEEDS_RECONCILE = "needs_reconcile"
+    ARCHIVE_FAILED = "archive_failed"
     FINISHED_WITH_WARNINGS = "finished_with_warnings"
     CANCELLED = "cancelled"
 

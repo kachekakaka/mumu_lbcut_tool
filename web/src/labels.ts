@@ -30,14 +30,14 @@ export const INSTANCE_REASON: Record<string, string> = {
 
 export const JOB_STATUS: Record<string, string> = {
   pending: '排队中', starting: '启动中', running: '录制中', stopping: '停止中', needs_reconcile: '待对账',
-  finished: '已完成', finished_with_warnings: '完成但有警告', failed: '失败', cancelled: '已取消',
+  finished: '已完成', finished_with_warnings: '完成但有警告', failed: '失败', cancelled: '已取消', archive_failed: '归档待重试',
 }
 const JOB_TAG: Record<string, TagType> = {
   pending: 'info', starting: 'warning', running: 'primary', stopping: 'warning', needs_reconcile: 'danger',
-  finished: 'success', finished_with_warnings: 'warning', failed: 'danger', cancelled: 'info',
+  finished: 'success', finished_with_warnings: 'warning', failed: 'danger', cancelled: 'info', archive_failed: 'danger',
 }
 export const ACTIVE_JOB_STATUSES = ['pending', 'starting', 'running', 'stopping', 'needs_reconcile']
-export const HISTORY_JOB_STATUSES = ['finished', 'finished_with_warnings', 'failed', 'cancelled']
+export const HISTORY_JOB_STATUSES = ['finished', 'finished_with_warnings', 'failed', 'cancelled', 'archive_failed']
 export const STOPPABLE_JOB_STATUSES = ['pending', 'starting', 'running']
 
 export const SEGMENT_STATUS: Record<string, string> = { started: '录制中', finished: '完成', aborted: '中止', conflicted: '终态冲突', tail_pending: '待确认' }
@@ -73,17 +73,17 @@ export const QUALITY_FLAG: Record<string, string> = {
   static_picture: '画面疑似静止',
   terminal_stall: '末段画面卡顿',
   visual_check_unavailable: '画面检查不可用',
-  identity_unconfirmed: '身份未确认',
-  identity_mismatch: '可能包含错房画面',
+  identity_unconfirmed: '身份待核对',
+  identity_mismatch: '身份不符',
 }
 const OVERLAY_KIND: Record<string, string> = { live_panel_window: '直播面板' }
 
 export const ALERT_TYPE: Record<string, string> = {
-  retrying: '失败重试中', needs_fix: '需要修正', needs_reconcile: '需要对账',
+  retrying: '失败重试中', needs_fix: '需要修正', needs_reconcile: '需要对账', archive_failed: '录像归档失败',
   segment_quality: '切片质量标记', segment_aborted: '切片中止',
 }
 const ALERT_TAG: Record<string, TagType> = {
-  retrying: 'warning', needs_fix: 'danger', needs_reconcile: 'danger', segment_quality: 'warning', segment_aborted: 'danger',
+  retrying: 'warning', needs_fix: 'danger', needs_reconcile: 'danger', archive_failed: 'danger', segment_quality: 'warning', segment_aborted: 'danger',
 }
 
 export const EVENT: Record<string, string> = {
@@ -197,6 +197,10 @@ export const WORKER_REASON: Record<string, string> = {
   file_progress_stalled: '录制文件停止增长',
   file_write_stalled: '录制文件停止写入',
   process_exited: '录制进程退出',
+  capture_process_exited: '采集链路异常退出',
+  capture_device_disconnected: '采集连接断开',
+  runtime_left_live_page: '已离开直播间',
+  validation_failed: '切片校验失败',
   login_prompt_detected: '出现登录提示',
   anchor_live: '主播仍在播',
   anchor_ended_unconfirmed: '首次观测下播，等待确认',

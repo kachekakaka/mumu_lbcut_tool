@@ -56,21 +56,20 @@ def gather_evidence(db, session):
         if not job['collection_complete']:
             issues.append(f"任务 {job_id} 的 Worker 事件未收齐")
         proof = {}
-        starts = {}
         for row in db.execute("""SELECT kind,payload FROM events WHERE job_id=?
-                AND kind IN ('segment_started','segment_finished') ORDER BY rowid""", (job_id,)):
+                AND kind IN ('segment_started','segment_finished','segment_tail_candidate') ORDER BY rowid""", (job_id,)):
             event = json.loads(row['payload'])
             if event.get('run_id') == job['worker_run_id']:
-                proof.setdefault((event['segment_index'], row['kind']), []).append(event.get('room_identity_status'))
-                if row['kind'] == 'segment_started':
-                    starts.setdefault(event['segment_index'], event.get('timestamp'))
+                proof.setdefault((event['segment_index'], row['kind']), []).append(event)
         for expected, clip in enumerate(segments, 1):
             index = clip['segment_index']
             label = f"任务 {job_id} 第 {index} 片"
             if index != expected:
                 issues.append(f"{label} 的片号中断（预期第 {expected} 片）")
             stamp = clip['started_at']
-            if (not clip['started'] or stamp is None or stamp != starts.get(index)
+            openings = proof.get((index, 'segment_started'), [])
+            opening = openings[0] if openings else {}
+            if (not clip['started'] or stamp is None or stamp != opening.get('timestamp')
                 or (previous is not None and stamp < previous)):
                 issues.append(f"{label} 缺少有效开录时间或顺序冲突")
             if stamp is not None:
@@ -78,8 +77,18 @@ def gather_evidence(db, session):
             if clip['status'] != 'finished' or not clip['file_path']:
                 issues.append(f"{label} 未正常封口（{clip['reason'] or clip['status']}）")
             risks = json.loads(clip['risk_json'] or '[]')
-            states = [state for kind in ('segment_started', 'segment_finished')
-                      for state in proof.get((index, kind), [None])]
+            endings = proof.get((index, 'segment_finished'), [])
+            if not endings and clip['is_final'] and clip['status'] == 'finished' and clip['archive_state'] == 'archived':
+                # 下播尾片的封口证据是原候选事件。片号相同但来源文件或采集轮次不同不能借用。
+                generation = opening.get('generation_id')
+                path = opening.get('file_path')
+                if type(generation) is int and generation > 0 and path and path == clip['raw_path'] == clip['terminal_path']:
+                    candidates = [e for e in proof.get((index, 'segment_tail_candidate'), [])
+                                  if type(e.get('generation_id')) is int and e['generation_id'] == generation
+                                  and e.get('file_path') == path]
+                    if len(candidates) == 1:
+                        endings = candidates
+            states = [e.get('room_identity_status') for group in (openings, endings) for e in group or [{}]]
             if (job['admitted_room'], job['anchor_uid']) != (session['room_id'], session['anchor_uid']) or (
                 any(state != 'verified' for state in states)
                 or any(risk.get('flag') in ('identity_unconfirmed', 'identity_mismatch') for risk in risks)
@@ -105,7 +114,7 @@ def close_session(db, target_id, session_key, reason=None):
     if not session or session['status'] not in ('recording', 'waiting_archive') or not session['close_reason']:
         return
     if db.execute("""SELECT 1 FROM jobs WHERE target_id=? AND session_key=?
-        AND status IN ('pending','starting','running','stopping','needs_reconcile')""", key).fetchone():
+        AND status IN ('pending','starting','running','stopping','needs_reconcile','archive_failed')""", key).fetchone():
         return
     setting = db.execute("SELECT * FROM posting_settings WHERE target_id=?", (target_id,)).fetchone()
     binding = (session['binding'] if session['status'] == 'waiting_archive' else setting['binding']

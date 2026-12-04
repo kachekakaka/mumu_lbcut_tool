@@ -1,7 +1,10 @@
 """Worker 页面导航与 Intent 控制器单元测试。"""
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock, patch
-from src.worker.navigator import WorkerNavigator
+from src.worker.navigator import LIVE_COMPONENT, WorkerNavigator
+
+FOREGROUND = (Path(__file__).parent / 'fixtures/input_live_focus.txt').read_text('utf8')
 
 
 class TestWorkerNavigator(unittest.TestCase):
@@ -53,7 +56,7 @@ def test_profile_entry_is_clicked_once_and_sheet_avatar_is_opened_without_second
     dumps=iter([before,after]); calls=[]
     def adb(*args,**kwargs):
         calls.append(args)
-        if args[:4]==("shell","dumpsys","activity","top"): return ''
+        if args[:4]==("shell","dumpsys","activity",LIVE_COMPONENT): return ''
         if args[:4]==("shell","dumpsys","activity","activities"): return next(dumps)
         return ""
     nav._adb=adb
@@ -85,7 +88,7 @@ def test_live_fragment_fast_path_skips_uiautomator_and_all_ui_taps():
     result=nav.observe_live_room(time.monotonic()+20,lambda:False)
     assert result.room_id=='900' and result.anchor_uid=='123'
     assert result.source=='live_fragment_arguments'
-    assert calls==[('shell','dumpsys','activity','top')]
+    assert calls==[('shell','dumpsys','activity',LIVE_COMPONENT)]
 
 def test_live_fragment_not_ready_is_reread_before_profile_fallback(monkeypatch):
     import time
@@ -105,7 +108,7 @@ def test_live_fragment_not_ready_is_reread_before_profile_fallback(monkeypatch):
                         lambda adb: (_ for _ in ()).throw(AssertionError('must not dump UI')))
     result=nav.observe_live_room(time.monotonic()+60,lambda:False)
     assert (result.room_id,result.anchor_uid,result.source)==('900','123','live_fragment_arguments')
-    assert calls==[('shell','dumpsys','activity','top')]*3
+    assert calls==[('shell','dumpsys','activity',LIVE_COMPONENT)]*3
     assert sleeps==[1.0,1.0]
 
 
@@ -181,7 +184,7 @@ def test_foreground_package_and_activity_share_one_short_lived_snapshot():
     calls=[]
     def adb(*args,**kwargs):
         calls.append(args)
-        return SimpleNamespace(exit_code=0,stdout="mCurrentFocus=Window{123 u0 com.ss.android.ugc.aweme/.live.LivePlayActivity}",stderr="")
+        return SimpleNamespace(exit_code=0,stdout=FOREGROUND,stderr="")
     nav.adb_client=SimpleNamespace(run_adb=adb)
     assert nav.get_current_focus_activity()=="com.ss.android.ugc.aweme.live.LivePlayActivity"
     assert nav.get_current_focus_package()=="com.ss.android.ugc.aweme"
@@ -199,7 +202,7 @@ def test_foreground_snapshot_is_invalidated_before_ui_mutation():
     calls=[]
     def adb(*args,**kwargs):
         calls.append(args)
-        output="" if args[:3]==("shell","input","tap") else "mCurrentFocus=Window{123 u0 com.ss.android.ugc.aweme/.live.LivePlayActivity}"
+        output="" if args[:3]==("shell","input","tap") else FOREGROUND
         return SimpleNamespace(exit_code=0,stdout=output,stderr="")
     nav.adb_client=SimpleNamespace(run_adb=adb)
     nav._adb("shell","input","tap","1","2")

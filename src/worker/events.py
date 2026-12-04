@@ -42,6 +42,7 @@ class SegmentStartedEvent(BaseWorkerEvent):
     file_path: str = ""
     target_duration_sec: int = 1800
     playback_started_at: float | None = None
+    generation_id: int | None = None
 
 
 @dataclass
@@ -102,6 +103,9 @@ class SegmentMeasuredEvent(BaseWorkerEvent):
     file_path: str = ''
     duration_sec: float = 0.0
     file_size_mb: float = 0.0
+    generation_id: int | None = None
+    decoded_file: tuple[int, int, int, int] | None = None
+    validation_error: str | None = None
 
 
 @dataclass
@@ -121,6 +125,9 @@ class SegmentAbortedEvent(BaseWorkerEvent):
     segment_index: int = 0
     file_path: str = ""
     reason: str = "unknown"
+    interruption_reason: str | None = None
+    playback_started_at: float | None = None
+    generation_id: int | None = None
 
 
 @dataclass
@@ -132,6 +139,8 @@ class TailCandidateEvent(SegmentFinishedEvent):
     detected_at: float = 0.0
     last_media_at: float | None = None
     last_media_mono: float | None = None
+    interruption_reason: str | None = None
+    decoded_file: tuple[int, int, int, int] | None = None
 
 
 @dataclass
@@ -170,6 +179,10 @@ class SegmentQualityWarningEvent(BaseWorkerEvent):
     flag: str = "identity_unconfirmed"
     suspected_start_time: float = 0.0
     continued: bool = False
+    generation_id: int | None = None
+    identity_risk_number: int | None = None
+    position_kind: str | None = None
+    offset_sec: float | None = None
 
 
 @dataclass

@@ -57,13 +57,26 @@ def near_end(event, check):
         return False
     wall_gap = check['confirmed_at'] - last
     elapsed = check['confirmed_mono'] - mono
-    return (last <= check['first_ended'] <= check['confirmed_at']
+    # 首次查房发出后仍可能收到最后几帧。窗口终点取第二次同场核对完成时刻。
+    return (check['first_ended'] <= check['confirmed_at']
             and (check['last_live'] is None or check['last_live'] < last)
             and 0 <= elapsed <= 60 and 0 <= wall_gap <= 60 and abs(wall_gap - elapsed) < .5)
 
 
 def display_time(value):
     return datetime.fromtimestamp(value).strftime('%H:%M:%S') if value else '未知'
+
+
+def may_have_later_media(events, generation):
+    for event in events:
+        started = event['event'] == 'capture_session' and event.get('action') == 'started'
+        discarded = (event['event'] == 'capture_startup' and event.get('action') == 'discarded'
+                     and event.get('media_state') != 'empty')
+        if started or discarded:
+            other = event.get('generation_id')
+            if type(other) is not int or other < 1 or other > generation:
+                return True
+    return False
 
 
 def record_resume(db, job_id, event, now):
@@ -121,16 +134,23 @@ def settle(db, job_id, events, complete, now):
     job = db.execute("SELECT stop_reason FROM jobs WHERE id=?", (job_id,)).fetchone()
     check = db.execute("SELECT * FROM tail_room_checks WHERE job_id=?", (job_id,)).fetchone()
     segments = list(db.execute("SELECT * FROM segments WHERE job_id=? ORDER BY segment_index", (job_id,)))
-    for event in candidates:
-        index = event['segment_index']
-        clip = next((s for s in segments if s['segment_index'] == index), None)
-        if not clip or clip['status'] != 'tail_pending':
+    openings = {(e['segment_index'], e.get('file_path')): e.get('generation_id')
+                for e in events if e['event'] == 'segment_started'}
+    for clip in segments:
+        if clip['status'] != 'tail_pending':
             continue
+        index = clip['segment_index']
+        generation = openings.get((index, clip['raw_path']))
+        proofs = [e for e in candidates if e['segment_index'] == index and e.get('file_path') == clip['terminal_path']
+                  and (generation is None or e['generation_id'] == generation)]
+        if len(proofs) != 1:
+            db.execute("""UPDATE segments SET status='aborted',is_final=0 WHERE job_id=? AND segment_index=?""",
+                       (job_id, index))
+            recording_archive.hold(db, job_id, index, "尾片封口证据缺失或冲突，原片待核对")
+            continue
+        event = proofs[0]
         later = [s for s in segments if s['segment_index'] > index]
-        later_media = any(e.get('generation_id', 0) > event['generation_id'] and (
-            (e['event'] == 'capture_session' and e.get('action') == 'started') or
-            (e['event'] == 'capture_startup' and e.get('action') == 'discarded'
-             and e.get('media_state') != 'empty')) for e in events)
+        later_media = may_have_later_media(events, event['generation_id'])
         trusted = event.get('room_identity_status') == 'verified' and not any(
             r.get('flag') in ('identity_mismatch', 'identity_unconfirmed') for r in json.loads(clip['risk_json'] or '[]'))
         natural = job['stop_reason'] == 'anchor_offline'

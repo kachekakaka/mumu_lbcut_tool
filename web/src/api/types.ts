@@ -127,6 +127,7 @@ export interface Job {
   finished_segment_count: number
   aborted_segment_count: number
   reconcile_requested: boolean
+  archive_problem?: string | null
 }
 
 export interface JobEvent {
@@ -156,7 +157,7 @@ export interface DiagnosticState extends DiagnosticSnapshot { run_id: string }
 
 export interface QualityFlag {
   triggered_at?: number | null
-  position_kind?: 'start' | 'trigger' | 'continued' | 'unknown'
+  position_kind?: 'media' | 'start' | 'trigger' | 'continued' | 'unknown'
   offset_sec?: number | null
   flag: string | null
   suspected_start_time: number | null
@@ -171,6 +172,10 @@ export interface MockUploadState {
 }
 
 export interface Segment {
+  interruption_reason?: Reason | null
+  playable_duration_sec?: number | null
+  playback_state?: 'verified' | 'pending' | 'failed' | 'changed' | 'missing' | 'conflict' | null
+  playback_error?: string | null
   retry_failure?: Reason | null
   resumed_index?: number | null
   file_hint?: string | null

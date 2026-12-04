@@ -15,7 +15,7 @@ from src.worker.continuous_pipeline import ContinuousPipeline, RecoveryTimeout
 from src.worker.events import (BaseWorkerEvent, SegmentStartedEvent, SegmentFinishedEvent,
     SegmentAbortedEvent, SegmentQualityWarningEvent, HeartbeatEvent, StallDetectedEvent, StallHealedEvent,
     TailCandidateEvent, RecoveryAttemptFailedEvent, SegmentMeasuredEvent)
-from src.worker.segment_verifier import finalize_segment, verify_segment_file
+from src.worker.segment_verifier import finalize_segment, verify_playable_mp4
 from src.worker.state_machine import WorkerState, ActionType
 from src.worker.watchdog import StallWatchdog
 from src.worker.runtime_identity import RuntimeIdentity, OBSERVATION_BUDGET, SAMPLE_INTERVAL, MAX_AGE
@@ -78,6 +78,9 @@ class IdentityRisk:
     wall: float
     upper: float | None = None
     mismatch: bool = False
+    has_checkpoint: bool = True
+    number: int = 1
+    trigger_pts: float | None = None
 
     def overlaps(self, start, end, *, unresolved):
         if end is not None and end < self.lower:
@@ -187,11 +190,14 @@ class ContinuousSession:
     def mark_identity_risk(self, mismatch=False):
         if not self.pipe or self.epoch_ended:return
         checkpoint=self.identity_checkpoint
-        self.identity_media_position()
+        media = self.identity_media_position()
         lower=checkpoint[1] if checkpoint and checkpoint[0]==self.epoch and self.epoch not in self.identity_invalid_timeline else 0.0
         risks=self.identity_risks.setdefault(self.epoch, [])
         if not risks or risks[-1].upper is not None:
-            risks.append(IdentityRisk(lower, self.identity.confirmed_at or getattr(self.pipe,'capture_launch_at',time.time()), mismatch=mismatch))
+            risks.append(IdentityRisk(lower, self.identity.confirmed_at or 0.0, mismatch=mismatch,
+                has_checkpoint=bool(checkpoint and checkpoint[0] == self.epoch and self.identity_media_highwater is not None),
+                number=len(risks) + 1,
+                trigger_pts=media if self.identity_media_highwater is not None else None))
             self.apply_identity_risks(epoch=self.epoch)
         elif lower < risks[-1].lower or (mismatch and not risks[-1].mismatch):
             risks[-1].lower=min(risks[-1].lower, lower)
@@ -203,6 +209,15 @@ class ContinuousSession:
             self.identity_invalid_timeline.add(self.epoch)
             if self.epoch in self.identity_risks:
                 self.apply_identity_risks(epoch=self.epoch)
+
+    def observe_wall_clock(self):
+        # 身份风险的旧时间戳也会随系统校时跳动。整代只保留能够相互核对的位置。
+        offset = time.time() - time.monotonic()
+        previous = getattr(self, 'epoch_wall_offset', None)
+        if previous is None:
+            self.epoch_wall_offset = offset
+        elif abs(offset - previous) >= .5:
+            self.invalidate_identity_timeline()
 
     def identity_media_position(self):
         """进度缺失、非有限值或回退时整代保守标记，不继续使用旧下界。"""
@@ -240,13 +255,27 @@ class ContinuousSession:
         for index,row in entries:
             for risk in self.overlapping_risks(index, row, unresolved):
                 row.setdefault('identity_context', {})['room_identity_status']='unconfirmed'
-                marked=row.setdefault('identity_flags', set())
+                marked=row.setdefault('identity_flags', {})
+                start = row.get('start_pts')
+                kind, offset = 'unknown', None
+                if (row['epoch'] not in self.identity_invalid_timeline
+                        and start is not None and math.isfinite(start) and start >= 0):
+                    if risk.has_checkpoint:
+                        kind = 'continued' if risk.lower < start else 'media'
+                        offset = max(0.0, risk.lower - start)
+                    elif risk.trigger_pts is not None and risk.trigger_pts >= start and (
+                            row.get('end_pts') is None or risk.trigger_pts <= row['end_pts']):
+                        kind, offset = 'trigger', risk.trigger_pts - start
                 flags=('identity_unconfirmed','identity_mismatch') if risk.mismatch else ('identity_unconfirmed',)
                 for flag in flags:
-                    if flag in marked:continue
-                    marked.add(flag)
+                    key = (risk.number, flag)
+                    if marked.get(key) == (kind, offset):
+                        continue
+                    marked[key] = (kind, offset)
                     self.c.emitter.emit(SegmentQualityWarningEvent(segment_index=index,flag=flag,
-                        suspected_start_time=risk.wall),context=row['identity_context'])
+                        suspected_start_time=risk.wall, generation_id=row.get('generation'),
+                        identity_risk_number=risk.number, position_kind=kind, offset_sec=offset,
+                        continued=kind == 'continued'),context=row['identity_context'])
 
     def emit_identity_observation(self, observation, action, accepted=True, request=None):
         evidence=observation.evidence
@@ -264,7 +293,7 @@ class ContinuousSession:
         result=self.identity.accept(observation)
         if result=='suspect':self.mark_identity_risk(self.identity.status==IdentityStatus.MISMATCH)
         if result in ('confirmed','recovered'):
-            self.identity_checkpoint=(self.epoch,media or 0.0)
+            self.identity_checkpoint=(self.epoch,media) if media is not None and self.identity_media_highwater is not None else None
             if result=='recovered' and self.epoch_accepted and not self.epoch_ended and self.epoch in self.identity_risks:
                 # 分装进度可能落后于现场；把采集启动以来的实际经过时间也计入上界。
                 self.identity_risks[self.epoch][-1].upper=max(
@@ -451,6 +480,7 @@ class ContinuousSession:
         c=self.c
         if c.stop_requested:raise InterruptedError('停止后禁止启动采集')
         self.epoch+=1
+        self.epoch_wall_offset = None
         self.playback_first_frame = None
         self.resume_first_segment = 0
         self.tail_evidence = None
@@ -463,6 +493,8 @@ class ContinuousSession:
         self.frame_rate_ok_since=None
         self.on_live_page=False
         c.current_generation_id+=1
+        if hasattr(c._navigator, 'begin_capture'):
+            c._navigator.begin_capture(c.current_generation_id)
         self.bad_pages=0
         self.probe_failures=0
         c.action_dispatcher.current_generation_id=c.current_generation_id
@@ -558,6 +590,7 @@ class ContinuousSession:
             self.held_fragment=None
         if getattr(self.pipe,'timeline_invalid',False):
             self.invalidate_identity_timeline()
+        self.observe_wall_clock()
         first_frame = getattr(getattr(self.pipe, 'monitor', None), 'first_video_at', None)
         if self.playback_first_frame is None and first_frame is not None:
             self.playback_first_frame = time.time() - (self.clock() - first_frame)
@@ -580,11 +613,12 @@ class ContinuousSession:
                 if any(self.overlapping_risks(f.index, self.ledger[f.index])):
                     self.ledger[f.index]['identity_context']['room_identity_status']='unconfirmed'
                 c.emitter.emit(SegmentStartedEvent(segment_index=f.index,file_path=str(f.path),playback_started_at=playback,
+                    generation_id=c.current_generation_id,
                     target_duration_sec=c.config.segment_duration_sec),context=self.ledger[f.index]['identity_context'])
             row=self.ledger[f.index]
             row['playback_started_at'] = playback
             row['closed']=f.closed
-            row['start_pts'],row['end_pts']=f.start_pts,f.end_pts
+            row['start_pts'],row['end_pts']=start_pts,f.end_pts
             if f.closed and (f.start_pts is None or f.end_pts is None or not math.isfinite(f.start_pts)
                              or not math.isfinite(f.end_pts) or f.start_pts<0 or f.end_pts<f.start_pts):
                 self.invalidate_identity_timeline()
@@ -598,6 +632,10 @@ class ContinuousSession:
             if row['terminal'] or row['submitted']:continue
             fragmented = getattr(self.pipe, 'fragmented_output', False)
             candidate = ending and f.index == latest and self.tail_evidence is not None
+            if ending and f.index == latest and interrupted:
+                disconnected = (getattr(self.pipe, 'stop_details', None) or {}).get('device_disconnected')
+                row['interruption_reason'] = ('capture_device_disconnected'
+                    if interrupted == 'capture_process_exited' and disconnected else interrupted)
             if ending and (not f.closed or (interrupted and f.index==latest and not candidate)):
                 if fragmented:
                     # 保留中断语义，整理验证完成之前不发布路径和终态。
@@ -605,7 +643,7 @@ class ContinuousSession:
                     candidate = False
                 else:
                     self.abort(f.index,interrupted or 'fragment_not_closed')
-                    if interrupted and self.c.config.job_id and not self.pipe.is_recording() and row['identity_context'].get('room_identity_status') == 'verified':
+                    if interrupted and self.c.config.job_id and not self.pipe.is_recording():
                         self.measure_interrupted(f.index)
                     continue
             if not f.closed and not row.get('interrupted'):continue
@@ -635,7 +673,9 @@ class ContinuousSession:
         row=self.ledger[index]
         if row['terminal']:return
         self.apply_identity_risks([index], unresolved=True)
-        self.c.emitter.emit(SegmentAbortedEvent(segment_index=index,file_path=str(row['path']),reason=reason),
+        self.c.emitter.emit(SegmentAbortedEvent(segment_index=index,file_path=str(row['path']),reason=reason,
+            interruption_reason=row.get('interruption_reason') or row.get('interrupted') or reason,
+            playback_started_at=row.get('playback_started_at'), generation_id=row.get('generation')),
                             context=row.get('identity_context'))
         row['terminal']=True
         self.c._had_segment_errors=True
@@ -647,28 +687,22 @@ class ContinuousSession:
         if self.measurement is not None:
             return
         path = self.ledger[index]['path']
-        def measure():
-            before = path.stat()
-            result = verify_segment_file(path, ffprobe_exe=self.media_tools.ffprobe, timeout=3, require_mp4=True)
-            after = path.stat()
-            if (result.is_valid and os.path.samestat(before, after) and before.st_size == after.st_size
-                    and before.st_mtime_ns == after.st_mtime_ns):
-                return result
-        self.measurement = index, path, self.measure_pool.submit(measure)
+        self.measurement = index, path, self.measure_pool.submit(verify_playable_mp4, path, self.media_tools.ffprobe)
 
     def collect_measurement(self):
         if self.measurement is None or not self.measurement[2].done():
             return
         index, path, future = self.measurement
         self.measurement = None
+        row = self.ledger[index]
+        event = SegmentMeasuredEvent(segment_index=index, file_path=str(path), generation_id=row.get('generation'))
         try:
             result = future.result()
+            event.duration_sec, event.file_size_mb = result.duration, result.size_mb
+            event.decoded_file = result.decoded_file
         except Exception as exc:
-            log.debug('中断片时长不可读取 %s: %s', path, exc)
-            return
-        if result:
-            self.c.emitter.emit(SegmentMeasuredEvent(segment_index=index, file_path=str(path),
-                duration_sec=result.duration, file_size_mb=result.size_mb), context=self.ledger[index]['identity_context'])
+            event.validation_error = str(exc)
+        self.c.emitter.emit(event, context=row['identity_context'])
 
     def collect(self):
         self.collect_measurement()
@@ -689,10 +723,13 @@ class ContinuousSession:
                 if row.get('interrupted'):
                     self.abort(index,row['interrupted'])
                     self.c.emitter.emit(SegmentMeasuredEvent(segment_index=index, file_path=str(path),
-                        duration_sec=result.duration, file_size_mb=result.size_mb), context=row['identity_context'])
+                        duration_sec=result.duration, file_size_mb=result.size_mb, generation_id=row['generation'],
+                        decoded_file=result.decoded_file), context=row['identity_context'])
                     continue
                 if 'tail' in row:
-                    event = TailCandidateEvent(**fields, **row['tail'], generation_id=row['generation'])
+                    event = TailCandidateEvent(**fields, **row['tail'], generation_id=row['generation'],
+                        interruption_reason=row.get('interruption_reason') or row['tail']['reason'],
+                        decoded_file=result.decoded_file)
                 else:
                     event = SegmentFinishedEvent(**fields, is_final=row.get('final', False))
                 self.c.emitter.emit(event, context=row.get('identity_context'))

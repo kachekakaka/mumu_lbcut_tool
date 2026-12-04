@@ -16,11 +16,16 @@ interface GroupedFlag {
 }
 
 function position(f: QualityFlag) {
-  if (f.position_kind === 'continued') return '从上一片延续'
-  if ((f.position_kind !== 'start' && f.position_kind !== 'trigger') || typeof f.offset_sec !== 'number'
-      || !Number.isFinite(f.offset_sec) || f.offset_sec < 0) return '片内位置未知'
+  const identity = f.flag === 'identity_unconfirmed' || f.flag === 'identity_mismatch'
+  if (f.position_kind === 'continued') return identity ? '从本片 00:00 起回看（上一片延续）' : '从上一片延续'
+  if (!['media', 'start', 'trigger'].includes(f.position_kind ?? '') || typeof f.offset_sec !== 'number'
+      || !Number.isFinite(f.offset_sec) || f.offset_sec < 0) return identity ? '起点未知' : '片内位置未知'
   const seconds = Math.floor(f.offset_sec)
   const mmss = [Math.floor(seconds / 60), seconds % 60].map(v => String(v).padStart(2, '0')).join(':')
+  if (identity) {
+    if (f.position_kind === 'trigger') return `本片约 ${mmss} 检测到，起点未知`
+    return `${f.position_kind === 'start' ? '约从' : '从'}本片 ${mmss} 起回看`
+  }
   if (f.position_kind === 'trigger') return `本片约 ${mmss} 触发`
   return f.offset_sec === 0 ? '本片 00:00 开始' : `本片约 ${mmss} 开始`
 }
@@ -63,8 +68,14 @@ const groupedFlags = computed<GroupedFlag[]>(() => {
     for (const event of item.events) {
       if (event.triggered_at) tooltip += '；触发于 ' + fmtTime(event.triggered_at) + '，' + position(event)
     }
+    const ordered = item.events.filter(e => e.offset_sec != null).sort((a,b) => a.offset_sec! - b.offset_sec!)
     const earliest = item.events.find(e => e.position_kind === 'continued') ??
-      item.events.filter(e => e.offset_sec != null).sort((a,b) => a.offset_sec! - b.offset_sec!)[0]
+      ordered.find(e => e.position_kind === 'media' || e.position_kind === 'start') ?? ordered[0] ?? item.events[0]
+    let summary = position(earliest)
+    if ((item.flag === 'identity_unconfirmed' || item.flag === 'identity_mismatch') &&
+      ['start', 'media'].includes(earliest.position_kind ?? '') &&
+      item.events.some(e => !e.position_kind || e.position_kind === 'trigger' || e.position_kind === 'unknown'))
+      summary += '，另有起点未知的区间'
 
     return {
       flag: item.flag,
@@ -72,7 +83,7 @@ const groupedFlags = computed<GroupedFlag[]>(() => {
       firstTime,
       lastTime,
       tooltip,
-      position: earliest ? position(earliest) : '片内位置未知',
+      position: summary,
     }
   })
 })

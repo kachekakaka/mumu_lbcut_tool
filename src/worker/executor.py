@@ -86,6 +86,8 @@ def run_command(
     cwd: Path | str | None = None,
     env: dict[str, str] | None = None,
     kill_tree_on_timeout: bool = True,
+    *,
+    isolate_console: bool = False,
 ) -> CommandResult:
     """带硬超时保护的外部命令执行函数。
 
@@ -96,6 +98,7 @@ def run_command(
         cwd: 执行工作目录
         env: 自定义环境变量字典
         kill_tree_on_timeout: 一般命令清理进程树；只读 ADB 客户端可仅终止本次客户端，避免额外树扫描延长探针期限
+        isolate_console: Windows 收尾命令独立于 Worker 的控制台停止信号，仍由原 Job 管理
 
     异常:
         CommandTimeoutError: 当执行时长超过 timeout 时强杀子进程树并抛出
@@ -116,8 +119,11 @@ def run_command(
             stdout_data, stderr_data, exit_code = result.stdout, result.stderr, result.returncode
         else:
             # CREATE_SUSPENDED：在首条应用程序指令执行前建立归属。
+            flags = 0x00000004 if owned_job else 0
+            if isolate_console and os.name == "nt":
+                flags |= subprocess.CREATE_NO_WINDOW
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
-                cwd=cwd, env=merged_env, creationflags=0x00000004 if owned_job else 0,
+                cwd=cwd, env=merged_env, creationflags=flags,
                 start_new_session=kill_tree_on_timeout and os.name != "nt")
             if owned_job:
                 owned_job.assign(proc)

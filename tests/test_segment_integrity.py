@@ -1,5 +1,8 @@
 """测试切片产物完整性与音视频双轨校验 (Ticket 07)。"""
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 import pytest
@@ -139,7 +142,6 @@ def test_archive_conflict_preserves_both_files(tmp_path, valid_media):
 
 
 def test_salvage_truncated_fragment_and_retry_interrupted_remux(tmp_path,valid_media,media_tools,monkeypatch):
-    import subprocess
     from src.worker import segment_verifier as verifier
     raw = tmp_path/'录制中.mp4'
     subprocess.run([media_tools.ffmpeg,'-v','error','-stream_loop','5','-i',valid_media,
@@ -174,7 +176,6 @@ def test_salvage_truncated_fragment_and_retry_interrupted_remux(tmp_path,valid_m
 
 def test_fragment_audio_without_key_flags_preserves_every_packet(tmp_path, valid_media, media_tools):
     """台式机 scrcpy 的 AAC 有音频包，关键帧标记却全部为空。"""
-    import subprocess
     from src.worker.segment_verifier import prepare_recorded_mp4
 
     raw = tmp_path / "无音频关键帧标记.mp4"
@@ -204,3 +205,80 @@ def test_fragment_audio_without_key_flags_preserves_every_packet(tmp_path, valid
     assert before and all("K" not in p["flags"] for p in before)
     assert prepare_recorded_mp4(raw, media_tools.ffprobe).is_valid
     assert [p["size"] for p in audio_packets()] == [p["size"] for p in before]
+
+
+@pytest.mark.parametrize(("video", "audio"), [(3, 6), (6, 3)])
+def test_decode_each_track_at_its_own_end(tmp_path, media_tools, caplog, video, audio):
+    """另一轨早已结束也要能归档。真正编码的静音同样是有效音频样本。"""
+    raw, saved = tmp_path / "原片.mp4", tmp_path / "成片.mp4"
+    subprocess.run([media_tools.ffmpeg, "-v", "error", "-f", "lavfi", "-i",
+                    f"color=size=128x72:rate=15:duration={video}", "-f", "lavfi", "-i",
+                    f"anullsrc=r=48000:cl=mono:d={audio}", "-c:v", "libx264", "-g", "15",
+                    "-c:a", "aac", "-movflags", "+empty_moov+frag_keyframe", raw], check=True, timeout=15)
+    with caplog.at_level("INFO", logger="src.worker.segment_verifier"):
+        ok, path, result = finalize_segment(raw, saved, media_tools.ffprobe, fragmented=True)
+    assert ok, result.reject_reason
+    assert path == saved and not raw.exists()
+    assert result.track_bounds["video"][1] - result.track_bounds["audio"][1] == pytest.approx(video - audio, abs=.3)
+    assert "终点差" in caplog.text and "时长差" in caplog.text
+
+
+def test_decode_rejects_empty_track_output_even_with_valid_metadata(tmp_path, valid_media, media_tools, monkeypatch):
+    from src.worker import segment_verifier as verifier
+
+    original = verifier.run_command
+    def empty_audio(cmd, **kwargs):
+        output = original(cmd, **kwargs)
+        if "0:a:0" in cmd and "-progress" in cmd:
+            output.stdout = "out_time_us=N/A\nprogress=end\n"
+        return output
+    monkeypatch.setattr(verifier, "run_command", empty_audio)
+    raw, saved = tmp_path / "原片.mp4", tmp_path / "成片.mp4"
+    raw.write_bytes(valid_media.read_bytes())
+    ok, path, result = finalize_segment(raw, saved, media_tools.ffprobe, fragmented=True)
+    assert not ok and "音频" in result.reject_reason
+    assert raw == path and path.read_bytes() == valid_media.read_bytes() and not saved.exists()
+
+
+def test_track_intervals_use_container_relative_time():
+    from src.worker.segment_verifier import _track_bounds
+    tracks = [{"codec_type": "video", "start_time": "8", "duration": "4"},
+              {"codec_type": "audio", "start_time": "10", "duration": "3"}]
+    assert _track_bounds(tracks, {"start_time": "8"}) == {"video": (0, 4), "audio": (2, 5)}
+    assert _track_bounds(tracks, {"start_time": "N/A"}) == {}
+
+
+@pytest.mark.parametrize(("selector", "label"), [("v:0", "视频"), ("a:0", "音频")])
+def test_corrupt_last_packet_is_not_archived(tmp_path, media_tools, selector, label):
+    raw, target = tmp_path / "原片.mp4", tmp_path / "归档.mp4"
+    subprocess.run([media_tools.ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc=s=96x64:r=8:d=4",
+                    "-f", "lavfi", "-i", "sine=duration=7", "-c:v", "libx264", "-g", "8",
+                    "-c:a", "aac", raw], check=True, timeout=15)
+    packets = subprocess.check_output([media_tools.ffprobe, "-v", "error", "-select_streams", selector,
+        "-show_packets", "-show_entries", "packet=pos,size", "-of", "json", raw], timeout=8)
+    packet = json.loads(packets)["packets"][-2]
+    with raw.open("r+b") as stream:
+        stream.seek(int(packet["pos"]))
+        stream.write(b"\xff" * int(packet["size"]))
+    before = raw.read_bytes()
+    ok, path, media = finalize_segment(raw, target, media_tools.ffprobe, fragmented=True)
+    assert not ok and label in media.reject_reason and "末尾" in media.reject_reason
+    assert path == raw and path.read_bytes() == before and not target.exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="验证 Windows 控制台停止信号")
+def test_real_stop_during_tail_remux(tmp_path, valid_media, media_tools):
+    subprocess.run([media_tools.ffmpeg, "-v", "error", "-stream_loop", "5", "-i", valid_media,
+                    "-c", "copy", "-movflags", "+empty_moov+frag_keyframe", tmp_path / "raw.mp4"],
+                   check=True, timeout=15)
+    host = Path(__file__).parent / "fixtures" / "stop_during_remux.py"
+    startup = subprocess.STARTUPINFO()
+    startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startup.wShowWindow = subprocess.SW_HIDE
+    subprocess.run([sys.executable, "-B", "-X", "utf8", host, "stop", tmp_path, media_tools.ffprobe],
+                   check=True, timeout=48, creationflags=subprocess.CREATE_NEW_CONSOLE, startupinfo=startup)
+    assert [p.name for p in tmp_path.glob("*.mp4")] == ["saved.mp4"]
+    assert not list(tmp_path.glob("*.remux.tmp"))
+    media = verify_segment_file(tmp_path / "saved.mp4", ffprobe_exe=media_tools.ffprobe, require_mp4=True)
+    assert media.is_valid and set(media.track_bounds) == {"video", "audio"}
+    assert all(end > 5 for _, end in media.track_bounds.values())

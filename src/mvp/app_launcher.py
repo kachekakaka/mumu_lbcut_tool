@@ -3,7 +3,6 @@ from pathlib import Path
 import logging
 import subprocess
 import time
-import re
 
 from src.mvp.config import get_adb_exe
 
@@ -36,16 +35,9 @@ class AppLauncher:
 
     def get_current_focus_package(self) -> str | None:
         """获取当前前台聚焦的应用包名。"""
-        out = self._adb("shell", "dumpsys", "window", "windows")
-        m = re.search(r"mCurrentFocus=.*?([a-zA-Z0-9._]+)/", out)
-        if m:
-            return m.group(1)
-        # 兼容备用命令
-        out2 = self._adb("shell", "dumpsys", "activity", "activities")
-        m2 = re.search(r"ResumedActivity: ActivityRecord\{.*?\s+([a-zA-Z0-9._]+)/", out2)
-        if m2:
-            return m2.group(1)
-        return None
+        from src.worker.live_overlay import parse_focus
+        focus = parse_focus(self._adb("shell", "dumpsys", "input"))
+        return focus.component.split('/', 1)[0] if focus and focus.owns_component_window else None
 
     def launch_live_room(self, room_id: str, web_rid: str | None = None, wait_sec: int = 3) -> bool:
         """通过 Intent 唤起进入指定直播间。"""

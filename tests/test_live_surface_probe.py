@@ -4,18 +4,22 @@ import time
 from types import SimpleNamespace
 import pytest
 
-from src.worker.live_overlay import PANEL_WINDOW, classify_live_surface, parse_windows
+from src.worker.live_overlay import PANEL_WINDOW, classify_live_surface as classify_focus, parse_focus, parse_windows
 from src.worker.navigator import WorkerNavigator
 
 FIXTURES = Path(__file__).parent / 'fixtures'
 OPEN = (FIXTURES / 'live_windows_panel_open.txt').read_text(encoding='utf8')
 CLEAN = (FIXTURES / 'live_windows_clean.txt').read_text(encoding='utf8')
-LIVE_APP = 'mFocusedApp=ActivityRecord{233513554 u0 com.ss.android.ugc.aweme/.live.LivePlayActivity t83}'
+LIVE_APP = 'ActivityRecord{233513554 u0 com.ss.android.ugc.aweme/.live.LivePlayActivity t83}'
 
 
 def displays(window_id, app=LIVE_APP, title='com.ss.android.ugc.aweme/com.ss.android.ugc.aweme.live.LivePlayActivity'):
-    focus = f'  mCurrentFocus=Window{{{window_id} u0 {title}}}' if window_id else '  mCurrentFocus=null'
-    return f'{focus}\r\n  {app}\r\n'
+    focus = f"    displayId=0, name='{window_id} {title}'" if window_id else ''
+    return f"  FocusedDisplayId: 0\r\n  FocusedApplications:\r\n    displayId=0, name='{app}', dispatchingTimeout=25000ms\r\n  FocusedWindows:\r\n{focus}\r\n"
+
+
+def classify_live_surface(windows, snapshot):
+    return classify_focus(windows, parse_focus(snapshot))
 
 
 def test_parse_windows_reads_real_dump_fields():
@@ -52,8 +56,8 @@ def test_unknown_focus_is_not_clean_and_not_overlay():
 
 
 def test_non_live_focused_activity_is_reported():
-    login = 'mFocusedApp=ActivityRecord{1 u0 com.ss.android.ugc.aweme/.account.business.login.DYLoginActivity t83}'
-    surface = classify_live_surface(CLEAN, displays('x', app=login))
+    login = 'ActivityRecord{1 u0 com.ss.android.ugc.aweme/.account.business.login.DYLoginActivity t83}'
+    surface = classify_live_surface(CLEAN, displays('abc', app=login,title='com.ss.android.ugc.aweme/.account.business.login.DYLoginActivity'))
     assert 'DYLoginActivity' in surface.activity and surface.overlay is None
 
 
@@ -61,14 +65,14 @@ class FakeAdb:
     def __init__(self, states):
         self.states, self.calls = list(states), []
 
-    def run_adb(self, *args, timeout=5.0, check=False):
+    def run_adb(self, *args, **options):
         self.calls.append(args)
-        assert args[:3] == ('shell', 'dumpsys', 'window'), args
-        if args[3] == 'displays':
+        if args == ('shell', 'dumpsys', 'input'):
             display, self.window = self.states[0]
             if len(self.states) > 1:
                 self.states.pop(0)
             return SimpleNamespace(exit_code=0, stdout=display)
+        assert args[:3] == ('shell','dumpsys','window') and args[-1] in ('121eb68','515af50')
         return SimpleNamespace(exit_code=0, stdout=self.window)
 
 
@@ -87,11 +91,11 @@ def test_inspect_uses_only_window_manager_dumps():
     result = nav.inspect_live_surface()
     assert result['overlay'] == PANEL_WINDOW and result['ui_available']
     assert all('uiautomator' not in ' '.join(c) for c in nav.adb_client.calls)
-    assert [call[-1] for call in nav.adb_client.calls] == ['displays', '121eb68']
+    assert [call[-1] for call in nav.adb_client.calls] == ['input', '121eb68', 'input']
 
 
 def test_dismiss_sends_back_only_after_fresh_panel_focus_and_sees_it_gone():
-    nav = navigator([(displays('121eb68'), OPEN), (displays('515af50'), CLEAN)])
+    nav = navigator([(displays('121eb68'), OPEN)] * 2 + [(displays('515af50'), CLEAN)])
     assert nav.dismiss_live_overlay(time.monotonic() + 10, lambda: False, require_observed_clear=True)
     assert nav.keys == [('shell', 'input', 'keyevent', '4')]
 
@@ -100,6 +104,44 @@ def test_panel_closed_by_itself_gets_no_back():
     nav = navigator([(displays('515af50'), CLEAN)])
     assert nav.dismiss_live_overlay(time.monotonic() + 10, lambda: False, require_observed_clear=True)
     assert nav.keys == []
+
+
+def test_panel_loses_focus_during_window_lookup():
+    nav = navigator([(displays('121eb68'), OPEN), (displays('515af50'), CLEAN)])
+    assert nav.dismiss_live_overlay(time.monotonic() + 3, lambda: False, require_observed_clear=True)
+    assert nav.keys == []
+
+
+def test_same_device_probes_share_deadline_and_reject_broad_selectors(monkeypatch, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from src.worker.adb_client import AdbDeviceClient
+
+    fake_exe = tmp_path / 'adb.exe'
+    fake_exe.touch()
+    one = AdbDeviceClient('lb1', fake_exe)
+    two = AdbDeviceClient('lb1', fake_exe)
+    active, release = Event(), Event()
+    calls = []
+    def run(cmd, **kwargs):
+        calls.append(cmd[3:])
+        active.set()
+        assert release.wait(3)
+        return SimpleNamespace(exit_code=0)
+    monkeypatch.setattr('src.worker.adb_client.run_command', run)
+    with ThreadPoolExecutor(1) as pool:
+        first = pool.submit(one.run_adb, 'shell','dumpsys','input', timeout=2)
+        assert active.wait(2)
+        try:
+            with pytest.raises(TimeoutError):
+                two.run_adb('shell','dumpsys','window','ab56', timeout=.02)
+            for selector in ((), ('w',), ('a',), ('d',), ('displays',), ('windows',), ('visible',), ('-a','ab56')):
+                with pytest.raises(ValueError):
+                    two.run_adb('shell','dumpsys','window', *selector)
+        finally:
+            release.set()
+        first.result(timeout=2)
+    assert calls == [['shell','dumpsys','input']]
 
 
 def test_unreadable_focus_never_sends_back_at_runtime():

@@ -10,37 +10,16 @@ import xml.etree.ElementTree as ET
 
 from src.mvp.config import get_adb_exe
 from src.worker.adb_client import AdbDeviceClient
-from src.worker.room_locator import (RoomEvidence, activity_records, fresh_profile_evidence,
+from src.worker.live_overlay import LIVE_ACTIVITY, classify_live_surface, parse_focus
+from src.worker.room_locator import (RoomEvidence, activity_records, fresh_profile_evidence, focused_room_evidence,
                                       current_live_fragment_evidence)
 
 logger = logging.getLogger(__name__)
 
 DOUYIN_PACKAGE = "com.ss.android.ugc.aweme"
+LIVE_COMPONENT = DOUYIN_PACKAGE + "/.live.LivePlayActivity"
 FAST_IDENTITY_TRIES = 6
 FAST_IDENTITY_INTERVAL_SEC = 1.0
-
-_FOCUS_WINDOW = re.compile(r'^\s*mCurrentFocus=Window\{(\w+) u\d+ ([\w.$]+/[\w.$]+)\}', re.M)
-_FOCUS_APP = re.compile(r'^\s*mFocusedApp=ActivityRecord\{(\w+) u\d+ ([\w.$]+/[\w.$]+) t(\d+)\b', re.M)
-
-
-def _component_parts(component):
-    package, activity = component.split('/', 1)
-    return package, package + activity if activity.startswith('.') else activity
-
-
-def _live_focus(display):
-    windows = _FOCUS_WINDOW.findall(display)
-    apps = _FOCUS_APP.findall(display)
-    if len(windows) != 1 or len(apps) != 1:
-        return None
-    window_id, window_component = windows[0]
-    token, component, task = apps[0]
-    package, activity = _component_parts(component)
-    if (package != DOUYIN_PACKAGE or not activity.endswith('.LivePlayActivity')
-            or _component_parts(window_component) != (package, activity)):
-        return None
-    return token, component, task, window_id
-
 
 class WorkerNavigator:
     """负责通过 ADB 执行抖音直播间的秒级唤起、原地自愈刷新及权限放行。"""
@@ -61,13 +40,23 @@ class WorkerNavigator:
         self._profile_entry_clicked_generation = None
         self._probe_metrics = {}
         self._probe_metrics_lock = threading.Lock()
+        self.capture_generation = 0
         self._focus_snapshot_cache = None
+        self._focus_revision = 0
 
     def _invalidate_focus_cache(self) -> None:
         self._focus_snapshot_cache = None
+        self._focus_revision = getattr(self, '_focus_revision', 0) + 1
+
+    def begin_capture(self, generation):
+        self.capture_generation = generation
+        self._invalidate_focus_cache()
 
     def device_online(self) -> bool:
-        return self.adb_client.is_device_ready(timeout=3.0) or self.adb_client.ensure_connected(timeout=5.0)
+        if self.adb_client.is_device_ready(timeout=3.0):
+            return True
+        self._invalidate_focus_cache()
+        return self.adb_client.ensure_connected(timeout=5.0)
 
     def _adb(self, *args: str, timeout: float = 5.0) -> str:
         """执行 ADB 命令，遇到断连自动有界重试。"""
@@ -80,18 +69,22 @@ class WorkerNavigator:
                 if timeout < 1.0:
                     raise TimeoutError("导航流程预算耗尽")
             reclaim = .2 if self._operation_deadline is not None else 0
-            res = self.adb_client.run_adb(*args, timeout=timeout-reclaim)
+            options = ({'observer': threading.current_thread().name,
+                        'generation': getattr(self, 'capture_generation', 0)}
+                       if args[:3] == ('shell','dumpsys','input') else {})
+            res = self.adb_client.run_adb(*args, timeout=timeout-reclaim, **options)
             self._last_adb_failed = res.exit_code != 0
             output = res.stdout.strip() or res.stderr.strip()
             if "not found" in output or "offline" in output:
                 remaining = (self._operation_deadline - time.monotonic()) if self._operation_deadline is not None else 8.0
                 if remaining < 4.0:
                     return ''
+                self._invalidate_focus_cache()
                 self.adb_client.ensure_connected(timeout=min(3.0, remaining-2.0))
                 retry_budget = min(timeout, self._operation_deadline-time.monotonic()) if self._operation_deadline is not None else timeout
                 if retry_budget < 1.0:
                     return ''
-                res2 = self.adb_client.run_adb(*args, timeout=retry_budget-reclaim)
+                res2 = self.adb_client.run_adb(*args, timeout=retry_budget-reclaim, **options)
                 self._last_adb_failed = res2.exit_code != 0
                 output = res2.stdout.strip()
             return output
@@ -107,11 +100,11 @@ class WorkerNavigator:
         if cached is not None and now - cached[0] <= 0.25:
             return cached[1], cached[2]
 
-        package = activity = None
-        out = self._adb("shell", "dumpsys", "window", "displays")
-        windows = _FOCUS_WINDOW.findall(out)
-        if len(windows) == 1:
-            package, activity = _component_parts(windows[0][1])
+        revision = getattr(self, '_focus_revision', 0)
+        focus = parse_focus(self._adb("shell", "dumpsys", "input"))
+        if not focus or not focus.owns_component_window or revision != getattr(self, '_focus_revision', 0):
+            return None, None
+        package, activity = focus.component.split('/', 1)[0], focus.activity
         self._focus_snapshot_cache = (time.monotonic(), package, activity)
         return package, activity
 
@@ -458,7 +451,7 @@ class WorkerNavigator:
                     break  # 已点击的资料卡先处理完，不用其背后的 Fragment 跳过返回确认。
                 if stop_requested() or time.monotonic() >= operation_deadline:
                     return RoomEvidence(source='observation_budget_exhausted')
-                activity_top = self._adb('shell', 'dumpsys', 'activity', 'top',
+                activity_top = self._adb('shell', 'dumpsys', 'activity', LIVE_COMPONENT,
                                          timeout=min(8.0, max(1.0, operation_deadline-time.monotonic())))
                 fast_evidence = current_live_fragment_evidence(activity_top, current_activity)
                 if fast_evidence is not None:
@@ -645,24 +638,26 @@ class WorkerNavigator:
 
     def inspect_live_surface(self, timeout_sec=3.0):
         """后台只读探针：读取窗口焦点，不等待页面空闲；不点击，不修改主导航的截止时间。"""
-        from src.worker.live_overlay import classify_live_surface, parse_focus
         deadline = time.monotonic() + timeout_sec
-        def read(target):
+        revision = getattr(self, '_focus_revision', 0)
+        def read(*target):
             remaining = deadline - time.monotonic()
             if remaining < .2:
                 return ''
             try:
-                result = self.adb_client.run_adb('shell', 'dumpsys', 'window', target,
-                                                 timeout=max(.001,remaining-.2), check=False)
+                result = self.adb_client.run_adb('shell', 'dumpsys', *target,
+                    timeout=max(.001,remaining-.2), observer='页面', generation=getattr(self,'capture_generation',0))
                 if result.exit_code == 0:
                     return result.stdout or ''
             except Exception as exc:
                 logger.debug('窗口状态不可读取: %s', exc)
             return ''
-        display = read('displays')
-        focus_id, _, _ = parse_focus(display)
-        window = read(focus_id) if focus_id and re.fullmatch('[0-9a-fA-F]+', focus_id) else ''
-        surface = classify_live_surface(window, display)
+        focus = parse_focus(read('input'))
+        window = read('window',focus.window_id) if focus and LIVE_ACTIVITY in focus.activity else ''
+        surface = classify_live_surface(window, focus)
+        if ((surface.overlay and parse_focus(read('input')) != focus)
+                or revision != getattr(self, '_focus_revision', 0) or time.monotonic() > deadline):
+            surface = classify_live_surface('', None)
         return {'activity': surface.activity, 'overlay': surface.overlay,
                 'markers': list(surface.markers), 'ui_available': surface.available,
                 'observed_at': time.time()}
@@ -671,31 +666,26 @@ class WorkerNavigator:
         """运行期只读观察：独立预算，无点击、缓存和主导航状态写入。"""
         from src.worker.runtime_identity import IdentityObservation
         started, wall = time.monotonic(), time.time()
-        def read(service, target):
+        revision = getattr(self, '_focus_revision', 0)
+        def read(*target):
             remaining = deadline - time.monotonic()
             if stop_requested() or remaining <= 0:
                 raise TimeoutError('identity_probe_deadline')
-            result = self.adb_client.run_adb('shell', 'dumpsys', service, target,
-                                            timeout=max(.001,remaining-.2), check=False)
+            result = self.adb_client.run_adb('shell', 'dumpsys', *target, timeout=max(.001,remaining-.2),
+                observer='身份', generation=getattr(self,'capture_generation',0))
             if result.exit_code:
                 raise RuntimeError('identity_probe_failed')
             return result.stdout or ''
         evidence, reason = None, 'room_evidence_unavailable'
         try:
-            before = _live_focus(read('window', 'displays'))
-            if before:
+            before = parse_focus(read('input'))
+            if (before and before.component.split('/',1)[0] == DOUYIN_PACKAGE
+                    and before.activity.endswith('.LivePlayActivity') and before.owns_component_window):
                 # 仅查询前台直播组件，前后两次窗口、Activity 实例及任务必须相同。
-                top = read('activity', before[1])
-                after = _live_focus(read('window', 'displays'))
+                top = read('activity', before.component)
+                after = parse_focus(read('input'))
                 if before == after:
-                    blocks=re.split(r'(?=^TASK\s)',top,flags=re.MULTILINE)
-                    blocks=[block for block in blocks if re.search(r'^TASK[^\n]*\bid='+re.escape(before[2])+r'\b',block)]
-                    token_ids={before[0].lower()}
-                    if before[0].isdigit():token_ids.add(format(int(before[0]),'x'))
-                    if len(blocks)==1:
-                        headers=re.findall(r'^\s*ACTIVITY\s+(\S+)\s+(\S+)',blocks[0],re.MULTILINE)
-                        if len(headers)==1 and headers[0][0]==before[1] and headers[0][1].lower() in token_ids:
-                            evidence = current_live_fragment_evidence(blocks[0], before[1])
+                    evidence = focused_room_evidence(top, before)
                     reason = '' if evidence else 'room_evidence_unavailable'
                 else:
                     reason = 'page_changed'
@@ -704,6 +694,8 @@ class WorkerNavigator:
         except Exception as exc:
             reason = 'identity_probe_timeout' if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)) else 'identity_probe_failed'
         finished = time.monotonic()
+        if revision != getattr(self, '_focus_revision', 0):
+            evidence, reason = None, 'page_changed'
         if finished > deadline or stop_requested():
             evidence, reason = None, 'identity_probe_timeout'
         return IdentityObservation(evidence, reason, started, finished, wall, time.time())

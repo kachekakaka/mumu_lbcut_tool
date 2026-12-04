@@ -1,7 +1,10 @@
 """AppLauncher 模块单元测试。"""
 import unittest
+from pathlib import Path
 from unittest.mock import patch, MagicMock
 from src.mvp.app_launcher import AppLauncher
+
+FOREGROUND = (Path(__file__).parent / 'fixtures/input_live_focus.txt').read_text('utf8')
 
 
 class TestAppLauncher(unittest.TestCase):
@@ -9,7 +12,7 @@ class TestAppLauncher(unittest.TestCase):
     def test_launch_live_room(self, mock_run):
         mock_run.side_effect = [
             MagicMock(returncode=0, stdout="Starting: Intent ...", stderr=""),
-            MagicMock(returncode=0, stdout="mCurrentFocus=Window{123 u0 com.ss.android.ugc.aweme/.live.LivePlayActivity}", stderr=""),
+            MagicMock(returncode=0, stdout=FOREGROUND, stderr=""),
         ]
         launcher = AppLauncher("127.0.0.1:16384")
         success = launcher.launch_live_room("123456789", wait_sec=0)
@@ -19,7 +22,7 @@ class TestAppLauncher(unittest.TestCase):
     def test_get_current_package(self, mock_run):
         mock_run.return_value = MagicMock(
             returncode=0,
-            stdout="mCurrentFocus=Window{123 u0 com.ss.android.ugc.aweme/.live.LivePlayActivity}",
+            stdout=FOREGROUND,
             stderr="",
         )
         launcher = AppLauncher("127.0.0.1:16384")

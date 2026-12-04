@@ -182,6 +182,7 @@ class ContinuousPipeline:
         self._progress_thread = None
         self._mux_log = None
         self.logs = deque(maxlen=40)
+        self.device_disconnected = False
         self.progress = {}
         self.last_mux_advance = None
         self.command = []
@@ -331,6 +332,8 @@ class ContinuousPipeline:
 
     def _log_capture_line(self, line):
         self.logs.append(line)
+        if line.strip().lower().endswith('warn: device disconnected'):
+            self.device_disconnected = True
         # 分装器按总时长正常结束后关闭管道，scrcpy 随后写不进收尾数据并报 ERROR，属预期收尾。
         if self.total_duration_sec and self._mux and self._mux.poll()==0:
             log.info('[capture] (已录满总时长，预期收尾) %s',line)
@@ -520,6 +523,7 @@ class ContinuousPipeline:
                 if self.stop_wait_hook:
                     self.stop_wait_hook()
         if self._capture_drainer:self._capture_drainer.join(timeout=max(0,deadline-time.monotonic()))
+        self.stop_details['device_disconnected'] = self.device_disconnected
         if self._progress_thread:self._progress_thread.join(timeout=max(0,deadline-time.monotonic()))
         self.capture_stopped_at=time.time()
         self.capture_stopped_mono=time.monotonic()

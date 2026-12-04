@@ -7,6 +7,7 @@ import time
 
 from src.orchestrator.storage import ACTIVE, NEEDS_FIX, ControlError
 from src.orchestrator.reasons import reason_object
+from src.orchestrator import recording_archive
 
 ACTIVE_SQL = "('pending','starting','running','stopping','needs_reconcile')"
 TARGET_SQL = f"""SELECT t.*, j.id active_job_id,j.status active_job_status,
@@ -24,6 +25,8 @@ TARGET_VIEW = f"""WITH base AS ({TARGET_SQL}), targets_view AS (SELECT *,
   AND COALESCE(active_job_status,'') NOT IN ('running','stopping','needs_reconcile')) is_retrying FROM base)
  SELECT * FROM targets_view"""
 JOB_SQL = """SELECT j.*,t.nickname,t.raw target_raw,
+ (SELECT '第 '||f.segment_index||' 片归档失败：'||f.detail FROM archive_file_errors f
+  WHERE f.job_id=j.id ORDER BY f.segment_index LIMIT 1) publish_error,
  (SELECT min(started_at) FROM segments s WHERE s.job_id=j.id) recording_started_at,
  (SELECT count(*) FROM segments s WHERE s.job_id=j.id AND s.status='finished') finished_segment_count,
  (SELECT count(*) FROM segments s WHERE s.job_id=j.id AND s.status='aborted') aborted_segment_count,
@@ -33,12 +36,46 @@ JOB_SQL = """SELECT j.*,t.nickname,t.raw target_raw,
     AND e.kind IN ('stall_detected','stall_healed','room_navigation','recovery_attempt_failed','worker_stopped','worker_failed')
     ORDER BY e.rowid)) recovery_events_json
  FROM jobs j LEFT JOIN targets t ON t.id=j.target_id"""
-SEGMENT_SQL = """SELECT s.*,j.target_id,t.nickname,t.raw target_raw,
+SEGMENT_SQL = """SELECT s.*,j.target_id,j.recording_root,t.nickname,t.raw target_raw,
+ terminal.payload terminal_event,measurement.payload measured_event,
+ EXISTS(SELECT 1 FROM events other WHERE json_type(measurement.payload,'$.decoded_file')='array'
+   AND other.job_id=s.job_id AND other.kind='segment_measured'
+   AND json_extract(other.payload,'$.segment_index')=s.segment_index
+   AND json_extract(other.payload,'$.run_id')=j.worker_run_id
+   AND json_extract(other.payload,'$.file_path')=s.terminal_path
+   AND json_extract(other.payload,'$.generation_id') IS json_extract(terminal.payload,'$.generation_id')
+   AND json_type(other.payload,'$.decoded_file')='array'
+   AND (json_extract(other.payload,'$.decoded_file')<>json_extract(measurement.payload,'$.decoded_file')
+     OR abs(json_extract(other.payload,'$.duration_sec')-json_extract(measurement.payload,'$.duration_sec'))>0.001)
+ ) measurement_conflict,
  COALESCE(s.started_at,s.created_at) sort_time, p.started_at playback_origin,p.job_id IS NULL legacy_clock,
  CASE WHEN r.confirmed=1 THEN r.resumed_index END resumed_index,r.last_failure retry_failure
  FROM segments s JOIN jobs j ON j.id=s.job_id LEFT JOIN targets t ON t.id=j.target_id
  LEFT JOIN segment_playback p ON p.job_id=s.job_id AND p.segment_index=s.segment_index
- LEFT JOIN segment_recoveries r ON r.job_id=s.job_id AND r.segment_index=s.segment_index"""
+ LEFT JOIN segment_recoveries r ON r.job_id=s.job_id AND r.segment_index=s.segment_index
+ LEFT JOIN events opening ON opening.rowid=(
+   SELECT e.rowid FROM events e WHERE e.job_id=s.job_id AND e.kind='segment_started'
+   AND json_extract(e.payload,'$.segment_index')=s.segment_index
+   AND json_extract(e.payload,'$.run_id') IS j.worker_run_id
+   AND json_extract(e.payload,'$.file_path')=s.raw_path ORDER BY e.rowid LIMIT 1)
+ LEFT JOIN events terminal ON terminal.rowid=(
+   SELECT e.rowid FROM events e WHERE s.status IN ('aborted','tail_pending','finished')
+   AND e.job_id=s.job_id AND e.kind IN ('segment_aborted','segment_tail_candidate')
+   AND json_extract(e.payload,'$.segment_index')=s.segment_index
+   AND json_extract(e.payload,'$.run_id') IS j.worker_run_id
+   AND json_extract(e.payload,'$.file_path')=s.terminal_path
+   AND (json_extract(opening.payload,'$.generation_id') IS NULL OR
+        json_extract(e.payload,'$.generation_id') IS json_extract(opening.payload,'$.generation_id'))
+   AND (s.raw_path IS NULL OR s.raw_path=s.terminal_path) ORDER BY e.rowid LIMIT 1)
+ LEFT JOIN events measurement ON measurement.rowid=(
+   SELECT e.rowid FROM events e WHERE terminal.kind='segment_aborted'
+   AND e.job_id=s.job_id AND e.kind='segment_measured'
+   AND json_extract(e.payload,'$.segment_index')=s.segment_index
+   AND json_extract(e.payload,'$.run_id')=j.worker_run_id
+   AND json_extract(e.payload,'$.file_path')=s.terminal_path
+   AND json_extract(e.payload,'$.generation_id') IS json_extract(terminal.payload,'$.generation_id')
+   ORDER BY (json_type(e.payload,'$.decoded_file') IS 'array' OR json_type(e.payload,'$.validation_error') IS 'text') DESC,
+            json_extract(e.payload,'$.event_seq') DESC,e.rowid DESC LIMIT 1)"""
 
 
 def fields(row, names):
@@ -99,6 +136,7 @@ def job_object(row):
         data.update(wait_reason=heartbeat["wait_reason"], wait_sec=heartbeat.get("wait_sec", 0),
                     wait_detail=heartbeat.get("wait_detail", ""))
     data["reconcile_requested"] = bool(data["reconcile_requested"])
+    data["archive_problem"] = row["error_reason"] if row["status"] == "archive_failed" else row["publish_error"]
     data["recovery_context"] = recovery_context(row)
     return data
 
@@ -114,7 +152,17 @@ def quality_flags(risks, origin=None, duration=None, approximate=False):
         suspected = finite_time(risk.get('suspected_start_time'))
         trigger = finite_time(risk.get('trigger_time', risk.get('timestamp')))
         item = dict(flag=risk.get('flag'), suspected_start_time=suspected, triggered_at=trigger)
-        if risk.get('continued') is True:
+        location = risk.get('position_kind')
+        if location is not None:
+            offset = finite_time(risk.get('offset_sec'))
+            if (location in ('media', 'continued', 'trigger') and offset is not None and offset >= 0
+                    and (location != 'continued' or offset == 0) and (duration is None or offset <= duration)):
+                item.update(position_kind=location, offset_sec=offset)
+            else:
+                item.update(position_kind='unknown', offset_sec=None)
+        elif suspected is not None and trigger is not None and trigger < suspected:
+            item.update(position_kind='unknown', offset_sec=None)
+        elif risk.get('continued') is True:
             item.update(position_kind='continued', offset_sec=None)
         else:
             for kind, stamp in [('start', suspected), ('trigger', trigger)]:
@@ -129,6 +177,35 @@ def quality_flags(risks, origin=None, duration=None, approximate=False):
                 item.update(position_kind='unknown', offset_sec=None)
         result.append(item)
     return result
+
+
+def interrupted_playback(row, terminal, measured):
+    """只展示已封口的同一份文件的双轨证据。查询不启动媒体工具。"""
+    media = measured if measured is not None else terminal
+    if row['measurement_conflict']:
+        return 'conflict', None
+    if media.get('validation_error') or str(terminal.get('reason', '')).startswith('validation_'):
+        return 'failed', None
+    identity = media.get('decoded_file')
+    duration = finite_time(media.get('duration_sec'))
+    if not (isinstance(identity, list) and len(identity) == 4 and all(type(i) is int for i in identity)
+            and duration and duration > 0 and row['recording_root']):
+        return 'pending', None
+    file = row['file_path'] if row['archive_state'] == 'archived' else row['terminal_path']
+    if not file:
+        return 'missing', None
+    path = Path(file)
+    root = Path(row['recording_root'])
+    if not path.is_relative_to(root) or not root.is_absolute():
+        return 'changed', None
+    try:
+        if recording_archive.identity(path) != identity:
+            return 'changed', None
+    except FileNotFoundError:
+        return 'missing', None
+    except (OSError, ValueError, RuntimeError):
+        return 'changed', None
+    return 'verified', duration
 
 
 def segment_object(row):
@@ -147,7 +224,20 @@ def segment_object(row):
     if (approximate and row['status'] == 'finished' and row['started_at'] and row['ended_at']
             and row['duration_sec'] and abs(row['ended_at'] - row['started_at'] - row['duration_sec']) <= 3):
         origin = row['started_at']
-    data["quality_flags"] = quality_flags(json.loads(row["risk_json"] or "[]"), origin, row['duration_sec'], approximate)
+    risks = json.loads(row["risk_json"] or "[]")
+    if row['status'] in ('aborted', 'tail_pending'):
+        terminal = json.loads(row['terminal_event'] or '{}')
+        measured = json.loads(row['measured_event'] or 'null')
+        data['interruption_reason'] = reason_object(terminal.get('interruption_reason') or terminal.get('reason'))
+        data['playback_state'], data['playable_duration_sec'] = interrupted_playback(row, terminal, measured)
+        if data['playback_state'] == 'failed':
+            data['playback_error'] = (measured or {}).get('validation_error') or terminal.get('reason')
+        generation = terminal.get('generation_id')
+        risks = [r for r in risks if r.get('generation_id') in (None, generation)]
+        if terminal.get('room_identity_status') in ('unconfirmed','mismatch') and not any(
+                r.get('flag') in ('identity_unconfirmed','identity_mismatch') for r in risks):
+            risks.append({'flag': 'identity_mismatch' if terminal['room_identity_status']=='mismatch' else 'identity_unconfirmed'})
+    data["quality_flags"] = quality_flags(risks, origin, data.get('playable_duration_sec') or row['duration_sec'], approximate)
     if (row['resumed_index'] and row['status'] == 'aborted' and row['archive_state'] != 'review'
             and not any(r['flag'] in ('identity_unconfirmed','identity_mismatch') for r in data['quality_flags'])):
         data['resumed_index'] = row['resumed_index']
@@ -314,9 +404,10 @@ class Queries:
                         alerts.append(dict(type=kind, object_type="target", target_id=t["id"], nickname=t["nickname"], target_raw=t["raw"], job_id=t["active_job_id"], segment_index=None,
                                            reason=reason_object(message, "target_invalid" if kind == "needs_fix" else "unspecified"), attempts=t["attempts"] if kind == "retrying" else None,
                                            retry_at=t["retry_at"] if kind == "retrying" else None, timestamp=stamp or t["updated_at"]))
-            for j in db.execute(JOB_SQL + " WHERE j.status='needs_reconcile'"):
-                alerts.append(dict(type="needs_reconcile", object_type="job", target_id=j["target_id"], nickname=j["nickname"], target_raw=j["target_raw"], job_id=j["id"], segment_index=None,
-                                   reason=reason_object(j["error_reason"] or "needs_reconcile"), attempts=None, retry_at=None, timestamp=j["ended_at"] or j["created_at"]))
+            for j in db.execute(JOB_SQL + " WHERE j.status IN ('needs_reconcile','archive_failed') OR publish_error IS NOT NULL"):
+                kind = "needs_reconcile" if j["status"] == "needs_reconcile" else "archive_failed"
+                alerts.append(dict(type=kind, object_type="job", target_id=j["target_id"], nickname=j["nickname"], target_raw=j["target_raw"], job_id=j["id"], segment_index=None,
+                                   reason=reason_object(j["publish_error"] or j["error_reason"] or kind), attempts=None, retry_at=None, timestamp=j["ended_at"] or j["created_at"]))
             for s in db.execute(SEGMENT_SQL + " WHERE s.updated_at>=?", (now - 86400,)):
                 risks = json.loads(s["risk_json"] or "[]")
                 times = [finite_time(r.get("timestamp")) for r in risks]

@@ -193,7 +193,8 @@ def test_end_query_before_freeze_and_mux_clock():
     check = dict(first_ended=1018.260, confirmed_at=1034.765, confirmed_mono=534.765, last_live=None)
     for detected in (1015, 1022.36):
         assert recording_tail.near_end(dict(last_media_at=1000, last_media_mono=500, detected_at=detected), check)
-    assert not recording_tail.near_end(dict(last_media_at=1019, last_media_mono=519, detected_at=1022), check)
+    assert recording_tail.near_end(dict(last_media_at=1019, last_media_mono=519, detected_at=1022), check)
+    assert not recording_tail.near_end(dict(last_media_at=1035, last_media_mono=535), check)
     session = object.__new__(ContinuousSession)
     session.clock = lambda: 600
     session.pipe = SimpleNamespace(monitor=SimpleNamespace(last_frame_at=580), last_mux_advance=520)
@@ -264,6 +265,72 @@ def test_duration_only_applies_to_matching_interruption(tmp_path, before):
             measure(path)
         clip = Queries(store).segment(job, 4)
         assert (clip['duration_sec'],clip['status'],clip['reason']['code']) == (1053.766,'aborted','capture_process_exited')
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize('before', [True, False])
+def test_review_clip_needs_same_file_decoded_evidence_after_restart(tmp_path, before):
+    dbfile = tmp_path / 'review.db'
+    store = Store(dbfile)
+    try:
+        job = add_job(store, store.add_target('live-a'), room(), STARTED)
+        folder = capture(store, job, tmp_path / 'recordings')
+        path = folder / 'part_000001.mp4'
+        path.write_bytes(b'fixture file identity')
+        owned = dict(segment_index=1, file_path=str(path), generation_id=1,
+                     room_identity_status='unconfirmed')
+        emit(store, job, 'segment_started', STARTED, **owned, playback_started_at=STARTED)
+        def measurement(**fields):
+            return emit(store, job, 'segment_measured', STARTED + 13,
+                        **(owned | dict(duration_sec=12.5, file_size_mb=1) | fields))
+        measurement()
+        measurement(generation_id=2, decoded_file=recording_archive.identity(path))
+        measurement(file_path=str(path.with_suffix('.other')), decoded_file=recording_archive.identity(path))
+        if before:
+            measurement(decoded_file=recording_archive.identity(path))
+        emit(store, job, 'segment_aborted', STARTED + 13, **owned, reason='capture_process_exited',
+             interruption_reason='capture_device_disconnected')
+        query = Queries(store)
+        if not before:
+            assert query.segment(job, 1)['playback_state'] == 'pending'
+            event = measurement(decoded_file=recording_archive.identity(path))
+            store.record_event(job, event, STARTED + 20, replay=True)
+        emit(store, job, 'segment_quality_warning', STARTED + 14, segment_index=1, generation_id=2,
+             flag='identity_mismatch', position_kind='media', offset_sec=1, identity_risk_number=1)
+        measurement()
+        store.close()
+        store = Store(dbfile)
+        query = Queries(store)
+        clip = query.segment(job, 1)
+        assert clip['playable_duration_sec'] == 12.5 and clip['playback_state'] == 'verified'
+        assert clip['interruption_reason']['code'] == 'capture_device_disconnected'
+        assert clip['file_hint'] == '待核对' and clip['file_path'] is None
+        assert [r['flag'] for r in clip['quality_flags']] == ['identity_unconfirmed']
+        assert store.row('select archive_state from segments where job_id=?', (job,))['archive_state'] == 'review'
+        path.write_bytes(b'different recording')
+        assert query.segment(job, 1)['playback_state'] == 'changed'
+        measurement(decoded_file=recording_archive.identity(path))
+        assert query.segment(job, 1)['playback_state'] == 'conflict'
+        path.unlink()
+        assert query.segment(job, 1)['playable_duration_sec'] is None
+    finally:
+        store.close()
+
+
+def test_failed_decode_keeps_interruption_and_shows_reason(tmp_path):
+    store = Store(tmp_path/'failed.db')
+    try:
+        job = add_job(store, store.add_target('test'), room(), STARTED)
+        path = tmp_path / 'recording.mp4'
+        start_clip(store, job, 1, path, STARTED)
+        fields = dict(segment_index=1, file_path=str(path))
+        emit(store, job, 'segment_aborted', STARTED+10, **fields, reason='runtime_left_live_page')
+        emit(store, job, 'segment_measured', STARTED+11, **fields, validation_error='缺少音轨')
+        clip = Queries(store).segment(job, 1)
+        assert (clip['interruption_reason']['code'],clip['playback_state'],clip['playback_error']) == (
+            'runtime_left_live_page','failed','缺少音轨')
+        assert clip['playable_duration_sec'] is None
     finally:
         store.close()
 
@@ -341,12 +408,12 @@ def test_four_interrupted_measurements_do_not_queue_behind_normal_validation(mon
 
     busy, release = Event(), Event()
     attempts, emitted = [], []
-    def slow_probe(path, **options):
-        attempts.append((path, options['timeout']))
+    def slow_probe(path, probe):
+        attempts.append(path)
         busy.set()
         release.wait(10)
         raise TimeoutError('模拟媒体探测超时')
-    monkeypatch.setattr('src.worker.continuous_session.verify_segment_file', slow_probe)
+    monkeypatch.setattr('src.worker.continuous_session.verify_playable_mp4', slow_probe)
     session = object.__new__(ContinuousSession)
     session.measurement = None
     session.media_tools = SimpleNamespace(ffprobe=None)
@@ -362,13 +429,14 @@ def test_four_interrupted_measurements_do_not_queue_behind_normal_validation(mon
             session.pending[5].result(timeout=12)
             session.collect()
             assert not session.pending and [e.event for e in emitted] == ['segment_finished']
-            assert attempts == [(valid_media, 3)]
+            assert attempts == [valid_media]
         finally:
             release.set()
         with pytest.raises(TimeoutError):
             session.measurement[2].result(timeout=5)
         session.collect_measurement()
-        assert session.measurement is None and len(emitted) == 1
+        assert session.measurement is None and len(emitted) == 2
+        assert emitted[-1].validation_error == '模拟媒体探测超时'
     from src.worker.segment_verifier import verify_segment_file
     for path in [tmp_path/'missing.mp4', tmp_path/'broken.mp4']:
         if path.name.startswith('broken'):
@@ -376,7 +444,7 @@ def test_four_interrupted_measurements_do_not_queue_behind_normal_validation(mon
         assert not verify_segment_file(path,timeout=3,require_mp4=True).is_valid
 
 
-@pytest.mark.parametrize('newer', ['空文件', '可用', '损坏', '尚未核实', '迟到首帧','手动停止'])
+@pytest.mark.parametrize('newer', ['空文件', '可用', '损坏', '尚未核实', '迟到首帧','手动停止','采集编号缺失'])
 @pytest.mark.parametrize('query_first', [True, False])
 def test_file_and_confirmation_order(tmp_path, valid_media, newer, query_first):
     store = Store(tmp_path/'test.db')
@@ -398,6 +466,8 @@ def test_file_and_confirmation_order(tmp_path, valid_media, newer, query_first):
         path = directory/'part_000001.mp4'
         shutil.copyfile(valid_media, path)
         start_clip(store, job, 1, path, STARTED)
+        emit(store, job, 'segment_quality_warning', STARTED+2, segment_index=1, flag='overlay', generation_id=None)
+        emit(store, job, 'segment_quality_warning', STARTED+3, segment_index=1, flag='static_picture')
         def first_seal():
             return emit(store, job, 'segment_tail_candidate', STARTED+9, segment_index=1,
                         file_path=str(path), reason='video_frozen', generation_id=1, last_media_mono=1000,
@@ -425,6 +495,8 @@ def test_file_and_confirmation_order(tmp_path, valid_media, newer, query_first):
             late = emit(store, job, 'capture_session', STARTED+12, action='started',
                         generation_id=2, first_media_observed_at=STARTED+8)
             store.record_event(job, late, STARTED+15, replay=True)
+        elif newer == '采集编号缺失':
+            emit(store, job, 'capture_session', STARTED+12, action='started', generation_id=None)
         else:
             emit(store, job, 'capture_startup', STARTED+12, action='discarded', generation_id=2,
                  media_state='empty' if newer in ('空文件','手动停止') else 'unknown')
@@ -440,7 +512,7 @@ def test_file_and_confirmation_order(tmp_path, valid_media, newer, query_first):
         recording_archive.publish(store)
         rows = store.rows('SELECT * FROM segments ORDER BY segment_index')
         finals = [r['segment_index'] for r in rows if r['is_final']]
-        assert finals == {'空文件': [1], '可用': [2], '损坏': [], '尚未核实': [], '迟到首帧': [], '手动停止': []}[newer]
+        assert finals == {'空文件': [1], '可用': [2], '损坏': [], '尚未核实': [], '迟到首帧': [], '手动停止': [], '采集编号缺失': []}[newer]
         assert Path(rows[0]['file_path']).read_bytes() == valid_media.read_bytes()
         if newer in ('损坏', '尚未核实', '迟到首帧'):
             assert '末尾覆盖待核对' in rows[0]['reason']

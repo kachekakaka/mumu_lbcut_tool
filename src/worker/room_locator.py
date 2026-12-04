@@ -72,6 +72,43 @@ def fresh_profile_evidence(before: str, after: str, live_task: str,
     return candidates[0] if len(candidates) == 1 else None
 
 
+def focused_room_evidence(dump, focus):
+    """只读同一显示屏、任务和 Activity 实例下，仍处于 RESUMED 的房间参数。"""
+    # MuMu 的输入服务将 ActivityRecord 身份打印为十进制，ACTIVITY 行使用十六进制。
+    token = format(int(focus.record), 'x') if focus.record.isdecimal() else focus.record.lower()
+    tasks = [part for part in re.split(r'(?=^TASK\s)', dump, flags=re.M)
+             if re.search(r'^TASK[^\n]*\bid=' + re.escape(focus.task) + r'\b', part)]
+    if len(tasks) != 1:
+        return None
+    activities = re.split(r'(?=^[ \t]*ACTIVITY\s)', tasks[0], flags=re.M)
+    selected = []
+    for activity in activities[1:]:
+        header = activity.split('\n', 1)[0].strip()
+        if (header.split()[1:3] == [focus.component, token]
+                and re.search(r'\buserId=' + str(focus.user) + r'\b', header)
+                and re.search(r'\bdisplayId=' + str(focus.display) + r'\b', header)):
+            selected.append(activity)
+    if len(selected) != 1:
+        return None
+    arguments = []
+    resumed = added = visible = False
+    for line in selected[0].splitlines():
+        field = line.lstrip()
+        if field.startswith('mFragmentId='):
+            resumed = added = visible = False
+        elif field.startswith('mState='):
+            resumed = field.split()[0] == 'mState=7'
+        elif field.startswith('mAdded='):
+            added = field.startswith('mAdded=true mRemoving=false ')
+        elif field.startswith('mHidden='):
+            visible = field.startswith('mHidden=false mDetached=false ')
+        elif field.startswith('mArguments='):
+            if resumed and added and visible:
+                arguments.append(field)
+            resumed = added = visible = False
+    return current_live_fragment_evidence('\n'.join(arguments), focus.component)
+
+
 def current_live_fragment_evidence(activity_top: str, current_activity: str | None) -> RoomEvidence | None:
     """从当前 LivePlayActivity 的 LivePlayFragment 参数读取当前场次与主播 UID。
 

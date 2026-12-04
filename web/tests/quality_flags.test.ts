@@ -20,6 +20,15 @@ describe('QualityFlags 质量标记聚合与展示', () => {
     expect(wrapper.text()).toBe('—')
   })
 
+  it('身份回看位置区分实测、估算、跨片、发现时刻与未知区间', () => {
+    const base = { flag: 'identity_unconfirmed', suspected_start_time: null }
+    expect(render([{ ...base, position_kind: 'start', offset_sec: 788.7 }]).text()).toContain('约从本片 13:08 起回看')
+    expect(render([{ ...base, position_kind: 'media', offset_sec: 2.9 },
+      { ...base, position_kind: 'unknown', offset_sec: null }]).text()).toContain('从本片 00:02 起回看，另有起点未知的区间')
+    expect(render([{ ...base, position_kind: 'continued', offset_sec: 0 }]).text()).toContain('从本片 00:00 起回看（上一片延续）')
+    expect(render([{ ...base, position_kind: 'trigger', offset_sec: 12 }]).text()).toContain('本片约 00:12 检测到，起点未知')
+  })
+
   it('单个标记显示中文名称，无倍数后缀', () => {
     const wrapper = render([
       { flag: 'low_frame_rate', suspected_start_time: 1794807934 },

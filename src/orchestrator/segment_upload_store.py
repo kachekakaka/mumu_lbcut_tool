@@ -64,7 +64,7 @@ def check_session(db, key, evidence):
         raise BridgeError("posting_stopped", "本场自动投稿已停止")
     clips, problem = gather_evidence(db, session)
     active = db.execute("""SELECT 1 FROM jobs WHERE target_id=? AND session_key=?
-        AND status IN ('pending','starting','running','stopping','needs_reconcile')""", key).fetchone()
+        AND status IN ('pending','starting','running','stopping','needs_reconcile','archive_failed')""", key).fetchone()
     if active or problem or clips != evidence:
         raise BridgeError("segment_changed", problem or "本场切片台账发生变化")
     return session

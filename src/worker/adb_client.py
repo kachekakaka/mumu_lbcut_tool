@@ -3,6 +3,7 @@ import logging
 from pathlib import Path
 import time
 import math
+import re
 import threading
 from typing import Optional
 
@@ -30,6 +31,9 @@ class AdbDeviceClient:
     严禁缺省 -s 或模糊匹配系统中的其他设备。
     """
 
+    _probe_locks = {}
+    _registry_lock = threading.Lock()
+
     def __init__(self, serial: str, adb_exe: Path | None = None):
         if not serial or not serial.strip():
             raise ValueError("ADB serial 不能为空")
@@ -41,6 +45,8 @@ class AdbDeviceClient:
         self._metrics_lock = threading.Lock()
         self._command_metrics = {}
         self._slow_commands = []
+        with self._registry_lock:
+            self._probe_lock = self._probe_locks.setdefault(self.serial, threading.Lock())
 
     @property
     def current_serial(self) -> str:
@@ -55,6 +61,8 @@ class AdbDeviceClient:
             return "ui_xml_read"
         if "screencap" in joined:
             return "screenshot"
+        if args == ("shell", "dumpsys", "input"):
+            return "focus_probe"
         if args[:3] == ("shell", "dumpsys", "activity"):
             return "activity_probe"
         if args[:3] == ("shell", "dumpsys", "window"):
@@ -116,7 +124,8 @@ class AdbDeviceClient:
                 if len(self._slow_commands) > 32:
                     del self._slow_commands[:-32]
 
-    def run_adb(self, *args: str, timeout: float = 5.0, check: bool = False) -> CommandResult:
+    def run_adb(self, *args: str, timeout: float = 5.0, check: bool = False,
+                observer: str = '', generation: int | None = None) -> CommandResult:
         """执行 ADB 命令，强制携带 -s <exact_serial>，并记录分类耗时。"""
         cmd = [str(self.adb_exe), "-s", self.serial, *args]
         kind = self._command_kind(args)
@@ -124,12 +133,24 @@ class AdbDeviceClient:
         status = "ok"
         diag = diagnostics.current
         token = None
-        if diag and kind in {"activity_probe", "window_probe"}:
-            group = kind
-            if kind == 'window_probe':
-                group = '窗口焦点' if args[-1] == 'displays' else '窗口详情'
-            token = diag.begin(self.serial, group, ' '.join(args[2:])[:160])
+        if kind == 'window_probe' and (len(args) != 4 or not re.fullmatch(r'[a-fA-F0-9]{3,16}', args[-1])):
+            raise ValueError('窗口详情只接受实际焦点窗口编号')
+        is_probe = kind in {'activity_probe', 'window_probe', 'focus_probe'}
+        locked = False
         try:
+            if is_probe:
+                locked = self._probe_lock.acquire(timeout=max(0., timeout))
+                waited = time.monotonic() - started
+                timeout -= waited
+                if diag:
+                    group = {'focus_probe': '窗口焦点', 'window_probe': '窗口详情'}.get(kind, kind)
+                    target = ' '.join(args[2:])[:160]
+                    caller = observer or '导航'
+                    group = f'{group} 调用方={caller} 代次={generation}'
+                    token = diag.begin(self.serial, group, f'{target} caller={caller} generation={generation} '
+                                       f'queue_ms={waited * 1000:.1f} acquired={int(locked)}')
+                if not locked or timeout <= 0:
+                    raise TimeoutError('窗口查询等待超过本轮预算')
             result = run_command(cmd, timeout=timeout, check=check, cwd=self.adb_exe.parent,
                                  kill_tree_on_timeout=False)
             if result.exit_code != 0:
@@ -140,8 +161,12 @@ class AdbDeviceClient:
             raise
         finally:
             elapsed_ms = (time.monotonic()-started)*1000.0
-            if token is not None:
-                diag.finish(token, status, elapsed_ms)
+            try:
+                if token is not None:
+                    diag.finish(token, status, elapsed_ms)
+            finally:
+                if locked:
+                    self._probe_lock.release()
             self._record_command(kind, elapsed_ms, status)
 
     def force_stop_package(self, package: str, timeout: float = 4.0) -> None:

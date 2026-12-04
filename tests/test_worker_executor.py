@@ -65,8 +65,9 @@ def test_monotonic_deadline_budget_and_expiry():
 
 
 @pytest.mark.skipif(os.name != 'nt', reason='验证 Windows Job 和继承管道')
-@pytest.mark.parametrize('owned', [True, False], ids=['独占进程树', '共享服务'])
-def test_timeout_reclaims_only_owned_processes_and_releases_pipes(tmp_path, owned):
+@pytest.mark.parametrize(('owned', 'isolated'), [(True, False), (True, True), (False, False)],
+                         ids=['独占进程树', '隔离控制台的收尾进程', '共享服务'])
+def test_timeout_reclaims_only_owned_processes_and_releases_pipes(tmp_path, owned, isolated):
     grand = "import pathlib,sys,time; time.sleep(2); pathlib.Path(sys.argv[1]).write_text('ready'); time.sleep(15)"
     child = (
         "import json,subprocess,sys,time; p=subprocess.Popen([sys.executable,'-c',sys.argv[1],sys.argv[2]]);"
@@ -81,7 +82,7 @@ def test_timeout_reclaims_only_owned_processes_and_releases_pipes(tmp_path, owne
     baseline = set(threading.enumerate())
     with pytest.raises(CommandTimeoutError) as captured:
         run_command([sys.executable, '-u', '-c', root, child, grand, str(marker)],
-                    timeout=1.2, kill_tree_on_timeout=owned)
+                    timeout=1.2, kill_tree_on_timeout=owned, isolate_console=isolated)
     pids = {name: pid for line in captured.value.stdout.splitlines() for name, pid in json.loads(line).items()}
     assert len(pids) == 3 and len(set(pids.values())) == 3
 

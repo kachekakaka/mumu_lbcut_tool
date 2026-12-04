@@ -5,7 +5,8 @@ import type { DiagnosticState, JobDetail, Segment } from '../api/types'
 import { fmtDuration, fmtFps, fmtTime } from '../format'
 import { endText, heartbeatAge, jobName, STALE_HEARTBEAT_SEC } from '../jobs'
 import { eventLabel, identityLabel, identityType, jobStatusLabel, jobStatusType, reasonLabel } from '../labels'
-import { connection, errorText, tick, uploadEnabled } from '../poller'
+import { canControl, connection, errorText, tick, uploadEnabled } from '../poller'
+import { ops } from '../operations'
 import CopyText from './CopyText.vue'
 import SegmentTable from './SegmentTable.vue'
 
@@ -22,6 +23,10 @@ let busy = false
 const diagnostic = ref<DiagnosticState | null>(null)
 const controlling = ref(false)
 let controlGeneration = 0
+
+function retryArchive(jobId: string) {
+  ops.start('reconcile', jobId, '重试归档', (key) => api.retryArchive(jobId, key))
+}
 
 async function control(enabled?: boolean) {
   const generation = ++controlGeneration
@@ -78,6 +83,10 @@ watch([tick, segPage], () => void load())
   <div class="job-detail">
     <el-alert v-if="error" type="error" :title="error" :closable="false" show-icon />
     <template v-if="job">
+      <el-alert v-if="job.archive_problem" type="error" :title="job.archive_problem" :closable="false" show-icon>
+        <el-button size="small" :disabled="!canControl || job.reconcile_requested" :loading="ops.busy(job.id, 'reconcile')"
+          @click="retryArchive(job.id)">重试归档</el-button>
+      </el-alert>
       <el-descriptions :column="2" size="small" border>
         <el-descriptions-item label="任务 ID"><CopyText :text="job.id" /></el-descriptions-item>
         <el-descriptions-item label="主播">{{ jobName(job) }}</el-descriptions-item>

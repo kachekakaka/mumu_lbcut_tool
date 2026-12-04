@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import time
 
 from . import session_ledger
 
@@ -21,6 +22,13 @@ CREATE TABLE IF NOT EXISTS recording_anchors (
  PRIMARY KEY(recording_root,anchor_uid), UNIQUE(recording_root,directory COLLATE NOCASE)
 );
 CREATE INDEX IF NOT EXISTS segment_archive_queue ON segments(archive_state,job_id,segment_index);
+CREATE TABLE IF NOT EXISTS job_archive_retries (
+ job_id TEXT PRIMARY KEY REFERENCES jobs(id), process_code INTEGER, context TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS archive_file_errors (
+ job_id TEXT NOT NULL, segment_index INTEGER NOT NULL, detail TEXT NOT NULL, retry_at REAL NOT NULL,
+ PRIMARY KEY(job_id,segment_index), FOREIGN KEY(job_id,segment_index) REFERENCES segments(job_id,segment_index)
+);
 """
 
 
@@ -294,19 +302,20 @@ def recover_unfinished(store, job_id, now, prepared=None):
                    WHERE job_id=? AND status='started'""", (job_id,))
 
 
-def publish(store):
+def publish(store, *, scheduled=False):
     """用已提交的意图发布目标。发布记账后才释放原始名字。"""
     rows = store.rows("""SELECT s.*,j.target_id,j.session_key,j.recording_root FROM segments s
-        JOIN jobs j ON j.id=s.job_id WHERE s.archive_state IN ('pending','published')
+        JOIN jobs j ON j.id=s.job_id LEFT JOIN archive_file_errors f USING(job_id,segment_index)
+        WHERE s.archive_state IN ('pending','published') AND (?=0 OR f.retry_at IS NULL OR f.retry_at<=?)
         AND (s.status<>'aborted' OR j.status IN ('finished','finished_with_warnings','failed','cancelled'))
-        ORDER BY s.archive_state,s.updated_at""")
+        ORDER BY s.archive_state,s.updated_at""", (scheduled, time.time()))
     for row in rows:
         key = (row["job_id"], row["segment_index"])
-        root, source, target = map(Path, (row["recording_root"], row["terminal_path"], row["archive_path"]))
-        if not root.is_dir():
-            continue
-        expected = json.loads(row["archive_identity"])
         try:
+            root, source, target = map(Path, (row["recording_root"], row["terminal_path"], row["archive_path"]))
+            if not root.is_dir():
+                raise OSError(f"原录像根不可用：{root}")
+            expected = json.loads(row["archive_identity"])
             if not all(stable(p) and p.is_relative_to(root) for p in (source, target)):
                 raise ValueError("归档路径已变化")
             pending = row["archive_state"] == "pending"
@@ -334,11 +343,17 @@ def publish(store):
             with store.transaction() as db:
                 db.execute("""UPDATE segments SET archive_state='archived'
                     WHERE job_id=? AND segment_index=? AND archive_state='published'""", key)
-        except (ValueError, FileNotFoundError) as exc:
+                db.execute("DELETE FROM archive_file_errors WHERE job_id=? AND segment_index=?", key)
+        except (ValueError, TypeError, FileNotFoundError, RuntimeError) as exc:
             with store.transaction() as db:
-                hold(db, *key, f"{exc}；原片 {source}；目标 {target}")
+                hold(db, *key, f"{exc}；原片 {row['terminal_path']}；目标 {row['archive_path']}")
+                db.execute("DELETE FROM archive_file_errors WHERE job_id=? AND segment_index=?", key)
         except OSError as exc:
-            log.warning("暂时无法完成归档 %s → %s：%s", source, target, exc)
+            with store.transaction() as db:
+                db.execute("""INSERT INTO archive_file_errors VALUES(?,?,?,?)
+                    ON CONFLICT(job_id,segment_index) DO UPDATE SET detail=excluded.detail,retry_at=excluded.retry_at""",
+                           (*key, str(exc), time.time() + 2))
+            log.warning("任务 %s 第 %s 片暂时无法归档：%s", *key, exc)
     with store.transaction() as db:
         for session in list(db.execute("""SELECT target_id,session_key FROM recording_sessions
                                          WHERE status='waiting_archive'""")):

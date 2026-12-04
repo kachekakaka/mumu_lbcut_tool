@@ -127,7 +127,7 @@ def test_blocked_output_preserves_query_deadline_stop_and_media(monkeypatch, tmp
         diag.configure(True, 1)
         started = time.monotonic()
         for _ in range(diag.CAPACITY):
-            client.run_adb('shell', 'dumpsys', 'window', 'displays', timeout=5)
+            client.run_adb('shell', 'dumpsys', 'input', timeout=5)
         assert time.monotonic() - started < 5
         error(diag, '诊断仍可入队')
         assert diag.state()['dropped']['detail'] > 0

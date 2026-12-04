@@ -89,6 +89,8 @@ CREATE INDEX IF NOT EXISTS jobs_query ON jobs(status,target_id,created_at,id);
 CREATE INDEX IF NOT EXISTS targets_enabled ON targets(id) WHERE enabled=1;
 CREATE INDEX IF NOT EXISTS segments_time ON segments(COALESCE(started_at,created_at),job_id,segment_index);
 CREATE INDEX IF NOT EXISTS events_job ON events(job_id,kind,received_at);
+CREATE INDEX IF NOT EXISTS events_clip ON events(job_id,kind,json_extract(payload,'$.segment_index'))
+ WHERE kind IN ('segment_started','segment_aborted','segment_measured','segment_tail_candidate');
 CREATE INDEX IF NOT EXISTS commands_pending ON commands(status,created_at,id);
 """
 
@@ -149,6 +151,10 @@ def validate_worker_event(job_id, event):
         for key in ("duration_sec", "file_size_mb"):
             if event.get(key) is not None and (type(event[key]) not in (int, float) or not abs(event[key]) < 2**63):
                 raise ValueError(f"Worker 事件的 {key} 无效")
+        proof = event.get('decoded_file')
+        if proof is not None and (not isinstance(proof, (list, tuple)) or len(proof) != 4
+                or any(type(item) is not int for item in proof) or proof[1] <= 0 or proof[2] <= 0):
+            raise ValueError('切片解码文件标识无效')
         if event['event'] == 'segment_tail_candidate':
             if (not event.get('file_path') or type(event.get('generation_id')) is not int
                     or event['generation_id'] < 1 or not event.get('duration_sec')
@@ -474,6 +480,9 @@ class Store:
             old = db.execute("SELECT id FROM jobs WHERE target_id=? AND status IN ('pending','starting','running','stopping','needs_reconcile')", (target_id,)).fetchone()
             if old:
                 return old[0]
+            if db.execute("SELECT 1 FROM jobs WHERE target_id=? AND session_key=? AND status='archive_failed'",
+                          (target_id, t["session_key"])).fetchone():
+                return None
             key = uuid.uuid4().hex
             db.execute("UPDATE targets SET record_session_key=session_key,updated_at=?,control_revision=control_revision+1 WHERE id=? AND record_session_key IS NOT session_key", (now, target_id))
             db.execute("INSERT INTO jobs(id,target_id,session_key,room_id,status,created_at) VALUES(?,?,?,?,'pending',?)",
@@ -566,16 +575,29 @@ class Store:
             if kind in ("segment_started", "segment_finished", "segment_aborted", "segment_quality_warning", "segment_tail_candidate"):
                 idx = int(event["segment_index"])
                 old = db.execute("SELECT * FROM segments WHERE job_id=? AND segment_index=?", (job_id, idx)).fetchone()
+                generation = event.get('generation_id')
+                if generation is not None and old and old['started']:
+                    started = db.execute("""SELECT json_extract(payload,'$.generation_id') FROM events
+                        WHERE job_id=? AND kind='segment_started' AND json_extract(payload,'$.segment_index')=?
+                        AND json_extract(payload,'$.run_id') IS ? AND json_extract(payload,'$.file_path')=?
+                        ORDER BY rowid LIMIT 1""", (job_id, idx, run_id, old['raw_path'])).fetchone()
+                    if started and started[0] is not None and generation != started[0]:
+                        return
                 db.execute("INSERT OR IGNORE INTO segments(job_id,segment_index,created_at,updated_at) VALUES(?,?,?,?)", (job_id, idx, stamp, stamp))
                 db.execute("UPDATE segments SET updated_at=MAX(updated_at,?) WHERE job_id=? AND segment_index=?", (stamp, job_id, idx))
-                if 'playback_started_at' in event and kind in ('segment_started','segment_finished','segment_tail_candidate'):
+                if ('playback_started_at' in event and kind in ('segment_started','segment_finished','segment_tail_candidate','segment_aborted')
+                        and (not old or not old['raw_path'] or old['raw_path'] == event.get('file_path'))):
                     origin = event.get('playback_started_at')
                     origin = origin if type(origin) in (int, float) and 0 < origin < 2**63 else None
                     db.execute('INSERT INTO segment_playback VALUES(?,?,?) ON CONFLICT(job_id,segment_index) ' +
-                               ('DO NOTHING' if kind=='segment_started' else 'DO UPDATE SET started_at=excluded.started_at'),
+                               'DO UPDATE SET started_at=COALESCE(excluded.started_at,segment_playback.started_at)',
                                (job_id, idx, origin))
                 if kind == "segment_started":
                     db.execute("UPDATE segments SET started=1,raw_path=?,started_at=? WHERE job_id=? AND segment_index=? AND started=0", (event.get("file_path"), stamp, job_id, idx))
+                    if generation is not None and old and not old['started'] and old['risk_json']:
+                        own = [r for r in json.loads(old['risk_json']) if r.get('generation_id') in (None, generation)]
+                        db.execute("UPDATE segments SET risk_json=? WHERE job_id=? AND segment_index=?",
+                                   (json.dumps(own, ensure_ascii=False), job_id, idx))
                     session_ledger.first_segment(db, job_id, stamp, now, replay)
                     recording_archive.number(db, job_id, idx)
                     # Popen 成功不等于开始录制；首片开始后才将任务标为 running，并把失败计数清零。
@@ -618,14 +640,20 @@ class Store:
                 if measured is None:
                     saved = db.execute("""SELECT payload FROM events WHERE job_id=? AND kind='segment_measured'
                         AND json_extract(payload,'$.segment_index')=? AND json_extract(payload,'$.run_id')=?
-                        AND json_extract(payload,'$.file_path')=? ORDER BY rowid LIMIT 1""",
-                        (job_id, idx, run_id, event.get('file_path'))).fetchone()
+                        AND json_extract(payload,'$.file_path')=? AND json_extract(payload,'$.generation_id') IS ?
+                        ORDER BY rowid DESC LIMIT 1""", (job_id, idx, run_id, event.get('file_path'),event.get('generation_id'))).fetchone()
                     measured = json.loads(saved[0]) if saved else None
-                if measured and (measured.get('duration_sec') or 0) > 0 and measured.get('room_identity_status') == 'verified':
+                if measured and (measured.get('duration_sec') or 0) > 0 and (measured.get('decoded_file') or
+                        measured.get('room_identity_status') == 'verified'):
                     db.execute("""UPDATE segments SET duration_sec=?,file_size_mb=? WHERE job_id=? AND segment_index=?
                         AND status='aborted' AND duration_sec IS NULL AND terminal_path=?
-                        AND (raw_path IS NULL OR raw_path=terminal_path)""",
-                        (measured['duration_sec'], measured.get('file_size_mb'), job_id, idx, measured.get('file_path')))
+                        AND (raw_path IS NULL OR raw_path=terminal_path) AND EXISTS (
+                        SELECT 1 FROM events e WHERE e.job_id=segments.job_id AND e.kind='segment_aborted'
+                        AND json_extract(e.payload,'$.segment_index')=segments.segment_index
+                        AND json_extract(e.payload,'$.file_path')=segments.terminal_path
+                        AND json_extract(e.payload,'$.run_id')=? AND json_extract(e.payload,'$.generation_id') IS ?)""",
+                        (measured['duration_sec'], measured.get('file_size_mb'), job_id, idx, measured.get('file_path'),
+                         run_id, measured.get('generation_id')))
         if quality_issue:
             logger.warning("迟到质量事件收集不完整：job_id=%s event_id=%s segment_index=%s reason=%s",
                            job_id, event.get("event_id"), idx, quality_issue)
@@ -634,7 +662,21 @@ class Store:
     def _record_quality_warning(self, db, job_id, idx, old, event, stamp):
         """保留每条独立风险；只更新任务结果，不重跑实例释放或目标重试。"""
         risks = json.loads(old["risk_json"]) if old and old["risk_json"] else []
-        risks.append(dict(event, timestamp=stamp, trigger_time=event.get('timestamp')))
+        warning = dict(event, timestamp=stamp, trigger_time=event.get('timestamp'))
+        number = event.get('identity_risk_number')
+        if number is not None:
+            key = ('generation_id', 'identity_risk_number', 'flag')
+            for i, previous in enumerate(risks):
+                if all(previous.get(k) == event.get(k) for k in key):
+                    if previous.get('event_seq', 0) >= event.get('event_seq', 0):
+                        return None
+                    warning['trigger_time'] = previous['trigger_time']
+                    risks[i] = warning
+                    break
+            else:
+                risks.append(warning)
+        else:
+            risks.append(warning)
         db.execute("UPDATE segments SET risk_json=? WHERE job_id=? AND segment_index=?",
                    (json.dumps(risks, sort_keys=True, ensure_ascii=False), job_id, idx))
         job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -703,6 +745,22 @@ class Store:
             self.finish_job(job_id, code, now, not problems, reason, ended_at=ended,
                             problems=problems, context=context, worker_reason=reason)
 
+    def defer_archive(self, job_id, now, process_code, context, error):
+        """原进程已退出，仅保留该任务的文件收尾工作。"""
+        with self.transaction() as db:
+            indices = [str(r[0]) for r in db.execute("""SELECT segment_index FROM segments
+                WHERE job_id=? AND status IN ('started','tail_pending') ORDER BY segment_index""", (job_id,))]
+            label = "第 " + "、".join(indices) + " 片" if indices else "任务"
+            reason = f"{label}归档失败：{error}"
+            updated = db.execute("""UPDATE jobs SET status='archive_failed',error_reason=?,ended_at=COALESCE(ended_at,?)
+                WHERE id=? AND status IN ('starting','running','stopping','needs_reconcile','archive_failed')""",
+                                 (reason, now, job_id))
+            if updated.rowcount:
+                db.execute("""INSERT INTO job_archive_retries VALUES(?,?,?) ON CONFLICT(job_id) DO NOTHING""",
+                           (job_id, process_code, context))
+                db.execute("UPDATE instances SET status='idle',job_id=NULL,reason=NULL,updated_at=? WHERE job_id=?",
+                           (now, job_id))
+
     def finish_job(self, job_id: str, code: int, now: float, collection_complete: bool,
                    reason: str = "", hold_instance: bool = False, ended_at: float | None = None,
                    *, problems=(), context="", worker_reason=""):
@@ -712,7 +770,7 @@ class Store:
             return
         with self.transaction() as db:
             job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
-            if not job or job["status"] not in ACTIVE:
+            if not job or (job["status"] not in ACTIVE and job["status"] != "archive_failed"):
                 return
             segs = list(db.execute("SELECT * FROM segments WHERE job_id=?", (job_id,)))
             issues = list(problems)
@@ -744,6 +802,8 @@ class Store:
                        worker_reason=? WHERE id=?""",
                        (status, code, reason or None, ended_at if ended_at is not None else now,
                         int(collection_complete), worker_reason or None, job_id))
+            if job["status"] == "archive_failed":
+                db.execute("DELETE FROM job_archive_retries WHERE job_id=?", (job_id,))
             if job["vmindex"] is not None:
                 slot_status = "offline" if code == 20 else "idle"
                 db.execute("UPDATE instances SET status=?,job_id=NULL,reason=?,updated_at=? WHERE vmindex=? AND job_id=?",
@@ -854,6 +914,9 @@ class Store:
             raise ControlError("job_stopping", "任务正在停止，请结束后重试")
         if job and job["status"] == "needs_reconcile":
             raise ControlError("reconcile_required", "遗留任务需要对账")
+        if not job and self.row("""SELECT 1 FROM jobs j JOIN targets t ON t.id=j.target_id
+                WHERE t.id=? AND j.session_key=t.session_key AND j.status='archive_failed'""", (target_id,)):
+            raise ControlError("reconcile_required", "本场录制已经退出，请到原任务重试归档")
         return dict(target_id=target_id, job_id=job["id"], outcome="existing") if job else None
 
     def apply_control(self, command, now):
@@ -911,8 +974,10 @@ class Store:
             session_ledger.close_session(db, subject, session, "manual_stop")
             return dict(target_id=subject, session_key=session, outcome="already_stopped" if already else "stop_requested" if affected else "intent_cancelled", affected_job_ids=affected, reconcile_job_ids=reconcile)
         if kind == "reconcile":
-            jobs = self.rows("SELECT id FROM jobs WHERE status='needs_reconcile'" + (" AND id=?" if subject else ""), (subject,) if subject else ())
+            jobs = self.rows("""SELECT id FROM jobs WHERE (status IN ('needs_reconcile','archive_failed')
+                OR id IN (SELECT job_id FROM archive_file_errors))""" + (" AND id=?" if subject else ""), (subject,) if subject else ())
             for job in jobs:
+                db.execute("UPDATE archive_file_errors SET retry_at=0 WHERE job_id=?", (job["id"],))
                 db.execute("UPDATE jobs SET reconcile_requested=1 WHERE id=?", (job["id"],))
             return dict(job_ids=[j["id"] for j in jobs], outcome="reconcile_requested" if jobs else "not_required")
         if kind == "instance":

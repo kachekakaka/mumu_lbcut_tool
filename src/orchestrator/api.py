@@ -86,7 +86,7 @@ class Timed(Pagination):
 class Jobs(Timed):
     active: bool = True
     target_id: str | None = Field(default=None, max_length=128)
-    status: Literal["pending", "starting", "running", "stopping", "needs_reconcile", "finished", "finished_with_warnings", "failed", "cancelled"] | None = None
+    status: Literal["pending", "starting", "running", "stopping", "needs_reconcile", "archive_failed", "finished", "finished_with_warnings", "failed", "cancelled"] | None = None
 
 
 class Segments(Timed):
@@ -196,6 +196,7 @@ class JobResponse(StrictModel):
     finished_segment_count: int
     aborted_segment_count: int
     reconcile_requested: bool
+    archive_problem: str | None = None
 
 
 class EventResponse(StrictModel):
@@ -224,6 +225,10 @@ class QualityResponse(StrictModel):
 
 
 class SegmentResponse(StrictModel):
+    interruption_reason: ReasonResponse | None = None
+    playback_state: str | None = None
+    playback_error: str | None = None
+    playable_duration_sec: float | None = None
     retry_failure: ReasonResponse | None = None
     resumed_index: int | None = None
     file_hint: str | None = None

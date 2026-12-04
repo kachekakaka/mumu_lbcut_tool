@@ -34,7 +34,7 @@ class LiveSurface:
 
 
 def parse_windows(text: str) -> list[AppWindow]:
-    """解析 `dumpsys window windows` 的窗口列表（自顶向下）。"""
+    """解析按焦点窗口编号取得的 Window 详情。"""
     text = (text or '').replace('\r', '')
     heads = list(_HEADER.finditer(text))
     windows = []
@@ -54,35 +54,66 @@ def parse_windows(text: str) -> list[AppWindow]:
     return windows
 
 
-def parse_focus(text: str) -> tuple[str | None, str, str]:
-    """从 `dumpsys window displays` 读取焦点窗口 ID、焦点 Activity 记录 ID 与类名。"""
+@dataclass(frozen=True)
+class InputFocus:
+    display: int
+    user: int
+    window_id: str
+    title: str
+    record: str
+    component: str
+    task: str
+
+    @property
+    def activity(self):
+        package, name = self.component.split('/', 1)
+        return package + name if name.startswith('.') else name
+
+    @property
+    def owns_component_window(self):
+        package = self.component.split('/', 1)[0]
+        return self.title in (self.component, f'{package}/{self.activity}')
+
+
+def parse_focus(text: str) -> InputFocus | None:
+    """只认 InputDispatcher 当前焦点分区，不采信历史事件或其他显示屏。"""
     text = (text or '').replace('\r', '')
-    window = re.search(r'mCurrentFocus=Window\{(\w+) u\d+ [^}]*\}', text)
-    app = re.search(r'mFocusedApp=ActivityRecord\{(\w+) u\d+ ([\w.]+)/([\w.$]+)', text)
-    if not app:
-        return (window.group(1) if window else None), '', ''
-    package, name = app.group(2), app.group(3)
-    activity = package + name if name.startswith('.') else name
-    return (window.group(1) if window else None), app.group(1), activity
+    active = re.findall(r'^[ \t]*FocusedDisplayId:[ \t]*(\d+)[ \t]*$', text, re.M)
+    if len(active) != 1:
+        return None
+    def current(section):
+        blocks = re.findall(r'^[ \t]*' + section + r':[ \t]*\n((?:[ \t]+displayId=[^\n]*\n?)*)', text, re.M)
+        if len(blocks) != 1:
+            return None
+        names = re.findall(r"^[ \t]*displayId=" + active[0] + r", name='([^'\n]+)'", blocks[0], re.M)
+        return names[0] if len(names) == 1 else None
+    app = re.fullmatch(r'ActivityRecord\{([\da-fA-F]+) u(\d+) ([\w.$]+/[\w.$]+) t(\d+)(?: [^}]*)?\}',
+                       current('FocusedApplications') or '')
+    window = re.fullmatch(r'([\da-fA-F]{3,16}) (.+)', current('FocusedWindows') or '')
+    if not app or not window:
+        return None
+    return InputFocus(int(active[0]), int(app[2]), window[1], window[2], app[1], app[3], app[4])
 
 
-def classify_live_surface(windows_text: str, displays_text: str) -> LiveSurface:
+def classify_live_surface(windows_text: str, focus: InputFocus | None) -> LiveSurface:
     """焦点在直播 Activity 的非基础窗口上才算遮挡面板；证据不一致一律视为未知。"""
-    focus_id, app_record, activity = parse_focus(displays_text)
-    windows = parse_windows(windows_text)
-    if not activity or not windows:
-        return LiveSurface(activity, None, (), False)
+    if focus is None:
+        return LiveSurface('', None, (), False)
+    activity = focus.activity
     if LIVE_ACTIVITY not in activity:
-        return LiveSurface(activity, None, (), True)
-    focused = next((w for w in windows if w.window_id == focus_id), None)
+        return LiveSurface(activity, None, (), focus.owns_component_window)
+    focused = next((w for w in parse_windows(windows_text) if w.window_id == focus.window_id), None)
     if focused is None or focused.package != PACKAGE:
         # 焦点为空（切换中）或在系统窗口上：BACK 去向不确定，不能当作干净页面。
         return LiveSurface(activity, None, ('focus=' + (focused.title if focused else 'none'),), False)
-    if focused.activity_record != app_record:
+    if focused.activity_record != focus.record:
         return LiveSurface(activity, None, ('focus_record_mismatch',), False)
-    if focused.window_type == 'BASE_APPLICATION':
-        return LiveSurface(activity, None, (), LIVE_ACTIVITY in focused.title)
     if not focused.visible:
         return LiveSurface(activity, None, ('focus_not_visible',), False)
+    if focused.window_type == 'BASE_APPLICATION':
+        return LiveSurface(activity, None, (), focus.owns_component_window and LIVE_ACTIVITY in focused.title)
+    if focused.window_type not in ('APPLICATION', 'APPLICATION_PANEL', 'APPLICATION_ATTACHED_DIALOG',
+                                    'APPLICATION_SUB_PANEL', 'APPLICATION_ABOVE_SUB_PANEL'):
+        return LiveSurface(activity, None, ('window_type=' + focused.window_type,), False)
     return LiveSurface(activity, PANEL_WINDOW,
                        ('type=' + focused.window_type, 'frame=' + focused.frame), True)

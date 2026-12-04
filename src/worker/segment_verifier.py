@@ -1,5 +1,5 @@
 """切片双轨/容器校验与不覆盖归档；短尾片大小不是完整性判据。"""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import logging
 import math
@@ -22,6 +22,24 @@ class SegmentValidationResult:
     size_mb: float = 0.0
     is_short_tail: bool = False
     reject_reason: str = ""
+    # 相对于容器起点的实际轨道区间，供 FFmpeg 的输入端 -ss 使用。
+    track_bounds: dict[str, tuple[float, float]] = field(default_factory=dict)
+    # 只有音视频首尾均已解码的文件才带这份身份，供调度端识别同名替换。
+    decoded_file: tuple[int, int, int, int] | None = None
+
+
+def _track_bounds(streams, container):
+    bounds = {}
+    for kind in ("video", "audio"):
+        track = next((s for s in streams if s.get("codec_type") == kind), {})
+        try:
+            start = float(track["start_time"]) - float(container["start_time"])
+            end = start + float(track["duration"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if math.isfinite(start) and math.isfinite(end) and end > max(0.0, start):
+            bounds[kind] = (max(0.0, start), end)
+    return bounds
 
 
 def verify_segment_file(file_path: Path, min_size_bytes: int = 0,
@@ -47,17 +65,19 @@ def verify_segment_file(file_path: Path, min_size_bytes: int = 0,
     if require_mp4:
         cmd += ["-f", "mp4"]
     cmd += ["-show_entries",
-           "stream=codec_type,codec_name,duration,nb_frames:format=duration,size",
+           "stream=codec_type,codec_name,start_time,duration,nb_frames:format=start_time,duration,size",
            "-of", "json", str(file_path)]
     try:
-        output = run_command(cmd, timeout=timeout)
+        output = run_command(cmd, timeout=timeout, isolate_console=True)
         if output.exit_code != 0:
             raise ValueError(f"ffprobe 解析损坏: {output.stderr[:160]}")
         data = json.loads(output.stdout)
         streams = data.get("streams", [])
         result.has_video = any(s.get("codec_type") == "video" for s in streams)
         result.has_audio = any(s.get("codec_type") == "audio" for s in streams)
-        result.duration = float(data.get("format", {}).get("duration", 0))
+        container = data.get("format", {})
+        result.duration = float(container.get("duration", 0))
+        result.track_bounds = _track_bounds(streams, container)
         if not result.has_video:
             result.reject_reason = "视频轨缺失"
         elif not result.has_audio:
@@ -107,6 +127,53 @@ def _fragment_end(path: Path, salvage: bool) -> int | None:
     return end
 
 
+def _run_media(cmd, stage, timeout):
+    output = run_command(cmd, timeout=timeout, isolate_console=True)
+    if output.exit_code != 0:
+        raise ValueError(f"{stage}失败（退出码 {output.exit_code}）：{output.stderr.strip()[-400:]}")
+    return output
+
+
+def _decode_track_edges(ffmpeg, path, result):
+    bounds = result.track_bounds
+    if len(bounds) == 2:
+        video, audio = bounds["video"], bounds["audio"]
+        if min(video[1], audio[1]) <= max(video[0], audio[0]):
+            raise ValueError("音视频两轨没有共同的播放区间")
+    for kind, selector, label, metric in (("video", "v", "视频", "frame"), ("audio", "a", "音频", "out_time_us")):
+        # 缺少轨道时间戳时仍须在容器首尾取得真实解码输出。
+        start, end = bounds.get(kind, (0.0, result.duration))
+        for offset in dict.fromkeys((start, max(start, end - 2))):
+            stage = f"{label}轨{'起点' if offset == start else '末尾'}解码（{offset:.3f} 秒）"
+            output = _run_media([ffmpeg, "-nostdin", "-v", "error", "-xerror", "-ss", str(offset),
+                                 "-i", str(path), "-t", "2", "-map", f"0:{selector}:0",
+                                 "-abort_on", "empty_output_stream", "-progress", "pipe:1",
+                                 "-f", "null", "-"], stage, 15)
+            values = (line.partition("=")[2].strip() for line in output.stdout.splitlines()
+                      if line.startswith(metric + "="))
+            if not any(v.isdecimal() and int(v) > 0 for v in values):
+                raise ValueError(f"{stage}没有有效输出")
+
+
+def media_file_identity(path):
+    info = path.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def verify_playable_mp4(path, ffprobe_exe):
+    """对已停止写入的原片只读核验。元数据通过后还须从两轨首尾解出数据。"""
+    before = media_file_identity(path)
+    result = verify_segment_file(path, ffprobe_exe=ffprobe_exe, require_mp4=True)
+    if not result.is_valid:
+        raise ValueError(result.reject_reason)
+    probe = Path(ffprobe_exe)
+    _decode_track_edges(str(probe.with_name("ffmpeg" + probe.suffix)), path, result)
+    if media_file_identity(path) != before:
+        raise ValueError("校验期间原片已变化")
+    result.decoded_file = before
+    return result
+
+
 def prepare_recorded_mp4(path, ffprobe_exe=None, *, salvage=False):
     """同目录校验副本后原子提交。失败和整理途中退出均保留源片。"""
     original = path.stat()
@@ -123,25 +190,23 @@ def prepare_recorded_mp4(path, ffprobe_exe=None, *, salvage=False):
                 tmp = Path(out.name)
             # subfile 只向解复用器开放最后一个完整 mdat 以前的字节，含寻址能力。
             # scrcpy 的 AAC 包可能全部缺少关键帧标记。流复制须从首包保留音频。
-            run_command([ffmpeg, "-nostdin", "-v", "error", "-xerror", "-y", "-end", str(end),
+            _run_media([ffmpeg, "-nostdin", "-v", "error", "-xerror", "-y", "-end", str(end),
                          "-i", "subfile:" + str(path.resolve()), "-map", "0:v:0", "-map", "0:a:0",
-                         "-c", "copy", "-copyinkf:a:0", "-f", "mp4", str(tmp)], timeout=180, check=True)
+                         "-c", "copy", "-copyinkf:a:0", "-f", "mp4", str(tmp)], "MP4 转封装", 180)
             check_path = tmp
-        result = verify_segment_file(check_path, ffprobe_exe=probe, require_mp4=True)
-        if not result.is_valid:
-            raise ValueError(result.reject_reason)
-        for offset in (0, max(0, result.duration - 2)):
-            decoded = run_command([ffmpeg, "-nostdin", "-v", "error", "-xerror", "-ss", str(offset),
-                                   "-i", str(check_path), "-t", "2", "-map", "0:v:0", "-map", "0:a:0",
-                                   "-abort_on", "empty_output_stream", "-progress", "pipe:1",
-                                   "-f", "null", "-"], timeout=15, check=True)
-            if not any(int(line.split("=")[1]) > 0 for line in decoded.stdout.splitlines() if line.startswith("frame=")):
-                raise ValueError("切片首尾视频无法解码")
+        result = verify_playable_mp4(check_path, probe)
         after = path.stat()
         if not os.path.samestat(original, after) or (original.st_size, original.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
             raise ValueError("整理期间原片已变化")
         if tmp:
             os.replace(tmp, path)
+        if "video" in result.track_bounds and "audio" in result.track_bounds:
+            video_start, video_end = result.track_bounds["video"]
+            audio_start, audio_end = result.track_bounds["audio"]
+            duration_delta = (audio_end - audio_start) - (video_end - video_start)
+            logger.info("切片双轨首尾解码通过 %s 视频终点 %.3f 秒，音频终点 %.3f 秒，"
+                        "终点差 %+.3f 秒，时长差 %+.3f 秒（音频减视频）",
+                        path.name, video_end, audio_end, audio_end - video_end, duration_delta)
         return result
     finally:
         if tmp:

@@ -5,6 +5,7 @@ import logging
 import os
 from pathlib import Path
 import queue
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -247,7 +248,7 @@ class Scheduler:
         self._drain_events()
         for job_id, (future, code, context) in list(self._media_repairs.items()):
             if future.done():
-                self._finish_recording(job_id, code, context, future.result())
+                self._finish_recording(job_id, code, context, future)
         for job_id, context in list(self._replay_contexts.items()):
             if job_id in self._media_repairs:
                 continue
@@ -725,14 +726,19 @@ class Scheduler:
             self.store.mark_launched(job_id, handle, str(journal), self.clock())
 
     def reconcile(self, selected_job: str | None = None):
-        sql = "SELECT * FROM jobs WHERE status IN ('starting','running','stopping','needs_reconcile')"
+        sql = "SELECT * FROM jobs WHERE status IN ('starting','running','stopping','needs_reconcile','archive_failed')"
         params = ()
         if selected_job:
             sql += " AND id=?"
             params = (selected_job,)
         for job in self.store.rows(sql, params):
             job_id = job["id"]
-            if job_id in self._handles or job_id in self._verifying or job_id in self._replays:
+            if job_id in self._handles or job_id in self._verifying or job_id in self._replays or job_id in self._media_repairs:
+                continue
+            if job["status"] == "archive_failed":
+                retry = self.store.row("SELECT * FROM job_archive_retries WHERE job_id=?", (job_id,))
+                if retry and self.process_probe(job) == "absent":
+                    self._finish_recording(job_id, retry["process_code"], retry["context"])
                 continue
             if not job["event_log_path"] and not job["pid"] and job["status"] in ("starting", "stopping"):
                 self.store.finish_job(job_id, 0, self.clock(), True, "cancelled_before_launch")
@@ -774,11 +780,6 @@ class Scheduler:
         job_id = job["id"]
         if job_id in self._media_repairs:
             return
-        if job["recording_root"] and not Path(job["recording_root"]).is_dir():
-            reason = f"原录像根不可用：{job['recording_root']}"
-            if job["error_reason"] != reason:
-                self.store.mark_waiting_exit(job_id, self.clock(), reason=reason, quarantine=True)
-            return
         offset = self._replays.get(job_id, 0)
         path = Path(job["event_log_path"]) if job["event_log_path"] else None
         try:
@@ -815,13 +816,27 @@ class Scheduler:
             return
         self._finish_recording(job_id, process_code, context)
 
-    def _finish_recording(self, job_id, code, context, prepared=None):
-        pending = recording_archive.recover_unfinished(self.store, job_id, self.clock(), prepared)
-        if pending:
-            self._media_repairs[job_id] = (self._media_pool.submit(
-                recording_archive.prepare_interrupted_files, pending), code, context)
-            return
-        self.store.finish_worker(job_id, self.clock(), code, context)
+    def _finish_recording(self, job_id, code, context, media_future=None):
+        job = self.store.row("SELECT * FROM jobs WHERE id=?", (job_id,))
+        try:
+            prepared = media_future.result() if media_future is not None else None
+            if job["recording_root"] and not Path(job["recording_root"]).is_dir():
+                raise OSError(f"原录像根不可用：{job['recording_root']}")
+            pending = recording_archive.recover_unfinished(self.store, job_id, self.clock(), prepared)
+            if pending:
+                self._media_repairs[job_id] = (self._media_pool.submit(
+                    recording_archive.prepare_interrupted_files, pending), code, context)
+                return
+            self.store.finish_worker(job_id, self.clock(), code, context)
+        except sqlite3.Error:
+            raise  # 存储故障仍由主控保护事务和事件日志。
+        except Exception as exc:
+            logger.exception("任务 %s 归档失败", job_id)
+            if self.process_probe(job) == "absent":
+                self.store.defer_archive(job_id, self.clock(), code, context, str(exc) or type(exc).__name__)
+            elif job["status"] != "archive_failed":
+                self.store.mark_waiting_exit(job_id, self.clock(), quarantine=True,
+                                             reason=f"归档失败，录制进程退出待核对：{exc}")
         self._media_repairs.pop(job_id, None)
         self._forget_worker(job_id)
 
@@ -833,7 +848,7 @@ class Scheduler:
 
     def tick(self):
         self._collect()
-        recording_archive.publish(self.store)
+        recording_archive.publish(self.store, scheduled=True)
         if self._shutdown:
             return
         self._commands()
@@ -853,7 +868,7 @@ class Scheduler:
         self._reconcile_targets()
         self._dispatch()
         self._collect()
-        recording_archive.publish(self.store)
+        recording_archive.publish(self.store, scheduled=True)
         self._session_titles()
 
     def close(self, timeout_sec: float = 70.0, *, preserve_ledger=False):

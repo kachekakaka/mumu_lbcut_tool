@@ -1,0 +1,5 @@
+  FocusedDisplayId: 0
+  FocusedApplications:
+    displayId=0, name='ActivityRecord{209933955 u0 com.ss.android.ugc.aweme/.live.LivePlayActivity t140}', dispatchingTimeout=25000ms
+  FocusedWindows:
+    displayId=0, name='9dafb9f com.ss.android.ugc.aweme/com.ss.android.ugc.aweme.live.LivePlayActivity'

@@ -77,9 +77,11 @@ def test_starved_probe_expires_without_future_and_override_remains_unconfirmed()
 def test_readonly_probe_checks_context_and_never_touches_navigation_state():
     nav=WorkerNavigator.__new__(WorkerNavigator)
     nav._operation_deadline=123
-    live=('mCurrentFocus=Window{13b u0 com.ss.android.ugc.aweme/com.ss.android.ugc.aweme.live.LivePlayActivity}\n'
-          'mFocusedApp=ActivityRecord{aa u0 com.ss.android.ugc.aweme/.live.LivePlayActivity t9}')
-    dump=f'TASK app id=9\n  ACTIVITY com.ss.android.ugc.aweme/.live.LivePlayActivity aa\n mArguments=Bundle[{{live_backend_roomid={A}, is_LiveRoomFragment=true, live.intent.extra.USER_ID={UID}}}]'
+    live=("  FocusedDisplayId: 0\n  FocusedWindows:\n    displayId=0, name='13b com.ss.android.ugc.aweme/com.ss.android.ugc.aweme.live.LivePlayActivity'\n"
+          "  FocusedApplications:\n    displayId=0, name='ActivityRecord{aa u0 com.ss.android.ugc.aweme/.live.LivePlayActivity t9}'\n")
+    fragment = (f' mFragmentId=#abc\n mState=7 mBackStackNesting=0\n mAdded=true mRemoving=false mFromLayout=false\n'
+                f' mHidden=false mDetached=false mMenuVisible=true\n mArguments=Bundle[{{live_backend_roomid={A}, is_LiveRoomFragment=true, live.intent.extra.USER_ID={UID}}}]')
+    dump=f'TASK app id=9\n  ACTIVITY com.ss.android.ugc.aweme/.live.LivePlayActivity aa userId=0 displayId=0(type=INTERNAL)\n'+fragment
     replies=iter([live,dump,live])
     calls=[]
     def run(*args,**kw):
@@ -89,20 +91,26 @@ def test_readonly_probe_checks_context_and_never_touches_navigation_state():
     result=nav.inspect_live_identity(time.monotonic()+3)
     assert result.evidence.room_id==A and nav._operation_deadline==123
     assert [args[2:] for args,kw in calls]==[
-        ('window','displays'),('activity','com.ss.android.ugc.aweme/.live.LivePlayActivity'),('window','displays')]
+        ('input',),('activity','com.ss.android.ugc.aweme/.live.LivePlayActivity'),('input',)]
     replies=iter([live,dump,live.replace('aa u0','bb u0')])
     assert nav.inspect_live_identity(time.monotonic()+3).evidence is None
+    for stale in (dump.replace('displayId=0','displayId=1'), dump.replace('mState=7','mState=5'),
+                  dump.replace('mHidden=false','mHidden=true'), dump.replace('mRemoving=false','mRemoving=true')):
+        replies = iter([live, stale, live])
+        assert nav.inspect_live_identity(time.monotonic()+3).evidence is None
+    replies = iter([live, dump+'\n'+fragment.replace(UID,'9999').replace('mAdded=true','mAdded=false'), live])
+    assert nav.inspect_live_identity(time.monotonic()+3).evidence.anchor_uid == UID
     replies=iter([live,dump.replace('id=9','id=8'),live])
     assert nav.inspect_live_identity(time.monotonic()+3).evidence is None
     replies=iter([live,dump.replace('LivePlayActivity aa','LivePlayActivity bb'),live])
     assert nav.inspect_live_identity(time.monotonic()+3).evidence is None
     replies=iter([live,dump,live.replace('13b','123')])
     assert nav.inspect_live_identity(time.monotonic()+3).reason=='page_changed'
-    for display in ('', live.replace('Window{13b', 'null #'), live.replace('u0 com.ss', 'u0 other', 1)):
+    for display in ('', live.replace("name='13b", "name='null #"), live.replace('u0 com.ss', 'u0 other', 1)):
         calls.clear()
         replies=iter([display])
         assert nav.inspect_live_identity(time.monotonic()+3).evidence is None
-        assert [args[2:] for args,kw in calls]==[('window','displays')]
+        assert [args[2:] for args,kw in calls]==[('input',)]
 
 
 def test_failed_window_query_logs_start_and_end(monkeypatch, tmp_path):
@@ -119,12 +127,12 @@ def test_failed_window_query_logs_start_and_end(monkeypatch, tmp_path):
     diag.configure(True, 1)
     try:
         with pytest.raises(TimeoutError):
-            client.run_adb('shell', 'dumpsys', 'window', 'displays')
+            client.run_adb('shell', 'dumpsys', 'input')
     finally:
         diag.finish_task()
     start, = [line for line in lines if '查询开始' in line]
     end, = [line for line in lines if '查询结束' in line]
-    assert 'serial=127.0.0.1:16416 target=window displays' in start
+    assert 'serial=127.0.0.1:16416 target=input' in start
     assert start.split('查询开始 ')[1].split(' job=')[0] in end
     assert ' end=' in end and 'status=timeout' in end
 
@@ -385,9 +393,28 @@ def test_reset_or_missing_pts_backmarks_entire_epoch_even_after_finished(tmp_pat
         assert [e['segment_index'] for e in rows()]==[2]
         media[0]=5
         s.mark_identity_risk()
-        assert [e['segment_index'] for e in rows()]==[2,1]
+        assert [e['segment_index'] for e in rows()]==[2,1,2]
+        assert rows()[0]['position_kind']=='media' and rows()[-1]['position_kind']=='unknown'
         s.ledger[3]=dict(epoch=1,closed=True,start_pts=None,end_pts=None,terminal=True)
         s.apply_identity_risks()
-        assert [e['segment_index'] for e in rows()]==[2,1,3]
+        assert [e['segment_index'] for e in rows()]==[2,1,2,3]
     finally:
         s.identity_probes.shutdown();s.probes.shutdown();s.pool.shutdown()
+
+
+def test_wall_clock_jump_invalidates_previous_positions_only_once(monkeypatch):
+    from src.worker import continuous_session as module
+    clock = [1000., 20.]
+    monkeypatch.setattr(module, 'time', SimpleNamespace(time=lambda: clock[0], monotonic=lambda: clock[1]))
+    session = module.ContinuousSession.__new__(module.ContinuousSession)
+    session.epoch, session.identity_invalid_timeline, session.identity_risks = 1, set(), {1: []}
+    invalidated = []
+    session.apply_identity_risks = lambda *,epoch: invalidated.append(epoch)
+    session.observe_wall_clock()
+    clock[:] = [1010.,30.]
+    session.observe_wall_clock()
+    assert not invalidated
+    clock[:] = [999.,31.]
+    session.observe_wall_clock()
+    session.observe_wall_clock()
+    assert invalidated == [1]

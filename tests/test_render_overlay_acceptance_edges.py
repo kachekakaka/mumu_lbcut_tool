@@ -24,7 +24,7 @@ def test_final_anchor_click_gets_read_only_confirmation(monkeypatch):
     after='* Hist #1: ActivityRecord{profile u0 com.ss.android.ugc.aweme/.profile.ui.UserProfileActivity t42}\n Intent { dat=aweme://user/profile?uid=100&room_id=200&anchor_id=100&previous_page=live }\n'+before
     dumps=iter([before,after]);taps=[]
     def adb(*args,**kwargs):
-        if args[:4]==('shell','dumpsys','activity','top'):return ''
+        if args[:4]==('shell','dumpsys','activity','com.ss.android.ugc.aweme/.live.LivePlayActivity'):return ''
         if args[:4]==('shell','dumpsys','activity','activities'):return next(dumps)
         if args[:3]==('shell','input','tap'):taps.append(args[3:])
         return ''
