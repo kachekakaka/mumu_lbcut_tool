@@ -64,7 +64,7 @@ function segment(jobId: string, index: number, status: string, extra: Partial<Se
     file_path: `D:\\mumu_test\\out\\${jobId}\\seg_${index}.mp4`, duration_sec: status === 'started' ? null : 1800,
     file_size_mb: status === 'started' ? null : 812.4, is_final: false, reason: null, created_at: t0 - 3500 + index * 1800,
     started_at: t0 - 3500 + index * 1800, ended_at: status === 'started' ? null : t0 - 1700 + index * 1800, updated_at: t0 - 60,
-    quality_flags: [], ...extra,
+    quality_flags: [], saved_offline_tail: false, ...extra,
   }
 }
 

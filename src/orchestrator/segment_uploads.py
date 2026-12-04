@@ -121,6 +121,7 @@ class SegmentUploads:
                     account_id = saved["account"]["id"]
         return {"deployment": deployment, "accounts": accounts, "filename": filename,
                 "duration_sec": row["duration_sec"], "quality_flags": clip["quality_flags"],
+                "saved_offline_tail": row["saved_offline_tail"],
                 "defaults": defaults, "account_id": account_id}
 
     @staticmethod

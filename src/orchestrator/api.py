@@ -242,6 +242,7 @@ class SegmentResponse(StrictModel):
     duration_sec: float | None
     file_size_mb: float | None
     is_final: bool
+    saved_offline_tail: bool
     reason: ReasonResponse | None
     created_at: float
     started_at: float | None

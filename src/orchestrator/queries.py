@@ -37,6 +37,8 @@ JOB_SQL = """SELECT j.*,t.nickname,t.raw target_raw,
     ORDER BY e.rowid)) recovery_events_json
  FROM jobs j LEFT JOIN targets t ON t.id=j.target_id"""
 SEGMENT_SQL = """SELECT s.*,j.target_id,j.recording_root,t.nickname,t.raw target_raw,
+ (s.status='finished' AND s.is_final=1 AND s.archive_state='archived' AND j.stop_reason='anchor_offline'
+  AND tc.confirmed_at>=tc.first_ended) saved_offline_tail,
  terminal.payload terminal_event,measurement.payload measured_event,
  EXISTS(SELECT 1 FROM events other WHERE json_type(measurement.payload,'$.decoded_file')='array'
    AND other.job_id=s.job_id AND other.kind='segment_measured'
@@ -51,6 +53,7 @@ SEGMENT_SQL = """SELECT s.*,j.target_id,j.recording_root,t.nickname,t.raw target
  COALESCE(s.started_at,s.created_at) sort_time, p.started_at playback_origin,p.job_id IS NULL legacy_clock,
  CASE WHEN r.confirmed=1 THEN r.resumed_index END resumed_index,r.last_failure retry_failure
  FROM segments s JOIN jobs j ON j.id=s.job_id LEFT JOIN targets t ON t.id=j.target_id
+ LEFT JOIN tail_room_checks tc ON tc.job_id=s.job_id
  LEFT JOIN segment_playback p ON p.job_id=s.job_id AND p.segment_index=s.segment_index
  LEFT JOIN segment_recoveries r ON r.job_id=s.job_id AND r.segment_index=s.segment_index
  LEFT JOIN events opening ON opening.rowid=(
@@ -211,6 +214,7 @@ def interrupted_playback(row, terminal, measured):
 def segment_object(row):
     data = fields(row, "job_id,target_id,nickname,target_raw,segment_index,status,file_path,duration_sec,file_size_mb,is_final,reason,created_at,started_at,ended_at,updated_at")
     data["is_final"] = bool(data["is_final"])
+    data["saved_offline_tail"] = bool(row["saved_offline_tail"])
     data["reason"] = reason_object(data["reason"])
     if row['status'] == 'tail_pending' and row['retry_failure']:
         data['retry_failure'] = reason_object(row['retry_failure'])

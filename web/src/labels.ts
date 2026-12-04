@@ -179,8 +179,9 @@ export function exitCodeLabel(code: number | null | undefined): string {
   return label ? `${code} ${label}` : String(code)
 }
 
-export function qualityFlagLabel(flag: string | null | undefined): string {
+export function qualityFlagLabel(flag: string | null | undefined, savedOfflineTail = false): string {
   if (!flag) return '未知标记'
+  if (flag === 'terminal_stall' && savedOfflineTail) return '尾片已保存，末段无新画面'
   if (flag.startsWith('overlay_')) {
     const kind = flag.slice('overlay_'.length)
     return `遮挡：${OVERLAY_KIND[kind] ?? kind}`

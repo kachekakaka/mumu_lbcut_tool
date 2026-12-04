@@ -27,6 +27,7 @@ export interface UploadContext {
   filename: string
   duration_sec: number | null
   quality_flags: QualityFlag[]
+  saved_offline_tail: boolean
   defaults: Parameters
   account_id?: string | null
 }

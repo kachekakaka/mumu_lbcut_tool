@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import type { Segment } from '../api/types'
+import type { QualityFlag, Segment } from '../api/types'
 import { arrangementStatus, segmentUploads } from '../api/segmentUploads'
 import type { Arrangement, Parameters, Preview, UploadContext } from '../api/segmentUploads'
 import { qualityFlagLabel } from '../labels'
@@ -22,6 +22,10 @@ const quality = ref(false)
 const revise = ref<string>()
 const selected = computed(() => context.value?.accounts.find(a => a.id === accountId.value))
 let generation = 0
+
+function qualityLabels(flags: QualityFlag[]) {
+  return flags.map(f => qualityFlagLabel(f.flag, context.value?.saved_offline_tail)).join('、')
+}
 
 async function run(action: (current: number) => Promise<void>) {
   if (busy.value) return
@@ -139,7 +143,7 @@ defineExpose({ show })
         </dl>
         <el-alert v-for="warning in preview.warnings" :key="warning" :title="warning" type="warning" :closable="false" />
         <el-checkbox v-if="preview.quality_flags.length" v-model="quality">
-          已核对质量提示（{{ preview.quality_flags.map(f => qualityFlagLabel(f.flag)).join('、') }}）
+          已核对质量提示（{{ qualityLabels(preview.quality_flags) }}）
         </el-checkbox>
         <div class="actions">
           <el-button :disabled="busy" @click="preview = undefined; error = ''">返回修改</el-button>
@@ -158,7 +162,7 @@ defineExpose({ show })
       </template>
       <template v-else-if="context && params">
         <p>{{ context.filename }}</p>
-        <p v-if="context.quality_flags.length">质量提示 · {{ context.quality_flags.map(f => qualityFlagLabel(f.flag)).join('、') }}</p>
+        <p v-if="context.quality_flags.length">质量提示 · {{ qualityLabels(context.quality_flags) }}</p>
         <el-alert v-if="!context.accounts.length" title="当前没有可选账号" type="warning" :closable="false" />
         <router-link v-if="!context.accounts.length" to="/accounts">打开上传平台账号</router-link>
         <el-form label-position="top" :disabled="busy" @submit.prevent="makePreview">

@@ -32,6 +32,7 @@ function sampleSegment(extra: Partial<Segment> = {}): Segment {
     duration_sec: 1800,
     file_size_mb: 250.5,
     is_final: false,
+    saved_offline_tail: false,
     reason: null,
     created_at: 1000,
     started_at: 1000,
@@ -69,6 +70,21 @@ describe('SegmentTable 桌面定位交互', () => {
     vi.unstubAllGlobals()
     connection.ok = null
     connection.system = null
+  })
+
+  it('尾片归档并确认下播后只替换末段卡顿文案，保留定位和其他质量提示', async () => {
+    const tail = sampleSegment({ is_final: true, quality_flags: [
+      { flag: 'terminal_stall', suspected_start_time: null, position_kind: 'media', offset_sec: 1143 },
+      { flag: 'low_frame_rate', suspected_start_time: null },
+    ] })
+    const wrapper = await renderTable([tail])
+    expect(wrapper.text()).toContain('末段画面卡顿 · 本片约 19:03 开始')
+    await wrapper.setProps({ items: [{ ...tail, saved_offline_tail: true }] })
+    expect(wrapper.text()).toContain('尾片已保存，末段无新画面 · 本片约 19:03 开始')
+    expect(wrapper.text()).not.toContain('末段画面卡顿')
+    expect(wrapper.text()).toContain('低帧率')
+    await wrapper.setProps({ items: [{ ...tail, saved_offline_tail: true, quality_flags: [] }] })
+    expect(wrapper.text()).not.toContain('末段无新画面')
   })
 
   it('本机发送成功后提示去桌面确认，不宣称已完成定位', async () => {

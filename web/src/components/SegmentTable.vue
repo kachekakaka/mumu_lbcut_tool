@@ -102,7 +102,7 @@ async function handleOpenFolder(row: Segment) {
       <template #default="{ row }">{{ row.is_final ? '是' : '否' }}</template>
     </el-table-column>
     <el-table-column label="质量标记" min-width="140">
-      <template #default="{ row }"><QualityFlags :flags="row.quality_flags" /></template>
+      <template #default="{ row }"><QualityFlags :flags="row.quality_flags" :saved-offline-tail="row.saved_offline_tail" /></template>
     </el-table-column>
     <el-table-column label="中止原因" min-width="140">
       <template #default="{ row }">{{ row.interruption_reason ? reasonLabel(row.interruption_reason)

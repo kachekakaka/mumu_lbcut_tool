@@ -189,6 +189,7 @@ export interface Segment {
   duration_sec: number | null
   file_size_mb: number | null
   is_final: boolean
+  saved_offline_tail: boolean
   reason: Reason | null
   created_at: number
   started_at: number | null

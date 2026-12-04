@@ -34,7 +34,7 @@ afterEach(() => {
 const segment: Segment = {
   job_id: 'job-1', target_id: 't1', nickname: '主播甲', target_raw: 'raw', segment_index: 1, status: 'finished',
   file_path: 'D:/x.mp4', duration_sec: 60, file_size_mb: 10, is_final: false, reason: null, created_at: 0, started_at: 0,
-  ended_at: 60, updated_at: 60, quality_flags: [{ flag: 'brand_new_flag', suspected_start_time: null }],
+  ended_at: 60, updated_at: 60, saved_offline_tail: false, quality_flags: [{ flag: 'brand_new_flag', suspected_start_time: null }],
   upload: { status: 'failed', attempts: 3, last_error: '网络超时', updated_at: 60 },
 }
 

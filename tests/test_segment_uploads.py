@@ -98,6 +98,25 @@ def test_preview_only_writes_yaml_and_repeat_confirmation_links_one_task(host):
     assert len(platform.tasks) == 1
 
 
+def test_upload_form_reads_current_saved_tail_without_changing_quality_flags(host):
+    client, _, store, job, _ = host
+    with client() as browser:
+        url = f"{BASE}/context/{job}/1"
+        with store.transaction() as db:
+            db.execute("UPDATE segments SET is_final=1,risk_json=? WHERE job_id=? AND segment_index=1",
+                       (json.dumps([{"flag": "terminal_stall"}]), job))
+        before = browser.get(url).json()
+        assert before["saved_offline_tail"] is False
+        with store.transaction() as db:
+            db.execute("UPDATE jobs SET stop_reason='anchor_offline' WHERE id=?", (job,))
+            db.execute("INSERT INTO tail_room_checks(job_id,first_ended,confirmed_at) VALUES(?,?,?)",
+                       (job, STARTED + 2, STARTED + 25))
+        after = browser.get(url).json()
+        assert after["saved_offline_tail"] is True
+        assert after["quality_flags"] == before["quality_flags"]
+        assert after["quality_flags"][0]["flag"] == "terminal_stall"
+
+
 def test_loopback_gate_and_offline_panel(host):
     client, platform, _, job, _ = host
     with client() as browser:

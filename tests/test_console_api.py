@@ -202,6 +202,42 @@ def test_segment_times_quality_alerts_and_beijing_day(api):
     assert client.get(f'/api/segments?from_time={midnight}&to_time={midnight+10}').json()['total'] == 1
 
 
+@pytest.mark.parametrize('observations,stop,archive,final,expected', [
+    (('ended', 'ended'), 'anchor_offline', 'archived', True, True),
+    (('live',), None, 'archived', True, False),
+    (('ended',), 'anchor_offline', 'archived', True, False),
+    (('ended', 'unknown'), 'anchor_offline', 'archived', True, False),
+    (('ended', 'ended'), 'manual_stop', 'archived', True, False),
+    (('ended', 'ended'), 'anchor_offline', 'published', True, False),
+    (('ended', 'ended'), 'anchor_offline', 'archived', False, False),
+])
+def test_saved_offline_tail_uses_job_confirmation_and_archive(api, observations, stop, archive, final, expected):
+    client, store, _, _ = api
+    target, job = seed(store)
+    with store.transaction() as db:
+        db.execute("UPDATE jobs SET status='running' WHERE id=?", (job,))
+    for n, status in enumerate(observations):
+        observe_room(store, target, ResolvedRoom('A', RoomStatus(status), room_id='1065'), 10 + 15*n)
+    with store.transaction() as db:
+        if stop:
+            db.execute("UPDATE jobs SET status='finished_with_warnings',stop_reason=? WHERE id=?", (stop, job))
+        db.execute("""INSERT INTO segments(job_id,segment_index,status,is_final,archive_state,risk_json,created_at,updated_at)
+            VALUES(?,5,'finished',?,?,?,5,30)""", (job, final, archive, json.dumps([{'flag': 'terminal_stall'}])))
+
+    def check():
+        params = {'job_id': job}
+        flat = client.get('/api/segments', params=params).json()['items'][0]
+        grouped = client.get('/api/segment-groups', params=params).json()['items'][0]['segments'][0]
+        assert grouped == flat
+        assert flat['saved_offline_tail'] is expected
+        assert [f['flag'] for f in flat['quality_flags']] == ['terminal_stall']
+
+    check()
+    if expected:
+        observe_room(store, target, ResolvedRoom('A', RoomStatus.LIVE, room_id='1066'), 60)
+        check()
+
+
 def test_segment_groups_page_by_job_and_filter_children(api):
     client, store, _, _ = api
     target, old = seed(store)
