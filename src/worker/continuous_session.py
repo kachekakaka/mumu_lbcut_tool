@@ -28,6 +28,17 @@ log=logging.getLogger(__name__)
 STATIC_MARK_SEC=10.0
 STATIC_RELOCATE_SEC=120.0
 EXIT_DEVICE_UNAVAILABLE=20
+SURFACE_INTERVAL = 10.0
+HOME_RECHECK_INTERVAL = 1.5
+
+
+def recording_page(observation):
+    activity = observation.get('activity')
+    if not activity or not observation.get('ui_available'):
+        return None
+    if observation.get('douyin_home'):
+        return 'home'
+    return 'live' if 'LivePlayActivity' in activity else 'other'
 
 
 @dataclass
@@ -134,7 +145,9 @@ class ContinuousSession:
         self.surface_gen=None
         self.last_surface=0.0
         self.last_clear_wall=time.time()
-        self.bad_pages=0
+        self.last_readable_page=None
+        self.home_admission = None
+        self.surface_admitted = False
         self.probe_failures=0
         self.last_heartbeat=0.0
         self.epoch=0
@@ -495,7 +508,9 @@ class ContinuousSession:
         c.current_generation_id = c.action_dispatcher.advance_generation()
         if hasattr(c._navigator, 'begin_capture'):
             c._navigator.begin_capture(c.current_generation_id)
-        self.bad_pages=0
+        self.last_readable_page=None
+        self.home_admission = None
+        self.surface_admitted = False
         self.probe_failures=0
         start_index=max(self.ledger,default=0)+1
         self.pipe=self.pipeline_factory(serial=self.serial,output_dir=c.task_output_dir,
@@ -805,6 +820,9 @@ class ContinuousSession:
     def recover(self,reason,relocate):
         c=self.c
         if c.stop_requested:return False
+        check_home = self.last_readable_page == 'home' and reason in (
+            'runtime_left_live_page', 'runtime_identity_unavailable')
+        home_confirmed = reason == 'runtime_left_live_page' and self.surface_admitted
         managed = bool(c.config.session_key and reason in (
             'capture_process_exited', 'video_frozen', 'file_progress_stalled', 'device_offline'))
         if self.identity.conflict_since is not None or self.identity.recovery_reason(self.clock()):
@@ -836,7 +854,7 @@ class ContinuousSession:
         self.end_epoch(interrupted=reason)
         if c.config.session_key and not managed and not c._consume_recovery_budget(self.collect):
             raise InterruptedError("恢复等待已停止")
-        if not managed and c._wait_reason == "恢复过于频繁，正在冷却":
+        if not managed and not check_home and c._wait_reason == "恢复过于频繁，正在冷却":
             serial = c._wait_for_admission(c._device_manager, self.adb, on_poll=self.collect)
             if serial != self.serial:
                 c._bind_device(serial, self.adb)
@@ -876,6 +894,10 @@ class ContinuousSession:
                 relocate = True
                 action = 'relocate_target'
         if c.stop_requested:return False
+        if check_home:
+            self.identity_checkpoint = None
+            relocate = self._wait_for_home_reentry(home_confirmed)
+            action = 'relocate_target' if relocate else 'restart_capture'
         if relocate:
             self.identity_checkpoint=None
             landing=c._locate_target_room()
@@ -885,7 +907,6 @@ class ContinuousSession:
                     self.device_lost();return False
                 c._exit_code=c._landing_exit_code(landing.reason)
                 c._failure_reason=landing.reason;c._fatal_error=True;c.request_stop();return False
-        self.bad_pages=0
         try:
             if (not local_restart or relocate) and not self.start_epoch():return False
         except InterruptedError:
@@ -901,6 +922,41 @@ class ContinuousSession:
         c.emitter.emit(RoomIdentityCheckEvent(action='capture_recovered',reason=reason,
             generation_id=c.current_generation_id,recovered_at=time.time()))
         return True
+
+    def _wait_for_home_reentry(self, home_confirmed):
+        """旧采集已退出。按原任务核对本场直播，等待期间页面可能已由用户切回。"""
+        c = self.c
+        if (home_confirmed and c._wait_reason != "恢复过于频繁，正在冷却"
+                and self.clock() - self.last_surface < HOME_RECHECK_INTERVAL):
+            return True
+        previous_page = None
+        while not c.stop_requested:
+            serial = c._wait_for_admission(c._device_manager, self.adb, on_poll=self.collect)
+            if c.stop_requested:
+                break
+            if serial != self.serial:
+                c._bind_device(serial, self.adb)
+                self.serial = serial
+                previous_page = None
+            try:
+                page = recording_page(c._navigator.inspect_live_surface())
+            except Exception:
+                page = None
+            if c.stop_requested:
+                break
+            if page == 'live':
+                self.identity.suspect(self.clock(), 'startup_identity_recheck')
+                return False
+            if page is not None and page == previous_page:
+                return True
+            previous_page = page
+            interval = HOME_RECHECK_INTERVAL if page == 'home' else SURFACE_INTERVAL
+            until = self.clock() + interval
+            while not c.stop_requested and self.clock() < until:
+                c.wait_status("等待确认抖音前台窗口")
+                self.collect()
+                self.sleep(min(.25, max(0, until - self.clock())))
+        raise InterruptedError("退房复查已停止")
 
     def interrupted_candidates(self, since):
         return tuple(i for i, row in self.ledger.items() if row['epoch'] >= since and 'tail' in row)
@@ -1045,25 +1101,40 @@ class ContinuousSession:
 
     def poll_surface(self):
         c=self.c
+        if c.stop_requested:return
         now=self.clock()
         if self.surface_future is not None and self.surface_future.done():
             try:observation=self.surface_future.result()
             except Exception:observation={'activity':'','ui_available':False}
             self.surface_future=None
             if self.surface_gen!=c.current_generation_id:return
-            activity=observation.get('activity','')
-            if not activity or not observation.get('ui_available', True):
-                self.bad_pages=0
+            page = recording_page(observation)
+            if page != 'home':
+                self.home_admission = None
+            if page is None:
                 # 失读只影响窗口提示；媒体停滞和身份失证由各自的检查处理。
                 self.probe_failures+=1
-            elif 'LivePlayActivity' not in activity:
+            elif page != 'live':
+                # 独立 Worker 没有调度器核对在播场次，沿用普通非直播页的复查。
+                if page == 'home' and not c.config.session_key:
+                    page = 'other'
+                consecutive = self.last_readable_page == page and self.probe_failures == 0
+                self.last_readable_page = page
                 self.on_live_page=False
                 self.probe_failures=0
-                self.bad_pages+=1
-                if self.bad_pages==2:self.recover('runtime_left_live_page',True)
+                if consecutive:
+                    if page != 'home' or self.surface_admitted:
+                        self.recover('runtime_left_live_page',True)
+                        return
+                    if self.home_admission is None:
+                        # 在播回执到达之前正常录制、核验、响应下播和保存尾片。
+                        self.home_admission = c.request_live_admission()
+                elif page == 'home':
+                    # 从第一次明确读到首页起算，ADB 查询本身也可能耗时。
+                    self.last_surface = now
             else:
                 self.on_live_page=True
-                self.bad_pages=0
+                self.last_readable_page = 'live'
                 self.probe_failures=0
                 kind=observation.get('overlay')
                 if kind:
@@ -1112,7 +1183,16 @@ class ContinuousSession:
                         else:self.recover('overlay_not_recovered',True)
                 elif observation.get('ui_available'):
                     self.last_clear_wall=observation.get('observed_at',time.time())
-        if not c.stop_requested and self.surface_future is None and now-self.last_surface>=10:
+        if c.stop_requested or self.surface_future is not None:
+            return
+        self.surface_admitted = bool(self.home_admission and c.take_live_admission(self.home_admission))
+        if c.stop_requested:
+            return
+        fast_check = self.last_readable_page == 'home' and not self.probe_failures and not self.home_admission
+        interval = HOME_RECHECK_INTERVAL if fast_check else SURFACE_INTERVAL
+        if self.surface_admitted or now-self.last_surface>=interval:
+            if self.surface_admitted:
+                self.home_admission = None
             self.last_surface=now;self.surface_gen=c.current_generation_id
             self.surface_future=self.probes.submit(c._navigator.inspect_live_surface)
 

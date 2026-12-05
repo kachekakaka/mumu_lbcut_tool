@@ -658,7 +658,9 @@ class WorkerNavigator:
         if ((surface.overlay and parse_focus(read('input')) != focus)
                 or revision != getattr(self, '_focus_revision', 0) or time.monotonic() > deadline):
             surface = classify_live_surface('', None)
-        return {'activity': surface.activity, 'overlay': surface.overlay,
+        douyin_home = bool(surface.available and focus and focus.component.split('/', 1)[0] == DOUYIN_PACKAGE
+                           and surface.activity == DOUYIN_PACKAGE + '.main.MainActivity')
+        return {'activity': surface.activity, 'douyin_home': douyin_home, 'overlay': surface.overlay,
                 'markers': list(surface.markers), 'ui_available': surface.available,
                 'observed_at': time.time()}
 

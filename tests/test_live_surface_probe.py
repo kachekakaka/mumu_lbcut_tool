@@ -94,6 +94,20 @@ def test_inspect_uses_only_window_manager_dumps():
     assert [call[-1] for call in nav.adb_client.calls] == ['input', '121eb68', 'input']
 
 
+@pytest.mark.parametrize('component, title, expected', [
+    ('com.ss.android.ugc.aweme/.main.MainActivity', 'com.ss.android.ugc.aweme/com.ss.android.ugc.aweme.main.MainActivity', True),
+    ('com.ss.android.ugc.aweme/.main.MainActivity', 'StatusBar', False),
+    ('com.ss.android.ugc.aweme/.account.LoginActivity', 'com.ss.android.ugc.aweme/.account.LoginActivity', False),
+    ('other.app/com.ss.android.ugc.aweme.main.MainActivity', 'other.app/com.ss.android.ugc.aweme.main.MainActivity', False),
+])
+def test_home_requires_douyin_owning_the_focused_home_window(component, title, expected):
+    app = f'ActivityRecord{{1 u0 {component} t83}}'
+    nav = navigator([(displays('abc', app=app, title=title), '')])
+    assert nav.inspect_live_surface()['douyin_home'] is expected
+    assert nav.adb_client.calls == [('shell', 'dumpsys', 'input')]
+    assert nav.keys == []
+
+
 def test_dismiss_sends_back_only_after_fresh_panel_focus_and_sees_it_gone():
     nav = navigator([(displays('121eb68'), OPEN)] * 2 + [(displays('515af50'), CLEAN)])
     assert nav.dismiss_live_overlay(time.monotonic() + 10, lambda: False, require_observed_clear=True)
@@ -216,3 +230,196 @@ def test_actual_surface_classification_controls_tail_and_recovery(monkeypatch, t
     assert terminals[-1]['event'] == 'segment_finished' and terminals[-1]['is_final']
     if reason is None:
         assert len(terminals) == 1
+
+
+@pytest.mark.parametrize('windows, after_admission, stop_reason, expected_routes', [
+    ('HH', 'H', None, 2),           # 确认在播，原任务重新进房
+    ('HL', '', None, 1),            # 第二次已经回房，原采集继续
+    ('H?HH', 'H', None, 2),         # 失读打断连续判定
+    ('HOL', '', None, 1),           # 首页和其他应用各一次不能合并成两次
+    ('OO', '', None, 2),            # 其他明确非直播页走常规间隔
+    ('HH', '?', None, 1),           # 放行时窗口已不可读，随后自行回房
+    ('HH', 'H?HH', None, 2),        # 旧采集退出很慢，再次核对时失读，要等新的两次首页
+    ('HH', 'HL', None, 1),          # 旧采集退出期间已回房，核对身份后原地续录
+    ('HH', 'L', None, 1),           # 等待在播结果时用户已回房，原采集继续
+    ('HH', '', 'anchor_offline', 1),
+    ('HH', '', 'manual_stop', 1),
+])
+def test_console_rechecks_home_before_reentering(monkeypatch, tmp_path, valid_media,
+                                                windows, after_admission, stop_reason, expected_routes):
+    from queue import Empty
+    from src.worker.adb_client import AdbDeviceClient
+    from src.worker.state_machine import WorkerState
+    from worker_harness import build_worker, assert_paired
+
+    h = build_worker(monkeypatch, tmp_path, valid_media, total=35, segment=60)
+    c = h.controller
+    c.config.job_id = c.run_id
+    c.config.session_key = '本场直播'
+    home = displays('515af50').replace('live.LivePlayActivity', 'main.MainActivity')
+    other = 'other.app/.MainActivity'
+    states = {'H': (home, ''), '?': ('', ''), 'L': (displays('515af50'), CLEAN),
+              'O': (displays('abc', app=f'ActivityRecord{{1 u0 {other} t83}}', title=other), '')}
+    normal = h.navigator_type.inspect_live_surface
+    observed, after, routes, requests = [], [], [], []
+    record_pages, waiting_pages = iter(windows), iter(after_admission)
+    grant_pending = False
+
+    def inspect(nav, **kwargs):
+        nonlocal grant_pending
+        if grant_pending and not kwargs:
+            grant_pending = False
+            key = next(waiting_pages)
+            after.append((key, h.clock.now))
+        elif len(h.pipelines) == 1 and c.state_machine.state == WorkerState.RECORDING:
+            key = next(record_pages, 'L')
+            observed.append((key, h.clock.now))
+        else:
+            return normal(nav, **kwargs)
+        return navigator([states[key]]).inspect_live_surface()
+
+    locate = c._locate_target_room
+    def record_route():
+        assert all(p.stopped for p in h.pipelines)
+        routes.append(c.target_room_id)
+        return locate()
+
+    class Replies:
+        def get(self, timeout):
+            nonlocal grant_pending
+            token = [e['token'] for e in h.events() if e['event'] == 'adb_admission'][-1]
+            requests.append(token)
+            if h.pipelines:
+                assert len(routes) == 1
+                if len(requests) <= 4:
+                    assert len(h.pipelines) == 1 and h.pipelines[0].alive
+                if len(requests) == 2:
+                    # 迟到的开录放行不能替代本轮在播查询。
+                    return [c.config.job_id, c.config.session_key, requests[0]]
+                if len(requests) == 3:
+                    # 场次暂时不明，调度器不发放行。
+                    raise Empty
+                if stop_reason:
+                    c.request_stop(stop_reason)
+                else:
+                    grant_pending = True
+            return [c.config.job_id, c.config.session_key, token]
+
+    if len(after_admission) > 1:
+        stop = h.pipeline_type.stop
+        def slow_exit(pipe, *args, **kwargs):
+            if pipe.epoch == 1:
+                h.clock.sleep(3)
+            return stop(pipe, *args, **kwargs)
+        monkeypatch.setattr(h.pipeline_type, 'stop', slow_exit)
+    monkeypatch.setattr(c, '_open_admission_channel', Replies)
+    monkeypatch.setattr(AdbDeviceClient, 'is_device_ready', lambda self: True)
+    monkeypatch.setattr(h.navigator_type, 'inspect_live_surface', inspect)
+    monkeypatch.setattr(c, '_locate_target_room', record_route)
+    assert c.run() == 0
+
+    assert ''.join(page for page, _ in observed).startswith(windows)
+    for (page, start), (_, end) in zip(observed[:len(windows)-1], observed[1:len(windows)]):
+        if page == 'H':
+            assert 1.5 <= end-start < 2
+        else:
+            assert end-start >= 9.9
+    assert ''.join(page for page, _ in after) == after_admission
+    if after_admission == 'H?HH':
+        assert after[2][1] - after[1][1] >= 9.9
+        assert after[3][1] - after[2][1] == pytest.approx(1.5)
+    assert routes == [c.target_room_id] * expected_routes
+    events = h.events()
+    assert {e['job_id'] for e in events} == {c.config.job_id}
+    assert not any(e['event'] == 'overlay_recovery' for e in events)
+    terminals = assert_paired(events)
+    assert terminals[-1]['event'] == 'segment_finished' and terminals[-1]['is_final']
+    if stop_reason:
+        assert events[-1]['reason'] == stop_reason and len(h.pipelines) == 1
+    else:
+        assert len(h.pipelines) == (2 if after_admission == 'HL' else expected_routes)
+        assert [e for e in events if e['event'] == 'segment_finished'][-1]['room_identity_status'] == 'verified'
+    if after_admission or stop_reason:
+        assert requests[0] != requests[1] == requests[2] == requests[3]
+    else:
+        assert len(requests) == 1
+
+
+def test_slow_and_stale_home_probes_cannot_shorten_confirmation():
+    from concurrent.futures import Future
+    from src.worker.continuous_session import ContinuousSession
+    from worker_harness import FakeClock
+
+    clock = FakeClock()
+    home = {'activity': 'com.ss.android.ugc.aweme.main.MainActivity', 'douyin_home': True, 'ui_available': True}
+    c = SimpleNamespace(current_generation_id=2, stop_requested=False, target_room_id='123',
+                        config=SimpleNamespace(session_key='本场直播'),
+                        _navigator=SimpleNamespace(inspect_live_surface=lambda: home))
+    session = ContinuousSession(c, 'serial', None, None, None, clock=clock.monotonic)
+    with session.probes, session.identity_probes, session.pool, session.measure_pool:
+        session.last_surface = clock.now
+        for generation in (1, 2):
+            session.surface_gen = generation
+            session.surface_future = Future()
+            clock.sleep(3)
+            session.surface_future.set_result(home)
+            session.poll_surface()
+            assert session.home_admission is None and session.surface_future is None
+        clock.sleep(1.4)
+        session.poll_surface()
+        assert session.surface_future is None
+        clock.sleep(.11)
+        session.poll_surface()
+        assert session.surface_future.result(timeout=2) == home
+
+
+def test_expired_identity_after_unreadable_home_recheck_waits_without_navigating(monkeypatch, tmp_path, valid_media):
+    from queue import Queue
+    from src.worker.adb_client import AdbDeviceClient
+    from src.worker.runtime_identity import IdentityObservation
+    from src.worker.state_machine import WorkerState
+    from worker_harness import build_worker, assert_paired
+
+    h = build_worker(monkeypatch, tmp_path, valid_media, total=80, segment=90)
+    c = h.controller
+    c.config.session_key = '本场直播'
+    c._admission_replies = Queue()
+    send = c.emitter.emit
+    def admit(event, **kwargs):
+        send(event, **kwargs)
+        if event.event == 'adb_admission':
+            c._admission_replies.put([c.config.job_id, c.config.session_key, event.token])
+    monkeypatch.setattr(c.emitter, 'emit', admit)
+    monkeypatch.setattr(AdbDeviceClient, 'is_device_ready', lambda self: True)
+    surface = h.navigator_type.inspect_live_surface
+    identity = h.navigator_type.inspect_live_identity
+    seen_home = False
+    waited = []
+    def inspect(nav, **kwargs):
+        nonlocal seen_home
+        if kwargs:
+            return surface(nav, **kwargs)
+        if not seen_home:
+            seen_home = True
+            return {'activity': 'com.ss.android.ugc.aweme.main.MainActivity', 'douyin_home': True, 'ui_available': True}
+        if c.state_machine.state == WorkerState.RECOVERING:
+            assert all(p.stopped for p in h.pipelines)
+            waited.append(h.clock.now)
+            if len(waited) == 2:
+                c.request_stop('anchor_offline')
+        return {'activity': '', 'ui_available': False}
+
+    def inspect_identity(nav, *args):
+        if seen_home:
+            return IdentityObservation(None, 'page_probe_unavailable', h.clock.now, h.clock.now, h.clock.time())
+        return identity(nav, *args)
+    monkeypatch.setattr(h.navigator_type, 'inspect_live_surface', inspect)
+    monkeypatch.setattr(h.navigator_type, 'inspect_live_identity', inspect_identity)
+    assert c.run() == 0
+    events = h.events()
+    assert [e['reason'] for e in events if e['event'] == 'stall_detected'] == ['runtime_identity_unavailable']
+    assert waited[1] - waited[0] >= 9.9
+    assert len(h.pipelines) == 1
+    assert len([e for e in events if e.get('action') == 'navigate']) == 1
+    assert events[-1]['reason'] == 'anchor_offline'
+    assert_paired(events)

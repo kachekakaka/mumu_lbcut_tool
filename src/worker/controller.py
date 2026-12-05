@@ -353,10 +353,21 @@ class WorkerController:
         self.emitter.control_reply(dict(control='diagnostics', job_id=self.config.job_id,
             run_id=self.run_id, request_id=msg['request_id'], **state))
 
-    def _wait_for_admission(self, mumu, adb_exe, *, on_poll=None):
+    def request_live_admission(self):
         if self._admission_replies is None:
             self._admission_replies = self._open_admission_channel()
-        replies = self._admission_replies
+        token = uuid.uuid4().hex
+        self.emitter.emit(AdmissionEvent(session_key=self.config.session_key, token=token))
+        return token
+
+    def take_live_admission(self, token, timeout=0):
+        try:
+            reply = self._admission_replies.get(timeout=timeout)
+        except Empty:
+            return False
+        return reply == [self.config.job_id, self.config.session_key, token]
+
+    def _wait_for_admission(self, mumu, adb_exe, *, on_poll=None):
         token = ""
         bound = None
         while not self.stop_requested:
@@ -379,14 +390,9 @@ class WorkerController:
                     if not device.ensure_connected():
                         raise RuntimeError(f"{serial} 尚未在线")
                 if not token:
-                    token = uuid.uuid4().hex
-                    self.emitter.emit(AdmissionEvent(session_key=self.config.session_key, token=token))
+                    token = self.request_live_admission()
                 self.wait_status("等待确认本场直播")
-                try:
-                    reply = replies.get(timeout=1)
-                except Empty:
-                    continue
-                if reply == [self.config.job_id, self.config.session_key, token]:
+                if self.take_live_admission(token, timeout=1):
                     phase = "等待 MuMu 报告 ADB 地址"
                     mumu.verify_serial(self.config.vmindex, serial, stop_event=self.stop_event)
                     if device.is_device_ready() and not self.stop_requested:
