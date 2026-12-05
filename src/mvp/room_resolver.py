@@ -39,6 +39,29 @@ class ResolvedRoom:
     title: str | None = None
     nickname: str | None = None
     anchor_uid: str | None = None  # 主播稳定 UID，与场次 room_id 分开
+    nickname_owner_uid: str | None = None  # 展示资料可单独返回，不用作本场录制凭据
+
+
+def _user_id(user):
+    if not isinstance(user, dict):
+        return None
+    uid = user.get("id_str") or user.get("id")
+    return str(uid) if uid else None
+
+
+def _owner_nickname(room, user):
+    """昵称与 UID 必须来自同一份房主资料，并与房间声明的房主一致。"""
+    owner = room.get("owner")
+    owner_uid = _user_id(owner)
+    declared_uid = str(room.get("owner_user_id_str") or room.get("owner_user_id") or "0")
+    for profile in (owner, user):
+        uid = _user_id(profile)
+        if not uid or (owner_uid and uid != owner_uid) or (declared_uid.strip("0") and uid != declared_uid):
+            continue
+        name = profile.get("nickname")
+        if isinstance(name, str) and name.strip():
+            return name.strip(), uid
+    return None, None
 
 
 def _room_params(web_rid: str) -> dict[str, object]:
@@ -134,30 +157,34 @@ class RoomResolver:
 
             data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
             code = payload.get("status_code")
-            if code == ROOM_ENDED_CODE and data:
-                return ResolvedRoom(web_rid=web_rid, status=RoomStatus.ENDED)
             rooms = data.get("data")
             room = rooms[0] if isinstance(rooms, list) and rooms and isinstance(rooms[0], dict) else None
-            if code != 0 or room is None:
+            if code == ROOM_ENDED_CODE and data:
+                # 已结束回包只取目标用户资料，其他房间不属于本场。
+                room = {}
+                status = RoomStatus.ENDED
+            elif code == 0 and room is not None:
+                raw_status = str(room.get("status"))
+                status = (RoomStatus.LIVE if raw_status == "2"
+                          else RoomStatus.ENDED if raw_status in ("4", "0") else RoomStatus.UNKNOWN)
+            else:
                 logger.warning("直播间 %s 状态接口业务异常（status_code=%r，%s），按未知处理",
                                web_rid, code, payload.get("status_msg") or data.get("prompts") or "无房间数据")
                 return unknown
 
-            raw_status = str(room.get("status"))
-            status = (RoomStatus.LIVE if raw_status == "2"
-                      else RoomStatus.ENDED if raw_status in ("4", "0") else RoomStatus.UNKNOWN)
             # 下播等场景接口可能省略 room.owner，同一房主改在 data.user 给出。
-            owner = room.get("owner") if isinstance(room.get("owner"), dict) else data.get("user")
-            owner = owner if isinstance(owner, dict) else {}
-            anchor_uid = owner.get("id_str") or owner.get("id")
+            user = data.get("user")
+            owner = room.get("owner") if isinstance(room.get("owner"), dict) else user
+            nickname, nickname_owner_uid = _owner_nickname(room, user)
             room_id = room.get("id_str") or room.get("id")
             return ResolvedRoom(
                 web_rid=web_rid,
                 status=status,
                 room_id=str(room_id) if room_id else None,
                 title=room.get("title"),
-                nickname=owner.get("nickname"),
-                anchor_uid=str(anchor_uid) if anchor_uid else None,
+                nickname=nickname,
+                anchor_uid=_user_id(owner) if code == 0 else None,
+                nickname_owner_uid=nickname_owner_uid,
             )
         except Exception as e:
             logger.error(f"查询直播间 {web_rid} 失败: {e}")

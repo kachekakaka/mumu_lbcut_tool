@@ -1,4 +1,5 @@
 """本场意图、命令事务与所有来源的迟到观测回归。"""
+from contextlib import closing
 import json
 import sqlite3
 import uuid
@@ -19,6 +20,55 @@ def command(e, kind, subject, payload=None):
 
 def result(e, key):
     return row(e, 'SELECT * FROM commands WHERE id=?', key)
+
+
+def test_offline_nickname_survives_restart_without_recording(tmp_path):
+    path = tmp_path / 'targets.sqlite3'
+    ended = ResolvedRoom('sample', RoomStatus.ENDED, nickname=' 原昵称 ', nickname_owner_uid='123')
+    with closing(Store(path)) as store:
+        target = store.add_target('sample')
+        observe_room(store, target, ended, 10, ended_interval=10)
+        assert store.row('SELECT nickname,trusted_status,observed_status,room_id,anchor_uid,session_key FROM targets') == {
+            'nickname': '原昵称', 'trusted_status': 'unknown', 'observed_status': 'ended',
+            'room_id': None, 'anchor_uid': None, 'session_key': None}
+        observe_room(store, target, ended, 20, ended_interval=10)
+    with closing(Store(path)) as store:
+        assert store.row('SELECT nickname,trusted_status FROM targets') == {'nickname': '原昵称', 'trusted_status': 'ended'}
+        for room in (ResolvedRoom('sample', RoomStatus.ENDED),
+                     ResolvedRoom('sample', RoomStatus.ENDED, nickname='其他账号', nickname_owner_uid='456')):
+            observe_room(store, target, room, 30)
+            assert store.row('SELECT nickname FROM targets')['nickname'] == '原昵称'
+        observe_room(store, target, ResolvedRoom('sample', RoomStatus.ENDED, nickname='同一主播新昵称', anchor_uid='123'), 40)
+        assert store.row('SELECT nickname FROM targets')['nickname'] == '同一主播新昵称'
+        assert store.rows('SELECT id FROM jobs') == []
+
+
+def test_display_owner_survives_missing_or_changed_live_identity(tmp_path):
+    with closing(Store(tmp_path / 'targets.sqlite3')) as store:
+        target = store.add_target('sample')
+        # 已有工作区仅在目标行登记过昵称与主播 UID。
+        with store.transaction() as db:
+            db.execute("UPDATE targets SET nickname='原昵称',anchor_uid='123' WHERE id=?", (target,))
+        for when, (uid, name) in enumerate(((None, '无身份'), ('456', '其他主播'), ('456', '其他主播'),
+                                            ('123', ' '), ('123', None)), start=1):
+            observe_room(store, target, ResolvedRoom('sample', RoomStatus.LIVE, room_id='987', nickname=name, anchor_uid=uid), when)
+            assert store.row('SELECT nickname,anchor_uid FROM targets') == {'nickname': '原昵称', 'anchor_uid': uid}
+        late = store.begin_observation(target, 10)
+        observe_room(store, target, ResolvedRoom('sample', RoomStatus.UNKNOWN, nickname='不确定', anchor_uid='123'), 20)
+        assert not store.apply_observation(late, ResolvedRoom('sample', RoomStatus.LIVE, nickname='过期', anchor_uid='123'))
+        assert store.row('SELECT nickname FROM targets')['nickname'] == '原昵称'
+        observe_room(store, target, ResolvedRoom('sample', RoomStatus.LIVE, room_id='987', nickname='已改名', anchor_uid='123'), 30)
+        assert store.row('SELECT nickname FROM targets')['nickname'] == '已改名'
+
+
+def test_unusable_offline_profile_does_not_claim_the_nickname(tmp_path):
+    with closing(Store(tmp_path / 'targets.sqlite3')) as store:
+        target = store.add_target('sample')
+        for when, (uid, name) in enumerate(((None, '不明归属'), ('000', '无效编号'), ('456', '  ')), start=1):
+            observe_room(store, target, ResolvedRoom('sample', RoomStatus.ENDED, nickname=name, anchor_uid=uid), when)
+        assert store.row('SELECT nickname FROM targets')['nickname'] is None
+        observe_room(store, target, ResolvedRoom('sample', RoomStatus.ENDED, nickname='已核实', anchor_uid='123'), 20)
+        assert store.row('SELECT nickname FROM targets')['nickname'] == '已核实'
 
 
 def test_intent_survives_auto_off_failure_restart_and_target_stop(system):

@@ -50,6 +50,9 @@ CREATE TABLE IF NOT EXISTS targets (
  suppressed_session TEXT, attempts INTEGER NOT NULL DEFAULT 0, retry_at REAL NOT NULL DEFAULT 0,
  note TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS target_nickname_owners (
+ target_id TEXT PRIMARY KEY REFERENCES targets(id), anchor_uid TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS instances (
  vmindex INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'idle',
  enabled INTEGER NOT NULL DEFAULT 0, job_id TEXT, reason TEXT,
@@ -297,7 +300,8 @@ class Store:
         value = getattr(room.status, "value", room.status)
         value = value if value in ("live", "ended") else "unknown"
         with self.transaction() as db:
-            t = db.execute("SELECT * FROM targets WHERE id=?", (target_id,)).fetchone()
+            t = db.execute("""SELECT t.*, n.anchor_uid AS nickname_owner_uid FROM targets t
+                LEFT JOIN target_nickname_owners n ON n.target_id=t.id WHERE t.id=?""", (target_id,)).fetchone()
             if not t:
                 return
             canonical = room.web_rid or t["canonical"]
@@ -310,10 +314,23 @@ class Store:
             if value == "unknown":
                 db.execute("UPDATE targets SET ended_count=0,ended_since=0 WHERE id=?", (target_id,))
                 return
+
+            uid = room.anchor_uid if valid_identity_id(room.anchor_uid) else None
+            nickname_uid = room.nickname_owner_uid or uid
+            name = room.nickname.strip() if isinstance(room.nickname, str) else None
+            owner_uid = t["nickname_owner_uid"]
+            if owner_uid is None:
+                # 先记住已知房主。最近在播观测的 UID 仍可被下一次查询清空或替换。
+                owner_uid = t["anchor_uid"]
+                if not valid_identity_id(owner_uid) and name:
+                    owner_uid = nickname_uid
+                if valid_identity_id(owner_uid):
+                    db.execute("INSERT INTO target_nickname_owners(target_id,anchor_uid) VALUES(?,?)", (target_id, owner_uid))
+            if name and valid_identity_id(nickname_uid) and nickname_uid == owner_uid and name != t["nickname"]:
+                db.execute("UPDATE targets SET nickname=? WHERE id=?", (name, target_id))
+
             if value == "live":
                 room_id = room.room_id if valid_identity_id(room.room_id) else None
-                uid = getattr(room, 'anchor_uid', None)
-                uid = uid if valid_identity_id(uid) else None
                 # 同一房间持续在播沿用场次。已结束后即使复用房间 ID，也建立新场次。
                 previous_room = (t['session_key'] or '').split(':')[1:2]
                 new_session = bool(room_id) and (t['trusted_status'] != 'live' or previous_room != [room_id])
@@ -322,9 +339,9 @@ class Store:
                     session = 'room:' + room_id
                     if db.execute("SELECT 1 FROM jobs WHERE target_id=? AND session_key=?", (target_id, session)).fetchone():
                         session += ':' + uuid.uuid4().hex
-                db.execute("""UPDATE targets SET trusted_status='live',confirmed_at=?,room_id=?,anchor_uid=?,nickname=?,
+                db.execute("""UPDATE targets SET trusted_status='live',confirmed_at=?,room_id=?,anchor_uid=?,
                     session_key=?,ended_count=0,ended_since=0 WHERE id=?""",
-                    (now, room_id, uid, room.nickname, session, target_id))
+                    (now, room_id, uid, session, target_id))
                 if new_session:
                     db.execute("UPDATE targets SET record_session_key=NULL,suppressed_session=NULL,attempts=0,retry_at=0,control_revision=control_revision+1 WHERE id=?", (target_id,))
             else:

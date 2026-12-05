@@ -75,12 +75,38 @@ def test_request_is_signed_and_uses_guest_ttwid_only(ttwids):
 def test_owner_falls_back_to_outer_user(ttwids):
     payload = room_payload(4, owner=False, user={'id_str': '998877', 'nickname': '主播小A'})
     result = resolver_with(api(payload)).resolve('123456')
-    assert (result.status, result.anchor_uid) == (RoomStatus.ENDED, '998877')
+    assert (result.status, result.anchor_uid, result.nickname_owner_uid, result.nickname) == (
+        RoomStatus.ENDED, '998877', '998877', '主播小A')
+
+
+@pytest.mark.parametrize('outer_uid,expected', [('998877', '新昵称'), ('887766', None)])
+def test_nickname_can_only_be_completed_from_same_owner(ttwids, outer_uid, expected):
+    payload = room_payload(4, user={'id_str': outer_uid, 'nickname': ' 新昵称 '})
+    payload['data']['data'][0]['owner'].pop('nickname')
+    result = resolver_with(api(payload)).resolve('123456')
+    assert result.nickname == expected
+    assert result.anchor_uid == '998877'
+
+
+def test_conflicting_declared_room_owner_is_not_a_nickname_source(ttwids):
+    payload = room_payload(4, owner=False, user={'id_str': '112233', 'nickname': '其他账号'})
+    payload['data']['data'][0]['owner_user_id_str'] = '998877'
+    result = resolver_with(api(payload)).resolve('123456')
+    assert result.nickname is None and result.nickname_owner_uid is None
 
 
 def test_finished_business_code_is_ended(ttwids):
     result = resolver_with(api({'status_code': 30003, 'data': {'prompts': '直播已结束'}})).resolve('123456')
     assert result.status == RoomStatus.ENDED and result.room_id is None
+    assert result.nickname is None and result.nickname_owner_uid is None
+
+
+def test_finished_business_code_only_uses_target_profile(ttwids):
+    payload = room_payload(2, user={'id': 112233, 'nickname': '目标主播'})
+    payload['status_code'] = 30003
+    result = resolver_with(api(payload)).resolve('123456')
+    assert (result.nickname, result.nickname_owner_uid) == ('目标主播', '112233')
+    assert (result.status, result.room_id, result.anchor_uid, result.title) == (RoomStatus.ENDED, None, None, None)
 
 
 @pytest.mark.parametrize('payload', [
