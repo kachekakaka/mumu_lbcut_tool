@@ -1,13 +1,16 @@
 """录像流画面采样与队列动作验证：后台不直接操作导航或管线，录制期不截图。"""
+from threading import Event
 from unittest.mock import Mock
 from itertools import count
+
+import pytest
 
 from src.worker.watchdog import StallWatchdog
 from src.worker.state_machine import ActionType
 from worker_harness import FakeStreamMonitor
 
 
-def build_dog():
+def build_dog(generation_provider=lambda: 1):
     pipe = Mock()
     pipe.is_recording.return_value = True
     pipe.get_current_file_size_mb.return_value = 10.0
@@ -20,7 +23,7 @@ def build_dog():
     actions = []
     dog = StallWatchdog(pipe, nav, 'room', stall_threshold_sec=2,
         segment_recycle_threshold_sec=4, fatal_threshold_sec=9,
-        visual_probe_interval_sec=1, generation_provider=lambda: 1,
+        visual_probe_interval_sec=1, generation_provider=generation_provider,
         on_post_action=actions.append)
     return dog, pipe, nav, actions
 
@@ -91,9 +94,8 @@ def test_login_page_posts_fatal_without_direct_clicks():
 
 
 def test_generation_changes_while_sampling_are_discarded():
-    dog, pipe, nav, actions = build_dog()
     generation = [1]
-    dog.generation_provider = lambda: generation[0]
+    dog, pipe, nav, actions = build_dog(lambda: generation[0])
     original = pipe.monitor.view
     def view():
         generation[0] = 2
@@ -102,6 +104,41 @@ def test_generation_changes_while_sampling_are_discarded():
     dog.check_once(1.)
     assert dog.snapshot() is None
     assert actions == []
+    nav.get_current_focus_activity.return_value = 'DYLoginActivity'
+    dog.check_once(2.)
+    dog.check_once(3.)
+    assert dog.snapshot() is None
+    assert actions == []
+
+
+@pytest.mark.parametrize('new_capture', [False, True], ids=['current', 'retired'])
+def test_delayed_third_probe_error_belongs_to_original_capture(new_capture):
+    generation = [1]
+    dog, pipe, _, actions = build_dog(lambda: generation[0])
+    in_last_probe, release = Event(), Event()
+
+    def fail_probe():
+        if pipe.is_recording.call_count == 3:
+            in_last_probe.set()
+            assert release.wait(5)
+        raise OSError('模拟采样失败')
+
+    pipe.is_recording.side_effect = fail_probe
+    dog.check_interval_sec = 0
+    dog.start()
+    try:
+        assert in_last_probe.wait(5)
+        if new_capture:
+            generation[0] = 2
+        release.set()
+        dog._thread.join(5)
+        assert not dog._thread.is_alive()
+    finally:
+        release.set()
+        dog.stop()
+    assert [(a.generation_id, a.action_type, a.reason) for a in actions] == (
+        [] if new_capture else [(1, ActionType.FATAL_STOP, 'watchdog_probe_failed')]
+    )
 
 
 def test_visual_check_unavailable_never_stops_recording():

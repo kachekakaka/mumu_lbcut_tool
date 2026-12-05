@@ -2,7 +2,7 @@
 import pytest
 
 from src.worker.naming_lock import WorkerInstanceLock
-from src.worker.state_machine import WorkerState
+from src.worker.state_machine import ActionType, PipelineAction, WorkerState
 from worker_harness import build_worker, assert_paired
 
 
@@ -37,7 +37,6 @@ def test_worker_exit_obeys_state_order(monkeypatch, tmp_path, valid_media, scena
                                            [e['event'] for e in h.events()]))
     monkeypatch.setattr(c.state_machine, 'transition_to', trace)
     if recovering:
-        from src.worker.state_machine import PipelineAction, ActionType
         def request_relocation(now):
             if h.pipelines:
                 c.action_dispatcher.post_action(PipelineAction(
@@ -94,3 +93,61 @@ def test_worker_exit_obeys_state_order(monkeypatch, tmp_path, valid_media, scena
     c.request_stop()
     assert observed == states
     assert c.state_machine.state == WorkerState.STOPPED
+
+
+@pytest.mark.parametrize('stop_at', [None, 'before_drain', 'after_drain'],
+                         ids=['priority', 'stop_while_pending', 'stop_before_recovery'])
+def test_pending_alerts_in_running_capture(monkeypatch, tmp_path, valid_media, stop_at):
+    h = build_worker(monkeypatch, tmp_path, valid_media, total=4, segment=30)
+    c = h.controller
+    first_generation = None
+    late_alert_sent = False
+
+    def send_alerts(now):
+        nonlocal first_generation, late_alert_sent
+        if c.state_machine.state != WorkerState.RECORDING:
+            return
+        if first_generation is None:
+            first_generation = c.current_generation_id
+            for kind, reason in (
+                (ActionType.IN_PLACE_HEAL, 'file_progress_stalled'),
+                (ActionType.RESTART_SEGMENT, 'video_frozen'),
+                (ActionType.FATAL_STOP, 'login_blocked'),
+                (ActionType.FATAL_STOP, 'watchdog_probe_failed'),
+            ):
+                c.action_dispatcher.post_action(PipelineAction(kind, first_generation, reason))
+            if stop_at == 'before_drain':
+                c.request_stop('manual_stop')
+        elif c.current_generation_id != first_generation and not late_alert_sent:
+            c.action_dispatcher.post_action(PipelineAction(
+                ActionType.FATAL_STOP, first_generation, 'watchdog_probe_failed'))
+            late_alert_sent = True
+
+    h.clock.on_sleep = send_alerts
+    if stop_at == 'after_drain':
+        drain = c.action_dispatcher.drain_actions
+
+        def stop_before_recovery():
+            actions = drain()
+            if actions:
+                c.request_stop('manual_stop')
+            return actions
+
+        monkeypatch.setattr(c.action_dispatcher, 'drain_actions', stop_before_recovery)
+
+    assert c.run() == 0
+    assert first_generation is not None
+    events = h.events()
+    terminals = assert_paired(events)
+    assert [e['event'] for e in terminals if e.get('is_final')] == ['segment_finished']
+    assert all(p.stop_count == p.start_count == 1 and not p.alive for p in h.pipelines)
+    assert [e['reason'] for e in events if e['event'] == 'stall_detected'] == (
+        ['login_blocked'] if stop_at is None else [])
+    assert len(h.pipelines) == (2 if stop_at is None else 1)
+    if stop_at is None:
+        assert late_alert_sent
+        assert [(e['action'], e['generation_id']) for e in events if e['event'] == 'capture_session'] == [
+            ('started', 1), ('stopped', 1), ('started', 2), ('stopped', 2)]
+    else:
+        assert c._stop_reason == 'manual_stop'
+        assert len(terminals) == 1

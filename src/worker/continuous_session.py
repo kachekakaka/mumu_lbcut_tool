@@ -492,12 +492,11 @@ class ContinuousSession:
         self.low_frame_rate=False
         self.frame_rate_ok_since=None
         self.on_live_page=False
-        c.current_generation_id+=1
+        c.current_generation_id = c.action_dispatcher.advance_generation()
         if hasattr(c._navigator, 'begin_capture'):
             c._navigator.begin_capture(c.current_generation_id)
         self.bad_pages=0
         self.probe_failures=0
-        c.action_dispatcher.current_generation_id=c.current_generation_id
         start_index=max(self.ledger,default=0)+1
         self.pipe=self.pipeline_factory(serial=self.serial,output_dir=c.task_output_dir,
             scrcpy_exe=self.scrcpy,adb_exe=self.adb,ffmpeg_exe=self.media_tools.ffmpeg,

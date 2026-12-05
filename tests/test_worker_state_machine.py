@@ -1,11 +1,14 @@
 """测试管线单写者架构、代际队列与严格状态机 (Ticket 05)。"""
+from threading import Thread
 from unittest.mock import MagicMock
+from weakref import ref
 import pytest
 
 from src.worker.state_machine import (
     WorkerState,
     WorkerStateMachine,
     InvalidStateTransitionError,
+    GenerationActionDispatcher,
     PipelineAction,
     ActionType,
 )
@@ -59,36 +62,52 @@ def test_state_machine_transition_contract(source, target):
 
 
 def test_generation_action_queue_discards_stale_actions():
-    """主控制线程消费动作队列时，比对 generation_id；若不匹配当前代际则安全丢弃。"""
-    from src.worker.state_machine import GenerationActionDispatcher
-
+    """换轮清空待处理请求，提前或迟到的告警都不能占用新一轮的位置。"""
     dispatcher = GenerationActionDispatcher()
-    # 当前代际为 1
-    dispatcher.current_generation_id = 1
-
-    processed_actions = []
-
-    # 投递旧代际 0 的重启请求（属于上一段切片的残留动作）
-    stale_action = PipelineAction(
-        action_type=ActionType.RESTART_SEGMENT,
-        generation_id=0,
-        reason="stale_stall_watchdog",
-    )
+    first = dispatcher.advance_generation()
+    stale_action = PipelineAction(ActionType.FATAL_STOP, first, '旧轮告警')
     dispatcher.post_action(stale_action)
-
-    # 投递当前代际 1 的正常自愈动作
-    valid_action = PipelineAction(
-        action_type=ActionType.IN_PLACE_HEAL,
-        generation_id=1,
-        reason="current_intent_refresh",
-    )
+    dispatcher.post_action(PipelineAction(ActionType.RESTART_SEGMENT, first + 1, '提前到达'))
+    second = dispatcher.advance_generation()
+    assert second == first + 1
+    dispatcher.post_action(stale_action)
+    valid_action = PipelineAction(ActionType.IN_PLACE_HEAL, second, '当前轮告警')
     dispatcher.post_action(valid_action)
+    assert dispatcher.drain_actions() == [valid_action]
 
-    # 主线程消费队列
-    consumed = dispatcher.drain_actions()
-    assert len(consumed) == 1
-    assert consumed[0].action_type == ActionType.IN_PLACE_HEAL
-    assert consumed[0].generation_id == 1
+
+def test_action_burst_is_bounded_before_main_thread_drains():
+    dispatcher = GenerationActionDispatcher()
+    references = []
+
+    def post(kind, number):
+        action = PipelineAction(kind, 0, f'测试告警 {number}', created_at=number)
+        references.append(ref(action))
+        dispatcher.post_action(action)
+
+    def burst():
+        for number in range(1, 10_001):
+            post(ActionType.IN_PLACE_HEAL, number)
+        post(ActionType.RESTART_SEGMENT, 10_001)
+        post(ActionType.FATAL_STOP, 10_002)
+        post(ActionType.FATAL_STOP, 10_003)
+        post(ActionType.IN_PLACE_HEAL, 10_004)
+
+    producer = Thread(target=burst, daemon=True)
+    producer.start()
+    producer.join(5)
+    assert not producer.is_alive(), '主线程尚未取件时，后台也应能投递完整批次'
+    # 弱引用不会替队列持有对象，直接检查取件前实际还存着多少条。
+    assert sum(item() is not None for item in references) == 3
+    actions = dispatcher.drain_actions()
+    assert [(a.action_type, a.reason, a.created_at) for a in actions] == [
+        (ActionType.FATAL_STOP, '测试告警 10002', 10_002),
+        (ActionType.RESTART_SEGMENT, '测试告警 10001', 10_001),
+        (ActionType.IN_PLACE_HEAL, '测试告警 1', 1),
+    ]
+    assert dispatcher.drain_actions() == []
+    post(ActionType.IN_PLACE_HEAL, 10_005)
+    assert [a.created_at for a in dispatcher.drain_actions()] == [10_005]
 
 
 def test_event_lifecycle_contract_segment_aborted_pairing():

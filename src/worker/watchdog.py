@@ -46,6 +46,8 @@ class StallWatchdog:
         self.fatal_threshold_sec = max(fatal_threshold_sec, self.segment_recycle_threshold_sec + 5)
         self.visual_probe_interval_sec = visual_probe_interval_sec
         self.generation_provider = generation_provider or (lambda: 0)
+        # 这个看门狗只观察创建它的采集。查询阻塞时主线程可能已换轮。
+        self._generation_id = self.generation_provider()
         self.on_post_action = on_post_action
         self.on_stall_action = on_stall_action
         self.on_request_new_segment = on_request_new_segment
@@ -134,11 +136,14 @@ class StallWatchdog:
             self._static_since = None
         self._previous_roi = roi
 
-    def _post(self, kind: ActionType, gen: int, reason: str):
-        if self._stop.is_set() or gen != self.generation_provider():
+    def _is_current(self) -> bool:
+        return not self._stop.is_set() and self._generation_id == self.generation_provider()
+
+    def _post(self, kind: ActionType, reason: str):
+        if not self._is_current():
             return
         if self.on_post_action:
-            self.on_post_action(PipelineAction(kind, gen, reason))
+            self.on_post_action(PipelineAction(kind, self._generation_id, reason))
         # 保留无副作用的通知接口，不再在后台直接点击或刷新导航。
         if kind == ActionType.RESTART_SEGMENT and self.on_request_new_segment:
             self.on_request_new_segment()
@@ -148,7 +153,9 @@ class StallWatchdog:
     def check_once(self, now: float | None = None):
         """一次真实采样；公开测试接缝，不依赖线程调度即可故障注入。"""
         now = time.monotonic() if now is None else now
-        gen = self.generation_provider()
+        if not self._is_current():
+            return
+        gen = self._generation_id
         with self._lock:
             if self._sample_gen != gen:
                 self._reset()
@@ -180,8 +187,8 @@ class StallWatchdog:
             act = self.navigator.get_current_focus_activity() or ""
             monitor = getattr(self.pipeline, "monitor", None)
             view = monitor.view() if monitor else None
-            if gen != self.generation_provider() or self._stop.is_set():
-                return  # 旧采样不可污染新切片。
+            if not self._is_current():
+                return
             # 登录强结论使用实际 Activity；原生面板交由只读表面探针识别后返回关闭。
             self._visual_stall_count = self._visual_stall_count + 1 if "login" in act.lower() else 0
             if self._visual_stall_count:
@@ -198,7 +205,7 @@ class StallWatchdog:
         with self._lock:
             self._snapshot = snapshot
         if self._visual_stall_count >= 2:
-            self._post(ActionType.FATAL_STOP, gen, "login_blocked")
+            self._post(ActionType.FATAL_STOP, "login_blocked")
             return
         duration = max(stalled, frozen)
         reason = "file_progress_stalled" if stalled >= frozen else "video_frozen"
@@ -207,26 +214,28 @@ class StallWatchdog:
             reason = "login_prompt_detected"
         if duration >= self.fatal_threshold_sec and self._action_taken_level < 3:
             self._action_taken_level = 3
-            self._post(ActionType.FATAL_STOP, gen, reason)
+            self._post(ActionType.FATAL_STOP, reason)
         elif duration >= self.segment_recycle_threshold_sec and self._action_taken_level < 2:
             self._action_taken_level = 2
-            self._post(ActionType.RESTART_SEGMENT, gen, reason)
+            self._post(ActionType.RESTART_SEGMENT, reason)
         elif duration >= self.stall_threshold_sec and self._action_taken_level < 1:
             self._action_taken_level = 1
-            self._post(ActionType.IN_PLACE_HEAL, gen, reason)
+            self._post(ActionType.IN_PLACE_HEAL, reason)
         elif duration == 0 and not self._visual_stall_count:
             self._action_taken_level = 0
 
     def _run_loop(self):
         failures = 0
-        while not self._stop.is_set():
+        while self._is_current():
             try:
                 self.check_once()
                 failures = 0
             except Exception:
+                if not self._is_current():
+                    return
                 failures += 1
                 logger.exception("看门狗采样异常")
                 if failures >= 3:
-                    self._post(ActionType.FATAL_STOP, self.generation_provider(), "watchdog_probe_failed")
+                    self._post(ActionType.FATAL_STOP, "watchdog_probe_failed")
                     return
             if self._stop.wait(self.check_interval_sec):return

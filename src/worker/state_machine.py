@@ -2,9 +2,8 @@
 from enum import Enum
 from dataclasses import dataclass
 import logging
-import queue
+import threading
 import time
-from typing import Optional
 
 logger = logging.getLogger("WorkerStateMachine")
 
@@ -86,41 +85,29 @@ class WorkerStateMachine:
 
 
 class GenerationActionDispatcher:
-    """单写者代际动作分发器。
+    """每轮采集按优先级各保留一条请求，只有主线程能换轮和取件。"""
 
-    看门狗与后台任务仅投递动作请求；主控制线程统一消费并校验代际 ID。
-    非当前代际的过期请求将被安全丢弃，彻底消除时序竞争与幽灵重启。
-    """
+    _PRIORITY = (ActionType.FATAL_STOP, ActionType.RESTART_SEGMENT, ActionType.IN_PLACE_HEAL)
 
     def __init__(self):
-        self._queue: queue.Queue[PipelineAction] = queue.Queue()
-        self.current_generation_id: int = 0
+        self._lock = threading.Lock()
+        self._generation_id = 0
+        self._pending: dict[ActionType, PipelineAction] = {}
+
+    def advance_generation(self) -> int:
+        with self._lock:
+            self._generation_id += 1
+            self._pending.clear()
+            return self._generation_id
 
     def post_action(self, action: PipelineAction) -> None:
-        """后台只读观察者向主线程投递动作意图。"""
-        self._queue.put(action)
+        """同级保留第一次上报的原因和时间，投递无需等待空位。"""
+        with self._lock:
+            if action.generation_id == self._generation_id and action.action_type in self._PRIORITY:
+                self._pending.setdefault(action.action_type, action)
 
     def drain_actions(self) -> list[PipelineAction]:
-        """主线程排空并过滤队列，仅返回代际匹配的有效动作，同代际同类动作去重合并。"""
-        valid_actions: list[PipelineAction] = []
-        seen_types: set[ActionType] = set()
-
-        while not self._queue.empty():
-            try:
-                action = self._queue.get_nowait()
-            except queue.Empty:
-                break
-
-            if action.generation_id == self.current_generation_id:
-                if action.action_type not in seen_types:
-                    seen_types.add(action.action_type)
-                    valid_actions.append(action)
-                else:
-                    logger.debug(f"同代际重复动作去重忽略: action={action.action_type.value}")
-            else:
-                logger.warning(
-                    f"丢弃过期代际动作: action={action.action_type.value}, "
-                    f"action_gen={action.generation_id}, current_gen={self.current_generation_id}, reason={action.reason}"
-                )
-        priority = {ActionType.FATAL_STOP: 0, ActionType.RESTART_SEGMENT: 1, ActionType.IN_PLACE_HEAL: 2}
-        return sorted(valid_actions, key=lambda action: priority[action.action_type])
+        with self._lock:
+            actions = [self._pending[kind] for kind in self._PRIORITY if kind in self._pending]
+            self._pending.clear()
+            return actions
