@@ -18,6 +18,7 @@ from src.orchestrator.queries import Queries
 from src.orchestrator.scheduler import Scheduler
 from src.orchestrator.server import Runtime, ServerConfig, create_app
 from src.orchestrator.storage import Store
+from src.mvp.room_resolver import ResolvedRoom, RoomStatus
 from test_session_deliveries import STARTED, add_job, binding_settings, capture, emit, room
 from upload_platform_fixture import Platform
 
@@ -47,6 +48,224 @@ def scheduler_for(store, root, probe):
                      process_probe=probe, auto_scan=False)
 
 
+@pytest.mark.parametrize('replace', [False, True])
+def test_start_persists_number_when_recording_root_disappears(tmp_path, replace):
+    with closing(Store(tmp_path/'work.db')) as store:
+        target = store.add_target('live-a')
+        job = add_job(store, target, room(), STARTED)
+        root = tmp_path/'录像'
+        path = capture(store, job, root) / 'part_000001.mp4'
+        path.write_bytes(b'first')
+        verified = recording_archive.identity(path)
+        away = tmp_path/'未挂载'
+        root.rename(away)
+        event = emit(store, job, 'segment_started', STARTED, segment_index=1,
+                     file_path=str(path), room_identity_status='verified')
+        assert store.row('SELECT session_index FROM segments WHERE job_id=?', (job,))['session_index'] == 1
+        assert store.row('SELECT COUNT(*) n FROM events WHERE job_id=?', (job,))['n'] == 1
+        store.record_event(job, event, STARTED+1, replay=True)
+        root_missing = recording_archive.publish(store)
+        assert job in root_missing
+        emit(store, job, 'segment_finished', STARTED+2, segment_index=1, file_path=str(path),
+             room_identity_status='verified', duration_sec=2, is_final=True, generation_id=1, decoded_file=verified)
+        away.rename(root)
+        if replace:
+            path.rename(path.with_suffix('.saved'))
+            path.write_bytes(b'new media')
+        recording_archive.publish(store)
+        final = recording_archive.location(store, job, 1)
+        assert final['session_index'] == 1
+        if replace:
+            assert final['archive_state'] == 'review' and final['file_path'] is None
+            assert path.read_bytes() == b'new media' and path.with_suffix('.saved').read_bytes() == b'first'
+        else:
+            assert final['archive_state'] == 'archived' and Path(final['file_path']).read_bytes() == b'first'
+
+
+@pytest.mark.parametrize('change', ['原片保留', '原片更换', '原片缺失'])
+def test_restart_after_archive_directory_failure_preserves_original_evidence(tmp_path, monkeypatch, change):
+    database, root = tmp_path/'state.sqlite3', tmp_path/'原盘'
+    with closing(Store(database)) as store:
+        job = add_job(store, store.add_target('live-a'), room(), STARTED)
+        source = capture(store, job, root)/'part_000001.mp4'
+        source.write_bytes(b'original')
+        fields = dict(segment_index=1, file_path=str(source), room_identity_status='verified', generation_id=1)
+        start = emit(store, job, 'segment_started', STARTED, **fields)
+    with closing(Store(database)) as store:
+        store.record_event(job, start, STARTED+1, replay=True)
+        end = emit(store, job, 'segment_finished', STARTED+2, duration_sec=2, **fields)
+        def denied(*args):
+            raise PermissionError('正式目录不可写')
+        with monkeypatch.context() as patch:
+            patch.setattr(recording_archive, 'reserve_directory', denied)
+            recording_archive.publish(store)
+        assert recording_archive.location(store, job, 1)['archive_state'] == 'preparing'
+    if change != '原片保留':
+        source.rename(source.with_suffix('.original'))
+        if change == '原片更换':
+            source.write_bytes(b'different media')
+    with closing(Store(database)) as store:
+        store.record_event(job, end, STARTED+3, replay=True)
+        for _ in range(2):
+            recording_archive.publish(store)
+        clip = recording_archive.location(store, job, 1)
+        assert clip['session_index'] == 1
+        if change == '原片保留':
+            assert Path(clip['file_path']).read_bytes() == b'original' and not source.exists()
+        else:
+            assert clip['archive_state'] == 'review' and clip['file_path'] is None
+            assert source.with_suffix('.original').read_bytes() == b'original'
+            assert ('身份已变化' if change == '原片更换' else '缺失') in store.row('SELECT reason FROM segments')['reason']
+
+
+@pytest.mark.parametrize('failure', ['正式目录', '原录像根'])
+def test_two_recordings_and_commands_survive_disk_failure(tmp_path, monkeypatch, failure):
+    from test_scheduler_integration import Child
+    config = ServerConfig(tmp_path/'state', tmp_path/'录像', [1, 2])
+    release = threading.Event()
+    faulty, healthy = tmp_path/'甲盘', tmp_path/'乙盘'
+    original = recording_archive.reserve_directory
+    def reserve(parent, name, reserved):
+        if failure == '正式目录' and parent == faulty and not release.is_set():
+            raise PermissionError(f'正式目录创建失败 {parent/name}')
+        return original(parent, name, reserved)
+    monkeypatch.setattr(recording_archive, 'reserve_directory', reserve)
+    children = []
+    class Recording(Child):
+        def clip(self, index, *, opening=True, ending=True):
+            path = self.directory / f'part_{index:06d}.mp4'
+            fields = dict(segment_index=index, file_path=str(path), generation_id=1, room_identity_status='verified')
+            if opening:
+                self.emit('segment_started', **fields)
+            if ending:
+                self.emit('segment_finished', duration_sec=2, **fields)
+        def stop(self, timeout_sec=30):
+            if self is children[0]:
+                release.wait(8)
+            self.emit('worker_stopped', exit_code=0)
+            self.alive = False
+            self.events_complete = True
+            return 0
+    def factory(store, output, indices, **options):
+        sched = scheduler_for(store, output, lambda _: 'absent')
+        for slot, (name, root) in enumerate([('a', faulty), ('b', healthy)], 1):
+            target = store.add_target(name)
+            job = add_job(store, target, ResolvedRoom(name, RoomStatus.LIVE, str(1200+slot), None, name, str(9000+slot)), STARTED)
+            child = Recording(SimpleNamespace(job_id=job), lambda event, key=job: sched._events.put_nowait(
+                (key, dict(event, run_id=f'run_1_{key}'))))
+            child.directory = capture(store, job, root)
+            child.alive = True
+            with store.transaction() as db:
+                db.execute("UPDATE jobs SET vmindex=? WHERE id=?", (slot, job))
+                db.execute("INSERT INTO instances(vmindex,enabled,status,job_id,updated_at) VALUES(?,1,'busy',?,?)",
+                           (slot, job, STARTED))
+            for i in (1, 2):
+                (child.directory/f'part_{i:06d}.mp4').write_bytes(f'{name}-{i}'.encode())
+            children.append(child)
+            sched._handles[job] = child
+        if failure == '原录像根':
+            faulty.rename(tmp_path/'离线')
+        children[0].clip(1, ending=failure == '正式目录')
+        children[1].clip(1)
+        return sched
+
+    def until(check):
+        deadline = time.monotonic()+8
+        while time.monotonic() < deadline:
+            if value := check():
+                return value
+            time.sleep(.03)
+        pytest.fail(f'{failure}场景未满足条件，主控异常 {runtime.failure}')
+
+    runtime = Runtime(config, factory)
+    runtime.start()
+    try:
+        a, b = children
+        store = runtime.store
+        one, two = a.spec.job_id, b.spec.job_id
+        def location(job, i):
+            return recording_archive.location(store, job, i) or {}
+        until(lambda: location(two, 1).get('archive_state') == 'archived')
+        until(lambda: Queries(store).job(one)['archive_problem'])
+        if failure == '正式目录':
+            a.clip(2)
+            until(lambda: location(one, 2).get('session_index') == 2)
+            assert '正式目录创建失败' in Queries(store).segment(one, 1)['file_hint']
+            assert Queries(store).job(one)['status'] == 'running' and a.alive
+        else:
+            until(lambda: Queries(store).job(one)['status'] == 'stopping')
+            assert store.row('SELECT job_id FROM instances WHERE vmindex=1')['job_id'] == one
+            assert store.row('SELECT stop_reason FROM jobs WHERE id=?',(one,))['stop_reason'] == 'recording_root_unavailable'
+            assert location(one, 1)['session_index'] == 1
+        for address in ['https://v.douyin.com/example/', 'https://v.douyin.com/example']:
+            cmd = runtime.submit('add', '', dict(targets=[address], manual_only=True, allow_unconfirmed_identity=False), str(uuid4()))
+            item = until(lambda: Queries(store).command(cmd)['result'])['items'][0]
+            if address.endswith('/'):
+                from console_helpers import observe_room
+                primary = item['target_id']
+                observe_room(store, primary, ResolvedRoom('55123', RoomStatus.ENDED), time.time())
+            else:
+                assert item['target_id'] == primary and item['outcome'] == 'existing'
+        b.clip(2)
+        until(lambda: location(two, 2).get('archive_state') == 'archived')
+        assert b.alive and Path(location(two, 2)['file_path']).read_bytes() == b'b-2'
+        if failure == '原录像根':
+            (tmp_path/'离线').rename(faulty)
+            a.clip(1, opening=False)
+        release.set()
+        for i in range(1, 3 if failure == '正式目录' else 2):
+            until(lambda: location(one, i).get('archive_state') == 'archived')
+            final = Path(location(one, i)['file_path'])
+            assert final.name == f'{i:03d}.mp4' and final.read_bytes() == f'a-{i}'.encode()
+        assert runtime.system()['scheduler_running'] and runtime.failure is None and b.alive
+    finally:
+        release.set()
+        runtime.close()
+
+
+def test_confirmed_mux_write_error_stops_worker_without_reopening(monkeypatch, tmp_path, valid_media):
+    from src.worker.continuous_pipeline import ContinuousPipeline
+    from worker_harness import build_worker
+    worker = build_worker(monkeypatch, tmp_path, valid_media, crashes=(1,))
+    opened = worker.pipeline_type.start
+    def start(pipe):
+        opened(pipe)
+        pipe._mux.poll = lambda: pipe.exit_code
+        (pipe.directory/'segmenter.stderr.log').write_text('Error writing trailer: No space left on device', 'utf8')
+    monkeypatch.setattr(worker.pipeline_type, 'start', start)
+    monkeypatch.setattr(worker.pipeline_type, 'mux_error_tail', ContinuousPipeline.mux_error_tail, raising=False)
+    monkeypatch.setattr(worker.pipeline_type, 'recording_write_failed', ContinuousPipeline.recording_write_failed, raising=False)
+    assert worker.controller.run() == 30
+    pipe, = worker.pipelines
+    assert pipe.stopped and any(e['event']=='worker_stopped' and e['reason']=='recording_write_failed'
+                                for e in worker.events())
+    (pipe.directory/'segmenter.stderr.log').write_text('Invalid data found when processing input', 'utf8')
+    assert not pipe.recording_write_failed()
+
+
+def test_retry_before_first_segment_still_requires_original_root(tmp_path):
+    with closing(Store(tmp_path/'state.db')) as store:
+        scheduler = Scheduler(store, tmp_path/'新默认盘', auto_scan=False, pool=SimpleNamespace(refresh=lambda: []),
+                              query_executor=DeferredQueries(), process_probe=lambda _: 'absent', clock=lambda: STARTED+8)
+        try:
+            target = store.add_target('live-a')
+            old = add_job(store, target, room(), STARTED)
+            original = tmp_path/'原盘'
+            capture(store, old, original)
+            emit(store, old, 'worker_failed', STARTED+1, exit_code=30, reason='recording_write_failed')
+            emit(store, old, 'worker_stopped', STARTED+2, exit_code=30, reason='recording_write_failed')
+            store.finish_worker(old, STARTED+2, 30)
+            original.rename(tmp_path/'拔下的盘')
+            retry = add_job(store, target, room(), STARTED+7)
+            scheduler._launch(store.row('SELECT * FROM jobs WHERE id=?',(retry,)),
+                              store.row('SELECT * FROM targets WHERE id=?',(target,)), room())
+            waiting = store.row('SELECT status,error_reason FROM jobs WHERE id=?',(retry,))
+            assert waiting['status'] == 'pending' and str(original) in waiting['error_reason']
+            assert not original.exists() and not (tmp_path/'新默认盘').exists()
+        finally:
+            scheduler.close()
+
+
 def test_task_archive_error_rolls_back_and_retries_without_claiming_slot(tmp_path, valid_media, monkeypatch):
     store = Store(tmp_path/'work.db')
     scheduler = scheduler_for(store, tmp_path, lambda job: 'absent')
@@ -58,6 +277,8 @@ def test_task_archive_error_rolls_back_and_retries_without_claiming_slot(tmp_pat
                 raise TypeError('模拟尾片结算失败')
             m.setattr(recording_tail, 'settle', fail)
             scheduler._finish_recording(job, 0, '')
+            scheduler._media_repairs[job][0].result(timeout=5)
+            scheduler._collect()
             assert store.row("SELECT is_final FROM segments")['is_final'] == 0
             assert store.row("SELECT status FROM jobs WHERE id=?", (job,))['status'] == 'archive_failed'
             assert '第 1 片归档失败' in Queries(store).job(job)['archive_problem']
@@ -72,6 +293,9 @@ def test_task_archive_error_rolls_back_and_retries_without_claiming_slot(tmp_pat
             assert result['job_ids'] == [job]
         for _ in range(2):
             scheduler.reconcile(job)
+            if job in scheduler._media_repairs:
+                scheduler._media_repairs[job][0].result(timeout=5)
+                scheduler._collect()
             recording_archive.publish(store)
         assert store.row("SELECT job_id FROM instances")['job_id'] == other
         assert store.row("SELECT COUNT(*) n FROM jobs WHERE target_id=?", (target,))['n'] == 1
@@ -106,10 +330,12 @@ def test_storage_failure_and_unconfirmed_old_process(tmp_path, valid_media, monk
                 raise error
             monkeypatch.setattr(recording_tail, 'settle', settle)
         fail(sqlite3.OperationalError('数据库不可写'))
-        with pytest.raises(sqlite3.OperationalError):
-            scheduler._finish_recording(job, 0, '')
-        fail(ValueError('该片无法整理'))
         scheduler._finish_recording(job, 0, '')
+        scheduler._media_repairs[job][0].result(timeout=5)
+        with pytest.raises(sqlite3.OperationalError):
+            scheduler._collect()
+        fail(ValueError('该片无法整理'))
+        scheduler._collect()
         assert source.is_file() and store.row("SELECT job_id FROM instances")['job_id'] == job
         assert store.row("SELECT status FROM jobs")['status'] == 'needs_reconcile'
     finally:
@@ -184,6 +410,12 @@ def test_console_and_upload_panel_survive_tail_error_and_retry_by_http(tmp_path,
         assert client.get('/api/jobs?active=true').json()['total'] == 0
         history, = client.get('/api/jobs?active=false').json()['items']
         assert history['id'] == job
-        clip, = client.get('/api/segments').json()['items']
+        deadline = time.monotonic() + 6
+        while True:
+            clip, = client.get('/api/segments').json()['items']
+            if clip['file_path'] or time.monotonic() >= deadline:
+                break
+            assert clip['file_hint'] == '待归档'
+            time.sleep(.05)
         assert clip['is_final'] and Path(clip['file_path']).read_bytes() == valid_media.read_bytes()
         assert client.get('/api/system').json()['scheduler_running'] and runtime.failure is None

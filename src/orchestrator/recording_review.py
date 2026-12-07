@@ -1,0 +1,78 @@
+"""同一场次中需人工回看的原片及说明。正式投稿清单只使用正式切片路径。"""
+import json
+import os
+from pathlib import Path
+import tempfile
+
+
+DIRECTORY = "待核对"
+SUMMARY = "待核对说明.txt"
+SAVED_STATES = ("review_published", "review_saved")
+
+
+def destination(session_dir, number):
+    return session_dir / DIRECTORY / f"{number:03d}-待核对.mp4"
+
+
+def _entry(row):
+    # 沿用控制台对媒体时刻、跨片和未知位置的判定。
+    from .queries import quality_flags
+
+    risks = json.loads(row["risk_json"] or "[]")
+    identity = [r for r in risks if r.get("flag") in ("identity_mismatch", "identity_unconfirmed")]
+    flags = quality_flags(identity or risks, row["playback_origin"], row["duration_sec"])
+    positions = [f for f in flags if f["offset_sec"] is not None]
+    advice = "位置未知，建议从片头 00:00 回看"
+    if positions:
+        first = min(positions, key=lambda f: f["offset_sec"])
+        minutes, ms = divmod(round(first["offset_sec"] * 1000), 60000)
+        seconds, fraction = divmod(ms, 1000)
+        point = f"{minutes:02d}:{seconds:02d}.{fraction:03d}"
+        kind = "告警触发位置" if first["position_kind"] == "trigger" else "疑似开始位置"
+        advice = f"{kind}约 {point}，建议从此处回看"
+    reason = (row["reason"] or "原因未记录").replace("\n", " ").replace("\r", " ")
+    if any(r.get("flag") == "identity_mismatch" for r in identity) and "不符" not in reason:
+        reason += "（直播间身份不符）"
+    number = row["session_index"]
+    duration = f"　原片 {row['duration_sec']:.3f} 秒" if row["duration_sec"] else ""
+    return f"第 {number:03d} 片{duration}　{reason}\n  {advice}\n  文件　{DIRECTORY}/{Path(row['archive_path']).name}\n"
+
+
+def write_summary(store, job, session_dir):
+    rows = store.rows("""SELECT s.job_id,s.segment_index,s.session_index,s.reason,s.risk_json,s.duration_sec,s.archive_path,
+        p.started_at playback_origin FROM jobs j JOIN segments s ON s.job_id=j.id
+        LEFT JOIN segment_playback p USING(job_id,segment_index)
+        WHERE j.target_id=? AND j.session_key=? AND s.archive_state IN ('review_published','review_saved')
+        ORDER BY s.session_index""", (job["target_id"], job["session_key"]))
+    if not any(row["job_id"] == job["job_id"] and row["segment_index"] == job["segment_index"]
+               and row["archive_path"] == job["archive_path"] and row["risk_json"] == job["risk_json"]
+               for row in rows):
+        return False
+    header = f"本场待核对原片\n场次记录　{job['session_key']}\n"
+    notice = session_dir / SUMMARY
+    if notice.resolve() != notice:
+        raise OSError(f"待核对说明路径已变化：{notice}")
+    body = header + "\n" + "\n".join(_entry(row) for row in rows)
+    try:
+        previous = notice.read_bytes()
+    except FileNotFoundError:
+        previous = None
+    data = body.encode("utf-8")
+    if previous == data:
+        return True
+    if previous is not None and not previous.startswith(header.encode("utf-8")):
+        raise OSError(f"场次内已有其他同名说明，请核对：{notice}")
+    stream = tempfile.NamedTemporaryFile(dir=session_dir, prefix=".待核对-", suffix=".tmp", delete=False)
+    temp = Path(stream.name)
+    try:
+        with stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if previous is None:
+            os.link(temp, notice)
+        else:
+            os.replace(temp, notice)
+    finally:
+        temp.unlink(missing_ok=True)
+    return True

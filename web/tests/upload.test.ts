@@ -3,12 +3,14 @@ import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import ElementPlus from 'element-plus'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import SegmentsView from '../src/views/SegmentsView.vue'
+import SegmentUploadDialog from '../src/components/SegmentUploadDialog.vue'
 import UploadStatus from '../src/components/UploadStatus.vue'
 import type { Segment } from '../src/api/types'
-import type { Arrangement } from '../src/api/segmentUploads'
+import type { Arrangement, UploadAccount } from '../src/api/segmentUploads'
 
 const stubs = vi.hoisted(() => ({
   segments: vi.fn(), targets: vi.fn(), list: vi.fn(), show: vi.fn(),
+  context: vi.fn(), preview: vi.fn(), confirm: vi.fn(),
   loader: null as null | (() => Promise<void>),
 }))
 
@@ -16,7 +18,7 @@ vi.mock('../src/api', () => ({ api: { segmentGroups: stubs.segments, targets: st
 vi.mock('../src/api/segmentUploads', async (original) => ({
   ...await original<typeof import('../src/api/segmentUploads')>(),
   onLocalConsole: () => window.location.origin === 'http://127.0.0.1:8000',
-  segmentUploads: { list: stubs.list },
+  segmentUploads: { list: stubs.list, context: stubs.context, preview: stubs.preview, confirm: stubs.confirm },
 }))
 vi.mock('../src/poller', async (original) => ({
   ...await original<typeof import('../src/poller')>(),
@@ -29,6 +31,9 @@ afterEach(() => {
   vi.restoreAllMocks()
   stubs.list.mockReset()
   stubs.show.mockClear()
+  stubs.context.mockReset()
+  stubs.preview.mockReset()
+  stubs.confirm.mockReset()
 })
 
 const segment: Segment = {
@@ -119,5 +124,55 @@ describe('上传显示', () => {
       const tag = mount(UploadStatus, { props: { upload: { status, attempts: 1, last_error: null, updated_at: 0 } }, global: { plugins: [ElementPlus] } })
       expect(tag.find(`.el-tag--${type}`).exists()).toBe(true)
     }
+  })
+
+  it.each([null, 'task-b'])('手动安排已登记时只展示原安排或任务 %s', async task => {
+    const record = { ...saved, segment_index: 1, automatic: false, task_id: task }
+    stubs.list.mockResolvedValue({ items: [record] })
+    const wrapper = await render('127.0.0.1')
+    const row = wrapper.findAll('.el-table__body tr')[0]!
+    const buttons = row.findAll('button').map(b => b.text())
+    expect(buttons).toContain(task ? '查看任务' : '查看原安排')
+    expect(buttons).not.toContain('安排其他账号')
+    expect(buttons).not.toContain('安排上传')
+  })
+
+  it.each(['返回修改', '取消'])('从预览点%s后能重选账号并只确认最新预览', async action => {
+    const accounts: UploadAccount[] = [
+      { id: 'a', display_name: '甲', remote_user_id: '42' },
+      { id: 'b', display_name: '乙', remote_user_id: '43' },
+    ]
+    const form = { title: '录像', description: '', tags: ['回放'], category_id: 171,
+      copyright: 2, source: '转载', publish_mode: 'self_only' }
+    stubs.context.mockResolvedValue({ deployment: '本机', accounts, account_id: 'a', filename: '001.mp4',
+      defaults: form, quality_flags: [] })
+    stubs.preview.mockImplementation(async (_, __, account: UploadAccount) => ({ ticket: account.id,
+      work: form, options: form, video: '001.mp4', account, quality_flags: [], warnings: [], media_url: '/preview' }))
+    stubs.confirm.mockResolvedValue({ ...saved, task_id: null })
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: { template: '<div/>' } }] })
+    const wrapper = mount(SegmentUploadDialog, {
+      attachTo: document.body,
+      global: { plugins: [ElementPlus, router], stubs: {
+        ElDialog: { props: ['modelValue'], template: '<div v-if="modelValue"><slot /></div>' },
+      } },
+    })
+    wrapper.vm.show(segment)
+    await flushPromises()
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    const button = (label: string) => wrapper.findAll('button').find(b => b.text() === label)!
+    await button(action).trigger('click')
+    await flushPromises()
+    if (action === '取消') {
+      wrapper.vm.show(segment)
+      await flushPromises()
+    }
+    wrapper.getComponent({ name: 'ElSelect' }).vm.$emit('update:modelValue', 'b')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.text()).toContain('乙（MID 43）')
+    expect(stubs.confirm).not.toHaveBeenCalled()
+    await button('确认安排').trigger('click')
+    expect(stubs.confirm.mock.calls).toEqual([['b', false]])
   })
 })

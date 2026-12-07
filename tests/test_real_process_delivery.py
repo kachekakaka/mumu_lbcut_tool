@@ -336,7 +336,8 @@ def test_restart_holds_pidless_worker_through_replay_and_settlement(tmp_path, mo
         result = snapshot('SELECT status,exit_code,error_reason,collection_complete FROM jobs WHERE id=?', old['id'])
         assert result == dict(status='finished_with_warnings', exit_code=0, error_reason='completed', collection_complete=1)
         assert seen == [old['id']]
-        clip = snapshot('SELECT * FROM segments WHERE job_id=?', old['id'])
+        clip = wait_for(lambda: snapshot("SELECT * FROM segments WHERE job_id=? AND archive_state='archived'",
+                                         old['id']), scheduler.tick)
         assert clip['is_final'] == 1 and Path(clip['file_path']).read_bytes() == valid_media.read_bytes()
         assert json.loads(clip['risk_json'])[0]['flag'] == 'low_frame_rate'
         scheduler.reconcile(old['id'])
@@ -410,7 +411,13 @@ def test_runtime_owns_shutdown_and_replays_after_write_failure(tmp_path, monkeyp
         for raw in ('21', '22'):
             target = runtime.store.add_target(raw)
             observe_room(runtime.store, target, resolver.resolve(raw), time.time())
-        until(lambda: len(runtime.store.rows("SELECT id FROM jobs WHERE status='running'")) == 2)
+        def both_recording():
+            clips = runtime.store.rows("""SELECT s.job_id FROM segments s JOIN jobs j ON j.id=s.job_id
+                WHERE j.status='running' AND s.status='started' AND s.session_index=1 AND s.archive_state IS NULL""")
+            preparation = runtime.scheduler._archive_future
+            return len(clips) == 2 and (preparation is None or preparation.done())
+
+        until(both_recording)  # 起片归档准备完成后，专门向封口记账注入数据库故障。
         handles = list(runtime.scheduler._handles.values())
         pids = [h.proc.pid for h in handles]
         if failure.startswith('commit_io'):

@@ -28,12 +28,23 @@ from src.worker.stream_monitor import StreamMonitor
 log = logging.getLogger(__name__)
 
 SEGMENT_TIME_DELTA = 0.05
+RECOVERY_OBSERVATION_SEC = 10
+RECOVERY_STALL_SEC = 2
 
 
 class RecoveryTimeout(TimeoutError):
-    def __init__(self, reason, detail):
+    def __init__(self, reason, detail, progress=None):
         super().__init__(detail)
         self.reason = reason
+        self.progress = progress
+
+    @classmethod
+    def from_sample(cls, reason, detail, view, media, now, first, last_seq=None, last_media=None, last_advance=None):
+        progress = dict(analyzer_available=view.available, frame_seq=view.frame_seq, mux_seconds=media,
+                        last_frame_seq=last_seq, last_mux_seconds=last_media,
+                        since_first_frame_sec=None if first is None else round(now - first, 3),
+                        since_joint_advance_sec=None if last_advance is None else round(now - last_advance, 3))
+        return cls(reason, detail + ' ' + json.dumps(progress, ensure_ascii=False), progress)
 
 
 class NamedPipeBridge:
@@ -273,6 +284,10 @@ class ContinuousPipeline:
                 if self.wait_hook and self.wait_hook() is False:
                     raise InterruptedError('启动连续采集时收到停止请求')
                 if not self.is_recording():
+                    if self.verify_restart:
+                        raise RecoveryTimeout.from_sample('capture_process_exited',
+                            '连续采集启动失败 ' + self.failure_details(), self.monitor.view(), self.media_time(),
+                            time.monotonic(), self.monitor.first_video_at)
                     raise RuntimeError('连续采集启动失败: '+self.failure_details())
                 if self.verify_restart:
                     if getattr(self, 'observe_after_admission', False):
@@ -290,44 +305,54 @@ class ContinuousPipeline:
                     self.first_media_observed_at=time.time()
                     return
                 time.sleep(.05)
-            raise RecoveryTimeout('capture_first_media_timeout', '持续采集未在预算内产生可见媒体进度')
+            raise RecoveryTimeout.from_sample('capture_first_media_timeout', '持续采集未在预算内产生可见媒体进度',
+                self.monitor.view(), self.media_time(), time.monotonic(), self.monitor.first_video_at)
         except BaseException:
             self.stop(timeout_sec=8)
             raise
 
     def observe_restart(self, first_deadline, clock=time.monotonic, pause=time.sleep):
-        previous_seq, previous_media = 0, 0.0
-        advances = 0
+        previous_seq = previous_media = None
+        baseline = None
         last_advance = None
+
+        def failure(reason, detail):
+            return RecoveryTimeout.from_sample(reason, detail, view, media, now, first,
+                                               previous_seq, previous_media, last_advance)
+
         while True:
             if self.wait_hook and self.wait_hook() is False:
                 raise InterruptedError("恢复观察期间收到停止请求")
             now = clock()
-            if not self.is_recording():
-                raise RuntimeError("capture_process_exited")
             view = self.monitor.view()
             first = self.monitor.first_video_at
+            media = self.media_time()
+            if not self.is_recording():
+                raise failure('capture_process_exited', '恢复观察期间采集进程退出')
             if first is None or first > first_deadline:
                 if now >= first_deadline:
-                    raise RecoveryTimeout('capture_first_media_timeout', "恢复采集未收到首个视频帧")
+                    raise failure('capture_first_media_timeout', '恢复采集未收到首个视频帧')
+            elif baseline is None:
+                # 分装器首次报告可能晚于首帧。两路都有有效读数后才开始十秒观察。
+                if view.available and view.frame_seq > 0 and media is not None and media > 0:
+                    baseline = last_advance = now
+                    previous_seq, previous_media = view.frame_seq, media
+                elif now >= first + RECOVERY_OBSERVATION_SEC:
+                    raise failure('recovery_progress_unconfirmed', '恢复采集未取得有效的首笔分装与视频进度')
             else:
-                media = self.media_time()
                 if view.available and view.frame_seq > previous_seq and media is not None and media > previous_media:
                     previous_seq, previous_media = view.frame_seq, media
                     last_advance = now
-                    advances += 1
-                if now - (first if last_advance is None else last_advance) > 2:
+                    if now - baseline >= RECOVERY_OBSERVATION_SEC:
+                        return
+                if now - last_advance > RECOVERY_STALL_SEC:
                     if not view.available or media is None or media < previous_media:
                         reason = 'recovery_progress_unconfirmed'
                     elif view.frame_seq <= previous_seq:
                         reason = 'video_frozen'
                     else:
                         reason = 'file_progress_stalled'
-                    raise RecoveryTimeout(reason, "恢复观察期间视频帧或切片时长已停止增长")
-                if now >= first + 10:
-                    if advances >= 2 and last_advance is not None and now-last_advance <= 2:
-                        return
-                    raise RecoveryTimeout('recovery_progress_unconfirmed', "恢复观察结束时视频帧或切片时长已停止增长")
+                    raise failure(reason, '恢复观察期间视频帧或切片时长已停止增长')
             pause(.25)
 
     def _log_capture_line(self, line):
@@ -458,10 +483,24 @@ class ContinuousPipeline:
                     forwarded=self.bridge.bytes_forwarded, mux_exit=self._mux.poll(),
                     frame_seq=view.frame_seq if view else None, media_sec=self.media_time(), file_bytes=size)
 
+    def mux_error_tail(self):
+        try:
+            with (self.directory/'segmenter.stderr.log').open('rb') as stream:
+                stream.seek(max(0, stream.seek(0, os.SEEK_END) - 8192))
+                return stream.read().decode('utf8', errors='replace')
+        except OSError:
+            return ''
+
+    def recording_write_failed(self):
+        if not self._mux or self._mux.poll() in (None, 0):
+            return False
+        tail = self.mux_error_tail().lower()
+        return any(text in tail for text in ("no space left on device", "disk full", "disk quota exceeded",
+                   "error writing trailer", "error closing file", "error writing output")) or any(
+            "failed to open segment" in line and ".mp4" in line for line in tail.splitlines())
+
     def failure_details(self):
-        tail=''
-        try:tail=(self.directory/'segmenter.stderr.log').read_text(encoding='utf8',errors='replace')[-1200:]
-        except OSError:pass
+        tail=self.mux_error_tail()[-1200:]
         return f'capture={self._proc.poll() if self._proc else None}, mux={self._mux.poll() if self._mux else None}; bridge={self.bridge.error if self.bridge else None}; '+tail+'; '+' | '.join(self.logs)[-1200:]
 
     def _wait_killed(self, proc, deadline):

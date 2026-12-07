@@ -33,8 +33,11 @@ pwsh -NoProfile -File scripts/build_windows_portable.ps1 -Candidate $Candidate -
 | `parse_ui.py` | `--input` | 离线 XML；`--filter all|top|controls`，顶部阈值 `--top-y 300`；不拉取、不点击 |
 | `inspect_recording.py` | `--input` | 单个媒体文件的轨道、时长信息；时长差不是音画同步测量 |
 | `inspect_events.py` | `--input` | NDJSON 统计和生命周期序列，报告坏行；不推导未记录的业务事实 |
+| `check_recovery_capture.py` | `--database --job-id --after-generation --media-bin` | 只读回放冷却短测。传入触发冷却的采集编号和候选包的 FFmpeg bin 目录。核对同一任务、实例、每次放行和进程交接。某次失败后继续查后面的尝试，直到同次采集通过稳定观察且已归档常规片完整解码才返回 0。 |
 | `scan_samples.py` | `--input` | 当前 RoomResolver 查询；`--workers` 默认 2、上限 10；不操作设备 |
 | `verify_worker_e2e_live.py` | `--vmindex --target --output-dir` | 指定目标的 Worker 短录制和主动中断；取消自动选房/旧房间兜底 |
+
+准备冷却短测时，只中断已核实归本任务持有的采集进程，用该进程的 Windows 句柄确认退出。如果采集已经自行中断，核对同一采集编号的停止事件，随后继续等原任务重试。只收到失败事件或新的启动事件时，继续等待正式成片。
 
 可从其他目录用脚本绝对路径调用；用户相对路径按调用目录解析。以下示例默认只预览，变量由调用者明确指定：
 

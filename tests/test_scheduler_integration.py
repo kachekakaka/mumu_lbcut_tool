@@ -686,7 +686,7 @@ def test_reconcile_absent_process_replays_journal_and_resumes(system):
              timestamp=stopped_at)])
     e.scheduler._handles.clear()
     e.scheduler.reconcile()
-    e.scheduler.tick()
+    pump(e, lambda: job_status(e, job['id']) == 'finished')
     finished = row(e, 'SELECT * FROM jobs WHERE id=?', job['id'])
     assert (finished['status'], finished['error_reason'], finished['collection_complete']) == ('finished', 'event_stream_lost', 1)
     assert finished['ended_at'] == stopped_at
@@ -714,7 +714,7 @@ def test_reconcile_waits_for_owned_old_worker_then_resumes(system):
     # 旧 Worker 自行封口退出后，按退避续录同一场。
     e.scheduler.process_probe = lambda record: 'absent'
     e.clock.advance(3)
-    e.scheduler.tick()
+    pump(e, lambda: job_status(e, job['id']) == 'failed')
     assert job_status(e, job['id']) == 'failed'
     assert '事件日志缺失' in row(e, 'SELECT error_reason FROM jobs WHERE id=?', job['id'])['error_reason']
     e.clock.advance(5)
@@ -751,7 +751,7 @@ def test_reconcile_old_worker_not_exiting_or_unowned_needs_manual(system):
     assert len(e.children) == 1 and e.children[0].alive
     e.scheduler.process_probe = lambda record: 'absent'
     e.scheduler.reconcile(job['id'])
-    e.scheduler.tick()
+    pump(e, lambda: job_status(e, job['id']) == 'failed')
     assert job_status(e, job['id']) == 'failed'
     assert row(e, 'SELECT suppressed_session FROM targets WHERE id=?', target)['suppressed_session'] is None
 

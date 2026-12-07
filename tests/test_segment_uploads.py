@@ -6,12 +6,15 @@ import os
 from pathlib import Path
 import sqlite3
 import subprocess
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
 import httpx
 import pytest
+import yaml
 
 from src.orchestrator.server import ServerConfig, create_app
 from src.orchestrator.storage import Store
@@ -64,6 +67,93 @@ def preview(client, platform, job, fields=FIELDS, **extra):
 
 def confirm(client, stage):
     return client.post(BASE + "/confirm/" + stage["ticket"], json={"quality_confirmed": True})
+
+
+def second_account(platform):
+    other = dict(id=str(uuid4()), remote_user_id='43', display_name='测试账号乙')
+    platform.accounts.append(other)
+    return dict(account_id=other['id'], remote_user_id=other['remote_user_id'])
+
+
+@pytest.mark.parametrize("reopen", ["返回修改", "重开窗口", "重启服务"])
+def test_edit_account_before_confirmation_and_freeze_one_delivery(host, reopen):
+    client, platform, store, job, clip = host
+    b = second_account(platform)
+    def choose_b(browser, first):
+        context = browser.get(f"{BASE}/context/{job}/1").json()
+        assert len(context['accounts']) == 2
+        current = preview(browser, platform, job, **b).raise_for_status().json()
+        assert current['work']['id'] == first['work']['id']
+        assert yaml.safe_load(manifest_path(clip.parent, 1).read_bytes())['upload_units'][0]['targets'][0]['account'] == b['account_id']
+        assert confirm(browser, first).status_code == 409 and not platform.tasks
+        accepted = confirm(browser, current).raise_for_status().json()
+        assert confirm(browser, current).json()['id'] == accepted['id']
+        for account in ({}, b):
+            assert preview(browser, platform, job, **account).json()['code'] == 'arrangement_conflict'
+        assert len(platform.tasks) == 1 and store.row("SELECT account_id FROM deliveries")['account_id'] == b['account_id']
+    with client() as browser:
+        first = preview(browser, platform, job).raise_for_status().json()
+        if reopen == '返回修改':
+            choose_b(browser, first)
+        elif reopen == '重开窗口':
+            # 另一个未确认过的账号曾因旧清单冲突留下空版本。
+            with store.transaction() as db:
+                db.execute('INSERT INTO upload_drafts VALUES(?,?,?,?,?,NULL)', (job, 1, platform.deployment,
+                                                                               b['account_id'], str(uuid4())))
+            choose_b(browser, first)
+    if reopen == '重启服务':
+        with client() as restarted:
+            choose_b(restarted, first)
+
+
+def test_old_preview_reply_and_round_trip_account_cannot_confirm(host, monkeypatch):
+    client, platform, _, job, _ = host
+    b = second_account(platform)
+    arrived, release = threading.Event(), threading.Event()
+    original = platform.client.preview
+    async def delayed(*args):
+        result = await original(*args)
+        if not arrived.is_set():
+            arrived.set()
+            await asyncio.to_thread(release.wait, 8)
+        return result
+    monkeypatch.setattr(platform.client, 'preview', delayed)
+    with client() as browser, ThreadPoolExecutor(max_workers=1) as worker:
+        slow = worker.submit(preview, browser, platform, job)
+        try:
+            assert arrived.wait(6)
+            first_b = preview(browser, platform, job, **b).raise_for_status().json()
+        finally:
+            release.set()
+        assert slow.result(timeout=6).json()['code'] == 'version_conflict'
+        middle = preview(browser, platform, job).raise_for_status().json()
+        latest_b = preview(browser, platform, job, **b).raise_for_status().json()
+        assert first_b['work'] == latest_b['work']
+        for stale in (first_b, middle):
+            assert confirm(browser, stale).json()['code'] == 'version_conflict'
+        assert not platform.tasks
+        assert confirm(browser, latest_b).raise_for_status().json()['task_id'] and len(platform.tasks) == 1
+
+
+def test_preview_recovers_after_file_written_before_version_commit(host):
+    client, platform, store, job, clip = host
+    b = second_account(platform)
+    with client() as browser:
+        first = preview(browser, platform, job).raise_for_status().json()
+        with store.transaction() as db:
+            db.execute("""CREATE TEMP TRIGGER lose_version BEFORE INSERT ON upload_drafts
+                WHEN NEW.config_version IS NOT NULL BEGIN SELECT RAISE(ABORT,'模拟版本提交失败'); END""")
+        with pytest.raises(sqlite3.IntegrityError, match='模拟版本提交失败'):
+            preview(browser, platform, job, **b)
+        path = manifest_path(clip.parent, 1)
+        before = (path.read_bytes(), path.stat().st_mtime_ns)
+        with store.transaction() as db:
+            db.execute('DROP TRIGGER lose_version')
+    with client() as restarted:
+        fixed = preview(restarted, platform, job, **b).raise_for_status().json()
+        assert fixed['work']['id'] == first['work']['id'] and not platform.tasks
+        assert before == (path.read_bytes(), path.stat().st_mtime_ns)
+        assert confirm(restarted, fixed).raise_for_status().json()['task_id'] and len(platform.tasks) == 1
 
 
 def test_preview_only_writes_yaml_and_repeat_confirmation_links_one_task(host):
@@ -187,6 +277,7 @@ def test_accepted_manual_request_recovers_without_yaml_or_resubmit(host):
     with client() as browser:
         accepted = confirm(browser, preview(browser, platform, job).json()).json()
         assert accepted["task_id"] is None
+        assert preview(browser, platform, job, **second_account(platform)).json()['code'] == 'arrangement_conflict'
     row = store.row("SELECT * FROM deliveries")
     Path(row["manifest_path"]).unlink()
     platform.previews.clear()
@@ -228,6 +319,8 @@ def test_expired_unaccepted_manual_request_reuses_work_and_requires_confirmation
         assert not platform.tasks
         fields = browser.get(f"{BASE}/context/{job}/1", params={"revise": original["id"]}).json()["defaults"]
         assert fields == FIELDS
+        assert preview(browser, platform, job, fields, revise=original['id'],
+                       **second_account(platform)).json()['code'] == 'invalid_account'
         if edit:
             fields["description"] = "用户明确修改的简介"
         first = preview(browser, platform, job, fields, revise=original["id"]).json()

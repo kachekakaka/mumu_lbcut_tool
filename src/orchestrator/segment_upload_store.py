@@ -143,21 +143,32 @@ class DeliveryStore:
                 db.execute("""UPDATE recording_sessions SET status='pending'
                     WHERE arrangement_id=? AND status='checking' AND stopped=0""", (row["id"],))
 
-    def confirm(self, preview, current_clip, check_version):
+    @staticmethod
+    def check_draft(db, part, deployment, account, work, revision):
+        if not db.execute("""SELECT 1 FROM upload_drafts WHERE job_id=? AND segment_index=? AND deployment=?
+            AND account_id=? AND work_id=? AND config_version=?""", (*part, deployment, account, work, revision)).fetchone():
+            raise BridgeError("version_conflict", "切片草稿已变化，请重新预览")
+
+    def confirm(self, preview, current_clip, check_version, require_current):
         frozen = preview["frozen"]
         job, index = preview["part"]
         with self.ledger.transaction() as db:
             if current_clip(job, index) != frozen["clips"][0]:
                 raise BridgeError("segment_changed", "录像或质量提示已变化，请重新预览")
-            for old in for_segments(db, [(job, index)]):
+            linked = list(for_segments(db, [(job, index)]))
+            for old in linked:
                 if old["auto_target"] or old["session_attached"]:
                     return old["id"], False
-                if old["deployment"] == preview["deployment"] and old["account_id"] == frozen["account"]["id"]:
-                    if old["rejected"] and preview["revise"] == old["id"]:
-                        db.execute("DELETE FROM delivery_segments WHERE delivery_id=?", (old["id"],))
-                        continue
-                    return old["id"], False
+                if (len(linked) == 1 and old["rejected"] and preview["revise"] == old["id"] and old["deployment"] == preview["deployment"]
+                        and old["account_id"] == frozen["account"]["id"]):
+                    continue
+                return old["id"], False
+            require_current()
+            self.check_draft(db, (job, index), preview["deployment"], frozen["account"]["id"],
+                             preview["work_id"], preview["version"])
             check_version(preview["path"], preview["version"])
+            if linked:
+                db.execute("DELETE FROM delivery_segments WHERE delivery_id=?", (linked[0]["id"],))
             record_id = self.insert(db, preview["deployment"], preview["work_id"], frozen,
                                     path=preview["path"], revision=preview["version"], request=preview["request"])
             db.execute("""DELETE FROM upload_drafts WHERE job_id=? AND segment_index=?

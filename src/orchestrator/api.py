@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, 
 from starlette.exceptions import HTTPException
 
 from src.orchestrator.desktop import reveal_in_file_manager
-from src.orchestrator import recording_archive
+from src.orchestrator import recording_archive, recording_review
 from src.orchestrator.storage import ControlError
 from src.orchestrator.queries import Queries
 
@@ -453,9 +453,11 @@ def install_api(app: FastAPI, runtime):
         location = recording_archive.location(runtime.store, job_id, segment_index)
         if not location:
             raise ControlError("segment_not_found", "切片记录不存在", 404)
-        raw = location["status"] in ("started", "tail_pending") or (
+        review = location["archive_state"] in recording_review.SAVED_STATES
+        raw = not review and (location["status"] in ("started", "tail_pending") or
+            location["status"] == "finished" and (location["archive_state"] or "").startswith("review") or
             location["status"] == "aborted" and location["archive_state"] not in ("published", "archived"))
-        file_path_raw = location["file_path"]
+        file_path_raw = location["archive_path"] if review else location["file_path"]
         if raw and not file_path_raw:
             file_path_raw = location["raw_path"] or location["terminal_path"]
         if not file_path_raw:
@@ -476,6 +478,12 @@ def install_api(app: FastAPI, runtime):
                         raise ValueError("切片不属于已登记的采集目录")
                 except (OSError, ValueError, KeyError, TypeError) as exc:
                     raise ControlError("path_forbidden", "切片路径不在已登记的暂存目录内", 403) from exc
+            elif review:
+                if (not location["recording_directory"] or location["session_root"] != str(output_root)
+                        or not location["archive_identity"] or location["session_index"] is None
+                        or file_path != recording_review.destination(FilePath(location["recording_directory"]),
+                                                                    location["session_index"])):
+                    raise ControlError("path_forbidden", "待核对原片与场次登记不符", 403)
             elif (location["archive_path"] != file_path_raw or not location["recording_directory"]
                   or file_path.parent != FilePath(location["recording_directory"])
                   or location["session_root"] != str(output_root)

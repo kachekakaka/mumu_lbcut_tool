@@ -7,6 +7,8 @@ import re
 import time
 from uuid import UUID, uuid4
 
+import yaml
+
 from . import recording_archive
 from .queries import Queries
 from .segment_upload_store import DeliveryStore, for_segments
@@ -91,19 +93,17 @@ class SegmentUploads:
     async def context(self, job, index, revise=None):
         self.require_writable()
         row, clip = await asyncio.to_thread(self.current_clip, job, index)
-        deployment = await self.core.binding(self.expected_deployment())
-        accounts = await self.core.accounts(deployment)
+        deployment = self.expected_deployment()
         records = await asyncio.to_thread(self.store.for_segments, [(job, index)])
         original = self.original(records, deployment, revise)
-        occupied = {r["account_id"] for r in records if r["deployment"] == deployment}
+        await self.core.binding(deployment)
+        accounts = await self.core.accounts(deployment)
         saved = json.loads(original["frozen"]) if original else None
         if saved:
             accounts = [a for a in accounts if (a["id"], a["remote_user_id"]) == (
                 original["account_id"], saved["account"]["remote_user_id"]
             )]
             self.check_revision_source(original, saved, clip)
-        else:
-            accounts = [a for a in accounts if a["id"] not in occupied]
         filename = Path(clip["file"]["path"]).name
         defaults = saved["parameters"] if saved else {
             "title": Path(filename).stem, "description": "", "tags": ["直播回放"],
@@ -131,9 +131,11 @@ class SegmentUploads:
         if revise:
             original = next((r for r in records if r["id"] == revise and r["rejected"]
                              and r["deployment"] == deployment), None)
-            if original is None:
+            if original is None or len(records) != 1:
                 raise BridgeError("revision_forbidden", "原单已变化或未明确拒绝，请查看原单")
             return original
+        if records:
+            raise BridgeError("arrangement_conflict", "该切片已有投稿安排，请查看原安排")
         return None
 
     def check_revision_source(self, original, saved, clip):
@@ -143,46 +145,75 @@ class SegmentUploads:
         ):
             raise BridgeError("segment_changed", "原安排的录像已变化，请核对")
 
-    def draft(self, job, index, deployment, frozen, revise):
+    def draft(self, job, index, deployment, frozen, revise, ticket):
         root = Path(frozen["asset_root"])
-        slot = (job, index, deployment, frozen["account"]["id"])
+        part = (job, index, deployment)
+        account = frozen["account"]["id"]
         with self.store.ledger.transaction() as db:
+            self.require_current(ticket)
             records = list(for_segments(db, [(job, index)]))
             original = self.original(records, deployment, revise)
-            if any(r["deployment"] == deployment and r["account_id"] == slot[3]
-                   and (not original or original["id"] != r["id"]) for r in records):
-                raise BridgeError("arrangement_conflict", "该账号已有安排，请查看原单")
             clip = self.clip(job, index)
             if clip != frozen["clips"][0]:
                 raise BridgeError("segment_changed", "切片已变化，请重新打开安排窗口")
             work_id, revision = str(uuid4()), None
             if original:
                 saved = json.loads(original["frozen"])
-                if (slot[3], frozen["account"]["remote_user_id"]) != (
+                if (account, frozen["account"]["remote_user_id"]) != (
                     original["account_id"], saved["account"]["remote_user_id"]
                 ):
                     raise BridgeError("invalid_account", "请使用原安排的账号和 MID")
                 self.check_revision_source(original, saved, clip)
                 work_id, revision = original["work_id"], original["config_version"]
-            db.execute("INSERT OR IGNORE INTO upload_drafts VALUES (?,?,?,?,?,?)", (*slot, work_id, revision))
-            row = db.execute("""SELECT work_id,config_version FROM upload_drafts WHERE
-                job_id=? AND segment_index=? AND deployment=? AND account_id=?""", slot).fetchone()
-        return self.write_draft(slot, row, root, frozen)
-
-    def write_draft(self, slot, row, root, frozen):
+            drafts = list(db.execute("""SELECT * FROM upload_drafts WHERE job_id=? AND segment_index=?
+                AND deployment=? ORDER BY (config_version IS NOT NULL) DESC,rowid""", part))
+            if len(drafts) > 1:
+                path = manifest_path(root, clip["session_index"])
+                try:
+                    content = read_yaml(path)
+                    owner = yaml.safe_load(content)["work"]["id"]
+                    drafts = [d for d in drafts if d["work_id"] == owner]
+                    disk_version = version(content)
+                    drafts.sort(key=lambda d: d["config_version"] != disk_version)
+                    if not drafts:
+                        raise BridgeError("version_conflict", "现有作品 YAML 的归属待核对")
+                except FileNotFoundError:
+                    pass
+                except (yaml.YAMLError, TypeError, KeyError) as exc:
+                    raise BridgeError("version_conflict", "现有作品 YAML 的归属待核对") from exc
+            if drafts:
+                row = drafts[0]
+                if original and row["work_id"] != work_id:
+                    raise BridgeError("version_conflict", "草稿与原安排的作品不同")
+                work_id, revision = row["work_id"], row["config_version"]
+            else:
+                # 首次写盘前持久化作品编号。即使写完文件后提交失败，仍能核对重试。
+                db.execute("INSERT INTO upload_drafts VALUES (?,?,?,?,?,?)", (*part, account, work_id, revision))
         with self.store.ledger.transaction() as db:
             self.require_writable()
-            live = db.execute("""SELECT work_id,config_version FROM upload_drafts WHERE
-                job_id=? AND segment_index=? AND deployment=? AND account_id=?""", slot).fetchone()
-            if live != row:
-                raise BridgeError("stale_preview", "该切片的预览已变化，请重新预览")
-            work_id = row["work_id"]
+            self.require_current(ticket)
+            self.original(list(for_segments(db, [(job, index)])), deployment, revise)
             manifest = manifest_for(root, work_id, frozen)
-            path, revision = save_manifest(root, manifest, row["config_version"],
-                                           segment=frozen["clips"][0]["session_index"])
-            db.execute("""UPDATE upload_drafts SET config_version=? WHERE
-                job_id=? AND segment_index=? AND deployment=? AND account_id=?""", (revision, *slot))
+            path, revision = save_manifest(root, manifest, revision, segment=clip["session_index"])
+            db.execute("DELETE FROM upload_drafts WHERE job_id=? AND segment_index=? AND deployment=?", part)
+            db.execute("INSERT INTO upload_drafts VALUES (?,?,?,?,?,?)", (*part, account, work_id, revision))
         return work_id, path, revision, manifest
+
+    def begin_preview(self, part, deployment):
+        now = time.monotonic()
+        self.previews = {k: p for k, p in self.previews.items() if p["expires"] > now}
+        for prior in self.previews.values():
+            if prior["part"] == part and prior["deployment"] == deployment:
+                prior["current"] = False
+        if len(self.previews) >= 256:
+            self.previews.pop(next(iter(self.previews)))
+        ticket = str(uuid4())
+        self.previews[ticket] = dict(part=part, deployment=deployment, current=True, expires=now+600)
+        return ticket
+
+    def require_current(self, key):
+        if not self.ticket(key)["current"]:
+            raise BridgeError("version_conflict", "该切片已有更新的预览，请使用最近一次预览")
 
     async def preview(self, job, index, deployment, account, params, revise=None):
         self.require_writable()
@@ -191,34 +222,34 @@ class SegmentUploads:
             raise BridgeError("invalid_metadata", "请填写标题和有效标签", 422)
         if (params["copyright"] == 2) != bool(params["source"]):
             raise BridgeError("invalid_metadata", "转载需填写来源，自制请留空", 422)
+        ticket = self.begin_preview((job, index), deployment)
         account = await self.core.check_account(deployment, account)
         clip = await asyncio.to_thread(self.clip, job, index)
         frozen = {k: clip[k] for k in ("recording_root", "asset_root")} | {
             "clips": [clip], "account": account, "parameters": params}
         try:
             work_id, path, revision, manifest = await asyncio.to_thread(
-                self.draft, job, index, deployment, frozen, revise
+                self.draft, job, index, deployment, frozen, revise, ticket
             )
         except OSError:
             raise BridgeError("manifest_write", "无法保存作品 YAML", 503) from None
         data = await self.core.preview(deployment, {"manifest_path": path, "asset_root": frozen["asset_root"]})
+        self.require_current(ticket)
+        with self.store.ledger.read_snapshot() as db:
+            self.original(list(for_segments(db, [(job, index)])), deployment, revise)
+            self.store.check_draft(db, (job, index), deployment, account["id"], work_id, revision)
         platform_preview = identifier(data.get("preview_id"))
         warnings = data.get("warnings")
         if (data.get("work_id") != work_id or data.get("config_version") != revision
             or not isinstance(data.get("expires_at"), str) or not isinstance(warnings, list)
             or not all(isinstance(w, str) for w in warnings) or not self.matches_preview(data.get("manifest"), manifest)):
             raise protocol()
-        now = time.monotonic()
-        self.previews = {key: item for key, item in self.previews.items() if item["expires"] > now}
-        if len(self.previews) >= 256:
-            self.previews.pop(next(iter(self.previews)))
-        ticket = str(uuid4())
-        self.previews[ticket] = {
-            "expires": now + 600, "part": (job, index), "deployment": deployment, "work_id": work_id,
+        self.previews[ticket].update({
+            "work_id": work_id,
             "path": path, "version": revision, "frozen": frozen, "revise": revise,
             "request": {"preview_id": platform_preview, "execution": {"type": "immediate"},
                         "source": {"application": "mumu", "kind": "manual", "external_reference": f"{job}:{index}"}},
-        }
+        })
         return {"ticket": ticket, "expires_at": data["expires_at"], "warnings": warnings,
                 "work": data["manifest"]["work"], "video": data["manifest"]["assets"]["videos"][0]["path"],
                 "options": data["manifest"]["upload_units"][0]["targets"][0]["options"],
@@ -251,6 +282,7 @@ class SegmentUploads:
 
     def preview_media(self, key):
         preview = self.ticket(key)
+        self.require_current(key)
         clip = self.clip(*preview["part"])
         if clip != preview["frozen"]["clips"][0]:
             raise BridgeError("segment_changed", "录像或质量提示已变化，请重新预览")
@@ -269,9 +301,14 @@ class SegmentUploads:
         automatic = next((r for r in original if r["auto_target"] or r["session_attached"]), None)
         if automatic:
             return public(automatic)
+        registered = next((r for r in original if r["id"] != preview["revise"]), None)
+        if registered:
+            return public(registered)
+        self.require_current(key)
         await self.core.check_account(preview["deployment"], frozen["account"])
         self.require_writable()
-        record, created = await asyncio.to_thread(self.store.confirm, preview, self.clip, self.check_version)
+        record, created = await asyncio.to_thread(self.store.confirm, preview, self.clip, self.check_version,
+                                                 lambda: self.require_current(key))
         preview["record"] = record
         return public(await self.drive(record, replay=True) if created else await asyncio.to_thread(self.store.get, record))
 

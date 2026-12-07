@@ -8,6 +8,7 @@ import queue
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -152,6 +153,7 @@ class Scheduler:
         self._handles, self._closing, self._verifying = {}, {}, {}
         self._replays = {}
         self._media_repairs = {}
+        self._archive_future = None
         self._media_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="interrupted-mp4")
         self._replay_contexts = {}
         self._scan_requested = []
@@ -225,6 +227,9 @@ class Scheduler:
             if not self.store.record_event(job_id, event, self.clock()):
                 self._event_pending = None
                 continue
+            if event["event"] in ("worker_failed", "worker_stopped") and event.get("reason") == "recording_write_failed":
+                self._admissions.pop(job_id, None)
+                self.store.request_stop(job_id, "recording_write_failed")
             if event["event"] == "stall_detected" and event.get("reason") in ("file_progress_stalled", "video_frozen"):
                 if owner := self.store.row("SELECT target_id FROM jobs WHERE id=?", (job_id,)):
                     if owner["target_id"] not in self._scan_requested:
@@ -678,15 +683,21 @@ class Scheduler:
             self.store.defer_start(job_id, self.clock(), reason)
             return
         journal = self.store.path.parent / "events" / f"{job_id}.ndjson"
-        session = self.store.row("""SELECT recording_root FROM recording_sessions
-            WHERE target_id=? AND session_key=?""", (job["target_id"], job["session_key"]))
-        root = Path(session["recording_root"]) if session and session["recording_root"] else self.output_dir
+        key = (job["target_id"], job["session_key"])
+        saved = self.store.row("""SELECT COALESCE(
+            (SELECT recording_root FROM recording_sessions WHERE target_id=? AND session_key=?),
+            (SELECT recording_root FROM jobs WHERE target_id=? AND session_key=? AND recording_root IS NOT NULL
+             ORDER BY created_at,rowid LIMIT 1)) AS root""", (*key, *key))["root"]
+        root = Path(saved) if saved else self.output_dir
         staging = root / "_录制中"
-        if not recording_archive.stable(staging) or (session and session["recording_root"] and not root.is_dir()):
-            self.store.defer_start(job_id, self.clock(), f"原录像根不可用：{root}")
-            return
         try:
-            staging.mkdir(parents=True, exist_ok=True)
+            if not recording_archive.stable(staging) or (saved and not root.is_dir()):
+                raise OSError(f"原录像根不可用：{root}")
+            staging.mkdir(parents=not saved, exist_ok=True)
+            if saved:
+                with tempfile.TemporaryFile(dir=staging) as probe:
+                    probe.write(b"1")
+                    probe.flush()
         except OSError as exc:
             self.store.defer_start(job_id, self.clock(), f"无法创建录像暂存目录 {staging}：{exc}")
             return
@@ -819,13 +830,11 @@ class Scheduler:
     def _finish_recording(self, job_id, code, context, media_future=None):
         job = self.store.row("SELECT * FROM jobs WHERE id=?", (job_id,))
         try:
-            prepared = media_future.result() if media_future is not None else None
-            if job["recording_root"] and not Path(job["recording_root"]).is_dir():
-                raise OSError(f"原录像根不可用：{job['recording_root']}")
-            pending = recording_archive.recover_unfinished(self.store, job_id, self.clock(), prepared)
-            if pending:
+            if media_future is not None:
+                media_future.result()
+            elif job["recording_root"]:
                 self._media_repairs[job_id] = (self._media_pool.submit(
-                    recording_archive.prepare_interrupted_files, pending), code, context)
+                    recording_archive.recover_recording, self.store, job_id, self.clock()), code, context)
                 return
             self.store.finish_worker(job_id, self.clock(), code, context)
         except sqlite3.Error:
@@ -846,9 +855,28 @@ class Scheduler:
             return handle.diagnostic_control(**options)
         return None
 
+    def _archive_tick(self):
+        if self._archive_future is not None:
+            if not self._archive_future.done():
+                return
+            missing = self._archive_future.result()
+            self._archive_future = None
+            for job_id in missing:
+                job = self.store.row("SELECT status,stop_reason FROM jobs WHERE id=?", (job_id,))
+                if job and job["status"] in ("starting", "running") and not job["stop_reason"]:
+                    self._stop_job(job_id, "recording_root_unavailable")
+        if self.store.row("""SELECT 1 FROM segments s JOIN jobs j ON j.id=s.job_id
+            LEFT JOIN archive_file_errors f USING(job_id,segment_index)
+            WHERE s.archive_state IN ('preparing','pending','published','review_preparing','review_pending','review_published')
+            AND (f.retry_at IS NULL OR f.retry_at<=?)
+            AND (s.archive_state IN ('preparing','review_preparing') OR
+                 (s.status<>'aborted' AND s.archive_state IN ('pending','published')) OR j.status IN
+            ('finished','finished_with_warnings','failed','cancelled')) LIMIT 1""", (time.time(),)):
+            self._archive_future = self._media_pool.submit(recording_archive.publish, self.store, scheduled=True)
+
     def tick(self):
         self._collect()
-        recording_archive.publish(self.store, scheduled=True)
+        self._archive_tick()
         if self._shutdown:
             return
         self._commands()
@@ -868,7 +896,6 @@ class Scheduler:
         self._reconcile_targets()
         self._dispatch()
         self._collect()
-        recording_archive.publish(self.store, scheduled=True)
         self._session_titles()
 
     def close(self, timeout_sec: float = 70.0, *, preserve_ledger=False):
@@ -909,7 +936,7 @@ class Scheduler:
                     self._closing[job_id] = self._stoppers.submit(self._handles[job_id].stop, 60.0)
         deadline = time.monotonic() + timeout_sec
         try:
-            while self._closing and time.monotonic() < deadline:
+            while (self._closing or (self._media_repairs and not preserve_ledger)) and time.monotonic() < deadline:
                 if not preserve_ledger:
                     try:
                         self._collect()
@@ -940,6 +967,8 @@ class Scheduler:
                         pass
             if not preserve_ledger:
                 try:
+                    if self._archive_future is not None:
+                        self._archive_future.result()
                     recording_archive.publish(self.store)
                 except Exception as exc:
                     shutdown_errors.append(str(exc))

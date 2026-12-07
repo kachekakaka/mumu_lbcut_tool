@@ -118,6 +118,29 @@ def test_add_restore_partial_results_and_policy_preservation(system):
     assert (t['note'], t['suppressed_session']) == ('needs_fix: wrong', 's')
 
 
+def test_resolved_short_links_and_known_aliases_reuse_original_record(system):
+    e = system
+    short = 'https://v.douyin.com/ab12/'
+    alias = 'https://v.douyin.com/cd34'
+    def add(address):
+        key = command(e, 'add', '', dict(targets=[address], manual_only=True, allow_unconfirmed_identity=False))
+        return json.loads(result(e, key)['result_json'])['items'][0]
+    primary = add(short + '//')['target_id']
+    resolved = ResolvedRoom('81723', RoomStatus.ENDED)
+    observe_room(e.store, primary, resolved, e.clock())
+    for address in (short, short.rstrip('/'), 'https://live.douyin.com/81723'):
+        item = add(address)
+        assert (item['outcome'], item['target_id']) == ('existing', primary)
+    alias_id = add(alias)['target_id']
+    observe_room(e.store, alias_id, resolved, e.clock())
+    command(e, 'remove', primary)
+    item = add(alias)
+    assert (item['outcome'], item['target_id']) == ('restored', primary)
+    assert not row(e, 'SELECT enabled FROM targets WHERE id=?', alias_id)['enabled']
+    assert add(short)['target_id'] == primary
+    assert add('81724')['target_id'] != primary
+
+
 def test_command_atomicity_before_commit_and_after_commit(system, monkeypatch):
     e = system
     target = e.store.add_target('A')
@@ -286,16 +309,13 @@ def test_manual_capacity_and_shutdown_interrupts_unapplied(system):
     assert not e.store.rows('SELECT * FROM jobs')
 
 
-def test_batch_transaction_rolls_back_all_items_and_result(system, monkeypatch):
+def test_batch_transaction_rolls_back_all_items_and_result(system):
     e = system
-    real = e.store.add_target
-    def injected(raw, *a, **kw):
-        if raw == 'B':
-            raise OSError('整批事务故障')
-        return real(raw, *a, **kw)
-    monkeypatch.setattr(e.store, 'add_target', injected)
+    with e.store.transaction() as db:
+        db.execute("""CREATE TEMP TRIGGER reject_b BEFORE INSERT ON targets WHEN NEW.raw='B'
+            BEGIN SELECT RAISE(ABORT,'整批事务故障'); END""")
     key = e.store.enqueue_command('add', '', payload=dict(targets=['A', 'B'], manual_only=True, allow_unconfirmed_identity=False))
-    with pytest.raises(OSError):
+    with pytest.raises(sqlite3.IntegrityError, match='整批事务故障'):
         e.scheduler.tick()
     assert not e.store.rows('SELECT * FROM targets')
     assert result(e, key)['status'] == 'pending'

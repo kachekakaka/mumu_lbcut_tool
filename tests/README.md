@@ -48,7 +48,8 @@ python -m pytest tests -q -p no:cacheprovider --basetemp "$TestRoot/work" --juni
 | `test_continuous_real_transport.py`、`test_stream_monitor_media.py` | 固定版本真实媒体传输、总时长封口与分析分支重建；循环输入可能有 AAC padding，CSV 相邻端点不替代逐包无漏失校验 |
 | [运行期身份](test_runtime_identity.py) | 短暂失证后两次重新匹配，断言仍只有一条采集管线，风险只标到相应切片。持续失证、稳定错房、过期及迟到观察另测。[受控切房实机范围](../docs/证据/验证/20261117-K17运行期周期身份核验实施验证.md#6-限制与收尾要求) |
 | [断线续录与冻结尾片](test_recording_resume_tail.py) · [原任务恢复](test_t26_recovery.py) | 注入设备、进程与时钟，核对冷却后仍是原任务、停止或下播后撤销续录、恢复后的短片及 60 秒尾片边界。台式机另验中断 scrcpy 后续录。[实机注入与隔离验证范围](../docs/证据/验证/20261201-原任务断线续录与尾片判定.md#台式机直播) |
-| [中断文件归档](test_recording_archive.py) · [媒体完整性](test_segment_integrity.py) | 核对跨午夜同场编号、中断文件可读时归档、损坏时保留原件，以及重复归档时保护已有文件。桌面定位的浏览器实测见[T26 逐项验收](../docs/证据/验证/20261130-T26原任务续录与中止切片.md#逐项验收)。 |
+| [续录短测判定](test_recovery_capture_check.py) | 冷却后首次或后续采集成功均可通过。旧回执、旧片、尾片、身份未核实、观察不足十秒、换任务、进程重叠、提前或重复放行都不能算通过。[第 26 版实录回归与台式机短测](../docs/证据/验证/20261207-候选26续录观察与自动重试短测.md) |
+| [中断文件归档](test_recording_archive.py) · [媒体完整性](test_segment_integrity.py) | 核对跨午夜同场编号、中断文件归档与原件保护。覆盖待核对摘要写入失败、文件身份变化、重启续办、复制及目录定位。[015 切房原片与投稿回归](../docs/证据/验证/20261207-待核对原片归档与015切房回归.md) · [桌面定位实测](../docs/证据/验证/20261130-T26原任务续录与中止切片.md#逐项验收) |
 | [任务诊断日志](test_task_diagnostics.py) | 核对按分钟汇总、详细开关、任务与回执归属，以及日志输出阻塞时的录制与停止。[日志分级验证](../docs/证据/验证/20261130-录制任务诊断日志分级.md) |
 | `test_quality_delivery.py`、`test_worker_events.py` | 质量事件编号／无编号重投、日志回放同编号、正常迟到回标、未知／未完成切片完整性异常、原任务与新任务隔离、事务回滚；调度队列不中断由 `test_scheduler_integration.py` 补充 |
 | `test_worker_executor.py`、`test_mumu_client.py`、`test_dep_manager.py` | Windows 独占命令回收树、共享客户端继承管道、无效或失效 HWND、跨进程安装锁、残缺工具与中途退出。 |

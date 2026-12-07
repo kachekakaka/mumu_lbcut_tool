@@ -7,7 +7,7 @@ import time
 
 from src.orchestrator.storage import ACTIVE, NEEDS_FIX, ControlError
 from src.orchestrator.reasons import reason_object
-from src.orchestrator import recording_archive
+from src.orchestrator import recording_archive, recording_review
 
 ACTIVE_SQL = "('pending','starting','running','stopping','needs_reconcile')"
 TARGET_SQL = f"""SELECT t.*, j.id active_job_id,j.status active_job_status,
@@ -28,15 +28,17 @@ JOB_SQL = """SELECT j.*,t.nickname,t.raw target_raw,
  (SELECT '第 '||f.segment_index||' 片归档失败：'||f.detail FROM archive_file_errors f
   WHERE f.job_id=j.id ORDER BY f.segment_index LIMIT 1) publish_error,
  (SELECT min(started_at) FROM segments s WHERE s.job_id=j.id) recording_started_at,
- (SELECT count(*) FROM segments s WHERE s.job_id=j.id AND s.status='finished') finished_segment_count,
- (SELECT count(*) FROM segments s WHERE s.job_id=j.id AND s.status='aborted') aborted_segment_count,
+ (SELECT count(*) FROM segments s WHERE s.job_id=j.id AND s.status='finished'
+  AND COALESCE(s.archive_state,'') NOT GLOB 'review*') finished_segment_count,
+ (SELECT count(*) FROM segments s WHERE s.job_id=j.id AND (s.status='aborted' OR
+  (s.status='finished' AND s.archive_state GLOB 'review*'))) aborted_segment_count,
  (SELECT json_group_array(json(payload)) FROM
    (SELECT e.payload FROM events e WHERE e.job_id=j.id
     AND e.rowid >= (SELECT max(start.rowid) FROM events start WHERE start.job_id=j.id AND start.kind='stall_detected')
     AND e.kind IN ('stall_detected','stall_healed','room_navigation','recovery_attempt_failed','worker_stopped','worker_failed')
     ORDER BY e.rowid)) recovery_events_json
  FROM jobs j LEFT JOIN targets t ON t.id=j.target_id"""
-SEGMENT_SQL = """SELECT s.*,j.target_id,j.recording_root,t.nickname,t.raw target_raw,
+SEGMENT_SQL = """SELECT s.*,j.target_id,j.recording_root,t.nickname,t.raw target_raw,f.detail archive_error,
  (s.status='finished' AND s.is_final=1 AND s.archive_state='archived' AND j.stop_reason='anchor_offline'
   AND tc.confirmed_at>=tc.first_ended) saved_offline_tail,
  terminal.payload terminal_event,measurement.payload measured_event,
@@ -53,16 +55,18 @@ SEGMENT_SQL = """SELECT s.*,j.target_id,j.recording_root,t.nickname,t.raw target
  COALESCE(s.started_at,s.created_at) sort_time, p.started_at playback_origin,p.job_id IS NULL legacy_clock,
  CASE WHEN r.confirmed=1 THEN r.resumed_index END resumed_index,r.last_failure retry_failure
  FROM segments s JOIN jobs j ON j.id=s.job_id LEFT JOIN targets t ON t.id=j.target_id
+ LEFT JOIN archive_file_errors f ON f.job_id=s.job_id AND f.segment_index=s.segment_index
  LEFT JOIN tail_room_checks tc ON tc.job_id=s.job_id
  LEFT JOIN segment_playback p ON p.job_id=s.job_id AND p.segment_index=s.segment_index
  LEFT JOIN segment_recoveries r ON r.job_id=s.job_id AND r.segment_index=s.segment_index
  LEFT JOIN events opening ON opening.rowid=(
-   SELECT e.rowid FROM events e WHERE e.job_id=s.job_id AND e.kind='segment_started'
+   SELECT e.rowid FROM events e WHERE s.status IN ('aborted','tail_pending')
+   AND e.job_id=s.job_id AND e.kind='segment_started'
    AND json_extract(e.payload,'$.segment_index')=s.segment_index
    AND json_extract(e.payload,'$.run_id') IS j.worker_run_id
    AND json_extract(e.payload,'$.file_path')=s.raw_path ORDER BY e.rowid LIMIT 1)
  LEFT JOIN events terminal ON terminal.rowid=(
-   SELECT e.rowid FROM events e WHERE s.status IN ('aborted','tail_pending','finished')
+   SELECT e.rowid FROM events e WHERE s.status IN ('aborted','tail_pending')
    AND e.job_id=s.job_id AND e.kind IN ('segment_aborted','segment_tail_candidate')
    AND json_extract(e.payload,'$.segment_index')=s.segment_index
    AND json_extract(e.payload,'$.run_id') IS j.worker_run_id
@@ -194,7 +198,10 @@ def interrupted_playback(row, terminal, measured):
     if not (isinstance(identity, list) and len(identity) == 4 and all(type(i) is int for i in identity)
             and duration and duration > 0 and row['recording_root']):
         return 'pending', None
-    file = row['file_path'] if row['archive_state'] == 'archived' else row['terminal_path']
+    if row['archive_state'] in recording_review.SAVED_STATES:
+        file = row['archive_path']
+    else:
+        file = row['file_path'] if row['archive_state'] == 'archived' else row['terminal_path']
     if not file:
         return 'missing', None
     path = Path(file)
@@ -216,13 +223,21 @@ def segment_object(row):
     data["is_final"] = bool(data["is_final"])
     data["saved_offline_tail"] = bool(row["saved_offline_tail"])
     data["reason"] = reason_object(data["reason"])
+    review = (row['archive_state'] or '').startswith('review')
+    if review and data["status"] == "finished":
+        data.update(status="aborted", is_final=False)
     if row['status'] == 'tail_pending' and row['retry_failure']:
         data['retry_failure'] = reason_object(row['retry_failure'])
     if row["status"] in ("started", "tail_pending"):
         data["file_path"] = row["file_path"] or row["raw_path"]
-    if row["status"] == "aborted" and not data["file_path"]:
+    if row["status"] in ("aborted", "finished") and not data["file_path"]:
         if row["raw_path"] or row["terminal_path"]:
-            data["file_hint"] = "待归档" if row["archive_state"] == "pending" else "待核对"
+            data["file_hint"] = "待归档" if row["archive_state"] in ("preparing", "pending", "published") else "待核对"
+    if row["archive_state"] in recording_review.SAVED_STATES:
+        data.update(file_path=row["archive_path"], file_hint="待核对原片")
+    if row["archive_error"]:
+        hint = "待核对原片保存待重试" if review else "待归档"
+        data["file_hint"] = hint + "（" + row["archive_error"] + "）"
     origin = row['playback_origin']
     approximate = bool(row['legacy_clock'])
     if (approximate and row['status'] == 'finished' and row['started_at'] and row['ended_at']
@@ -242,7 +257,7 @@ def segment_object(row):
                 r.get('flag') in ('identity_unconfirmed','identity_mismatch') for r in risks):
             risks.append({'flag': 'identity_mismatch' if terminal['room_identity_status']=='mismatch' else 'identity_unconfirmed'})
     data["quality_flags"] = quality_flags(risks, origin, data.get('playable_duration_sec') or row['duration_sec'], approximate)
-    if (row['resumed_index'] and row['status'] == 'aborted' and row['archive_state'] != 'review'
+    if (row['resumed_index'] and row['status'] == 'aborted' and not review
             and not any(r['flag'] in ('identity_unconfirmed','identity_mismatch') for r in data['quality_flags'])):
         data['resumed_index'] = row['resumed_index']
     return data
@@ -321,7 +336,11 @@ class Queries:
             sql, order, convert = SEGMENT_SQL, "sort_time DESC,s.job_id DESC,s.segment_index DESC", segment_object
             for key in ("target_id", "job_id", "status"):
                 if filters.get(key) is not None:
-                    condition(("j." if key == "target_id" else "s.") + key + "=?", filters[key])
+                    if key == "status" and filters[key] in ("finished", "aborted"):
+                        condition("""(CASE WHEN s.status='finished' AND s.archive_state GLOB 'review*'
+                            THEN 'aborted' ELSE s.status END)=?""", filters[key])
+                    else:
+                        condition(("j." if key == "target_id" else "s.") + key + "=?", filters[key])
             if filters.get("has_quality_flags") is not None:
                 condition("(COALESCE(s.risk_json,'[]')<>'[]')=?", filters["has_quality_flags"])
         for key, op in (("from_time", ">="), ("to_time", "<")):
@@ -398,7 +417,9 @@ class Queries:
             instances.update({r[0]: r[1] for r in db.execute(
                 "SELECT status,count(*) FROM instances WHERE enabled=1 OR status='reconcile' GROUP BY status")})
             jobs.update({r[0]: r[1] for r in db.execute("SELECT status,count(*) FROM jobs GROUP BY status")})
-            today = db.execute("SELECT count(*) FROM segments WHERE status='finished' AND ended_at>=? AND ended_at<?", (midnight, midnight + 86400)).fetchone()[0]
+            today = db.execute("""SELECT count(*) FROM segments WHERE status='finished'
+                AND COALESCE(archive_state,'') NOT GLOB 'review*' AND ended_at>=? AND ended_at<?""",
+                               (midnight, midnight + 86400)).fetchone()[0]
             # 告警先形成全部匹配项再统一分页，时间只取持久记录。
             alerts = []
             for t in db.execute(TARGET_VIEW + " WHERE enabled=1 AND (is_retrying OR needs_fix_reason IS NOT NULL)"):

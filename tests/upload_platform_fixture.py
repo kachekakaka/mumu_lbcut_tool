@@ -19,6 +19,7 @@ class Platform:
     def __init__(self):
         self.deployment = DEPLOYMENT
         self.account = ACCOUNT.copy()
+        self.accounts = [self.account]
         self.available = True
         self.private = True
         self.previews = {}
@@ -58,9 +59,9 @@ class Platform:
         if request.headers.get("X-Upload-Platform-Deployment") != self.deployment:
             return self.error("binding", 409)
         if path == "/api/v1/accounts":
-            return httpx.Response(200, json={"items": [self.account | {
+            return httpx.Response(200, json={"items": [account | {
                 "platform": "bilibili", "enabled": True, "availability": "ready",
-            }]})
+            } for account in self.accounts]})
         if path.startswith("/api/v1/tasks/"):
             task = next(r for _, r in self.tasks.values() if r["task_ids"][0] == path.rsplit("/", 1)[1])
             return httpx.Response(200, json={"id": task["task_ids"][0], "work_id": task["work_id"], "status": "QUEUED"})

@@ -94,6 +94,7 @@ class RecoveryAttemptFailedEvent(BaseWorkerEvent):
     reason: str = ''
     generation_id: int = 0
     interrupted_indices: tuple[int, ...] = ()
+    progress: dict | None = None
 
 
 @dataclass
@@ -117,6 +118,8 @@ class SegmentFinishedEvent(BaseWorkerEvent):
     file_size_mb: float = 0.0
     is_final: bool = False
     playback_started_at: float | None = None
+    generation_id: int | None = None
+    decoded_file: tuple[int, int, int, int] | None = None
 
 
 @dataclass
@@ -128,6 +131,7 @@ class SegmentAbortedEvent(BaseWorkerEvent):
     interruption_reason: str | None = None
     playback_started_at: float | None = None
     generation_id: int | None = None
+    decoded_file: tuple[int, int, int, int] | None = None
 
 
 @dataclass
@@ -140,7 +144,6 @@ class TailCandidateEvent(SegmentFinishedEvent):
     last_media_at: float | None = None
     last_media_mono: float | None = None
     interruption_reason: str | None = None
-    decoded_file: tuple[int, int, int, int] | None = None
 
 
 @dataclass

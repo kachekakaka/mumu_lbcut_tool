@@ -146,7 +146,14 @@ def settle(db, job_id, events, complete, now):
         if len(proofs) != 1:
             db.execute("""UPDATE segments SET status='aborted',is_final=0 WHERE job_id=? AND segment_index=?""",
                        (job_id, index))
-            recording_archive.hold(db, job_id, index, "尾片封口证据缺失或冲突，原片待核对")
+            reason = "尾片封口证据缺失或冲突，原片待核对"
+            identities = {tuple(e['decoded_file']) for e in proofs if e.get('decoded_file')}
+            if generation is not None and clip['raw_path'] == clip['terminal_path'] and len(identities) <= 1:
+                run = db.execute("SELECT worker_run_id FROM jobs WHERE id=?", (job_id,)).fetchone()[0]
+                recording_archive.queue_terminal(db, job_id, index, dict(run_id=run, generation_id=generation,
+                    file_path=clip['raw_path']), expected=next(iter(identities), None), review_reason=reason)
+            else:
+                recording_archive.hold(db, job_id, index, reason)
             continue
         event = proofs[0]
         later = [s for s in segments if s['segment_index'] > index]
@@ -169,6 +176,6 @@ def settle(db, job_id, events, complete, now):
         db.execute("""UPDATE segments SET status=?,is_final=?,reason=? WHERE job_id=? AND segment_index=?""",
                    (status, int(final), detail, job_id, index))
         recording_archive.terminal(db, job_id, index, dict(event, event='segment_'+status, reason=detail,
-                                   is_final=final), event['timestamp'], now)
+                                   is_final=final), event['timestamp'], now, tail=True)
         db.execute("""UPDATE segments SET status='aborted',is_final=0
-            WHERE job_id=? AND segment_index=? AND archive_state='review'""", (job_id, index))
+                WHERE job_id=? AND segment_index=? AND archive_state IN ('review','review_preparing')""", (job_id, index))

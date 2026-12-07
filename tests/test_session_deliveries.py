@@ -229,11 +229,201 @@ def close_recording(store, target, root, *, multipart=False, flag=None, identity
     return a, b
 
 
+@pytest.mark.parametrize("terminal", ["segment_aborted", "segment_finished"])
+def test_room_switch_review_preserves_clip_and_blocks_posting(delivery, terminal):
+    from src.orchestrator.queries import Queries
+    from src.orchestrator.upload_platform import BridgeError
+
+    store, target, root, platform, services = delivery
+    job = add_job(store, target, room(), STARTED)
+    directory = capture(store, job, root)
+    for i in range(1, 15):
+        path = directory / f"part_{i:06d}.mp4"
+        start_clip(store, job, i, path, STARTED+i)
+        finish_clip(store, job, i, path, STARTED+i+1)
+    raw = directory / 'part_000015.mp4'
+    raw.write_bytes(b'015: live room followed by home feed')
+    before = recording_archive.identity(raw)
+    fields = dict(segment_index=15, file_path=str(raw), generation_id=1)
+    emit(store, job, 'segment_started', STARTED+15, **fields, room_identity_status='verified')
+    emit(store, job, 'segment_quality_warning', STARTED+90, segment_index=15, generation_id=1,
+         flag='identity_unconfirmed', position_kind='media', offset_sec=70.733)
+    emit(store, job, terminal, STARTED+109, **fields, reason='runtime_left_live_page',
+         duration_sec=93.7195, decoded_file=before, room_identity_status='unconfirmed')
+    last = directory / 'part_000016.mp4'
+    start_clip(store, job, 16, last, STARTED+122)
+    finish_clip(store, job, 16, last, STARTED+126)
+    recording_archive.publish(store)
+    assert raw.is_file()
+    store.request_stop(job, "manual_stop")
+    finish_worker(store, job, STARTED+130)
+    recording_archive.publish(store)
+    session = current(store, target)
+    folder = Path(session['recording_directory'])
+    saved = folder/'待核对/015-待核对.mp4'
+    assert recording_archive.identity(saved) == before and not raw.exists()
+    assert not (folder/'015.mp4').exists() and (folder/'016.mp4').is_file()
+    text = (folder/'待核对说明.txt').read_text('utf8')
+    assert '第 015 片' in text and '离开直播页' in text and '01:10.733' in text
+    assert '待核对/015-待核对.mp4' in text
+    query = Queries(store, clock=lambda: STARTED+130)
+    assert query.job(job)['finished_segment_count'] == 15
+    assert query.overview()['today_finished_segments'] == 15
+    assert query.listing('segments',dict(job_id=job,status='finished'))['total'] == 15
+    assert [r['segment_index'] for r in query.listing('segments',dict(job_id=job,status='aborted'))['items']] == [15]
+    assert query.segment(job,15)['status'] == 'aborted'
+    assert query.segment(job,15)['file_path'] == str(saved)
+    assert session['status'] == 'review' and session['arrangement_id'] is None
+    uploads, service = services()
+    with pytest.raises(BridgeError):
+        uploads.clip(job,15)
+
+    class OnePoll:
+        done = False
+        def is_set(self):
+            return self.done
+        async def wait(self):
+            self.done = True
+
+    asyncio.run(service.run(OnePoll()))
+    assert not store.rows("SELECT id FROM deliveries") and not platform.tasks
+    assert not (folder/'upload.yaml').exists()
+
+
+@pytest.mark.parametrize('posting,missing,late', [(True, False, False), (True, True, True),
+                                                (False, False, True), (False, True, False)])
+def test_live_room_change_closes_old_session_independently(delivery, posting, missing, late):
+    store, target, root, platform, services = delivery
+    if not posting:
+        store.save_posting_settings(target, False)
+    scheduler = Scheduler(store, root, auto_scan=False, pool=SimpleNamespace(refresh=lambda: []),
+                          query_executor=DeferredQueries(), process_probe=lambda _: 'absent')
+    try:
+        old = add_job(store, target, room(), STARTED-1)
+        source = capture(store, old, root)/'part_000001.mp4'
+        source.write_bytes(b'old')
+        def session(job):
+            return store.row("""SELECT s.* FROM recording_sessions s JOIN jobs j
+                ON j.target_id=s.target_id AND j.session_key=s.session_key WHERE j.id=?""", (job,))
+        if not late:
+            start_clip(store, old, 1, source, STARTED)
+        observe_room(store, target, room(number='1300'), STARTED+5)
+        scheduler._reconcile_targets()
+        assert store.row('SELECT status,stop_reason FROM jobs WHERE id=?', (old,)) == {
+            'status':'stopping', 'stop_reason':'live_session_changed'}
+        if late:
+            assert session(old) is None
+            packet = dict(event='segment_started', event_seq=1, event_id=old+':1', job_id=old, run_id='run_1_'+old,
+                          timestamp=STARTED, segment_index=1, file_path=str(source), room_identity_status='verified')
+            for _ in range(2):
+                store.record_event(old, packet, STARTED+6, replay=True)
+        assert session(old)['close_reason'] == 'live_session_changed'
+        finish_clip(store, old, 1, source, STARTED+7)
+        if missing:
+            source.unlink()
+        finish_worker(store, old, STARTED+8)
+        assert session(old)['status'] == 'waiting_archive'
+        new = add_job(store, target, room(number='1300'), STARTED+10)
+        other = capture(store, new, root, first_media=STARTED+11)/'part_000001.mp4'
+        start_clip(store, new, 1, other, STARTED+11)
+        finish_clip(store, new, 1, other, STARTED+13)
+        recording_archive.publish(store)
+        prior = session(old)
+        assert prior['status'] == ('review' if posting or missing else 'only_record')
+        if posting:
+            assert '未确认旧场下播' in prior['problem']
+        if missing:
+            assert '缺失' in prior['problem']
+        assert prior['arrangement_id'] is None and not platform.tasks
+        assert session(new)['status'] == 'recording' and session(new)['close_reason'] is None
+        for stamp in (STARTED+20, STARTED+31):
+            observe_room(store, target, ResolvedRoom('live-a', RoomStatus.ENDED, '1300'), stamp)
+        scheduler._reconcile_targets()
+        finish_worker(store, new, STARTED+32)
+        assert session(new)['close_reason'] == 'anchor_offline'
+        assert session(new)['status'] == ('checking' if posting else 'only_record')
+        if posting:
+            _, service = services()
+            for _ in range(2):
+                asyncio.run(service.deliver(session(new)))
+            assert session(new)['status'] == 'delivered' and len(platform.tasks) == 1
+        assert session(old) == prior
+        assert [recording_archive.location(store, job, 1)['session_index'] for job in (old,new)] == [1,1]
+    finally:
+        scheduler.close()
+
+
+def test_room_switch_waits_for_old_archive_retry_without_claiming_new_session(delivery):
+    store, target, root, platform, _ = delivery
+    old = add_job(store, target, room(), STARTED-1)
+    source = capture(store, old, root)/'part_000001.mp4'
+    start_clip(store, old, 1, source, STARTED)
+    finish_clip(store, old, 1, source, STARTED+1)
+    emit(store, old, 'worker_stopped', STARTED+2, exit_code=0)
+    store.defer_archive(old, STARTED+3, 0, '', '暂时无法整理原盘')
+    observe_room(store, target, room(number='1300'), STARTED+4)
+    assert current(store, target)['status'] == 'waiting_archive'
+    new = add_job(store, target, room(number='1300'), STARTED+5)
+    assert new != old
+    store.finish_worker(old, STARTED+6, 0)
+    recording_archive.publish(store)
+    assert current(store, target)['status'] == 'review'
+    assert '未确认旧场下播' in current(store, target)['problem'] and not platform.tasks
+    assert store.row('SELECT status FROM jobs WHERE id=?', (new,))['status'] == 'starting'
+
+
+@pytest.mark.parametrize('reason', ['manual_stop','anchor_offline'])
+def test_switch_preserves_an_existing_close_reason(delivery, reason):
+    store, target, root, _, _ = delivery
+    old = add_job(store, target, room(), STARTED-1)
+    source = capture(store, old, root)/'part_000001.mp4'
+    start_clip(store, old, 1, source, STARTED)
+    finish_clip(store, old, 1, source, STARTED+1)
+    if reason == 'anchor_offline':
+        for stamp in (STARTED+2, STARTED+13):
+            observe_room(store, target, ResolvedRoom('live-a', RoomStatus.ENDED, '1200'), stamp)
+    else:
+        store.request_stop(old, reason)
+    observe_room(store, target, room(number='1300'), STARTED+14)
+    finish_worker(store, old, STARTED+15)
+    recording_archive.publish(store)
+    prior = current(store, target)
+    assert prior['close_reason'] == reason and prior['status'] == 'checking'
+
+
+def test_late_opening_keeps_both_disk_failure_and_session_switch(delivery):
+    store, target, root, _, _ = delivery
+    old = add_job(store, target, room(), STARTED-1)
+    source = capture(store, old, root)/'part_000001.mp4'
+    store.request_stop(old, 'recording_root_unavailable')
+    observe_room(store, target, room(number='1300'), STARTED+3)
+    start_clip(store, old, 1, source, STARTED)
+    assert store.row('SELECT stop_reason FROM jobs WHERE id=?',(old,))['stop_reason'] == 'recording_root_unavailable'
+    assert current(store, target)['close_reason'] == 'live_session_changed'
+    assert not store.rows('SELECT * FROM job_session_endings')
+
+
+def test_terminal_without_opening_can_create_and_close_session_after_worker_exit(delivery):
+    store, target, root, _, _ = delivery
+    old = add_job(store, target, room(), STARTED-1)
+    source = capture(store, old, root)/'part_000001.mp4'
+    source.write_bytes(b'media')
+    finish_clip(store, old, 1, source, STARTED+1)
+    store.request_stop(old, 'manual_stop')
+    finish_worker(store, old, STARTED+2)
+    assert current(store, target) is None
+    recording_archive.publish(store)
+    closed = current(store, target)
+    assert closed['status'] == 'review' and '缺少有效开录时间' in closed['problem']
+    assert closed['started_at'] == STARTED and Path(recording_archive.location(store, old, 1)['file_path']).is_file()
+
+
 @pytest.mark.parametrize("reopen", [False, True], ids=["same-run", "reopen"])
 @pytest.mark.parametrize("archive_state", ["pending", "published"])
 def test_closing_waits_for_last_archive_before_automatic_submission(delivery, monkeypatch, reopen, archive_state):
     store, target, root, core, services = delivery
     _, job = close_recording(store, target, root, multipart=True, defer_archive=True)
+    recording_archive.prepare(store)
 
     def last_clip(ledger):
         return ledger.row("SELECT * FROM segments WHERE job_id=? AND segment_index=1", (job,))

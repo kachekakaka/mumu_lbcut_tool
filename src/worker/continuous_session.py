@@ -408,6 +408,15 @@ class ContinuousSession:
         total=self.c.config.total_duration_sec
         return max(0.0,total-self.media_done) if total else None
 
+    def stop_on_write_failure(self):
+        check = getattr(self.pipe, "recording_write_failed", None)
+        if check is None or not check():
+            return False
+        self.c._failure_reason = "recording_write_failed"
+        self.c._fatal_error = True
+        self.c.request_stop("recording_write_failed")
+        return True
+
     def start_epoch(self, local_restart=False):
         """启动期间持续复核页面；最多三轮准备，不消耗运行期恢复次数。"""
         c=self.c
@@ -450,6 +459,10 @@ class ContinuousSession:
                     c._fatal_error=True
                     c.request_stop()
                     return False
+            except (RuntimeError, OSError):
+                if self.stop_on_write_failure():
+                    return False
+                raise
         return False
 
     def _check_startup_surface(self, phase):
@@ -562,6 +575,7 @@ class ContinuousSession:
                     self._check_startup_surface('recovery_progress_stopped')
                 except StartupSurfaceChanged as probe:
                     if str(probe) != 'surface_probe_unavailable':
+                        probe.progress = exc.progress
                         raise
                     raise exc from None
                 raise
@@ -683,13 +697,13 @@ class ContinuousSession:
                 fragmented=fragmented, salvage=not f.closed)
         self.collect()
 
-    def abort(self,index,reason):
+    def abort(self,index,reason,decoded_file=None):
         row=self.ledger[index]
         if row['terminal']:return
         self.apply_identity_risks([index], unresolved=True)
         self.c.emitter.emit(SegmentAbortedEvent(segment_index=index,file_path=str(row['path']),reason=reason,
             interruption_reason=row.get('interruption_reason') or row.get('interrupted') or reason,
-            playback_started_at=row.get('playback_started_at'), generation_id=row.get('generation')),
+            playback_started_at=row.get('playback_started_at'), generation_id=row.get('generation'), decoded_file=decoded_file),
                             context=row.get('identity_context'))
         row['terminal']=True
         self.c._had_segment_errors=True
@@ -735,7 +749,7 @@ class ContinuousSession:
                 fields = dict(segment_index=index, file_path=str(path), duration_sec=result.duration,
                               file_size_mb=result.size_mb, playback_started_at=row.get('playback_started_at'))
                 if row.get('interrupted'):
-                    self.abort(index,row['interrupted'])
+                    self.abort(index,row['interrupted'],result.decoded_file)
                     self.c.emitter.emit(SegmentMeasuredEvent(segment_index=index, file_path=str(path),
                         duration_sec=result.duration, file_size_mb=result.size_mb, generation_id=row['generation'],
                         decoded_file=result.decoded_file), context=row['identity_context'])
@@ -745,7 +759,8 @@ class ContinuousSession:
                         interruption_reason=row.get('interruption_reason') or row['tail']['reason'],
                         decoded_file=result.decoded_file)
                 else:
-                    event = SegmentFinishedEvent(**fields, is_final=row.get('final', False))
+                    event = SegmentFinishedEvent(**fields, is_final=row.get('final', False),
+                                                 generation_id=row.get('generation'), decoded_file=result.decoded_file)
                 self.c.emitter.emit(event, context=row.get('identity_context'))
                 row.update(terminal=True,validated=True,path=path)
                 self.c._last_segment_failed=False
@@ -967,12 +982,15 @@ class ContinuousSession:
         self.resuming = True
         try:
             while not c.stop_requested:
+                if not c._wait_recovery_window(self.collect):
+                    raise InterruptedError("续录冷却期间收到停止请求")
                 serial = c._wait_for_admission(c._device_manager, self.adb, on_poll=self.collect)
                 if serial != self.serial:
                     c._bind_device(serial, self.adb)
                     self.serial = serial
                 if c.stop_requested:
                     return False
+                c._record_recovery_attempt()
                 self.identity.suspect(self.clock(), 'startup_identity_recheck')
                 if relocate:
                     landing = c._locate_target_room()
@@ -997,14 +1015,12 @@ class ContinuousSession:
                 except (RuntimeError, TimeoutError) as exc:
                     reason = exc.reason if isinstance(exc, RecoveryTimeout) else str(exc) or 'capture_restart_failed'
                     c.emitter.emit(RecoveryAttemptFailedEvent(reason=reason,
+                        progress=getattr(exc, 'progress', None),
                         interrupted_indices=self.interrupted_candidates(interrupted_epoch),
                         generation_id=c.current_generation_id if self.pipe else 0))
                     self.end_epoch(interrupted=reason)
                     if c.stop_requested:
                         return False
-                    if relocate and self.device_online():
-                        if not c._consume_recovery_budget(self.collect):
-                            raise InterruptedError("恢复等待已停止")
                     relocate = True
                     log.warning('本轮恢复未成功，重新核对后进房：%s', exc)
                     continue
@@ -1231,6 +1247,8 @@ class ContinuousSession:
             if self.poll_identity():continue
             if not self.pipe.is_recording():
                 log.error('持续采集异常: %s',self.pipe.failure_details())
+                if self.stop_on_write_failure():
+                    break
                 if not self.recover('capture_process_exited',False):break
                 continue
             for action in c.action_dispatcher.drain_actions():

@@ -282,13 +282,21 @@ class WorkerController:
         self._navigator.configure_target(self.config.target_kind, self.config.web_rid)
 
     def _consume_recovery_budget(self, on_poll=None) -> bool:
+        if self._wait_recovery_window(on_poll):
+            self._record_recovery_attempt()
+            return True
+        return False
+
+    def _record_recovery_attempt(self):
+        self._recovery_times.append(time.monotonic())
+
+    def _wait_recovery_window(self, on_poll=None) -> bool:
         """旧采集收尾后等待滚动窗口放行；停止指令可随时唤醒等待。"""
         while not self.stop_requested:
             now = time.monotonic()
             while self._recovery_times and now >= self._recovery_times[0] + 300:
                 self._recovery_times.popleft()
             if len(self._recovery_times) < 2:
-                self._recovery_times.append(now)
                 return True
             if not self.config.session_key:
                 # 独立 CLI 没有调度器可复核场次，保留原来的有界退出行为。

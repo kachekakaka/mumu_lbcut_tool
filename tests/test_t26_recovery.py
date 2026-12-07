@@ -6,7 +6,7 @@ from queue import Empty
 import pytest
 
 from src.mvp.room_resolver import RoomStatus
-from src.worker.continuous_pipeline import ContinuousPipeline
+from src.worker.continuous_pipeline import ContinuousPipeline, RecoveryTimeout
 from src.worker.continuous_session import ContinuousSession
 from test_scheduler_integration import system, observe, pump
 from worker_harness import FakeClock, build_worker, assert_paired
@@ -28,10 +28,49 @@ def test_restart_observation(video):
                            media_time=lambda: clock.now-start)
     if video == "static":
         ContinuousPipeline.observe_restart(pipe, start+5, clock.monotonic, clock.sleep)
-        assert clock.now-start == 10
+        assert clock.now-start == 10.25  # 第一次正向分装进度出现在 0.25 秒。
     else:
         with pytest.raises(TimeoutError, match="首个视频帧" if video=="audio_only" else "停止增长"):
             ContinuousPipeline.observe_restart(pipe, start+5, clock.monotonic, clock.sleep)
+
+
+@pytest.mark.parametrize('case', ['晚到', '身份核对迟返', '无回报', '始终为零', '停写', '停帧', '分析不可用', '停止'])
+def test_first_mux_progress_and_recovery_evidence(case):
+    clock = FakeClock()
+    start = clock.now
+    elapsed = lambda: clock.now - start
+    def media():
+        if case == '始终为零':
+            return 0
+        if case == '无回报' or elapsed() < 2.5:
+            return None
+        return min(elapsed(), 4) if case == '停写' else elapsed()
+    def view():
+        frames = min(elapsed(), 4) if case == '停帧' else elapsed()
+        return SimpleNamespace(available=case != '分析不可用' or elapsed() < 4,
+                               frame_seq=1+int(frames*24))
+    pipe = SimpleNamespace(monitor=SimpleNamespace(first_video_at=start, view=view), media_time=media,
+                           is_recording=lambda: True, wait_hook=lambda: case != '停止' or elapsed() < 1)
+    if case in ('晚到', '身份核对迟返'):
+        if case == '身份核对迟返':
+            clock.sleep(12)
+        ContinuousPipeline.observe_restart(pipe, start+25, clock.monotonic, clock.sleep)
+        assert elapsed() == (12.5 if case == '晚到' else 22)
+    elif case == '停止':
+        with pytest.raises(InterruptedError):
+            ContinuousPipeline.observe_restart(pipe, start+25, clock.monotonic, clock.sleep)
+        assert elapsed() == 1
+    else:
+        with pytest.raises(RecoveryTimeout) as error:
+            ContinuousPipeline.observe_restart(pipe, start+25, clock.monotonic, clock.sleep)
+        assert error.value.reason == {'停写':'file_progress_stalled','停帧':'video_frozen'}.get(case,'recovery_progress_unconfirmed')
+        sample = error.value.progress
+        assert (sample['frame_seq'],sample['mux_seconds']) == (view().frame_seq,media())
+        assert sample['analyzer_available'] == view().available
+        if case in ('无回报','始终为零'):
+            assert elapsed() == 10 and sample['last_mux_seconds'] is None
+        else:
+            assert sample['last_mux_seconds'] > 0 and sample['since_joint_advance_sec'] > 2
 
 
 @pytest.mark.parametrize("outcome", ["首帧超时", "推进后停滞", "stop", "ended", "退出后停止", "退出后下播", "resume", "已离房"])

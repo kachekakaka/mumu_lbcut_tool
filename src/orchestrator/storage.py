@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS targets (
 CREATE TABLE IF NOT EXISTS target_nickname_owners (
  target_id TEXT PRIMARY KEY REFERENCES targets(id), anchor_uid TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS target_original_address ON targets(rtrim(raw,'/'));
 CREATE TABLE IF NOT EXISTS instances (
  vmindex INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'idle',
  enabled INTEGER NOT NULL DEFAULT 0, job_id TEXT, reason TEXT,
@@ -259,22 +260,37 @@ class Store:
                            (target_id, target_id))
 
     def add_target(self, raw: str, auto_record=True, allow_unconfirmed=False, now=None) -> str:
+        with self.transaction() as db:
+            key, _ = self._add_target(db, raw, auto_record, allow_unconfirmed, now)
+            return key
+
+    @staticmethod
+    def _add_target(db, raw, auto_record, allow_unconfirmed, now):
         raw = raw.strip()
         if not raw:
             raise ValueError("监控目标不能为空")
         canonical = canonical_target(raw)
         now = time.time() if now is None else now
-        with self.transaction() as db:
-            old = db.execute("SELECT * FROM targets WHERE canonical=?", (canonical,)).fetchone()
-            if old:
-                if not old["enabled"]:
-                    db.execute("UPDATE targets SET enabled=1,auto_record=?,updated_at=?,control_revision=control_revision+1 WHERE id=?",
-                               (int(auto_record), now, old["id"]))
-                return old["id"]
-            key = uuid.uuid4().hex
-            db.execute("INSERT INTO targets(id,raw,canonical,auto_record,allow_unconfirmed,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
-                       (key, raw, canonical, int(auto_record), int(allow_unconfirmed), now, now))
-            return key
+        base = raw.rstrip("/")
+        old = db.execute("""SELECT * FROM targets WHERE canonical=? OR rtrim(raw,'/')=?
+            ORDER BY (canonical=?) DESC LIMIT 1""", (canonical, base, canonical)).fetchone()
+        visited = set()
+        while old and (old["note"] or "").startswith("duplicate_of:"):
+            visited.add(old["id"])
+            owner = old["note"].removeprefix("duplicate_of:")
+            old = db.execute("SELECT * FROM targets WHERE id=?", (owner,)).fetchone()
+            if not old or owner in visited:
+                raise ControlError("target_conflict", "重复主播的归属记录需要核对")
+        if old:
+            if old["enabled"]:
+                return old["id"], "existing"
+            db.execute("UPDATE targets SET enabled=1,auto_record=?,updated_at=?,control_revision=control_revision+1 WHERE id=?",
+                       (int(auto_record), now, old["id"]))
+            return old["id"], "restored"
+        key = uuid.uuid4().hex
+        db.execute("INSERT INTO targets(id,raw,canonical,auto_record,allow_unconfirmed,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+                   (key, raw, canonical, int(auto_record), int(allow_unconfirmed), now, now))
+        return key, "created"
 
     def begin_observation(self, target_id, now):
         with self.transaction() as db:
@@ -336,6 +352,12 @@ class Store:
                 new_session = bool(room_id) and (t['trusted_status'] != 'live' or previous_room != [room_id])
                 session = t['session_key'] if t['trusted_status'] == 'live' else None
                 if new_session:
+                    if session:
+                        db.execute("""UPDATE jobs SET stop_reason=COALESCE(stop_reason,'live_session_changed')
+                            WHERE target_id=? AND session_key=? AND status IN
+                            ('pending','starting','running','stopping','needs_reconcile','archive_failed')""",
+                                   (target_id, session))
+                        session_ledger.close_session(db, target_id, session, "live_session_changed")
                     session = 'room:' + room_id
                     if db.execute("SELECT 1 FROM jobs WHERE target_id=? AND session_key=?", (target_id, session)).fetchone():
                         session += ':' + uuid.uuid4().hex
@@ -611,6 +633,9 @@ class Store:
                                (job_id, idx, origin))
                 if kind == "segment_started":
                     db.execute("UPDATE segments SET started=1,raw_path=?,started_at=? WHERE job_id=? AND segment_index=? AND started=0", (event.get("file_path"), stamp, job_id, idx))
+                    if (old and not old["started"] and old["archive_state"] and old["terminal_path"]
+                            and event.get("file_path") != old["terminal_path"]):
+                        recording_archive.hold(db, job_id, idx, "同一切片的开始与终态路径不一致")
                     if generation is not None and old and not old['started'] and old['risk_json']:
                         own = [r for r in json.loads(old['risk_json']) if r.get('generation_id') in (None, generation)]
                         db.execute("UPDATE segments SET risk_json=? WHERE job_id=? AND segment_index=?",
@@ -637,8 +662,9 @@ class Store:
                             return
                         if (old["status"] != status or (old["terminal_path"] or old["file_path"]) != event.get("file_path")
                                 or bool(old["is_final"]) != bool(event.get("is_final"))):
-                            db.execute("""UPDATE segments SET status='conflicted',file_path=NULL,archive_state='review',
-                                is_final=0,reason='segment_terminal_conflict' WHERE job_id=? AND segment_index=?""",
+                            recording_archive.hold(db, job_id, idx, "segment_terminal_conflict")
+                            db.execute("""UPDATE segments SET status='conflicted',is_final=0
+                                WHERE job_id=? AND segment_index=?""",
                                        (job_id, idx))
                             db.execute("""UPDATE jobs SET status='failed',exit_code=COALESCE(NULLIF(exit_code,0),30),
                                 collection_complete=0,error_reason=? WHERE id=?
@@ -696,6 +722,10 @@ class Store:
             risks.append(warning)
         db.execute("UPDATE segments SET risk_json=? WHERE job_id=? AND segment_index=?",
                    (json.dumps(risks, sort_keys=True, ensure_ascii=False), job_id, idx))
+        # 已保存原片的回看位置可能在事件重放时修正，重新生成同一份场次说明。
+        if old and old["archive_state"] == "review_saved":
+            db.execute("UPDATE segments SET archive_state='review_published' WHERE job_id=? AND segment_index=?",
+                       (job_id, idx))
         job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
         if job["status"] not in ("finished", "finished_with_warnings", "failed", "cancelled"):
             return None
@@ -770,13 +800,14 @@ class Store:
             label = "第 " + "、".join(indices) + " 片" if indices else "任务"
             reason = f"{label}归档失败：{error}"
             updated = db.execute("""UPDATE jobs SET status='archive_failed',error_reason=?,ended_at=COALESCE(ended_at,?)
-                WHERE id=? AND status IN ('starting','running','stopping','needs_reconcile','archive_failed')""",
-                                 (reason, now, job_id))
-            if updated.rowcount:
+                WHERE id=? AND status IN ('starting','running','stopping','needs_reconcile','archive_failed')
+                RETURNING target_id,session_key""", (reason, now, job_id)).fetchone()
+            if updated:
                 db.execute("""INSERT INTO job_archive_retries VALUES(?,?,?) ON CONFLICT(job_id) DO NOTHING""",
                            (job_id, process_code, context))
                 db.execute("UPDATE instances SET status='idle',job_id=NULL,reason=NULL,updated_at=? WHERE job_id=?",
                            (now, job_id))
+                session_ledger.close_session(db, updated["target_id"], updated["session_key"])
 
     def finish_job(self, job_id: str, code: int, now: float, collection_complete: bool,
                    reason: str = "", hold_instance: bool = False, ended_at: float | None = None,
@@ -826,7 +857,9 @@ class Store:
                 db.execute("UPDATE instances SET status=?,job_id=NULL,reason=?,updated_at=? WHERE vmindex=? AND job_id=?",
                            (slot_status, reason or None, now, job["vmindex"], job_id))
             stop = job["stop_reason"]
-            if stop == "manual_stop" or (code == 0 and requested_total_duration(job["command_json"]) > 0):
+            duration_stop = (code == 0 and stop not in ("recording_root_unavailable", "recording_write_failed")
+                             and requested_total_duration(job["command_json"]) > 0)
+            if stop == "manual_stop" or duration_stop:
                 db.execute("""UPDATE targets SET suppressed_session=?,record_session_key=NULL,updated_at=?,
                     control_revision=control_revision+1 WHERE id=? AND session_key=?
                     AND (suppressed_session IS NOT session_key OR record_session_key IS NOT NULL)""",
@@ -837,7 +870,6 @@ class Store:
             elif not cancelled and stop not in SETTLED_STOPS:
                 attempts = db.execute("SELECT attempts FROM targets WHERE id=?", (job["target_id"],)).fetchone()[0]
                 db.execute("UPDATE targets SET retry_at=?,attempts=MAX(1,attempts),updated_at=? WHERE id=? AND session_key=?", (now + retry_delay(attempts), now, job["target_id"], job["session_key"]))
-            duration_stop = code == 0 and requested_total_duration(job["command_json"]) > 0
             session_ledger.close_session(db, job["target_id"], job["session_key"],
                                          "manual_stop" if stop == "manual_stop" or duration_stop else None)
 
@@ -950,9 +982,7 @@ class Store:
                         re.search(r"https?://(?:live\.douyin\.com/[\w.~-]+|v\.douyin\.com/[a-zA-Z0-9]+)", raw)):
                     items.append(dict(input=raw, target_id=None, outcome="error", message="地址为空或不支持", code="invalid_target"))
                     continue
-                old = self.row("SELECT * FROM targets WHERE canonical=?", (canonical_target(raw),))
-                target_id = self.add_target(raw, not payload["manual_only"], payload["allow_unconfirmed_identity"], now)
-                outcome = "created" if not old else "existing" if old["enabled"] else "restored"
+                target_id, outcome = self._add_target(db, raw, not payload["manual_only"], payload["allow_unconfirmed_identity"], now)
                 items.append(dict(input=raw, target_id=target_id, outcome=outcome, message={"created":"已新增监控", "existing":"已存在", "restored":"已恢复监控"}[outcome], code=None))
             return dict(items=items)
         if kind == "update":

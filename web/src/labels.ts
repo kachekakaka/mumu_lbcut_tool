@@ -199,6 +199,8 @@ export const WORKER_REASON: Record<string, string> = {
   file_write_stalled: '录制文件停止写入',
   process_exited: '录制进程退出',
   capture_process_exited: '采集链路异常退出',
+  recording_root_unavailable: '原录像盘不可用',
+  recording_write_failed: '原片写入失败',
   capture_device_disconnected: '采集连接断开',
   runtime_left_live_page: '已离开直播间',
   validation_failed: '切片校验失败',

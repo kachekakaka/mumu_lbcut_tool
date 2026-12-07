@@ -79,7 +79,7 @@ def test_cooldown_keeps_old_worker_and_checks_session_again(monkeypatch,tmp_path
         assert exit_code == 0 and sum(waits) >= 290 and len(h.pipelines)==6
         assert any(e['event']=='stall_healed' for e in h.events())
     else:
-        assert len(h.pipelines)==5 and not any(e['event']=='stall_healed' for e in h.events())
+        assert len(h.pipelines)==3 and not any(e['event']=='stall_healed' for e in h.events())
         assert exit_code == 0
 
 
@@ -101,6 +101,47 @@ def test_query_started_at_55_returned_at_65(tmp_path):
                                                last_media_mono=1000), check)
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("end", ["续录", "manual_stop", "anchor_offline", "live_session_changed"])
+def test_successful_restarts_count_before_third_admission(monkeypatch, tmp_path, valid_media, end):
+    import time
+    h = build_worker(monkeypatch, tmp_path, valid_media, total=18, segment=30, crashes=(1, 2, 3))
+    c = h.controller
+    c.config.session_key = '原场次'
+    c._admission_replies = Queue()
+    h.clock.strftime, h.clock.localtime = time.strftime, time.localtime
+    monkeypatch.setattr('src.worker.controller.AdbDeviceClient.is_device_ready', lambda _: True)
+    grants = []
+    send = c.emitter.emit
+    def reply(event, **fields):
+        send(event, **fields)
+        if event.event == 'adb_admission':
+            grants.append((event.token, h.clock.monotonic()))
+            c._admission_replies.put([c.config.job_id, c.config.session_key, event.token])
+    monkeypatch.setattr(c.emitter, 'emit', reply)
+    boundary = []
+    def wait(delay):
+        assert c._wait_reason == '恢复过于频繁，正在冷却'
+        assert len(h.pipelines) == 3 and all(p.stopped for p in h.pipelines)
+        assert len(grants) == 3
+        elapsed = h.clock.monotonic() - c._recovery_times[0]
+        if elapsed < 299 - 1e-6:
+            h.clock.sleep(min(delay, 299-elapsed))
+        else:
+            boundary.append(elapsed)
+            if end == '续录':
+                h.clock.sleep(delay)
+            else:
+                c.request_stop(end)
+    monkeypatch.setattr(c.stop_event, 'wait', wait)
+    assert c.run() == 0
+    assert boundary[0] == pytest.approx(299)
+    assert len(set(token for token, _ in grants)) == len(grants)
+    assert len(h.pipelines) == (4 if end == '续录' else 3)
+    assert sum(e['event'] == 'stall_healed' for e in h.events()) == (3 if end == '续录' else 2)
+    if end == '续录':
+        assert grants[3][1] >= grants[1][1] + 300
 
 
 @pytest.mark.parametrize('late', ['封装进程', '传输线程'])
@@ -307,7 +348,7 @@ def test_review_clip_needs_same_file_decoded_evidence_after_restart(tmp_path, be
         assert clip['interruption_reason']['code'] == 'capture_device_disconnected'
         assert clip['file_hint'] == '待核对' and clip['file_path'] is None
         assert [r['flag'] for r in clip['quality_flags']] == ['identity_unconfirmed']
-        assert store.row('select archive_state from segments where job_id=?', (job,))['archive_state'] == 'review'
+        assert store.row('select archive_state from segments where job_id=?', (job,))['archive_state'] == 'review_preparing'
         path.write_bytes(b'different recording')
         assert query.segment(job, 1)['playback_state'] == 'changed'
         measurement(decoded_file=recording_archive.identity(path))
@@ -379,7 +420,8 @@ def test_failed_recovery_then_ten_seconds_across_cuts(monkeypatch,tmp_path,valid
         assert all(q.stopped for q in h.pipelines if q is not p)
         if p.epoch == 2:
             h.clock.sleep(2.2)
-            raise RecoveryTimeout('file_progress_stalled', '封装时长停止增长')
+            raise RecoveryTimeout('file_progress_stalled', '封装时长停止增长',
+                                  {'frame_seq':55, 'mux_seconds':2.0})
         h.clock.sleep(10.1)
         assert not any(e['event']=='stall_healed' for e in h.events())
     monkeypatch.setattr(h.pipeline_type,'observe_restart',observation,raising=False)
@@ -387,6 +429,8 @@ def test_failed_recovery_then_ten_seconds_across_cuts(monkeypatch,tmp_path,valid
     events = h.events()
     healed, = [e for e in events if e['event']=='stall_healed']
     failure, = [e for e in events if e['event']=='recovery_attempt_failed']
+    if cause != 'before_identity':
+        assert failure['progress'] == {'frame_seq':55, 'mux_seconds':2.0}
     if cause == 'before_identity':
         discarded, = [e for e in events if e.get('action')=='discarded' and e['event']=='capture_startup']
         assert failure['reason'] == discarded['reason'] == 'startup_left_live_page'
