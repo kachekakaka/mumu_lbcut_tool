@@ -922,18 +922,27 @@ class ContinuousSession:
                     self.device_lost();return False
                 c._exit_code=c._landing_exit_code(landing.reason)
                 c._failure_reason=landing.reason;c._fatal_error=True;c.request_stop();return False
-        try:
-            if (not local_restart or relocate) and not self.start_epoch():return False
-        except InterruptedError:
-            return False
-        except Exception as exc:
-            log.exception('重建采集失败')
-            if not self.device_online():
-                self.device_lost();return False
-            c._failure_reason='capture_restart_failed: '+str(exc);c._fatal_error=True;c.request_stop()
-            return False
+        healed = None
+        if not local_restart or relocate:
+            if c.config.session_key:
+                # 本轮已占用恢复额度并核对页面。采集启动失败后继续留在原任务。
+                if not self.resume_recording(relocate, interrupted_epoch, first_prepared=True):
+                    return False
+                healed = StallHealedEvent(action='capture_recovered', generation_id=c.current_generation_id,
+                    first_segment_index=self.resume_first_segment, interrupted_indices=self.interrupted_candidates(interrupted_epoch))
+            else:
+                try:
+                    if not self.start_epoch():return False
+                except InterruptedError:
+                    return False
+                except Exception as exc:
+                    log.exception('重建采集失败')
+                    if not self.device_online():
+                        self.device_lost();return False
+                    c._failure_reason='capture_restart_failed: '+str(exc);c._fatal_error=True;c.request_stop()
+                    return False
         c._failure_reason=''
-        c.emitter.emit(StallHealedEvent(action=action))
+        c.emitter.emit(healed or StallHealedEvent(action=action))
         c.emitter.emit(RoomIdentityCheckEvent(action='capture_recovered',reason=reason,
             generation_id=c.current_generation_id,recovered_at=time.time()))
         return True
@@ -976,33 +985,37 @@ class ContinuousSession:
     def interrupted_candidates(self, since):
         return tuple(i for i, row in self.ledger.items() if row['epoch'] >= since and 'tail' in row)
 
-    def resume_recording(self, relocate, interrupted_epoch):
+    def _prepare_resume(self, relocate):
+        c = self.c
+        if not c._wait_recovery_window(self.collect):
+            raise InterruptedError("续录冷却期间收到停止请求")
+        serial = c._wait_for_admission(c._device_manager, self.adb, on_poll=self.collect)
+        if serial != self.serial:
+            c._bind_device(serial, self.adb)
+            self.serial = serial
+        if c.stop_requested:
+            return False
+        c._record_recovery_attempt()
+        self.identity.suspect(self.clock(), 'startup_identity_recheck')
+        if relocate:
+            landing = c._locate_target_room()
+            if not landing.success:
+                if not c.stop_requested and self.device_online():
+                    c._exit_code = c._landing_exit_code(landing.reason)
+                    c._fatal_error = True
+                    c.request_stop(landing.reason)
+                return False
+        return not c.stop_requested
+
+    def resume_recording(self, relocate, interrupted_epoch, *, first_prepared=False):
         """只有 Worker 主线程可以消耗本轮放行并开采集。实例锁跨等待和观察期持有。"""
         c = self.c
         self.resuming = True
         try:
             while not c.stop_requested:
-                if not c._wait_recovery_window(self.collect):
-                    raise InterruptedError("续录冷却期间收到停止请求")
-                serial = c._wait_for_admission(c._device_manager, self.adb, on_poll=self.collect)
-                if serial != self.serial:
-                    c._bind_device(serial, self.adb)
-                    self.serial = serial
-                if c.stop_requested:
-                    return False
-                c._record_recovery_attempt()
-                self.identity.suspect(self.clock(), 'startup_identity_recheck')
-                if relocate:
-                    landing = c._locate_target_room()
-                    if not landing.success:
-                        if c.stop_requested:
-                            return False
-                        if not self.device_online():
-                            continue
-                        c._exit_code = c._landing_exit_code(landing.reason)
-                        c._fatal_error = True
-                        c.request_stop(landing.reason)
-                        return False
+                if not first_prepared and not self._prepare_resume(relocate):
+                    continue
+                first_prepared = False
                 try:
                     if not self.start_epoch(local_restart=not relocate):
                         return False

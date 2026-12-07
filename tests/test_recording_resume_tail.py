@@ -19,6 +19,84 @@ from test_scheduler_integration import observe, pump, system
 from worker_harness import build_worker
 
 
+@pytest.mark.parametrize('outcome', ['续录', 'manual_stop', 'anchor_offline', 'live_session_changed'])
+def test_reentry_008_retries_capture_before_first_frame(monkeypatch, tmp_path, valid_media, media_tools, outcome):
+    """回放 008 的次序：退回首页、原房已核实、新采集在写头前退出。"""
+    from worker_harness import FakeStreamMonitor
+    from src.worker.continuous_pipeline import ContinuousPipeline
+
+    h = build_worker(monkeypatch, tmp_path, valid_media, total=52, segment=4)
+    c = h.controller
+    c.config.job_id = c.run_id
+    c.config.session_key = '本场直播'
+    c._admission_replies = Queue()
+    monkeypatch.setattr('src.worker.controller.AdbDeviceClient.is_device_ready', lambda _: True)
+    send = c.emitter.emit
+    grants = []
+    def admit(event, **fields):
+        send(event, **fields)
+        if event.event == 'adb_admission':
+            grants.append(event.token)
+            if len(h.pipelines) == 2:
+                assert all(p.stopped for p in h.pipelines)
+                if outcome != '续录':
+                    c.request_stop(outcome)
+            c._admission_replies.put([c.config.job_id, c.config.session_key, event.token])
+    monkeypatch.setattr(c.emitter, 'emit', admit)
+    surface = h.navigator_type.inspect_live_surface
+    def home(nav, **kwargs):
+        if not kwargs and len(h.pipelines) == 1 and 8 in h.pipelines[0].rows:
+            return {'activity':'MainActivity', 'douyin_home':True, 'ui_available':True}
+        return surface(nav, **kwargs)
+    monkeypatch.setattr(h.navigator_type, 'inspect_live_surface', home)
+    poll = ContinuousSession.poll_surface
+    def poll_at_008(session):
+        if session.epoch == 1 and session.latest_segment_index == 8 and session.last_readable_page != 'home':
+            session.last_surface = 0
+        poll(session)
+    monkeypatch.setattr(ContinuousSession, 'poll_surface', poll_at_008)
+
+    start = h.pipeline_type.start
+    def start_capture(pipe):
+        assert all(p.stopped for p in h.pipelines[:-1])
+        start(pipe)
+        if pipe.epoch == 2:
+            assert c.identity_status.value.lower() == 'verified'
+            pipe._end(0xC0000005)
+            raise RecoveryTimeout.from_sample('capture_process_exited', 'scrcpy 退出 3221225477，分装器未收到 MKV 头',
+                SimpleNamespace(available=False, frame_seq=0), None, h.clock.now, None)
+        if pipe.epoch >= 3:
+            pipe.fragmented_output = True
+            pipe.started_at = pipe.begin
+            pipe.monitor = FakeStreamMonitor()
+            pipe.monitor.first_video_at = pipe.begin
+            pipe.observe_restart = lambda deadline: ContinuousPipeline.observe_restart(
+                pipe, deadline, h.clock.monotonic, h.clock.sleep)
+    monkeypatch.setattr(h.pipeline_type, 'start', start_capture)
+    assert c.run() == 0
+    events = h.events()
+    aborted, = (e for e in events if e['event'] == 'segment_aborted' and e['segment_index'] == 8)
+    assert aborted['reason'] == 'runtime_left_live_page' and Path(aborted['file_path']).is_file()
+    failure, = (e for e in events if e['event'] == 'recovery_attempt_failed')
+    assert failure['reason'] == 'capture_process_exited' and failure['progress']['frame_seq'] == 0
+    assert failure['progress']['mux_seconds'] is None
+    assert len(set(grants)) == len(grants) and len(grants) >= 3
+    assert len({e['job_id'] for e in events}) == len({e['run_id'] for e in events}) == 1
+    healed = [e for e in events if e['event'] == 'stall_healed']
+    if outcome != '续录':
+        assert not healed and len(h.pipelines) == 2 and events[-1]['reason'] == outcome
+        return
+    assert len(h.pipelines) == 3 and all(p.stop_count == 1 for p in h.pipelines)
+    success, = healed
+    assert success['action'] == 'capture_recovered' and success['room_identity_status'] == 'verified'
+    assert failure['generation_id'] < success['generation_id'] and h.pipelines[2].span() > 10
+    clip, = (e for e in events if e['event'] == 'segment_finished' and e['segment_index'] == 9)
+    assert not clip['is_final'] and clip['generation_id'] == success['generation_id']
+    assert clip['room_identity_status'] == 'verified' and clip['decoded_file']
+    subprocess.run([media_tools.ffmpeg, '-v', 'error', '-xerror', '-i', clip['file_path'],
+                    '-map', '0:v:0', '-map', '0:a:0', '-f', 'null', '-'], check=True, timeout=15)
+
+
 def test_running_job_can_be_readmitted_once(system):
     env = system
     env.store.add_target('A', now=env.clock())
