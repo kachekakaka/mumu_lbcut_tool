@@ -20,7 +20,6 @@ class SegmentValidationResult:
     has_audio: bool
     duration: float = 0.0
     size_mb: float = 0.0
-    is_short_tail: bool = False
     reject_reason: str = ""
     # 相对于容器起点的实际轨道区间，供 FFmpeg 的输入端 -ss 使用。
     track_bounds: dict[str, tuple[float, float]] = field(default_factory=dict)
@@ -42,11 +41,11 @@ def _track_bounds(streams, container):
     return bounds
 
 
-def verify_segment_file(file_path: Path, min_size_bytes: int = 0,
+def verify_segment_file(file_path: Path,
                         ffprobe_exe: Path | None = None, timeout: float = 8.0,
-                        allow_short_tail: bool = False, *, require_mp4: bool = False) -> SegmentValidationResult:
-    """元数据完整性不是逐帧解码保证；min_size_bytes 不再作为拒绝有效媒体的门槛。"""
-    result = SegmentValidationResult(False, False, False, is_short_tail=allow_short_tail)
+                        *, require_mp4: bool = False) -> SegmentValidationResult:
+    """校验切片容器与音视频轨道元数据；元完整不代表逐帧解码保证。"""
+    result = SegmentValidationResult(False, False, False)
     try:
         size = file_path.stat().st_size
     except OSError as exc:
@@ -214,17 +213,15 @@ def prepare_recorded_mp4(path, ffprobe_exe=None, *, salvage=False):
 
 
 def finalize_segment(raw_path: Path, target_path: Path, ffprobe_exe: Path | None = None,
-                     allow_short_tail: bool = False, timeout: float = 8.0, *, fragmented=False, salvage=False):
+                     timeout: float = 8.0, *, fragmented=False, salvage=False):
     """成功时无覆盖归档；失败保留原始路径和证据，绝不删除已有产物。"""
     if fragmented:
         try:
             result = prepare_recorded_mp4(raw_path, ffprobe_exe, salvage=salvage)
-            result.is_short_tail = allow_short_tail
         except Exception as exc:
             return False, raw_path, SegmentValidationResult(False, False, False, reject_reason=f"切片整理失败：{exc}")
     else:
-        result = verify_segment_file(raw_path, ffprobe_exe=ffprobe_exe,
-                                     allow_short_tail=allow_short_tail, timeout=timeout)
+        result = verify_segment_file(raw_path, ffprobe_exe=ffprobe_exe, timeout=timeout)
     if not result.is_valid:
         return False, raw_path, result
     target_path.parent.mkdir(parents=True, exist_ok=True)

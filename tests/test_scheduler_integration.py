@@ -1236,3 +1236,54 @@ def test_close_waits_for_boot_before_releasing_host_lease(tmp_path):
             closer.join(4)
         e.scheduler.close()
         e.store.close()
+
+
+def test_observation_dispatcher_individual_results_and_no_sequence_for_deferred(tmp_path):
+    from console_helpers import DeferredQueries
+    from src.orchestrator.room_query_process import QueryResult
+    from src.orchestrator.room_scanner import ObservationDispatcher
+
+    store = Store(tmp_path / 'state.sqlite3')
+    try:
+        for raw in ['A', 'B', 'C']:
+            store.add_target(raw)
+        targets = store.rows('SELECT * FROM targets ORDER BY raw')
+        executor = DeferredQueries()
+        scanner = ObservationDispatcher(store, executor, clock=lambda: 10)
+        assert scanner.dispatch('manual', targets[0])
+        assert not scanner.dispatch('manual', targets[0])
+        assert scanner.dispatch('manual', targets[1])
+        assert not scanner.dispatch('manual', targets[2])
+        assert store.row('SELECT latest_observation_seq FROM targets WHERE id=?', (targets[2]['id'],))['latest_observation_seq'] == 0
+        executor.calls[1][2].set_result(QueryResult(ResolvedRoom('B', RoomStatus.LIVE)))
+        results = list(scanner.collect())
+        assert len(results) == 1 and results[0][1]['target_id'] == targets[1]['id']
+        assert not executor.calls[0][2].done()
+    finally:
+        store.close()
+
+
+def test_instance_pool_refresh_and_boot_delegation():
+    from src.orchestrator.models import InstanceStatus
+
+    calls = []
+    def launch_player(vmindex, *, stop_event=None):
+        calls.append(vmindex)
+        return True
+    mumu = SimpleNamespace(
+        adb_exe='adb.exe',
+        launch_player=launch_player,
+        list_available_instances=lambda: [
+            {'vmindex': 0, 'name': 'lb1', 'android_started': True},
+            {'vmindex': 1, 'name': 'lb2', 'android_started': False},
+        ],
+    )
+    slots = InstancePool(mumu).refresh()
+    assert [(s.vmindex, s.name, s.status) for s in slots] == [
+        (0, 'lb1', InstanceStatus.IDLE), (1, 'lb2', InstanceStatus.OFFLINE)]
+    assert InstancePool(mumu).boot_instance(1) is True
+    assert calls == [1]
+    assert InstancePool(SimpleNamespace(launch_player=lambda vmindex, *, stop_event=None: False)).boot_instance(1) is False
+    def raise_err(vmindex, *, stop_event=None):
+        raise RuntimeError('launch exploded')
+    assert InstancePool(SimpleNamespace(launch_player=raise_err)).boot_instance(1) is False

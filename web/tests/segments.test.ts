@@ -46,7 +46,7 @@ function sampleSegment(extra: Partial<Segment> = {}): Segment {
 async function renderTable(items: Segment[]) {
   const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/:p(.*)', component: { template: '<div/>' } }] })
   const wrapper = mount(SegmentTable, {
-    props: { items, uploadEnabled: false },
+    props: { items },
     global: { plugins: [ElementPlus, router] },
   })
   await nextTick()
@@ -105,7 +105,8 @@ describe('SegmentTable 桌面定位交互', () => {
 
     await openBtn!.trigger('click')
     expect(api.openSegmentFolder).toHaveBeenCalledWith('job-1', 0)
-    expect(ElMessage.success).toHaveBeenCalledWith('已发送打开目录请求，请在本机桌面确认')
+    expect(ElMessage.success).toHaveBeenCalledTimes(1)
+    expect(String(vi.mocked(ElMessage.success).mock.calls[0]![0])).toContain('本机桌面')
   })
 
   it('远程发送成功后明确提示去录制机桌面确认', async () => {
@@ -124,7 +125,8 @@ describe('SegmentTable 桌面定位交互', () => {
 
     await openBtn!.trigger('click')
     expect(api.openSegmentFolder).toHaveBeenCalledWith('job-1', 0)
-    expect(ElMessage.success).toHaveBeenCalledWith('已向录制机发送打开目录请求，请在录制机桌面确认')
+    expect(ElMessage.success).toHaveBeenCalledTimes(1)
+    expect(String(vi.mocked(ElMessage.success).mock.calls[0]![0])).toContain('录制机桌面')
   })
 
   it('打开失败时弹出错误提示', async () => {

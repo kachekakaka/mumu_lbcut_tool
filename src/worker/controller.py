@@ -35,10 +35,7 @@ logger = logging.getLogger(__name__)
 
 # 规范退出码常量
 EXIT_SUCCESS = 0
-EXIT_STREAM_ENDED = 2
 EXIT_TARGET_INVALID = 9
-EXIT_TARGET_OFFLINE = 10          # 确诊未开播
-EXIT_GATE_NETWORK_ERROR = 11      # 门禁检测服务异常
 EXIT_PREFLIGHT_STALL = 16
 EXIT_NAVIGATION_FAILED = 17
 EXIT_LOGIN_BLOCKED = 15           # 登录页或弹窗强阻断

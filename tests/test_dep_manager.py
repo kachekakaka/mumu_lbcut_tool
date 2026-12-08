@@ -1,7 +1,5 @@
 """依赖管理模块单元测试。"""
-import unittest
 import os
-from pathlib import Path
 import subprocess
 import sys
 import time
@@ -9,20 +7,23 @@ import zipfile
 
 import pytest
 from src.mvp.dep_manager import DependencyManager
-from src.mvp.config import SCRCPY_DIR, get_adb_exe
+from src.mvp.config import SCRCPY_DIR
 
 
-class TestDependencyManager(unittest.TestCase):
-    def test_adb_ready(self):
-        manager = DependencyManager()
-        adb_path = manager.get_adb_path()
-        self.assertTrue(adb_path.exists())
-        self.assertEqual(adb_path.name.lower(), "adb.exe")
+def test_adb_path_resolved_from_mumu_home(tmp_path, monkeypatch):
+    nx_main = tmp_path / "nx_main"
+    nx_main.mkdir(parents=True)
+    fake_adb = nx_main / "adb.exe"
+    fake_adb.write_text("fake", encoding="utf-8")
+    monkeypatch.setenv("MUMU_HOME", str(tmp_path))
 
-    def test_scrcpy_path_getter(self):
-        manager = DependencyManager()
-        expected = SCRCPY_DIR / "scrcpy.exe"
-        self.assertEqual(manager.scrcpy_exe_path, expected)
+    manager = DependencyManager()
+    assert manager.get_adb_path() == fake_adb.resolve()
+
+
+def test_scrcpy_path_getter():
+    manager = DependencyManager()
+    assert manager.scrcpy_exe_path == SCRCPY_DIR / "scrcpy.exe"
 
 
 INSTALLER = r'''
@@ -90,18 +91,18 @@ def test_scrcpy_requires_server_and_preserves_an_installation_in_use(tmp_path, m
     manager.scrcpy_dir.mkdir()
     manager.scrcpy_exe_path.write_text('existing')
     assert not manager.is_scrcpy_ready()
+    download_calls = []
+    monkeypatch.setattr(manager, '_get_latest_win64_url', lambda: download_calls.append(True) or (tmp_path / 'bundle.zip').as_uri())
+    with pytest.raises(FileNotFoundError, match='scrcpy-server'):
+        manager.require_scrcpy()
+    assert not download_calls
     with pytest.raises(FileNotFoundError, match='scrcpy-server'):
         manager.ensure_scrcpy()
     server = manager.scrcpy_dir / 'scrcpy-server'
     server.write_text('original-server')
-    monkeypatch.setattr(manager, '_get_latest_win64_url', lambda: (tmp_path / 'bundle.zip').as_uri())
     monkeypatch.setattr('src.mvp.dep_manager.psutil.process_iter', lambda _attrs: [
         type('RunningScrcpy', (), {'pid': os.getpid(), 'info': {'exe': str(manager.scrcpy_exe_path)}})()
     ])
     with pytest.raises(PermissionError, match='正在使用'):
         manager.ensure_scrcpy(force_download=True)
     assert manager.require_scrcpy().read_text() == 'existing' and server.read_text() == 'original-server'
-
-
-if __name__ == "__main__":
-    unittest.main()

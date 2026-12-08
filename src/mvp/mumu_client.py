@@ -427,7 +427,6 @@ class MuMuClient:
         vmindex: int,
         mute: bool = True,
         disable_dynamic_fps: bool = True,
-        show_window: bool | None = None,
         window_mode: str = "foreground",
         pos_x: int | None = None,
         pos_y: int | None = None,
@@ -451,15 +450,8 @@ class MuMuClient:
         self.check_stop(stop_event)
         self._run_manager("setting", "-v", str(vmindex), "-k", "renderer_mode", "-val", "dx")
 
-        # 兼容旧代码显式传入 show_window 的情况
-        effective_mode = window_mode
-        if show_window is False:
-            effective_mode = "hidden"
-        elif show_window is True and effective_mode == "hidden":
-            effective_mode = "foreground"
-
         self.check_stop(stop_event)
-        displayed = self.apply_window_display_mode(vmindex, window_mode=effective_mode, pos_x=pos_x, pos_y=pos_y)
+        displayed = self.apply_window_display_mode(vmindex, window_mode=window_mode, pos_x=pos_x, pos_y=pos_y)
         self.check_stop(stop_event)
         return displayed
 

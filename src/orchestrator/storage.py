@@ -136,14 +136,15 @@ def canonical_target(raw: str) -> str:
 def validate_worker_event(job_id, event):
     if not isinstance(event, dict) or not isinstance(event.get("event"), str) or not event["event"]:
         raise ValueError("Worker 事件缺少类型")
+    if not isinstance(event.get("event_id"), str) or not event["event_id"]:
+        raise ValueError("Worker 事件缺少 event_id")
     if event.get("job_id") not in (None, "", job_id):
         raise ValueError("Worker 事件 job_id 不匹配")
     if event.get("run_id") is not None and not isinstance(event["run_id"], str):
         raise ValueError("Worker 运行标识无效")
     if "event_seq" in event and (
         event.get("job_id") != job_id or not isinstance(event.get("run_id"), str)
-        or not event["run_id"] or not isinstance(event.get("event_id"), str) or not event["event_id"]
-        or type(event["event_seq"]) is not int or event["event_seq"] < 1
+        or not event["run_id"] or type(event["event_seq"]) is not int or event["event_seq"] < 1
     ):
         raise ValueError("Worker 事件的运行归属或序号无效")
     if event["event"] in ("segment_started", "segment_finished", "segment_aborted", "segment_quality_warning", "segment_tail_candidate", "segment_measured"):
@@ -578,8 +579,7 @@ class Store:
     def record_event(self, job_id: str, event: dict, now: float, *, replay=False):
         validate_worker_event(job_id, event)
         payload = json.dumps(event, sort_keys=True, ensure_ascii=False)
-        # 无事件编号的旧式测试事件直接比较规范化内容，不引入摘要算法。
-        key = job_id + ":" + str(event.get("event_id") or payload)
+        key = job_id + ":" + event["event_id"]
         kind = event.get("event", "")
         stamp = event.get("timestamp")
         stamp = stamp if type(stamp) in (int, float) and abs(stamp) < 2**63 else now

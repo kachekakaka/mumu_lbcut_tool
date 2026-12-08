@@ -25,7 +25,7 @@ describe('实例界面规则', () => {
   it('等待时标记上次记录，刷新后区分空列表和已发现的实例', async () => {
     const system = vi.spyOn(api, 'system')
     const state = { scheduler_running: true, service_state: 'running', last_tick_at: 1, server_time: 1,
-      upload_enabled: false, service_version: 'test', api_version: 1, statistics_timezone: 'Asia/Shanghai',
+      service_version: 'test', api_version: 1, statistics_timezone: 'Asia/Shanghai',
       frontend_available: true }
     system.mockResolvedValue({ ...state, discovered_instance_count: null })
     const page = { items: [inst()], total: 1, limit: 50, offset: 0, generated_at: 1 }

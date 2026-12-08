@@ -4,7 +4,6 @@ import ElementPlus from 'element-plus'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import SegmentsView from '../src/views/SegmentsView.vue'
 import SegmentUploadDialog from '../src/components/SegmentUploadDialog.vue'
-import UploadStatus from '../src/components/UploadStatus.vue'
 import type { Segment } from '../src/api/types'
 import type { Arrangement, UploadAccount } from '../src/api/segmentUploads'
 
@@ -40,7 +39,6 @@ const segment: Segment = {
   job_id: 'job-1', target_id: 't1', nickname: '主播甲', target_raw: 'raw', segment_index: 1, status: 'finished',
   file_path: 'D:/x.mp4', duration_sec: 60, file_size_mb: 10, is_final: false, reason: null, created_at: 0, started_at: 0,
   ended_at: 60, updated_at: 60, saved_offline_tail: false, quality_flags: [{ flag: 'brand_new_flag', suspected_start_time: null }],
-  upload: { status: 'failed', attempts: 3, last_error: '网络超时', updated_at: 60 },
 }
 
 const conflicted: Segment = { ...segment, segment_index: 2, status: 'conflicted', file_path: null }
@@ -109,7 +107,7 @@ describe('上传显示', () => {
     await button(0, '安排上传')!.trigger('click')
     expect(stubs.show).toHaveBeenLastCalledWith(segment)
     expect(rows[1].text()).toContain('终态冲突')
-    expect(button(1, '安排上传') || button(1, '安排其他账号')).toBeUndefined()
+    expect(button(1, '安排上传')).toBeUndefined()
     await button(1, '查看任务')!.trigger('click')
     expect(stubs.show).toHaveBeenLastCalledWith(conflicted, saved)
     now.mockReturnValue(16000)
@@ -119,13 +117,6 @@ describe('上传显示', () => {
     expect(rows[1].text()).toContain('平台已受理')
   })
 
-  it('模拟上传标签按状态配色', () => {
-    for (const [status, type] of [['succeeded', 'success'], ['uploading', 'info'], ['failed', 'danger']]) {
-      const tag = mount(UploadStatus, { props: { upload: { status, attempts: 1, last_error: null, updated_at: 0 } }, global: { plugins: [ElementPlus] } })
-      expect(tag.find(`.el-tag--${type}`).exists()).toBe(true)
-    }
-  })
-
   it.each([null, 'task-b'])('手动安排已登记时只展示原安排或任务 %s', async task => {
     const record = { ...saved, segment_index: 1, automatic: false, task_id: task }
     stubs.list.mockResolvedValue({ items: [record] })
@@ -133,7 +124,6 @@ describe('上传显示', () => {
     const row = wrapper.findAll('.el-table__body tr')[0]!
     const buttons = row.findAll('button').map(b => b.text())
     expect(buttons).toContain(task ? '查看任务' : '查看原安排')
-    expect(buttons).not.toContain('安排其他账号')
     expect(buttons).not.toContain('安排上传')
   })
 

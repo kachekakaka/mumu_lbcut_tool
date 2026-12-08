@@ -1,14 +1,24 @@
-"""MuMuClient 模块单元测试。"""
-import unittest
+"""MuMuClient 模块单元测试（隔离宿主机真实 MuMu 安装路径）。"""
 import ctypes
 import os
-from unittest.mock import patch, MagicMock, ANY
+from pathlib import Path
 import subprocess
 import threading
-from pathlib import Path
+from unittest.mock import ANY, MagicMock, Mock, patch
 
 import pytest
 from src.mvp.mumu_client import MuMuClient
+
+
+@pytest.fixture
+def fake_client(tmp_path):
+    nx_main = tmp_path / "nx_main"
+    nx_main.mkdir(parents=True)
+    manager = nx_main / "MuMuManager.exe"
+    adb = nx_main / "adb.exe"
+    manager.write_text("fake", encoding="utf-8")
+    adb.write_text("fake", encoding="utf-8")
+    return MuMuClient(manager_exe=manager, adb_exe=adb)
 
 
 @pytest.mark.skipif(os.name != 'nt', reason='Windows HWND')
@@ -30,123 +40,82 @@ def test_window_mode_observes_native_validation_and_layout_result(monkeypatch, c
         assert flags & 0x0010 and flags & 0x0002
 
 
-class TestMuMuClient(unittest.TestCase):
-    @patch("src.mvp.mumu_client.run_client")
-    def test_get_player_info(self, mock_run):
+def test_get_player_info_and_all_players(fake_client):
+    with patch("src.mvp.mumu_client.run_client") as mock_run:
         mock_run.return_value = MagicMock(
             returncode=0,
-            stdout='{"2": {"index": "2", "name": "lb1", "is_android_started": true}}',
+            stdout='{"2": {"index": "2", "name": "lb1", "is_android_started": true}, "3": {"name": "lb2"}}',
             stderr="",
         )
-        client = MuMuClient()
-        info = client.get_player_info(2)
-        self.assertEqual(info["name"], "lb1")
-        self.assertTrue(info["is_android_started"])
+        info = fake_client.get_player_info(2)
+        assert info["name"] == "lb1" and info["is_android_started"] is True
+        players = fake_client.get_all_players()
+        assert "2" in players and "3" in players
 
-    @patch("src.mvp.mumu_client.run_client")
-    def test_get_all_players(self, mock_run):
-        mock_run.return_value = MagicMock(
-            returncode=0,
-            stdout='{"2": {"name": "lb1"}, "3": {"name": "lb2"}}',
-            stderr="",
-        )
-        client = MuMuClient()
-        players = client.get_all_players()
-        self.assertIn("2", players)
-        self.assertIn("3", players)
 
-    @patch("src.mvp.mumu_client.run_client")
-    def test_get_player_hwnd(self, mock_run):
-        mock_run.return_value = MagicMock(
-            returncode=0,
-            stdout='{"2": {"main_wnd": "00010B5A"}}',
-            stderr="",
-        )
-        client = MuMuClient()
-        with patch("os.name", "posix"):  # 跨平台测试
-            hwnd = client.get_player_hwnd(2)
-            self.assertEqual(hwnd, int("00010B5A", 16))
+def test_get_player_hwnd_posix(fake_client):
+    with patch("src.mvp.mumu_client.run_client", return_value=MagicMock(
+        returncode=0, stdout='{"2": {"main_wnd": "00010B5A"}}', stderr="",
+    )), patch("os.name", "posix"):
+        assert fake_client.get_player_hwnd(2) == int("00010B5A", 16)
 
-    @patch.object(MuMuClient, "hide_player_window")
-    @patch.object(MuMuClient, "send_player_to_bottom")
-    @patch.object(MuMuClient, "move_player_offscreen")
-    @patch.object(MuMuClient, "show_player_window")
-    def test_apply_window_display_mode(
-        self,
-        mock_show,
-        mock_offscreen,
-        mock_bottom,
-        mock_hide,
-    ):
-        client = MuMuClient()
 
-        # foreground
-        client.apply_window_display_mode(2, "foreground")
+def test_apply_window_display_mode(fake_client):
+    with patch.object(fake_client, "show_player_window") as mock_show, \
+         patch.object(fake_client, "move_player_offscreen") as mock_offscreen, \
+         patch.object(fake_client, "send_player_to_bottom") as mock_bottom, \
+         patch.object(fake_client, "hide_player_window") as mock_hide:
+        fake_client.apply_window_display_mode(2, "foreground")
         mock_show.assert_called_with(2)
-
-        # bottom
-        client.apply_window_display_mode(2, "bottom")
+        fake_client.apply_window_display_mode(2, "bottom")
         mock_bottom.assert_called_with(2, pos_x=None, pos_y=None)
-
-        client.apply_window_display_mode(2, "bottom", pos_x=50, pos_y=50)
+        fake_client.apply_window_display_mode(2, "bottom", pos_x=50, pos_y=50)
         mock_bottom.assert_called_with(2, pos_x=50, pos_y=50)
-
-        # offscreen
-        client.apply_window_display_mode(2, "offscreen", pos_x=-2000, pos_y=100)
+        fake_client.apply_window_display_mode(2, "offscreen", pos_x=-2000, pos_y=100)
         mock_offscreen.assert_called_with(2, pos_x=-2000, pos_y=100)
-
-        # hidden
-        client.apply_window_display_mode(2, "hidden")
+        fake_client.apply_window_display_mode(2, "hidden")
         mock_hide.assert_called_with(2)
 
-    @patch("src.mvp.mumu_client.run_client")
-    def test_optimize_performance_window_modes(self, mock_run):
-        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-        client = MuMuClient()
-        with patch.object(client, "apply_window_display_mode") as mock_apply:
-            # 传 window_mode="bottom"
-            client.optimize_performance_for_recording(2, window_mode="bottom")
-            mock_apply.assert_called_with(2, window_mode="bottom", pos_x=None, pos_y=None)
 
-            # 兼容旧代码 show_window=False
-            client.optimize_performance_for_recording(2, show_window=False)
-            mock_apply.assert_called_with(2, window_mode="hidden", pos_x=None, pos_y=None)
-
-    def test_launch_retries_while_main_service_not_ready(self):
-        client = MuMuClient()
-        stop = MagicMock()
-        stop.is_set.return_value = False
-        stop.wait.return_value = False
-        busy = '{"errcode": -503, "errmsg": "mainnx connect failed"}'
-        with patch.object(client, "ensure_main_process_running"), \
-             patch.object(client, "_run_manager", side_effect=[busy, busy, '{"errcode": 0}']) as manager, \
-             patch.object(client, "is_android_started", side_effect=[False, False, False, False, True]), \
-             patch("src.mvp.mumu_client.time.sleep"):
-            self.assertTrue(client.launch_player(2, stop_event=stop))
-        self.assertEqual(manager.call_count, 3)
-        manager.assert_called_with("control", "-v", "2", "launch", timeout=ANY)
-
-    def test_launch_gives_up_retrying_after_window(self):
-        client = MuMuClient()
-        busy = '{"errcode": -503, "errmsg": "mainnx connect failed"}'
-        clock = iter(range(0, 10000, 10))
-        stop = MagicMock()
-        stop.is_set.return_value = False
-        stop.wait.return_value = False
-        with patch.object(client, "ensure_main_process_running"), \
-             patch.object(client, "_run_manager", return_value=busy) as manager, \
-             patch.object(client, "is_android_started", return_value=False), \
-             patch("src.mvp.mumu_client.time.sleep"), \
-             patch("src.mvp.mumu_client.time.monotonic", side_effect=lambda: next(clock)):
-            self.assertFalse(client.launch_player(2, timeout_sec=30, stop_event=stop))
-        self.assertLessEqual(manager.call_count, 6)
-
-    def test_optimize_performance_sets_stable_renderer(self):
-        client = MuMuClient()
-        with patch.object(client, "_run_manager") as mock_manager, \
-             patch.object(client, "mute_player"), patch.object(client, "apply_window_display_mode"):
-            client.optimize_performance_for_recording(2, disable_dynamic_fps=False)
+def test_optimize_performance_window_modes_and_renderer(fake_client):
+    with patch.object(fake_client, "_run_manager") as mock_manager, \
+         patch.object(fake_client, "mute_player"), \
+         patch.object(fake_client, "apply_window_display_mode") as mock_apply:
+        fake_client.optimize_performance_for_recording(2, disable_dynamic_fps=False, window_mode="bottom")
         mock_manager.assert_called_once_with("setting", "-v", "2", "-k", "renderer_mode", "-val", "dx")
+        mock_apply.assert_called_with(2, window_mode="bottom", pos_x=None, pos_y=None)
+
+        fake_client.optimize_performance_for_recording(2, disable_dynamic_fps=False, window_mode="hidden")
+        mock_apply.assert_called_with(2, window_mode="hidden", pos_x=None, pos_y=None)
+
+
+def test_launch_retries_while_main_service_not_ready(fake_client):
+    stop = MagicMock()
+    stop.is_set.return_value = False
+    stop.wait.return_value = False
+    busy = '{"errcode": -503, "errmsg": "mainnx connect failed"}'
+    with patch.object(fake_client, "ensure_main_process_running"), \
+         patch.object(fake_client, "_run_manager", side_effect=[busy, busy, '{"errcode": 0}']) as manager, \
+         patch.object(fake_client, "is_android_started", side_effect=[False, False, False, False, True]), \
+         patch("src.mvp.mumu_client.time.sleep"):
+        assert fake_client.launch_player(2, stop_event=stop) is True
+    assert manager.call_count == 3
+    manager.assert_called_with("control", "-v", "2", "launch", timeout=ANY)
+
+
+def test_launch_gives_up_retrying_after_window(fake_client):
+    busy = '{"errcode": -503, "errmsg": "mainnx connect failed"}'
+    clock = iter(range(0, 10000, 10))
+    stop = MagicMock()
+    stop.is_set.return_value = False
+    stop.wait.return_value = False
+    with patch.object(fake_client, "ensure_main_process_running"), \
+         patch.object(fake_client, "_run_manager", return_value=busy) as manager, \
+         patch.object(fake_client, "is_android_started", return_value=False), \
+         patch("src.mvp.mumu_client.time.sleep"), \
+         patch("src.mvp.mumu_client.time.monotonic", side_effect=lambda: next(clock)):
+        assert fake_client.launch_player(2, timeout_sec=30, stop_event=stop) is False
+    assert manager.call_count <= 6
 
 
 @pytest.mark.parametrize('output', ['', 'mainnx connect failed', '[]', '{"errcode":-503}', '{"bad":{"index":"bad"}}'])
@@ -167,6 +136,65 @@ def test_discovery_distinguishes_empty_success_and_command_failure(monkeypatch):
         client.list_available_instances()
 
 
+def test_strict_mapping_rejects_formula_fallback_and_duplicate(monkeypatch):
+    client = MuMuClient.__new__(MuMuClient)
+    snapshot = {'2': {'index': 2, 'is_android_started': True, 'adb_host_ip': '127.0.0.1'}}
+    monkeypatch.setattr(client, 'get_all_players', lambda: snapshot)
+    with pytest.raises(ValueError):
+        client.confirmed_serial(2)
+    snapshot['2']['adb_port'] = 16448
+    assert client.confirmed_serial(2) == '127.0.0.1:16448'
+    snapshot['3'] = dict(snapshot['2'], index=3)
+    with pytest.raises(ValueError, match='多个实例'):
+        client.confirmed_serial(2)
+    del snapshot['3']
+    snapshot['2']['adb_port'] = 16449
+    with pytest.raises(ValueError, match='变化'):
+        client.verify_serial(2, '127.0.0.1:16448')
+
+
+def test_connect_is_bounded_pinned_and_cancellable(monkeypatch):
+    client = MuMuClient.__new__(MuMuClient)
+    client.adb_exe = Path('fake-adb.exe')
+    calls = []
+    def run(cmd, **kw):
+        calls.append((cmd, kw['timeout']))
+        return subprocess.CompletedProcess(cmd, 0, 'List of devices\nwrong-address device\n', '')
+    monkeypatch.setattr('src.mvp.mumu_client.run_client', run)
+    stop = Mock()
+    stop.is_set.return_value = False
+    stop.wait.return_value = False
+    assert client.connect_adb(2, serial='confirmed', stop_event=stop) is None
+    assert len(calls) == 10 and all(0 < timeout <= 5 for _, timeout in calls)
+    assert all(cmd[-1] == 'confirmed' for cmd, _ in calls if cmd[1] == 'connect')
+    stop.is_set.return_value = True
+    with pytest.raises(InterruptedError):
+        client.connect_adb(2, serial='confirmed', stop_event=stop)
+    assert len(calls) == 10
+
+
+def test_cold_manager_boot_requires_installed_instance_then_live_confirmation(tmp_path, monkeypatch):
+    client = MuMuClient.__new__(MuMuClient)
+    client.manager_exe = tmp_path / 'nx_main' / 'MuMuManager.exe'
+    installed = tmp_path / 'vms' / 'MuMuPlayer-15.0-2' / 'configs'
+    installed.mkdir(parents=True)
+    (installed / 'vm_config.json').write_text('{}')
+    snapshot = {'2': {'index': 2, 'is_android_started': False}}
+    query = Mock(side_effect=[subprocess.TimeoutExpired('info', 5), snapshot])
+    monkeypatch.setattr(client, 'get_all_players', query)
+    boot = Mock(return_value=True)
+    monkeypatch.setattr(client, 'ensure_main_process_running', boot)
+    assert client.require_instance(2, prepare_main=True) == snapshot['2']
+    assert boot.call_count == 1
+    query.side_effect = subprocess.TimeoutExpired('info', 5)
+    with pytest.raises(ValueError, match='配置'):
+        client.require_instance(3, prepare_main=True)
+    assert boot.call_count == 1
+    with pytest.raises(subprocess.TimeoutExpired):
+        client.require_instance(2)
+    assert boot.call_count == 1
+
+
 def test_launch_timeout_and_shutdown_cancel_are_bounded(monkeypatch):
     client = MuMuClient.__new__(MuMuClient)
     client.manager_exe = Path('synthetic-manager.exe')
@@ -182,7 +210,7 @@ def test_launch_timeout_and_shutdown_cancel_are_bounded(monkeypatch):
     stop = threading.Event()
     stop.set()
     assert client.launch_player(1, stop_event=stop) is False
-    assert len(timeouts) == 1  # 已取消时不再运行任何 MuMu 命令。
+    assert len(timeouts) == 1
 
 
 def test_launch_cancel_during_retry_does_not_send_another_command(monkeypatch):
@@ -239,8 +267,4 @@ def test_launch_uses_remaining_budget_for_overall_deadline(monkeypatch, accept_o
     monkeypatch.setattr(client, '_run_manager', launch)
     assert not client.launch_player(1, stop_event=stop)
     assert len(calls) == accept_on and all(0 < t <= 10 for t in calls)
-    assert now[0] == expected_elapsed  # 慢受理时不能在整体 120 秒之后再等待完整的 Android 时限。
-
-
-if __name__ == "__main__":
-    unittest.main()
+    assert now[0] == expected_elapsed

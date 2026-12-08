@@ -465,9 +465,9 @@ class Scheduler:
                       "anchor_offline" if target["trusted_status"] == "ended" else
                       "anchor_ended_unconfirmed" if result.room.status == RoomStatus.ENDED else
                       (self._identity_reason(target) or "anchor_live") if result.room.status == RoomStatus.LIVE else "live_status_unknown")
-            self.store.record_event(job_id, dict(event="login_status_checked", timestamp=self.clock(),
-                reason=reason, observed_status=result.room.status.value, accepted=accepted,
-                query_error=result.error), self.clock())
+            self.store.record_event(job_id, dict(event="login_status_checked", event_id=uuid.uuid4().hex,
+                timestamp=self.clock(), reason=reason, observed_status=result.room.status.value,
+                accepted=accepted, query_error=result.error), self.clock())
         if accepted and target["trusted_status"] == "ended":
             self._login_checks.pop(job_id, None)
         else:

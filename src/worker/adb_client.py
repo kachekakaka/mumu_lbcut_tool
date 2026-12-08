@@ -1,4 +1,4 @@
-"""严格目标设备 ADB 客户端与状态轮询器 (Ticket 04)。"""
+"""严格目标设备 ADB 客户端与状态轮询器。"""
 import logging
 from pathlib import Path
 import time
@@ -10,19 +10,9 @@ from typing import Optional
 from src.mvp.config import get_adb_exe
 from src.worker import diagnostics
 from src.mvp.ui_dump import UI_DUMP_COMMAND
-from src.worker.executor import (
-    run_command,
-    CommandResult,
-    MonotonicDeadline,
-    DeadlineExceededError,
-)
+from src.worker.executor import run_command, CommandResult
 
 logger = logging.getLogger("AdbDeviceClient")
-
-
-class DeviceUnavailableError(RuntimeError):
-    """目标 ADB 设备离线或未就绪异常。"""
-    pass
 
 
 class AdbDeviceClient:
@@ -197,28 +187,3 @@ class AdbDeviceClient:
             logger.warning(f"ADB connect 异常: {e}")
         remaining = deadline-time.monotonic()
         return remaining >= 1.0 and self.is_device_ready(timeout=min(2.0, remaining))
-
-    def wait_for_device(self, timeout_sec: float = 15.0, poll_interval: float = 0.5) -> None:
-        """基于单调时钟有界轮询目标设备是否就绪。
-
-        若超时后设备仍未就绪，抛出 DeviceUnavailableError，严禁串绑其他设备。
-        """
-        deadline = MonotonicDeadline(budget_seconds=timeout_sec)
-        
-        while not deadline.is_expired():
-            # 先尝试检查已连接状态
-            if self.is_device_ready(timeout=deadline.allocate_timeout(max_allowed=2.0)):
-                return
-
-            # 若未就绪，尝试显式连接
-            self.ensure_connected(timeout=deadline.allocate_timeout(max_allowed=3.0))
-            if self.is_device_ready(timeout=deadline.allocate_timeout(max_allowed=2.0)):
-                return
-
-            sleep_dur = min(poll_interval, deadline.remaining_budget())
-            if sleep_dur > 0:
-                time.sleep(sleep_dur)
-
-        raise DeviceUnavailableError(
-            f"目标 ADB 设备 {self.serial} 在 {timeout_sec:.1f} 秒内未就绪 (当前状态离线或不可用)"
-        )

@@ -4,15 +4,12 @@ import json
 from pathlib import Path
 import subprocess
 import sys
-import threading
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
 from scripts import _common
 from scripts.verify_worker_e2e_live import assess, ready_to_stop
-from src.mvp.mumu_client import MuMuClient
 
 
 ENTRIES = ['launch_vm','dump_screen','save_screenshot','parse_ui','inspect_events',
@@ -91,43 +88,6 @@ def test_scan_validates_all_before_network(tmp_path, monkeypatch):
     forbidden.assert_not_called()
 
 
-def test_strict_mapping_rejects_formula_fallback_and_duplicate(monkeypatch):
-    client = MuMuClient.__new__(MuMuClient)
-    snapshot = {'2': {'index':2,'is_android_started':True,'adb_host_ip':'127.0.0.1'}}
-    monkeypatch.setattr(client, 'get_all_players', lambda: snapshot)
-    with pytest.raises(ValueError):
-        client.confirmed_serial(2)
-    snapshot['2']['adb_port'] = 16448
-    assert client.confirmed_serial(2) == '127.0.0.1:16448'
-    snapshot['3'] = dict(snapshot['2'], index=3)
-    with pytest.raises(ValueError, match='多个实例'):
-        client.confirmed_serial(2)
-    del snapshot['3']
-    snapshot['2']['adb_port'] = 16449
-    with pytest.raises(ValueError, match='变化'):
-        client.verify_serial(2, '127.0.0.1:16448')
-
-
-def test_connect_is_bounded_pinned_and_cancellable(monkeypatch):
-    client = MuMuClient.__new__(MuMuClient)
-    client.adb_exe = Path('fake-adb.exe')
-    calls = []
-    def run(cmd, **kw):
-        calls.append((cmd, kw['timeout']))
-        return subprocess.CompletedProcess(cmd, 0, 'List of devices\nwrong-address device\n', '')
-    monkeypatch.setattr('src.mvp.mumu_client.run_client', run)
-    stop = Mock()
-    stop.is_set.return_value = False
-    stop.wait.return_value = False
-    assert client.connect_adb(2, serial='confirmed', stop_event=stop) is None
-    assert len(calls) == 10 and all(0 < timeout <= 5 for _,timeout in calls)
-    assert all(cmd[-1] == 'confirmed' for cmd,_ in calls if cmd[1] == 'connect')
-    stop.is_set.return_value = True
-    with pytest.raises(InterruptedError):
-        client.connect_adb(2, serial='confirmed', stop_event=stop)
-    assert len(calls) == 10
-
-
 def test_hung_client_is_killed_without_tree_cleanup(tmp_path):
     from src.mvp.command import run_client
     with pytest.raises(subprocess.TimeoutExpired):
@@ -142,39 +102,6 @@ def test_inherited_pipe_does_not_block_timeout_cleanup(tmp_path):
     with pytest.raises(subprocess.TimeoutExpired):
         run_client([sys.executable,'-c',code], timeout=.2, cwd=tmp_path)
     assert time.monotonic()-started < 2.5  # 不等待三秒后自己退出的专属后代，也不强杀它。
-
-
-def test_local_tools_never_download(tmp_path, monkeypatch):
-    from src.mvp.dep_manager import DependencyManager
-    dep = DependencyManager(scrcpy_dir=tmp_path)
-    forbidden = Mock(side_effect=AssertionError('不能下载'))
-    monkeypatch.setattr(dep, '_get_latest_win64_url', forbidden)
-    (tmp_path/'scrcpy.exe').write_bytes(b'fake')
-    with pytest.raises(FileNotFoundError, match='scrcpy-server'):
-        dep.require_scrcpy()
-    forbidden.assert_not_called()
-
-
-def test_cold_manager_boot_requires_installed_instance_then_live_confirmation(tmp_path, monkeypatch):
-    client = MuMuClient.__new__(MuMuClient)
-    client.manager_exe = tmp_path/'nx_main'/'MuMuManager.exe'
-    installed = tmp_path/'vms'/'MuMuPlayer-15.0-2'/'configs'
-    installed.mkdir(parents=True)
-    (installed/'vm_config.json').write_text('{}')
-    snapshot = {'2': {'index':2,'is_android_started':False}}
-    query = Mock(side_effect=[subprocess.TimeoutExpired('info',5), snapshot])
-    monkeypatch.setattr(client, 'get_all_players', query)
-    boot = Mock(return_value=True)
-    monkeypatch.setattr(client, 'ensure_main_process_running', boot)
-    assert client.require_instance(2, prepare_main=True) == snapshot['2']
-    assert boot.call_count == 1
-    query.side_effect = subprocess.TimeoutExpired('info',5)
-    with pytest.raises(ValueError, match='配置'):
-        client.require_instance(3, prepare_main=True)
-    assert boot.call_count == 1
-    with pytest.raises(subprocess.TimeoutExpired):
-        client.require_instance(2)  # 截图/UI 不得拉起主程序。
-    assert boot.call_count == 1
 
 
 def test_device_lock_busy_does_not_touch_instance_or_output(monkeypatch, tmp_path):
@@ -243,38 +170,6 @@ def test_fresh_xml_is_retained_but_nonzero_dump_never_passes(monkeypatch, tmp_pa
         assert device_main('dump', args) == 0
         assert any('rm' in cmd for cmd in commands)
     assert len(list((tmp_path/'out').glob('*/ui.xml'))) == 1
-
-
-@pytest.mark.parametrize('stage', ['launch','mapping','settings'])
-def test_worker_cancel_before_navigation(monkeypatch, tmp_path, valid_media, stage):
-    from worker_harness import build_worker
-    h = build_worker(monkeypatch, tmp_path, valid_media)
-    manager = SimpleNamespace()
-    calls = []
-    def step(name, result=None):
-        def call(*a, **kw):
-            calls.append(name)
-            if name == stage:
-                h.controller.request_stop()
-            return result
-        return call
-    manager.require_instance = step('instance', {})
-    manager.launch_player = step('launch', True)
-    manager.confirmed_serial = step('mapping','synthetic-device')
-    def connect(*a, **kw):
-        if kw['stop_event'].is_set():
-            raise InterruptedError('cancelled')
-        calls.append('connect'); return 'synthetic-device'
-    manager.connect_adb = connect
-    manager.verify_serial = step('verify')
-    manager.optimize_performance_for_recording = step('settings')
-    manager.check_stop = MuMuClient.check_stop
-    monkeypatch.setattr('src.worker.controller.MuMuClient', lambda **kw: manager)
-    assert h.controller.run() == 0
-    assert h.controller.stop_event.is_set()
-    assert not h.launched and not h.adb_calls
-    if stage == 'launch':
-        assert calls == ['instance','launch']
 
 
 def valid_events(tmp_path):

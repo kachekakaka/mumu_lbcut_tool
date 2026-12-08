@@ -106,5 +106,3 @@ export function usePageLoader(fn: Loader) {
 export const canControl = computed(
   () => connection.ok === true && connection.system?.service_state === 'running' && connection.system.scheduler_running === true,
 )
-
-export const uploadEnabled = computed(() => connection.system?.upload_enabled === true)

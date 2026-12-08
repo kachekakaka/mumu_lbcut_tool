@@ -59,8 +59,6 @@ class PassiveWatchdog:
         pass
     def stop(self):
         pass
-    def notify_segment_reset(self):
-        pass
     def snapshot(self):
         return None
 
@@ -221,7 +219,11 @@ def build_worker(monkeypatch, tmp_path, valid_media, *, total=4, segment=2,
             if pending:
                 futures.wait(pending, timeout=10)
             clock.sleep(sec)
-            time.sleep(.003)
+            active_probes = [f for f in (getattr(session, 'surface_future', None),
+                                         getattr(session, 'identity_future', None))
+                             if f is not None and not f.done()]
+            if active_probes:
+                futures.wait(active_probes, timeout=0.02)
         original_init(self, *args, pipeline_factory=CapturePipe, watchdog_factory=watchdog_factory,
                       clock=clock.monotonic, sleeper=sleeper, device_probe=device_online)
     monkeypatch.setattr(cs.ContinuousSession, '__init__', init)

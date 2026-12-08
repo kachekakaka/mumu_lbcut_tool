@@ -141,26 +141,6 @@ class WorkerNavigator:
                         "-p", DOUYIN_PACKAGE)
         return bool(out) and "Error" not in out and not self._last_adb_failed
 
-    def refresh_current_room(self, room_id: str) -> bool:
-        """复用首次唤起路由，短号不得被当作内部场次 ID。"""
-        return self._send_room_intent(room_id)
-
-    def capture_screenshot(self, save_path: Path) -> bool:
-        """截屏用于心跳差分或证据归档。"""
-        target_path = Path(save_path).resolve()
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        remote_path = "/sdcard/wp_probe.png"
-        self._adb("shell", "screencap", "-p", remote_path)
-        subprocess.run(
-            [str(self.adb_exe), "-s", self.serial, "pull", remote_path, str(target_path)],
-            capture_output=True,
-            text=True,
-            timeout=5.0,
-            cwd=self.adb_exe.parent,
-        )
-        self._adb("shell", "rm", "-f", remote_path)
-        return target_path.exists()
-
     def _record_probe_timing(self, name: str, elapsed_ms: float, status: str) -> None:
         lock = getattr(self, "_probe_metrics_lock", None)
         if lock is None:

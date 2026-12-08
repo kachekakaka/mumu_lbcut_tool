@@ -144,7 +144,7 @@ class Runtime:
         return dict(scheduler_running=self.state == "running" and bool(self.thread and self.thread.is_alive()),
                     discovered_instance_count=self.scheduler.discovered_instance_count if self.scheduler else None,
                     service_state=self.state, last_tick_at=self.last_tick_at, server_time=time.time(),
-                    upload_enabled=False, upload_retry_available=self.config.retry_upload is not None,
+                    upload_retry_available=self.config.retry_upload is not None,
                     service_version=SERVICE_VERSION, api_version=1,
                     statistics_timezone="Asia/Shanghai", frontend_available=(self.config.static_root / "index.html").is_file())
 

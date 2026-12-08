@@ -22,12 +22,6 @@ def get_shared_lock_dir() -> Path:
     return path
 
 
-def build_segment_filename(room_id: str, start_epoch: int, segment_index: int,
-                           generation_id: int) -> str:
-    clean_room = "".join(c for c in room_id if c.isalnum() or c in ("_", "-"))
-    return f"{clean_room}_{start_epoch}_{segment_index:04d}_{generation_id:02d}.mp4"
-
-
 class WorkerInstanceLock:
     """同一安装根目录下按 VM 独占；崩溃时由 OS 释放，不删除他人的锁文件。"""
     def __init__(self, lock_dir: Path | None = None, vmindex: int = 0, room_id: str = ""):

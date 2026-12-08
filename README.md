@@ -2,17 +2,17 @@
 
 本项目包含 MuMu 单路录播 Worker、SQLite 持久化调度器、控制台 HTTP 后端和网页控制台。调度 CLI 与网页通过 HTTP 查询和控制；调度层负责开下播查询、去重排队和实例分配，Worker 负责本地准入、采集、有限恢复与切片封口。
 
-在录制机控制台可以给主播启用整场自动投稿，也可以从切片页预览并确认单片上传。[整场投稿](docs/最小调度运行说明.md#在主播页启用自动投稿) · [手动安排单片](docs/最小调度运行说明.md#在切片页手动安排上传)
+在录制机控制台可以给主播启用整场自动投稿，也可以从切片页预览并确认单片上传。[整场投稿](docs/运行说明.md#在主播页启用自动投稿) · [手动安排单片](docs/运行说明.md#在切片页手动安排上传)
 
-运行环境：Windows、Python 3.11、MuMu、scrcpy，以及固定的 Gyan FFmpeg/ffprobe 9.0.2 full build。媒体工具部署见 [运行说明](docs/最小调度运行说明.md#固定媒体工具部署)。Python 运行依赖见 `requirements.txt`，测试依赖见 `requirements-test.txt` 和 [测试入口](tests/README.md)。
+运行环境：Windows、Python 3.11、MuMu、scrcpy，以及固定的 Gyan FFmpeg/ffprobe 9.0.2 full build。媒体工具部署见 [运行说明](docs/运行说明.md#固定媒体工具部署)。Python 运行依赖见 `requirements.txt`，测试依赖见 `requirements-test.txt` 和 [测试入口](tests/README.md)。
 
-Windows x64 整合包解压后双击「启动MuMu.cmd」，首次选择工作目录。Python、网页和采集工具随包提供。也可以使用独立录播包。[便携包运行说明](docs/最小调度运行说明.md#windows-便携包) · [制作候选 ZIP](scripts/README.md#制作-windows-录播便携包)
+Windows x64 整合包解压后双击「启动MuMu.cmd」，首次选择工作目录。Python、网页和采集工具随包提供。也可以使用独立录播包。[便携包运行说明](docs/运行说明.md#windows-便携包) · [制作候选 ZIP](scripts/README.md#制作-windows-录播便携包)
 
 ## 文档入口
 
 | 要了解的内容 | 入口 |
 | --- | --- |
-| 启动控制台、查找录像、排查断线 | [运行说明](docs/最小调度运行说明.md) |
+| 启动控制台、查找录像、排查断线 | [运行说明](docs/运行说明.md) |
 | 确认产品行为、核对业务术语 | [需求说明](docs/需求说明.md) · [术语表](CONTEXT.md) |
 | 查实现流程、页面行为或 HTTP 字段 | [设计说明](docs/设计说明.md) · [接口契约](docs/控制台接口契约.md) |
 | 选择测试、查尚未验证的事项 | [测试说明](tests/README.md) · [待办](docs/待办.md) |
@@ -43,7 +43,7 @@ Windows x64 整合包解压后双击「启动MuMu.cmd」，首次选择工作目
 
 | 位置 | 存放内容与边界 |
 | --- | --- |
-| 本仓库 | `src/worker/`、`src/orchestrator/`、`web/`（网页控制台源码及其单元测试）、源码依赖、长期文档与可重复测试；不保存运行数据库、真实录像或网页构建结果 |
+| 本仓库 | `src/mvp/`、`src/worker/`、`src/orchestrator/`、`web/`（网页控制台源码及其单元测试）、源码依赖、长期文档与可重复测试；不保存运行数据库、真实录像或网页构建结果 |
 | `scripts/`、`archive/scripts/` | 前者保存维护入口；后者保存已退役脚本的源码文本和用途说明，不作为可运行工具；既有现场产物的整理须另行确定 |
 | `../mumu_lbcut_tool_dev/mumu_lbcut_tool_tmp/` | 临时脚本、草稿、探针、构建中间文件、测试输入副本、输出、日志、截图、报告及验包解压副本 |
 | `../mumu_lbcut_tool_dev/mumu_lbcut_tool_dists/` | 打包生成的程序目录、安装包、便携包及发布压缩包；测试包同样放在这里，并在名称中注明测试用途 |

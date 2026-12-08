@@ -1,11 +1,15 @@
 # 0010 调度平台架构、容灾切机与切片上传交付契约
 
+- **归档日期**：2026-12-08
+- **归档原因**：核心设计已由后续专项决定全面承接与替代——前端形态已由独立构建托管替代，容灾切机与复位队列已由不限次重试与 Worker 收尾关闭抖音替代，逐片 Webhook 已由统一上传平台客户端与按场次交付替代；仍有效的单进程常驻主控、SQLite 台账、FIFO 排队与不自动删录像边界已由现行[需求说明](../../../docs/需求说明.md)、[设计说明](../../../docs/设计说明.md)及后续 ADR 承接。
+- **替代依据**：[ADR 0015](../../../docs/adr/0015-auto-retry-while-live-without-manual-unblock.md)、[ADR 0016](../../../docs/adr/0016-console-frontend-separate-build-and-private-network-access.md)、[ADR 0017](../../../docs/adr/0017-console-control-scope-and-session-intent.md)、[ADR 0020](../../../docs/adr/0020-worker-cleanup-force-stop-douyin.md)、[ADR 0022](../../../docs/adr/0022-per-streamer-session-submission.md)、[待办 T17](../../../docs/待办.md#待做)。
+
 调度平台采用单进程常驻主控、HTTP 控制台、SQLite 台账和先进先出排队。录播负责保留成片并交单，上传平台负责向 B 站投稿。下方保留原设计及后续修订的位置。
 
 ## Status
-accepted（第 1 条的前端形态由 [ADR 0016](0016-console-frontend-separate-build-and-private-network-access.md) 修订；第 4 条“维护态、无空闲实例时原地重试”的容灾处理已由 [ADR 0015](0015-auto-retry-while-live-without-manual-unblock.md) 取代）
+archived（原 accepted；第 1 条的前端形态由 [ADR 0016](../../../docs/adr/0016-console-frontend-separate-build-and-private-network-access.md) 修订；第 4 条“维护态、无空闲实例时原地重试”的容灾处理已由 [ADR 0015](../../../docs/adr/0015-auto-retry-while-live-without-manual-unblock.md) 取代）
 
-第 2 条的主播 YAML 批量导入仍由[待办 T17](../待办.md#待做)跟踪。第 4 条的应用收尾归 [Worker](0020-worker-cleanup-force-stop-douyin.md)。第 5 条原设想的通用逐片 Webhook 未实施。现行手动单片与自动整场投稿均已使用统一平台提交接口。[整场交付决定](0022-per-streamer-session-submission.md) · [提交契约](../控制台接口契约.md#mumu-向统一平台交单)
+第 2 条的主播 YAML 批量导入仍由[待办 T17](../../../docs/待办.md#待做)跟踪。第 4 条的应用收尾归 [Worker](../../../docs/adr/0020-worker-cleanup-force-stop-douyin.md)。第 5 条原设想的通用逐片 Webhook 未实施。现行手动单片与自动整场投稿均已使用统一平台提交接口。[整场交付决定](../../../docs/adr/0022-per-streamer-session-submission.md) · [外部上传平台客户端协议](../../../docs/设计说明.md#外部上传平台客户端协议)
 
 ## Context
 随着录播 Worker（执行单元）的成熟，系统需要一套工业级的上层调度平台，解决多模拟器并发分配、开播批量巡检、风控阻断自愈、切片交付等实际运营问题。以往单体录屏软件要么缺乏多开协调，要么直接在录制器内部耦合大文件上传逻辑，导致职责过载且极易因网络或鉴权异常阻塞主录制管线。

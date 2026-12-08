@@ -14,7 +14,6 @@ export interface SystemInfo {
   service_state: string
   last_tick_at: number | null
   server_time: number
-  upload_enabled: boolean
   upload_retry_available?: boolean
   service_version: string
   api_version: number
@@ -163,14 +162,6 @@ export interface QualityFlag {
   suspected_start_time: number | null
 }
 
-/** 仅开发模拟数据使用；真实字段由后续上传专项定义，不是接口契约。 */
-export interface MockUploadState {
-  status: string
-  attempts: number
-  last_error: string | null
-  updated_at: number
-}
-
 export interface Segment {
   interruption_reason?: Reason | null
   playable_duration_sec?: number | null
@@ -196,7 +187,6 @@ export interface Segment {
   ended_at: number | null
   updated_at: number
   quality_flags: QualityFlag[]
-  upload?: MockUploadState
 }
 
 export interface SegmentGroup {

@@ -147,13 +147,6 @@ class TailCandidateEvent(SegmentFinishedEvent):
 
 
 @dataclass
-class StreamEndedEvent(BaseWorkerEvent):
-    event: str = "stream_ended"
-    reason: str = "anchor_offline"
-    exit_code: int = 2
-
-
-@dataclass
 class LoginBlockedEvent(BaseWorkerEvent):
     event: str = "login_blocked"
     reason: str = "auth_required"

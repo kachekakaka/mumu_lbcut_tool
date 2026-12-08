@@ -356,7 +356,7 @@ def test_slow_and_stale_home_probes_cannot_shorten_confirmation():
                         config=SimpleNamespace(session_key='本场直播'),
                         _navigator=SimpleNamespace(inspect_live_surface=lambda: home))
     session = ContinuousSession(c, 'serial', None, None, None, clock=clock.monotonic)
-    with session.probes, session.identity_probes, session.pool, session.measure_pool:
+    with session.probes, session.identity_probes, session.pool:
         session.last_surface = clock.now
         for generation in (1, 2):
             session.surface_gen = generation

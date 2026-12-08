@@ -35,7 +35,7 @@ def test_stalled_file_posts_refresh_without_background_navigation():
         dog.check_once(float(tick))
     assert any(a.action_type == ActionType.IN_PLACE_HEAL for a in actions)
     assert all(a.generation_id == 1 for a in actions)
-    nav.refresh_current_room.assert_not_called()
+    nav.navigate_route.assert_not_called()
     pipe.stop_segment.assert_not_called()
 
 
@@ -206,3 +206,14 @@ def test_first_thread_sample_precedes_interval_wait():
     finally:
         dog.stop()
     nav.get_current_focus_activity.assert_called_once()
+
+
+def test_white_gallery_loading_is_not_a_confirmed_login():
+    dog, pipe, nav, actions = build_dog()
+    pipe.monitor.set_value(250)
+    for tick in (0., 1.):
+        pipe.get_current_file_size_mb.return_value = 10 + tick
+        pipe.media_time.return_value = tick
+        dog.check_once(tick)
+    assert dog.snapshot().login_blocked is False
+    assert not any(a.reason in ('login_prompt_detected', 'login_blocked') for a in actions)

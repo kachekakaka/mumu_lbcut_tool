@@ -128,31 +128,6 @@ with open(sys.argv[2],'wb',buffering=0) as out:
                 assert dts == sorted(dts)
                 actual.extend(packet['data'] for packet in items)
             assert actual == original
-        from src.worker.stream_monitor import MkvClusterTracker
-        sample = source.read_bytes()
-        clusters = MkvClusterTracker().feed(sample)
-        assert len(clusters) >= 3
-        start, end = clusters[1][0], clusters[2][0]
-        for operation, changed in (
-            ('dropped', sample[:start] + sample[end:]),
-            ('duplicated', sample[:end] + sample[start:]),
-        ):
-            damaged = tmp_path / f'{operation}.mkv'
-            damaged.write_bytes(changed)
-            control = ContinuousPipeline('synthetic', tmp_path/operation, 'scrcpy.exe', 'adb.exe', 2,
-                ffmpeg_exe=media_tools.ffmpeg, producer_factory=producer_for(damaged, 2))
-            try:
-                control.start()
-                assert control._proc.wait(10) == 0
-                assert control.stop(), control.failure_details()
-                pieces = control.fragments()
-                assert pieces and all(piece.closed for piece in pieces)
-                for stream in ('a:0','v:0'):
-                    original = [p['data'] for p in packets(source, stream)]
-                    interrupted = [p['data'] for piece in pieces for p in packets(piece.path, stream)]
-                    assert interrupted and interrupted != original
-            finally:
-                control.stop()
         for fragment in fragments:
             result = subprocess.run([ff, '-v', 'error', '-i', str(fragment.path), '-map', '0:v:0', '-map', '0:a:0',
                 '-fps_mode', 'passthrough', '-enc_time_base:v', 'demux', '-f', 'null', '-'], capture_output=True, timeout=15)

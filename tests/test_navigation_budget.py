@@ -115,17 +115,24 @@ def test_ui_dump_can_take_seven_seconds_with_explicit_probe_budget():
     assert observed[0][1]>=7
 
 
-def test_default_navigation_timeout_is_shared_with_cli_and_sdk(tmp_path):
-    from src.worker.cli import build_arg_parser,validate_args
+def test_default_navigation_timeout_is_shared_with_cli_and_sdk(tmp_path, capsys):
+    from src.worker.cli import build_arg_parser, validate_args
     from src.orchestrator.cli import build_parser
     from src.orchestrator.models import WorkerLaunchSpec
-    args=build_arg_parser().parse_args(['--vmindex','2','--target','900','--output-dir',str(tmp_path)])
-    assert args.navigation_timeout==300
-    assert build_parser().parse_args(['run','--instances','2','--output-dir',str(tmp_path)]).navigation_timeout==300
-    assert WorkerLaunchSpec(2,'900',tmp_path).navigation_timeout_sec==300
-    for value in (0,-1,float('nan'),float('inf'),59):
-        args.navigation_timeout=value
-        with pytest.raises(SystemExit):validate_args(args)
+    args = build_arg_parser().parse_args([
+        '--vmindex', '2', '--target', '7704666294802123554', '--expected-anchor-uid', '123',
+        '--output-dir', str(tmp_path),
+    ])
+    validate_args(args)
+    assert args.navigation_timeout == 300
+    assert build_parser().parse_args(['run', '--instances', '2', '--output-dir', str(tmp_path)]).navigation_timeout == 300
+    assert WorkerLaunchSpec(2, '900', tmp_path).navigation_timeout_sec == 300
+    for value in (0, -1, float('nan'), float('inf'), 59, 901):
+        args.navigation_timeout = value
+        with pytest.raises(SystemExit) as exc:
+            validate_args(args)
+        assert exc.value.code == 2
+        assert 'navigation_timeout_sec' in capsys.readouterr().err
 
 
 def test_known_page_change_invalidates_previous_verified_evidence(monkeypatch):

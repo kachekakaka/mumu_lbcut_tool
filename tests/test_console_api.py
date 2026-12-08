@@ -44,7 +44,9 @@ def test_all_empty_reads_and_errors(api):
         assert response.status_code == 200, response.text
         assert response.json()['items'] == [] and response.json()['total'] == 0
         assert set(response.json()) == {'items', 'total', 'limit', 'offset', 'generated_at'}
-    assert client.get('/api/overview').json()['today_finished_segments'] == 0
+    overview = client.get('/api/overview').json()
+    assert overview['today_finished_segments'] == 0
+    assert overview['job_counts']['archive_failed'] == 0
     for path in ('missing', 'commands/no', 'jobs/no', 'jobs/no/log'):
         assert client.get('/api/' + path).status_code == 404
     for path in ('targets?unknown=x', 'jobs?from_time=3&to_time=2', 'jobs?active=1', 'jobs?from_time=nan',
@@ -101,17 +103,17 @@ def test_window_check_notice_follows_recording_heartbeat(api):
             assert data['window_check_pending'] is pending
             assert data['wait_reason'] is None and data['recovery_context'] is None
 
-    store.record_event(job, dict(event='heartbeat', timestamp=9), 9)
+    store.record_event(job, dict(event='heartbeat', event_id='hb-1', timestamp=9), 9)
     check(False)
-    store.record_event(job, dict(event='heartbeat', timestamp=10, window_check_pending=True), 10)
+    store.record_event(job, dict(event='heartbeat', event_id='hb-2', timestamp=10, window_check_pending=True), 10)
     check(True)
-    store.record_event(job, dict(event='heartbeat', timestamp=12), 12)
-    store.record_event(job, dict(event='heartbeat', timestamp=11, window_check_pending=True), 13)
+    store.record_event(job, dict(event='heartbeat', event_id='hb-3', timestamp=12), 12)
+    store.record_event(job, dict(event='heartbeat', event_id='hb-4', timestamp=11, window_check_pending=True), 13)
     check(False)
-    store.record_event(job, dict(event='heartbeat', timestamp=14, window_check_pending=True), 14)
-    store.record_event(job, dict(event='heartbeat', timestamp=15, window_check_pending=False), 15)
+    store.record_event(job, dict(event='heartbeat', event_id='hb-5', timestamp=14, window_check_pending=True), 14)
+    store.record_event(job, dict(event='heartbeat', event_id='hb-6', timestamp=15, window_check_pending=False), 15)
     check(False)
-    store.record_event(job, dict(event='heartbeat', timestamp=16, window_check_pending=True), 16)
+    store.record_event(job, dict(event='heartbeat', event_id='hb-7', timestamp=16, window_check_pending=True), 16)
     store.request_stop(job, 'manual_stop')
     check(False)
 
@@ -119,12 +121,12 @@ def test_window_check_notice_follows_recording_heartbeat(api):
 def test_recovery_causes_survive_cancel_and_recent_event_limit(api):
     client, store, runtime, config = api
     target, job = seed(store)
-    store.record_event(job, dict(event='stall_detected', reason='login_prompt_detected'), 10)
-    store.record_event(job, dict(event='room_navigation', action='retry_picture', reason='render_timeout'), 11)
+    store.record_event(job, dict(event='stall_detected', event_id='st-1', reason='login_prompt_detected'), 10)
+    store.record_event(job, dict(event='room_navigation', event_id='rn-1', action='retry_picture', reason='render_timeout'), 11)
     for n in range(55):
         store.record_event(job, dict(event='room_navigation', event_id=f'wait-{n}', action='wait_picture', reason='return_to_live'), 12+n)
-    store.record_event(job, dict(event='room_navigation', action='navigation_exhausted', reason='cancelled'), 80)
-    store.record_event(job, dict(event='worker_stopped', reason='cancelled', exit_code=30), 81)
+    store.record_event(job, dict(event='room_navigation', event_id='rn-end', action='navigation_exhausted', reason='cancelled'), 80)
+    store.record_event(job, dict(event='worker_stopped', event_id='ws-1', reason='cancelled', exit_code=30), 81)
     with store.transaction() as db:
         db.execute("UPDATE jobs SET status='failed',ended_at=81,exit_code=30,stop_reason='anchor_offline',error_reason='cancelled' WHERE id=?", (job,))
     expected = dict(trigger={'code':'login_prompt_detected','detail':None},
@@ -136,9 +138,9 @@ def test_recovery_causes_survive_cancel_and_recent_event_limit(api):
     assert detail['error_reason']['code'] == 'cancelled' and detail['status'] == 'failed'
     assert client.get('/api/jobs?active=false').json()['items'][0]['recovery_context'] == expected
     # 后续新一次中断必须清空上一次恢复原因，成功恢复不因最后正常退出而变为取消。
-    store.record_event(job, dict(event='stall_detected', reason='video_frozen'), 90)
-    store.record_event(job, dict(event='stall_healed'), 91)
-    store.record_event(job, dict(event='worker_stopped', reason='stop_requested', exit_code=0), 92)
+    store.record_event(job, dict(event='stall_detected', event_id='st-2', reason='video_frozen'), 90)
+    store.record_event(job, dict(event='stall_healed', event_id='sh-1'), 91)
+    store.record_event(job, dict(event='worker_stopped', event_id='ws-2', reason='stop_requested', exit_code=0), 92)
     assert client.get('/api/jobs/' + job).json()['recovery_context'] == dict(
         trigger={'code':'video_frozen','detail':None}, last_failure=None, outcome='recovered')
 
@@ -247,9 +249,9 @@ def test_segment_groups_page_by_job_and_filter_children(api):
     for job, indices in ((old, [1]), (current, [2, 1, 3])):
         for index in indices:
             stamp = (25 if job == current else 5) + index
-            store.record_event(job, dict(event='segment_started', segment_index=index, timestamp=stamp,
+            store.record_event(job, dict(event='segment_started', event_id=f'{job}:s{index}', segment_index=index, timestamp=stamp,
                                          file_path=f'{index}.mp4'), stamp)
-    store.record_event(current, dict(event='segment_quality_warning', segment_index=2, timestamp=50,
+    store.record_event(current, dict(event='segment_quality_warning', event_id='q-2', segment_index=2, timestamp=50,
                                      flag='test_flag', suspected_start_time=27), 50)
     first = client.get('/api/segment-groups?limit=1').json()
     assert first['total'] == 2 and len(first['items']) == 1
@@ -268,11 +270,11 @@ def test_runtime_identity_projection_late_risk_and_capability_stop(api):
     identity=dict(room_identity_status='unconfirmed',room_identity_checked_at=40,
         room_identity_confirmed_at=10,room_identity_age_sec=30,room_identity_stale=True,
         room_identity_reason='runtime_identity_unavailable')
-    store.record_event(job,dict(event='heartbeat',timestamp=40,**identity),40)
+    store.record_event(job,dict(event='heartbeat',event_id='hb-id',timestamp=40,**identity),40)
     data=client.get('/api/jobs/'+job).json()
     assert all(data[k]==v for k,v in identity.items())
-    store.record_event(job,dict(event='segment_started',segment_index=1,timestamp=11,file_path='raw.mp4'),11)
-    store.record_event(job,dict(event='segment_finished',segment_index=1,timestamp=20,file_path='final.mp4'),20)
+    store.record_event(job,dict(event='segment_started',event_id='s-id',segment_index=1,timestamp=11,file_path='raw.mp4'),11)
+    store.record_event(job,dict(event='segment_finished',event_id='f-id',segment_index=1,timestamp=20,file_path='final.mp4'),20)
     risk=dict(event='segment_quality_warning',event_id='risk-1',segment_index=1,timestamp=41,
               flag='identity_mismatch',suspected_start_time=10)
     store.record_event(job,risk,41);store.record_event(job,risk,42)
@@ -548,9 +550,6 @@ def test_instance_enable_filter_and_patch_contract(api):
     r_busy = submit(client, 'PATCH', 'instances/2', {'enabled': False})
     assert r_busy.status_code == 409 and r_busy.json()['code'] == 'instance_busy'
 
-    assert client.get('/api/instances?status=resetting').status_code == 422
-    assert 'resetting' not in client.get('/api/overview').json()['instance_counts']
-
     with store.transaction() as db:
         db.execute("UPDATE instances SET status='booting',job_id=NULL,reason='booting',boot_attempts=2,boot_retry_at=999 WHERE vmindex=2")
     r_boot = submit(client, 'PATCH', 'instances/2', {'enabled': False})
@@ -615,14 +614,13 @@ def test_open_segment_folder_contract(api, monkeypatch):
     assert len(launched) == 1
     assert launched[0] == seg_file.resolve()
 
-    # 4. 文件不存在但父目录存在 (优雅降级)
+    # 4. 文件缺失统一返回 404 folder_not_found（不再降级打开父目录）
     seg_file.unlink()
     launched.clear()
-    r_degrade = client.post(f'/api/segments/{job}/0/open-folder')
-    assert r_degrade.status_code == 200
-    assert r_degrade.json()['revealed'] is False
-    assert len(launched) == 1
-    assert launched[0] == ['explorer.exe', str(job_folder.resolve())]
+    r_missing = client.post(f'/api/segments/{job}/0/open-folder')
+    assert r_missing.status_code == 404
+    assert r_missing.json()['code'] == 'folder_not_found'
+    assert launched == []
 
     # 5. 父目录也不存在
     job_folder.rmdir()
@@ -642,16 +640,14 @@ def test_open_segment_folder_contract(api, monkeypatch):
     assert r_forbidden.json()['code'] == 'path_forbidden'
 
 
-@pytest.mark.parametrize('file_exists', [True, False])
 @pytest.mark.parametrize('exception_type', [OSError, RuntimeError, ValueError])
-def test_open_segment_folder_launch_failure(api, monkeypatch, caplog, file_exists, exception_type):
+def test_open_segment_folder_launch_failure(api, monkeypatch, caplog, exception_type):
     client, store, runtime, config = api
     _, job = seed(store)
     folder = config.output_dir / job
     folder.mkdir(parents=True)
     segment = folder / '切片 001.mp4'
-    if file_exists:
-        segment.write_bytes(b'video-data')
+    segment.write_bytes(b'video-data')
     with store.transaction() as db:
         db.execute('INSERT INTO segments(job_id, segment_index, file_path, created_at, updated_at) VALUES(?, 0, ?, 10, 10)',
                    (job, str(segment)))

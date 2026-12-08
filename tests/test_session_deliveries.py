@@ -556,13 +556,16 @@ def test_disabling_posting_stops_sends_and_tracks_in_flight_order(delivery, when
 
     async def scenario():
         uploads, service = services()
-        await service.deliver(current(store, target))
         if when == "before_creation":
             await disable()
-        elif when == "before_send":
-            await disable()
+            assert current(store, target)["status"] == "only_record"
+            assert current(store, target)["arrangement_id"] is None
         else:
-            core.after_accept = disable
+            await service.deliver(current(store, target))
+            if when == "before_send":
+                await disable()
+            else:
+                core.after_accept = disable
         if current(store, target)["status"] == "pending":
             await service.deliver(current(store, target))
         uploads, service = services()
@@ -574,6 +577,8 @@ def test_disabling_posting_stops_sends_and_tracks_in_flight_order(delivery, when
             assert len(core.tasks) == 1 and any(step[0] == "GET" for step in core.trace)
         else:
             assert saved["status"] == "only_record" and not core.tasks
+            if when == "before_creation":
+                assert saved["arrangement_id"] is None and not list(root.rglob("upload.yaml"))
             assert (await uploads.context(a, 1))["accounts"]
         assert sum(step[0] == "POST" for step in core.trace) == int(when == "in_flight")
         store.save_posting_settings(target, True, BINDING)

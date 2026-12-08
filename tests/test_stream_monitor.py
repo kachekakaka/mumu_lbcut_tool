@@ -276,6 +276,7 @@ class SessionRig:
                 if e['event'] == 'segment_quality_warning']
 
     def close(self):
+        self.session.identity_probes.shutdown()
         self.session.pool.shutdown()
         self.session.probes.shutdown()
 

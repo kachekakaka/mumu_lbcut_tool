@@ -38,7 +38,7 @@ class StallWatchdog:
                  visual_probe_interval_sec: float = 5.0,
                  generation_provider: Callable[[], int] | None = None,
                  on_post_action: Callable[[PipelineAction], None] | None = None,
-                 on_stall_action=None, on_request_new_segment=None, on_fatal_stall=None):
+                 on_request_new_segment=None, on_fatal_stall=None):
         self.pipeline, self.navigator, self.room_id = pipeline, navigator, room_id
         self.check_interval_sec = check_interval_sec
         self.stall_threshold_sec = stall_threshold_sec
@@ -49,7 +49,6 @@ class StallWatchdog:
         # 这个看门狗只观察创建它的采集。查询阻塞时主线程可能已换轮。
         self._generation_id = self.generation_provider()
         self.on_post_action = on_post_action
-        self.on_stall_action = on_stall_action
         self.on_request_new_segment = on_request_new_segment
         self.on_fatal_stall = on_fatal_stall
         self._stop = threading.Event()
@@ -73,11 +72,6 @@ class StallWatchdog:
         self._visual_stall_count = 0
         self._action_taken_level = 0
         self._motion = None
-
-    def notify_segment_reset(self):
-        with self._lock:
-            self._sample_gen = None
-            self._snapshot = None
 
     def start(self):
         if self._thread and self._thread.is_alive():

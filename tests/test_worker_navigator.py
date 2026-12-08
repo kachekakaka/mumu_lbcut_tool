@@ -1,22 +1,8 @@
-"""Worker 页面导航与 Intent 控制器单元测试。"""
-import unittest
+"""Worker 页面导航与身份取证单元测试。"""
 from pathlib import Path
-from unittest.mock import MagicMock, patch
 from src.worker.navigator import LIVE_COMPONENT, WorkerNavigator
 
 FOREGROUND = (Path(__file__).parent / 'fixtures/input_live_focus.txt').read_text('utf8')
-
-
-class TestWorkerNavigator(unittest.TestCase):
-    @patch("src.worker.adb_client.AdbDeviceClient.run_adb")
-    def test_refresh_current_room(self, mock_run):
-        mock_run.return_value = MagicMock(exit_code=0, stdout="Starting: Intent ...", stderr="")
-        nav = WorkerNavigator(serial="127.0.0.1:16448")
-        ok = nav.refresh_current_room("737141")
-        self.assertTrue(ok)
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 def test_profile_entry_is_clicked_once_and_sheet_avatar_is_opened_without_second_dump(monkeypatch):
@@ -268,3 +254,19 @@ def test_wait_live_page_dismisses_whitelisted_popup_over_home_then_reaches_live(
     nav.get_current_focus_activity = activity
     assert nav.wait_live_page(time.monotonic() + 30, lambda: False) is True
     assert taps == [("540", "1470")]
+
+
+def test_picture_confirmation_can_avoid_duplicate_ui_dump():
+    import time
+    import numpy as np
+    nav = WorkerNavigator.__new__(WorkerNavigator)
+    nav._operation_deadline = None
+    nav.get_current_focus_activity = lambda: 'LivePlayActivity'
+    nav.dismiss_live_overlay = lambda *args: (_ for _ in ()).throw(AssertionError('duplicate UI probe'))
+    nav._navigation_sleep = lambda *args: True
+    a = np.zeros((100, 100, 3), dtype=np.uint8)
+    b = a.copy()
+    b[20:40, 20:40] = 200
+    frames = iter([a, b])
+    nav._capture_frame_array = lambda: next(frames)
+    assert nav.wait_live_picture(time.monotonic() + 2, lambda: False, check_overlay=False)

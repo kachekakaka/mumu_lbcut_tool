@@ -10,7 +10,6 @@ from src.worker.events import (
     StallDetectedEvent,
     StallHealedEvent,
     SegmentFinishedEvent,
-    StreamEndedEvent,
     LoginBlockedEvent,
     SegmentQualityWarningEvent,
 )

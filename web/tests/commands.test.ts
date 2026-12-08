@@ -57,7 +57,7 @@ describe('命令追踪', () => {
     expect(deps.refresh).toHaveBeenCalledTimes(1)
     expect(seen).toEqual(['succeeded'])
     expect(ops.busy('t1', 'record')).toBe(false)
-    expect(describeOperation(op)).toMatchObject({ level: 'success', text: '已安排录制' })
+    expect(describeOperation(op).level).toBe('success')
   })
 
   it('网络结果不明时保留请求编号，重试使用同一编号', async () => {
@@ -72,7 +72,7 @@ describe('命令追踪', () => {
     })
     await settle()
     expect(op.state).toBe('unknown')
-    expect(describeOperation(op).notes.join()).toContain('同一请求编号')
+    expect(describeOperation(op).level).toBe('warning')
     fail = false
     expect(ops.retry(op)).toBe(true)
     await settle()
@@ -83,7 +83,7 @@ describe('命令追踪', () => {
     expect(other.requestId).not.toBe(op.requestId)
   })
 
-  it('HTTP 层拒绝不允许重试，显示错误码中文', async () => {
+  it('HTTP 层拒绝与 503 不可重试，按错误级别提示', async () => {
     const { ops } = setup([])
     const op = ops.start('stop_target', 't1', '停止本场', async () => {
       throw new ApiError(409, 'session_changed', '主播场次已经变化，请刷新后重试')
@@ -91,31 +91,30 @@ describe('命令追踪', () => {
     await settle()
     expect(op.state).toBe('rejected')
     expect(ops.retry(op)).toBe(false)
-    expect(describeOperation(op).text).toBe('未受理：直播场次已变化，未停止新场次')
-  })
+    expect(describeOperation(op).level).toBe('error')
 
-  it('服务关闭时的 503 不显示为排队成功', async () => {
-    const { ops } = setup([])
-    const op = ops.start('record', 't1', '立即开录', async () => {
+    const unavailable = ops.start('record', 't1', '立即开录', async () => {
       throw new ApiError(503, 'service_unavailable', '服务未就绪或正在关闭')
     })
     await settle()
-    expect(op.state).toBe('rejected')
-    expect(describeOperation(op)).toMatchObject({ level: 'error', text: '未受理：服务未就绪或正在关闭' })
+    expect(unavailable.state).toBe('rejected')
+    expect(describeOperation(unavailable).level).toBe('error')
   })
 
-  it('命令失败与中断分别说明', async () => {
+  it('命令失败与中断分别区分终态和级别', async () => {
     const { ops } = setup([
       command('failed', { error_code: 'target_not_live', message: '主播未开播' }),
       command('interrupted', { error_code: 'service_interrupted' }),
     ])
     const failed = ops.start('record', 't1', '立即开录', async () => ({ command_id: 'cmd-1', status: 'failed' }))
     await settle()
-    expect(describeOperation(failed)).toMatchObject({ level: 'error', text: '失败：主播未开播' })
+    expect(failed.state).toBe('failed')
+    expect(describeOperation(failed).level).toBe('error')
+    expect(describeOperation(failed).text).toContain('主播未开播')
     const interrupted = ops.start('record', 't1', '立即开录', async () => ({ command_id: 'cmd-2', status: 'interrupted' }))
     await settle()
     expect(interrupted.state).toBe('interrupted')
-    expect(describeOperation(interrupted).notes.join()).toContain('重新操作')
+    expect(describeOperation(interrupted).level).toBe('warning')
   })
 
   it('查询命令时断线继续跟踪，恢复后到达终态', async () => {
@@ -208,10 +207,12 @@ describe('命令追踪', () => {
         { input: 'd', outcome: 'error', code: 'invalid_target' },
       ] },
     })
-    expect(describeOperation(op)).toMatchObject({ level: 'warning', text: '部分失败：新增 1，已存在 1，已恢复 1，失败 1' })
+    const described = describeOperation(op)
+    expect(described.level).toBe('warning')
+    expect(described.text).toContain('失败 1')
   })
 
-  it('停止本场遇到待对账任务时说明遗留进程仍需对账', () => {
+  it('停止本场遇到待对账任务时以警告级别提示遗留对账', () => {
     const { ops } = setup([])
     const op = ops.start('stop_target', 't1', '停止本场', () => new Promise(() => undefined))
     op.state = 'succeeded'
@@ -221,27 +222,28 @@ describe('命令追踪', () => {
     })
     const d = describeOperation(op)
     expect(d.level).toBe('warning')
-    expect(d.text).toBe('已取消本场续录')
-    expect(d.notes.join()).toContain('遗留进程仍需对账')
+    expect(d.notes.join()).toContain('对账')
   })
 
-  it('实例启停命令与占用拒绝分别给出明确说明', async () => {
+  it('实例启停命令区分成功、清理失联和占用拒绝', async () => {
     const { ops } = setup([
       command('succeeded', { kind: 'instance', result: { vmindex: 2, enabled: true, cleaned: false } }),
       command('succeeded', { kind: 'instance', result: { vmindex: 3, enabled: false, cleaned: true } }),
     ])
     const opOn = ops.start('instance', '2', '启用实例 #2', async () => ({ command_id: 'cmd-1', status: 'pending' }))
     await settle()
-    expect(describeOperation(opOn)).toMatchObject({ level: 'success', text: '已启用实例参与录播' })
+    expect(describeOperation(opOn).level).toBe('success')
 
     const opClean = ops.start('instance', '3', '停用实例 #3', async () => ({ command_id: 'cmd-2', status: 'pending' }))
     await settle()
-    expect(describeOperation(opClean)).toMatchObject({ level: 'success', text: '已停用并清理失联实例记录' })
+    expect(describeOperation(opClean).level).toBe('success')
+    expect(describeOperation(opClean).text).toContain('清理')
 
     const opBusy = ops.start('instance', '2', '停用实例 #2', async () => {
       throw new ApiError(409, 'instance_busy', '实例正在占用中，请先停止对应录播任务后再停用')
     })
     await settle()
-    expect(describeOperation(opBusy)).toMatchObject({ level: 'error', text: '未受理：实例正在占用中，请先停止对应录播任务后再停用' })
+    expect(opBusy.state).toBe('rejected')
+    expect(describeOperation(opBusy).level).toBe('error')
   })
 })

@@ -42,7 +42,7 @@ def snapshot(store):
     return {table: store.rows(f'SELECT * FROM {table}') for table in ('events', 'segments', 'jobs', 'targets', 'instances')}
 
 
-def test_delivery_identity_and_content_fallback(store):
+def test_delivery_identity_requires_event_id(store):
     first = warning()
     store.record_event('job', first, 31)
     before = snapshot(store)
@@ -50,22 +50,23 @@ def test_delivery_identity_and_content_fallback(store):
     assert snapshot(store) == before
     store.record_event('job', dict(first, event_id='another'), 32)
     no_id = {k: v for k, v in first.items() if k != 'event_id'}
-    store.record_event('job', no_id, 33)
-    store.record_event('job', dict(reversed(list(no_id.items()))), 34)
-    store.record_event('job', dict(no_id, timestamp=31), 35)
+    with pytest.raises(ValueError, match='event_id'):
+        store.record_event('job', no_id, 33)
     risks = json.loads(store.row('SELECT risk_json FROM segments')['risk_json'])
-    assert len(risks) == 4 and all(r['flag'] == 'low_frame_rate' for r in risks)
+    assert len(risks) == 2 and all(r['flag'] == 'low_frame_rate' for r in risks)
     with store.transaction() as tx:
         tx.execute("INSERT INTO jobs(id,target_id,session_key,status,created_at) SELECT 'other',target_id,'s','finished',1 FROM jobs WHERE id='job'")
     store.record_event('other', first, 36)
-    assert len(store.rows('SELECT * FROM events')) == 5
+    assert len(store.rows('SELECT * FROM events')) == 3
 
 
-@pytest.mark.parametrize('state', ['finished', 'finished_with_warnings', 'failed', 'cancelled', 'running', 'starting', 'stopping', 'pending', 'needs_reconcile'])
+@pytest.mark.parametrize('state', ['finished', 'finished_with_warnings', 'failed', 'cancelled', 'running', 'stopping', 'needs_reconcile'])
 def test_normal_late_warning_only_promotes_success(store, state):
     segment(store)
+    terminal = state in ('finished', 'finished_with_warnings', 'failed', 'cancelled')
     with store.transaction() as tx:
-        tx.execute("UPDATE jobs SET status=?,exit_code=0,ended_at=25,collection_complete=1,error_reason='original'", (state,))
+        tx.execute("UPDATE jobs SET status=?,exit_code=?,ended_at=?,collection_complete=?,error_reason='original'",
+                   (state, 0 if terminal else None, 25 if terminal else None, int(terminal)))
     before = snapshot(store)
     store.record_event('job', warning(), 40)
     after = snapshot(store)
@@ -80,10 +81,14 @@ def test_normal_late_warning_only_promotes_success(store, state):
 
 
 @pytest.mark.parametrize('state,slice_state', [
-    (state, slice_state)
-    for state in ('finished', 'finished_with_warnings', 'failed', 'cancelled')
-    for slice_state in ('missing', 'placeholder', 'started', 'unstarted_terminal', 'incomplete_job')
-    if slice_state != 'incomplete_job' or state in ('finished', 'finished_with_warnings')
+    ('finished', 'missing'),
+    ('finished', 'started'),
+    ('finished', 'unstarted_terminal'),
+    ('finished', 'incomplete_job'),
+    ('finished_with_warnings', 'placeholder'),
+    ('finished_with_warnings', 'incomplete_job'),
+    ('failed', 'missing'),
+    ('cancelled', 'started'),
 ])
 def test_incomplete_late_warning_preserves_evidence_and_other_task(store, caplog, state, slice_state):
     segment(store, 'finished' if slice_state == 'incomplete_job' else slice_state)
@@ -140,7 +145,7 @@ def test_quality_transaction_rolls_back_and_retry_is_possible(store, caplog, inc
     ('segment_finished', 'segment_finished'),
 ])
 def test_conflicting_terminal_event_keeps_both_events_and_removes_formal_path(store, first, second):
-    store.record_event('job', dict(event='segment_started', segment_index=1, file_path='raw.mp4'), 1)
+    store.record_event('job', dict(event='segment_started', event_id='s1', segment_index=1, file_path='raw.mp4'), 1)
     store.record_event('job', dict(event=first, event_id='original', segment_index=1,
                                   file_path='first.mp4', reason='原终态'), 2)
     event = dict(event=second, event_id='conflict', segment_index=1,

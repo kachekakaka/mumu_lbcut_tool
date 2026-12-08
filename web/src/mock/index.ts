@@ -1,5 +1,4 @@
 // 开发模拟数据：仅在 `npm run dev:mock`（或 VITE_MOCK=1）时加载，构建时禁止启用。
-// 上传字段只用于检验上传界面的显示与隐藏，不代表后端契约。
 import { ApiError, type RequestOptions, type Response } from '../api/client'
 import type { Command, DiagnosticState, Instance, Job, Segment, Target } from '../api/types'
 import { disableInstanceReason, visibleOverviewInstances } from '../instances'
@@ -69,10 +68,10 @@ function segment(jobId: string, index: number, status: string, extra: Partial<Se
 }
 
 const segments: Segment[] = [
-  segment('job-a1', 1, 'finished', { quality_flags: [{ flag: 'overlay_live_panel_window', suspected_start_time: t0 - 3000 }, { flag: 'low_frame_rate', suspected_start_time: t0 - 2500 }], upload: { status: 'succeeded', attempts: 1, last_error: null, updated_at: t0 - 1500 } }),
-  segment('job-a1', 2, 'started', { upload: { status: 'pending', attempts: 0, last_error: null, updated_at: t0 - 1600 } }),
-  segment('job-b0', 1, 'aborted', { reason: { code: 'recovery_budget_exhausted', detail: null }, quality_flags: [{ flag: 'brand_new_flag', suspected_start_time: null }], upload: { status: 'failed', attempts: 3, last_error: '网络超时', updated_at: t0 - 500 } }),
-  segment('job-old', 1, 'finished', { is_final: true, quality_flags: [{ flag: 'static_picture', suspected_start_time: t0 - 85000 }], upload: { status: 'uploading', attempts: 1, last_error: null, updated_at: t0 - 100 } }),
+  segment('job-a1', 1, 'finished', { quality_flags: [{ flag: 'overlay_live_panel_window', suspected_start_time: t0 - 3000 }, { flag: 'low_frame_rate', suspected_start_time: t0 - 2500 }] }),
+  segment('job-a1', 2, 'started'),
+  segment('job-b0', 1, 'aborted', { reason: { code: 'recovery_budget_exhausted', detail: null }, quality_flags: [{ flag: 'brand_new_flag', suspected_start_time: null }] }),
+  segment('job-old', 1, 'finished', { is_final: true, quality_flags: [{ flag: 'static_picture', suspected_start_time: t0 - 85000 }] }),
 ]
 
 const commands = new Map<string, Command>()
@@ -204,7 +203,7 @@ function route(method: string, path: string, options: RequestOptions): Response<
   if (method === 'GET' && path === '/api/system') {
     return { status: 200, data: {
       scheduler_running: true, service_state: 'running', last_tick_at: now(), server_time: now(),
-      upload_enabled: !location.search.includes('upload=0'), service_version: 'mock', api_version: 1,
+      service_version: 'mock', api_version: 1,
       statistics_timezone: 'Asia/Shanghai', frontend_available: true,
     } }
   }
@@ -280,8 +279,7 @@ function route(method: string, path: string, options: RequestOptions): Response<
     const list = segments.filter((s) => (!q.target_id || s.target_id === q.target_id) && (!q.job_id || s.job_id === q.job_id)
       && (!q.status || s.status === q.status)
       && (!q.from_time || time(s) >= Number(q.from_time)) && (!q.to_time || time(s) < Number(q.to_time))
-      && (bool(q.has_quality_flags) === undefined || (s.quality_flags.length > 0) === bool(q.has_quality_flags))
-      && (!q.upload_status || s.upload?.status === q.upload_status))
+      && (bool(q.has_quality_flags) === undefined || (s.quality_flags.length > 0) === bool(q.has_quality_flags)))
     if (path === '/api/segment-groups') {
       const groups = jobs.flatMap(job => {
         const children = list.filter(s => s.job_id === job.id).sort((a, b) => a.segment_index - b.segment_index)

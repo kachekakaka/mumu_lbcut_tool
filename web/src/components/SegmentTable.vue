@@ -8,11 +8,10 @@ import { fmtDuration, fmtSize, fmtTime, shortId } from '../format'
 import { reasonLabel, segmentStatusLabel, segmentStatusType } from '../labels'
 import { connection } from '../poller'
 import QualityFlags from './QualityFlags.vue'
-import UploadStatus from './UploadStatus.vue'
 
 const props = withDefaults(
-  defineProps<{ items: Segment[]; uploadEnabled: boolean; grouped?: boolean; showJob?: boolean; focusJob?: string; focusIndex?: number | null }>(),
-  { showJob: true, focusJob: '', focusIndex: null },
+  defineProps<{ items: Segment[]; uploadEnabled?: boolean; grouped?: boolean; showJob?: boolean; focusJob?: string; focusIndex?: number | null }>(),
+  { uploadEnabled: false, showJob: true, focusJob: '', focusIndex: null },
 )
 
 const rowClass = ({ row }: { row: Segment }) =>
@@ -118,8 +117,8 @@ async function handleOpenFolder(row: Segment) {
         </span>
       </template>
     </el-table-column>
-  <el-table-column v-if="uploadEnabled" label="上传状态" :min-width="$slots.upload ? 172 : 100">
-      <template #default="{ row }"><slot name="upload" :row="row"><UploadStatus :upload="row.upload" /></slot></template>
+    <el-table-column v-if="uploadEnabled && $slots.upload" label="上传状态" :min-width="172">
+      <template #default="{ row }"><slot name="upload" :row="row" /></template>
     </el-table-column>
     <el-table-column :label="grouped ? '文件' : '文件路径'" :min-width="grouped ? 150 : 280">
       <template #default="{ row }">

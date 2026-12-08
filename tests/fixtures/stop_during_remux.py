@@ -24,7 +24,7 @@ def save_in_worker(root, probe):
 
     segment_verifier.run_command = real_time_remux
     ok, _, media = segment_verifier.finalize_segment(
-        root / "raw.mp4", root / "saved.mp4", probe, allow_short_tail=True, fragmented=True)
+        root / "raw.mp4", root / "saved.mp4", probe, fragmented=True)
     assert ok, media.reject_reason
     assert (root / "收到停止").exists()
 

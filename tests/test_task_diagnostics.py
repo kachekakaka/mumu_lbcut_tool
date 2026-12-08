@@ -122,7 +122,6 @@ def test_blocked_output_preserves_query_deadline_stop_and_media(monkeypatch, tmp
     error(diag, '开始模拟慢盘')
     try:
         assert entered.wait(1)
-        time.sleep(5.1)
         client = AdbDeviceClient('lb1', h.adb_exe)
         diag.configure(True, 1)
         started = time.monotonic()

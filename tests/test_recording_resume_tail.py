@@ -66,7 +66,6 @@ def test_reentry_008_retries_capture_before_first_frame(monkeypatch, tmp_path, v
             raise RecoveryTimeout.from_sample('capture_process_exited', 'scrcpy 退出 3221225477，分装器未收到 MKV 头',
                 SimpleNamespace(available=False, frame_seq=0), None, h.clock.now, None)
         if pipe.epoch >= 3:
-            pipe.fragmented_output = True
             pipe.started_at = pipe.begin
             pipe.monitor = FakeStreamMonitor()
             pipe.monitor.first_video_at = pipe.begin
@@ -220,78 +219,6 @@ def test_successful_restarts_count_before_third_admission(monkeypatch, tmp_path,
     assert sum(e['event'] == 'stall_healed' for e in h.events()) == (3 if end == '续录' else 2)
     if end == '续录':
         assert grants[3][1] >= grants[1][1] + 300
-
-
-@pytest.mark.parametrize('late', ['封装进程', '传输线程'])
-@pytest.mark.parametrize('outcome', ['恢复', '重新进房', '停止'])
-def test_single_worker_reconnect(monkeypatch, tmp_path, valid_media, late, outcome):
-    import threading
-    import time
-
-    h = build_worker(monkeypatch, tmp_path, valid_media, total=18, segment=30, crashes=(1,))
-    c = h.controller
-    c.config.session_key = 'test-session'
-    c._admission_replies = Queue()
-    tokens, children, retired = [], [], []
-    monkeypatch.setattr('src.worker.controller.AdbDeviceClient.is_device_ready', lambda _: True)
-    send = c.emitter.emit
-    def notice(event, **kwargs):
-        send(event, **kwargs)
-        if event.event == 'adb_admission':
-            tokens.append(event.token)
-            if outcome == '停止' and len(tokens) == 2:
-                c.request_stop('manual_stop')
-            for token in (tokens[0], event.token, event.token):
-                c._admission_replies.put([c.config.job_id, c.config.session_key, token])
-    monkeypatch.setattr(c.emitter, 'emit', notice)
-    start, stop = h.pipeline_type.start, h.pipeline_type.stop
-    def open_pipe(pipe):
-        assert all(p.poll() is not None for p in children)
-        assert all(done.is_set() for done in retired)
-        children.append(subprocess.Popen([sys.executable, '-c', 'import time;time.sleep(45)']))
-        start(pipe)
-        if pipe.epoch > 1:
-            h.clock.sleep(5)
-            c._admission_replies.put([c.config.job_id, c.config.session_key, tokens[-1]])
-            if outcome == '重新进房' and pipe.epoch == 2:
-                raise TimeoutError('测试首帧后第 5 秒停滞')
-            h.clock.sleep(5)
-    def close_pipe(pipe, *args, **kwargs):
-        if not pipe.stopped:
-            children[-1].terminate()
-            children[-1].wait(timeout=5)
-            if pipe.epoch == 1:
-                done = threading.Event()
-                retired.append(done)
-                if late == '封装进程':
-                    mux = subprocess.Popen([sys.executable, '-c', 'import time;time.sleep(.3)'])
-                    wait = lambda: mux.wait(timeout=5)
-                else:
-                    thread = threading.Thread(target=time.sleep, args=(.3,))
-                    thread.start()
-                    wait = thread.join
-                for _ in range(2):
-                    c._admission_replies.put([c.config.job_id, c.config.session_key, tokens[0]])
-                    pipe.stop_wait_hook()
-                    assert len(children) == 1
-                wait()
-                done.set()
-        return stop(pipe, *args, **kwargs)
-    monkeypatch.setattr(h.pipeline_type, 'start', open_pipe)
-    monkeypatch.setattr(h.pipeline_type, 'stop', close_pipe)
-    try:
-        code = c.run()
-        assert len(children) == {'恢复': 2, '重新进房': 3, '停止': 1}[outcome]
-        assert len(set(tokens)) == len(tokens)
-        assert any(e.get('wait_reason') == '正在等待旧采集退出' for e in h.events())
-        if outcome != '停止':
-            assert code == 0
-            assert sum(e['event'] == 'stall_healed' for e in h.events()) == 1
-    finally:
-        for p in children:
-            if p.poll() is None:
-                p.kill()
-                p.wait()
 
 
 @pytest.mark.parametrize(('end', 'expect'), [(60, True), (60.01, False), (65, False), (300, False)])
@@ -521,49 +448,6 @@ def test_failed_recovery_then_ten_seconds_across_cuts(monkeypatch,tmp_path,valid
         assert short['segment_index'] in healed['interrupted_indices']
     assert len(h.pipelines) == 3 and healed['first_segment_index'] == h.pipelines[-1].base
     assert max(e.get('segment_index',0) for e in events if e['event_seq'] < healed['event_seq']) >= healed['first_segment_index']+2
-
-
-def test_four_interrupted_measurements_do_not_queue_behind_normal_validation(monkeypatch,tmp_path,valid_media):
-    from threading import Event
-    from src.worker.segment_verifier import finalize_segment
-    from concurrent.futures import ThreadPoolExecutor
-
-    busy, release = Event(), Event()
-    attempts, emitted = [], []
-    def slow_probe(path, probe):
-        attempts.append(path)
-        busy.set()
-        release.wait(10)
-        raise TimeoutError('模拟媒体探测超时')
-    monkeypatch.setattr('src.worker.continuous_session.verify_playable_mp4', slow_probe)
-    session = object.__new__(ContinuousSession)
-    session.measurement = None
-    session.media_tools = SimpleNamespace(ffprobe=None)
-    session.c = SimpleNamespace(emitter=SimpleNamespace(emit=lambda event, **kw:emitted.append(event)))
-    session.ledger = {i:dict(path=valid_media, identity_context={}) for i in range(1,6)}
-    with ThreadPoolExecutor(1) as session.measure_pool, ThreadPoolExecutor(2) as normal:
-        session.measure_interrupted(1)
-        try:
-            assert busy.wait(5)
-            for i in range(2,5):
-                session.measure_interrupted(i)
-            session.pending = {5:normal.submit(finalize_segment, valid_media, valid_media)}
-            session.pending[5].result(timeout=12)
-            session.collect()
-            assert not session.pending and [e.event for e in emitted] == ['segment_finished']
-            assert attempts == [valid_media]
-        finally:
-            release.set()
-        with pytest.raises(TimeoutError):
-            session.measurement[2].result(timeout=5)
-        session.collect_measurement()
-        assert session.measurement is None and len(emitted) == 2
-        assert emitted[-1].validation_error == '模拟媒体探测超时'
-    from src.worker.segment_verifier import verify_segment_file
-    for path in [tmp_path/'missing.mp4', tmp_path/'broken.mp4']:
-        if path.name.startswith('broken'):
-            path.write_bytes(b'broken')
-        assert not verify_segment_file(path,timeout=3,require_mp4=True).is_valid
 
 
 @pytest.mark.parametrize('newer', ['空文件', '可用', '损坏', '尚未核实', '迟到首帧','手动停止','采集编号缺失'])

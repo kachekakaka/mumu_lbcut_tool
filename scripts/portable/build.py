@@ -96,8 +96,7 @@ def application(stage, work):
             # 只从受版本控制的源码构建，不带开发机的 .env 或原 dist。
             if not any(p in {"dist", "node_modules"} or p.startswith(".env") for p in file.parts):
                 copy(ROOT / file, work / file)
-        elif ((directory in {"src/orchestrator", "src/worker"} and file.suffix == ".py"
-               and file.name not in {"upload_core_host.py", "benchmark_tool.py"})
+        elif ((directory in {"src/orchestrator", "src/worker"} and file.suffix == ".py")
               or (directory == "src/mvp" and file.suffix == ".py" and file.stem in MVP)
               or (directory == "src/mvp/vendor" and file.name in {"__init__.py", "abogus.py", "NOTICE.md", "LICENSE"})):
             copy(ROOT / file, stage / "app" / file)

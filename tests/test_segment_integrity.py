@@ -19,7 +19,7 @@ def test_verify_segment_file_rejects_zero_or_tiny_file(tmp_path, media_tools):
     tiny_file = tmp_path / "tiny.mp4"
     tiny_file.write_bytes(b"\x00" * 50)  # 50 字节
 
-    result = verify_segment_file(tiny_file, min_size_bytes=1024, ffprobe_exe=media_tools.ffprobe)
+    result = verify_segment_file(tiny_file, ffprobe_exe=media_tools.ffprobe)
     assert not result.is_valid
     assert 'ffprobe' in result.reject_reason and '固定媒体工具' not in result.reject_reason
 
@@ -122,10 +122,9 @@ def test_valid_small_tail_uses_actual_ffprobe(tmp_path, valid_media):
     import shutil
     raw = tmp_path / "valid_small.mp4"
     shutil.copyfile(valid_media, raw)
-    result = verify_segment_file(raw, min_size_bytes=10 * 1024 * 1024, allow_short_tail=True)
+    result = verify_segment_file(raw)
     assert result.is_valid and result.has_video and result.has_audio
     assert result.duration > 0
-    assert result.is_short_tail
 
 
 def test_archive_conflict_preserves_both_files(tmp_path, valid_media):
@@ -135,7 +134,7 @@ def test_archive_conflict_preserves_both_files(tmp_path, valid_media):
     shutil.copyfile(valid_media, raw)
     target.write_bytes(b"existing-valuable-recording")
     before = raw.read_bytes()
-    ok, path, result = finalize_segment(raw, target, allow_short_tail=True)
+    ok, path, result = finalize_segment(raw, target)
     assert not ok and path == raw
     assert raw.read_bytes() == before
     assert target.read_bytes() == b"existing-valuable-recording"

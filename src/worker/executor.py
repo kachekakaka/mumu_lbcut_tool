@@ -1,6 +1,6 @@
-"""统一外部命令超时执行器与单调时钟流程截止时间管理。
+"""统一外部命令超时执行器。
 
-提供防挂死硬超时强杀能力与非阻塞单调时钟预算分配机制。
+提供防挂死硬超时强杀能力。
 """
 from dataclasses import dataclass
 import logging
@@ -34,49 +34,6 @@ class CommandTimeoutError(TimeoutError):
         self.stdout = stdout
         self.stderr = stderr
         super().__init__(f"命令执行超时 (时限 {timeout}s): {' '.join(cmd)}")
-
-
-class DeadlineExceededError(TimeoutError):
-    """流程截止时间整体预算耗尽异常。"""
-    pass
-
-
-class MonotonicDeadline:
-    """基于单调时钟 (monotonic) 的流程截止时间预算管理器。
-
-    用于多步骤业务流程，杜绝单个子步骤占用过多时间或整体流程无限延期。
-    """
-    def __init__(self, budget_seconds: float):
-        if budget_seconds < 0:
-            budget_seconds = 0.0
-        self.budget_seconds = budget_seconds
-        self._start_time = time.monotonic()
-        self._deadline = self._start_time + budget_seconds
-
-    def remaining_budget(self) -> float:
-        """获取当前流程剩余的可用单调时间预算 (秒)。"""
-        return max(0.0, self._deadline - time.monotonic())
-
-    def is_expired(self) -> bool:
-        """检查整体预算是否已耗尽。"""
-        return time.monotonic() >= self._deadline
-
-    def check_not_expired(self) -> None:
-        """若预算已耗尽，则抛出 DeadlineExceededError。"""
-        if self.is_expired():
-            raise DeadlineExceededError(
-                f"流程总时间预算已耗尽 (预设预算: {self.budget_seconds:.2f}s, 已耗时: {time.monotonic() - self._start_time:.2f}s)"
-            )
-
-    def allocate_timeout(self, max_allowed: float | None = None) -> float:
-        """为下一个子操作动态分配单次超时配额。
-
-        若剩余预算小于 max_allowed，则以剩余预算为准（动态裁剪）。
-        """
-        remaining = self.remaining_budget()
-        if max_allowed is None:
-            return remaining
-        return min(max_allowed, remaining)
 
 
 def run_command(

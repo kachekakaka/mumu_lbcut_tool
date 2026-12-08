@@ -15,7 +15,7 @@ from src.worker.continuous_pipeline import ContinuousPipeline, RecoveryTimeout
 from src.worker.events import (BaseWorkerEvent, SegmentStartedEvent, SegmentFinishedEvent,
     SegmentAbortedEvent, SegmentQualityWarningEvent, HeartbeatEvent, StallDetectedEvent, StallHealedEvent,
     TailCandidateEvent, RecoveryAttemptFailedEvent, SegmentMeasuredEvent)
-from src.worker.segment_verifier import finalize_segment, verify_playable_mp4
+from src.worker.segment_verifier import finalize_segment
 from src.worker.state_machine import WorkerState, ActionType
 from src.worker.watchdog import StallWatchdog
 from src.worker.runtime_identity import RuntimeIdentity, OBSERVATION_BUDGET, SAMPLE_INTERVAL, MAX_AGE
@@ -138,8 +138,6 @@ class ContinuousSession:
         self.latest_segment_index=0
         self.held_fragment=None
         self.pool=ThreadPoolExecutor(max_workers=2,thread_name_prefix='segment-validation')
-        self.measure_pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='interrupted-duration')
-        self.measurement=None
         self.probes=ThreadPoolExecutor(max_workers=1,thread_name_prefix='live-surface')
         self.surface_future=None
         self.surface_gen=None
@@ -658,22 +656,15 @@ class ContinuousSession:
         for f in fragments:
             row=self.ledger[f.index]
             if row['terminal'] or row['submitted']:continue
-            fragmented = getattr(self.pipe, 'fragmented_output', False)
             candidate = ending and f.index == latest and self.tail_evidence is not None
             if ending and f.index == latest and interrupted:
                 disconnected = (getattr(self.pipe, 'stop_details', None) or {}).get('device_disconnected')
                 row['interruption_reason'] = ('capture_device_disconnected'
                     if interrupted == 'capture_process_exited' and disconnected else interrupted)
             if ending and (not f.closed or (interrupted and f.index==latest and not candidate)):
-                if fragmented:
-                    # 保留中断语义，整理验证完成之前不发布路径和终态。
-                    row['interrupted'] = interrupted or 'fragment_not_closed'
-                    candidate = False
-                else:
-                    self.abort(f.index,interrupted or 'fragment_not_closed')
-                    if interrupted and self.c.config.job_id and not self.pipe.is_recording():
-                        self.measure_interrupted(f.index)
-                    continue
+                # 保留中断语义，整理验证完成之前不发布路径和终态。
+                row['interrupted'] = interrupted or 'fragment_not_closed'
+                candidate = False
             if not f.closed and not row.get('interrupted'):continue
             if f.index==latest and not ending:
                 self.held_fragment=f
@@ -691,10 +682,10 @@ class ContinuousSession:
                 if row['tail']['reason'] in ('video_frozen', 'file_progress_stalled'):
                     c.emitter.emit(SegmentQualityWarningEvent(segment_index=f.index, flag='terminal_stall',
                         suspected_start_time=row['tail']['last_media_at'] or 0))
-            target=f.path if c.config.job_id else c.task_output_dir/f'{c.target_room_id}_{c.run_id}_{f.index:06d}.mp4'
+            target=f.path if (c.config.job_id or row.get('interrupted')) else c.task_output_dir/f'{c.target_room_id}_{c.run_id}_{f.index:06d}.mp4'
             self.pending[f.index]=self.pool.submit(finalize_segment,f.path,target,
-                ffprobe_exe=self.media_tools.ffprobe,allow_short_tail=ending,timeout=8.0,
-                fragmented=fragmented, salvage=not f.closed)
+                ffprobe_exe=self.media_tools.ffprobe,timeout=8.0,
+                fragmented=True, salvage=not f.closed)
         self.collect()
 
     def abort(self,index,reason,decoded_file=None):
@@ -710,30 +701,7 @@ class ContinuousSession:
         self.c._last_segment_failed=True
         self.last_error=reason
 
-    def measure_interrupted(self, index):
-        self.collect_measurement()
-        if self.measurement is not None:
-            return
-        path = self.ledger[index]['path']
-        self.measurement = index, path, self.measure_pool.submit(verify_playable_mp4, path, self.media_tools.ffprobe)
-
-    def collect_measurement(self):
-        if self.measurement is None or not self.measurement[2].done():
-            return
-        index, path, future = self.measurement
-        self.measurement = None
-        row = self.ledger[index]
-        event = SegmentMeasuredEvent(segment_index=index, file_path=str(path), generation_id=row.get('generation'))
-        try:
-            result = future.result()
-            event.duration_sec, event.file_size_mb = result.duration, result.size_mb
-            event.decoded_file = result.decoded_file
-        except Exception as exc:
-            event.validation_error = str(exc)
-        self.c.emitter.emit(event, context=row['identity_context'])
-
     def collect(self):
-        self.collect_measurement()
         # 结果按序发射；异步校验的是不可变旧片身份，不因新代际而丢弃。
         for index in sorted(self.pending):
             future=self.pending[index]
@@ -1313,6 +1281,4 @@ class ContinuousSession:
             self.identity_probes.shutdown(wait=True,cancel_futures=True)
             self.probes.shutdown(wait=True,cancel_futures=True)
             self.pool.shutdown(wait=True,cancel_futures=True)
-            self.measure_pool.shutdown(wait=True,cancel_futures=True)
-            self.collect_measurement()
             self.closed=True

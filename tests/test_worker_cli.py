@@ -1,50 +1,62 @@
-"""测试 Worker CLI 参数前置强校验与依赖规范 (Ticket 01)。"""
+"""测试 Worker CLI 参数前置强校验、日志保存与配置传递。"""
+import logging
+from unittest.mock import MagicMock, patch
+
 import pytest
-from src.worker.cli import validate_args, build_arg_parser, main
+
+from src.worker.cli import build_arg_parser, main as cli_main, validate_args
+from src.worker.controller import WorkerConfig
+
+
+BASE_VALID_ARGS = [
+    "--vmindex", "0",
+    "--target", "7704666294802123554",
+    "--expected-anchor-uid", "900001",
+    "--output-dir", "./test_out",
+]
 
 
 def test_cli_parser_rejects_segment_greater_than_duration(capsys):
     """当 segment_duration 大于 total_duration (且 total_duration > 0) 时，必须以退出码 2 阻断退出。"""
     parser = build_arg_parser()
     args = parser.parse_args([
-        "--vmindex", "0",
-        "--target", "live_room_1",
-        "--output-dir", "./test_out",
+        *BASE_VALID_ARGS,
         "--segment-duration", "120",
-        "--total-duration", "60"
+        "--total-duration", "60",
     ])
     with pytest.raises(SystemExit) as exc_info:
         validate_args(args)
     assert exc_info.value.code == 2
-    captured = capsys.readouterr()
-    assert "segment" in captured.err.lower() or "duration" in captured.err.lower()
+    err = capsys.readouterr().err
+    assert "--segment-duration" in err and "不能大于" in err
 
 
-def test_cli_parser_rejects_negative_or_zero_values():
-    """当 segment_duration <= 0 或 vmindex < 0 时，必须以退出码 2 阻断退出。"""
+def test_cli_parser_rejects_negative_or_zero_values(capsys):
+    """当 segment_duration <= 0、total_duration < 0 或 vmindex < 0 时，必须以退出码 2 阻断并指出具体参数。"""
     parser = build_arg_parser()
-    
-    # segment <= 0
-    args_zero_seg = parser.parse_args([
-        "--vmindex", "0",
-        "--target", "live_room_1",
-        "--output-dir", "./test_out",
-        "--segment-duration", "0"
-    ])
+
+    args_zero_seg = parser.parse_args([*BASE_VALID_ARGS, "--segment-duration", "0"])
     with pytest.raises(SystemExit) as exc_info:
         validate_args(args_zero_seg)
     assert exc_info.value.code == 2
+    assert "--segment-duration" in capsys.readouterr().err
 
-    # total-duration < 0
-    args_neg_duration = parser.parse_args([
-        "--vmindex", "0",
-        "--target", "live_room_1",
-        "--output-dir", "./test_out",
-        "--total-duration", "-10"
-    ])
+    args_neg_duration = parser.parse_args([*BASE_VALID_ARGS, "--total-duration", "-10"])
     with pytest.raises(SystemExit) as exc_info:
         validate_args(args_neg_duration)
     assert exc_info.value.code == 2
+    assert "--total-duration" in capsys.readouterr().err
+
+    args_neg_vm = parser.parse_args([
+        "--vmindex", "-1",
+        "--target", "7704666294802123554",
+        "--expected-anchor-uid", "900001",
+        "--output-dir", "./test_out",
+    ])
+    with pytest.raises(SystemExit) as exc_info:
+        validate_args(args_neg_vm)
+    assert exc_info.value.code == 2
+    assert "--vmindex" in capsys.readouterr().err
 
 
 def test_cli_parser_rejects_empty_target(capsys):
@@ -53,13 +65,14 @@ def test_cli_parser_rejects_empty_target(capsys):
     args = parser.parse_args([
         "--vmindex", "0",
         "--target", "   ",
-        "--output-dir", "./test_out"
+        "--output-dir", "./test_out",
+        "--allow-unconfirmed-identity",
     ])
     with pytest.raises(SystemExit) as exc_info:
         validate_args(args)
     assert exc_info.value.code == 2
-    captured = capsys.readouterr()
-    assert "target" in captured.err.lower() or "直播间" in captured.err
+    err = capsys.readouterr().err
+    assert "--target" in err and "不能为空" in err
 
 
 def test_cli_parser_accepts_valid_parameters():
@@ -71,9 +84,8 @@ def test_cli_parser_accepts_valid_parameters():
         "--expected-anchor-uid", "900001",
         "--output-dir", "./output",
         "--segment-duration", "60",
-        "--total-duration", "180"
+        "--total-duration", "180",
     ])
-    # 正常不抛异常
     validate_args(args)
 
 
@@ -81,7 +93,6 @@ def test_cli_parser_window_modes():
     """验证窗口模式参数 (foreground/bottom/offscreen/hidden) 及位置坐标解析。"""
     parser = build_arg_parser()
 
-    # 1. bottom 模式
     args_bottom = parser.parse_args([
         "--vmindex", "2",
         "--target", "room_1",
@@ -90,7 +101,6 @@ def test_cli_parser_window_modes():
     ])
     assert args_bottom.window_mode == "bottom"
 
-    # 2. offscreen 模式加坐标
     args_offscreen = parser.parse_args([
         "--vmindex", "2",
         "--target", "room_1",
@@ -103,7 +113,6 @@ def test_cli_parser_window_modes():
     assert args_offscreen.window_pos_x == -2500
     assert args_offscreen.window_pos_y == 100
 
-    # 3. 非法窗口模式触发解析异常
     with pytest.raises(SystemExit):
         parser.parse_args([
             "--vmindex", "2",
@@ -111,3 +120,43 @@ def test_cli_parser_window_modes():
             "--output-dir", "./output",
             "--window-mode", "invalid_mode",
         ])
+
+
+def test_cli_passes_allow_unconfirmed_identity_to_config(tmp_path):
+    """验证 --allow-unconfirmed-identity 开关正确传入 WorkerConfig。"""
+    argv = [
+        "--vmindex", "2",
+        "--target", "12345",
+        "--output-dir", str(tmp_path / "out"),
+        "--allow-unconfirmed-identity",
+    ]
+    with patch("src.worker.cli.WorkerController") as mock_ctrl_cls:
+        mock_ctrl = MagicMock()
+        mock_ctrl.run.return_value = 0
+        mock_ctrl_cls.return_value = mock_ctrl
+
+        assert cli_main(argv) == 0
+        passed_config: WorkerConfig = mock_ctrl_cls.call_args[1]["config"]
+        assert passed_config.allow_unconfirmed_identity is True
+
+
+def test_log_file_receives_worker_logs_and_handler_is_removed(tmp_path, caplog):
+    """验证 --log-file 将运行日志另存文件并在退出后恢复根记录器。"""
+    caplog.set_level(logging.INFO)
+    log_path = tmp_path / "events" / "job.log"
+    root = logging.getLogger()
+    before = list(root.handlers)
+
+    def run():
+        logging.getLogger("src.worker.controller").info("切片封口完成 seg_001")
+        return 0
+
+    with patch("src.worker.cli.WorkerController") as ctrl_cls:
+        ctrl_cls.return_value.run.side_effect = run
+        assert cli_main([
+            "--vmindex", "2", "--target", "12345", "--output-dir", str(tmp_path / "out"),
+            "--log-file", str(log_path), "--target-kind", "room_id", "--expected-anchor-uid", "456",
+        ]) == 0
+    assert root.handlers == before
+    content = log_path.read_text(encoding="utf-8")
+    assert "[INFO] (Worker) 切片封口完成 seg_001" in content

@@ -12,29 +12,7 @@ from test_scheduler_integration import system, observe, pump
 from worker_harness import FakeClock, build_worker, assert_paired
 
 
-@pytest.mark.parametrize("video", ["static", "audio_only", "frames_stop"])
-def test_restart_observation(video):
-    clock = FakeClock()
-    start = clock.now
-    monitor = SimpleNamespace(first_video_at=None)
-    def view():
-        elapsed = clock.now - start
-        if video != "audio_only":
-            monitor.first_video_at = start
-        frames = min(elapsed, 3) if video == "frames_stop" else elapsed
-        return SimpleNamespace(available=True, frame_seq=int(frames*4)+1)
-    monitor.view = view
-    pipe = SimpleNamespace(monitor=monitor, wait_hook=None, is_recording=lambda: True,
-                           media_time=lambda: clock.now-start)
-    if video == "static":
-        ContinuousPipeline.observe_restart(pipe, start+5, clock.monotonic, clock.sleep)
-        assert clock.now-start == 10.25  # 第一次正向分装进度出现在 0.25 秒。
-    else:
-        with pytest.raises(TimeoutError, match="首个视频帧" if video=="audio_only" else "停止增长"):
-            ContinuousPipeline.observe_restart(pipe, start+5, clock.monotonic, clock.sleep)
-
-
-@pytest.mark.parametrize('case', ['晚到', '身份核对迟返', '无回报', '始终为零', '停写', '停帧', '分析不可用', '停止'])
+@pytest.mark.parametrize('case', ['有声无画', '晚到', '身份核对迟返', '无回报', '始终为零', '停写', '停帧', '分析不可用', '停止'])
 def test_first_mux_progress_and_recovery_evidence(case):
     clock = FakeClock()
     start = clock.now
@@ -49,7 +27,8 @@ def test_first_mux_progress_and_recovery_evidence(case):
         frames = min(elapsed(), 4) if case == '停帧' else elapsed()
         return SimpleNamespace(available=case != '分析不可用' or elapsed() < 4,
                                frame_seq=1+int(frames*24))
-    pipe = SimpleNamespace(monitor=SimpleNamespace(first_video_at=start, view=view), media_time=media,
+    monitor = SimpleNamespace(first_video_at=None if case == '有声无画' else start, view=view)
+    pipe = SimpleNamespace(monitor=monitor, media_time=media,
                            is_recording=lambda: True, wait_hook=lambda: case != '停止' or elapsed() < 1)
     if case in ('晚到', '身份核对迟返'):
         if case == '身份核对迟返':
@@ -60,6 +39,9 @@ def test_first_mux_progress_and_recovery_evidence(case):
         with pytest.raises(InterruptedError):
             ContinuousPipeline.observe_restart(pipe, start+25, clock.monotonic, clock.sleep)
         assert elapsed() == 1
+    elif case == '有声无画':
+        with pytest.raises(TimeoutError, match='首个视频帧'):
+            ContinuousPipeline.observe_restart(pipe, start+5, clock.monotonic, clock.sleep)
     else:
         with pytest.raises(RecoveryTimeout) as error:
             ContinuousPipeline.observe_restart(pipe, start+25, clock.monotonic, clock.sleep)

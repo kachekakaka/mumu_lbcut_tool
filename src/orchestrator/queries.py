@@ -413,7 +413,7 @@ class Queries:
         midnight = datetime.fromtimestamp(now, timezone(timedelta(hours=8))).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
         with self.store.read_snapshot() as db:
             instances = {state: 0 for state in ("idle", "busy", "booting", "offline", "reconcile")}
-            jobs = {state: 0 for state in (*ACTIVE, "finished", "finished_with_warnings", "failed", "cancelled")}
+            jobs = {state: 0 for state in (*ACTIVE, "archive_failed", "finished", "finished_with_warnings", "failed", "cancelled")}
             instances.update({r[0]: r[1] for r in db.execute(
                 "SELECT status,count(*) FROM instances WHERE enabled=1 OR status='reconcile' GROUP BY status")})
             jobs.update({r[0]: r[1] for r in db.execute("SELECT status,count(*) FROM jobs GROUP BY status")})

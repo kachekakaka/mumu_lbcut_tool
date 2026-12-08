@@ -5,7 +5,7 @@ import type { DiagnosticState, JobDetail, Segment } from '../api/types'
 import { fmtDuration, fmtFps, fmtTime } from '../format'
 import { endText, heartbeatAge, jobName, STALE_HEARTBEAT_SEC } from '../jobs'
 import { eventLabel, identityLabel, identityType, jobStatusLabel, jobStatusType, reasonLabel } from '../labels'
-import { canControl, connection, errorText, tick, uploadEnabled } from '../poller'
+import { canControl, connection, errorText, tick } from '../poller'
 import { ops } from '../operations'
 import CopyText from './CopyText.vue'
 import SegmentTable from './SegmentTable.vue'
@@ -159,7 +159,7 @@ watch([tick, segPage], () => void load())
       </el-table>
 
       <div class="section-head"><h4>切片（{{ segTotal }}）</h4></div>
-      <SegmentTable :items="segments" :upload-enabled="uploadEnabled" :show-job="false" />
+      <SegmentTable :items="segments" :show-job="false" />
       <el-pagination
         v-if="segTotal > SEG_SIZE"
         v-model:current-page="segPage"

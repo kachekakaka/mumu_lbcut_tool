@@ -139,17 +139,6 @@ class Fragment:
     end_pts: float | None = None
 
 
-def read_fragment_manifest(directory: Path) -> dict[int, Fragment]:
-    """仅换行完整的 CSV 记录表示 muxer 已封口；文件存在不是完成证据。"""
-    result = {}
-    path = directory / 'segments.csv'
-    if not path.exists():
-        return result
-    data = path.read_bytes()
-    complete = data[:data.rfind(b'\n')+1]
-    return _parse_fragment_rows(directory, complete)
-
-
 def _parse_fragment_rows(directory, complete):
     result = {}
     for row in csv.reader(io.StringIO(complete.decode('utf-8'))):
@@ -166,7 +155,6 @@ def _parse_fragment_rows(directory, complete):
 
 class ContinuousPipeline:
     """一代采集会话只有一个 scrcpy 和一个 segmenter；故障恢复才另起一代。"""
-    fragmented_output = True
     def __init__(self, serial, output_dir, scrcpy_exe, adb_exe, segment_duration_sec,
                  ffmpeg_exe, max_size=1280, bit_rate='4M', max_fps=None,
                  start_index=1, producer_factory=None, total_duration_sec=0):

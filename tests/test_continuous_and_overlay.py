@@ -7,7 +7,7 @@ import time
 from unittest.mock import Mock
 import pytest
 
-from src.worker.continuous_pipeline import read_fragment_manifest, Fragment, ContinuousPipeline
+from src.worker.continuous_pipeline import Fragment, ContinuousPipeline
 from src.worker.navigator import WorkerNavigator
 from src.mvp.dep_manager import MediaTools
 
@@ -26,13 +26,6 @@ def test_overlay_back_rechecks_and_does_not_leave_clean_live(monkeypatch):
     nav.inspect_live_surface=lambda **kw:{'activity':'LivePlayActivity','overlay':None,'ui_available':True}
     commands.clear();assert nav.dismiss_live_overlay(time.monotonic()+10,lambda:False)
     assert commands==[]
-
-
-def test_partial_manifest_is_not_closed(tmp_path):
-    (tmp_path/'segments.csv').write_text('part_000001.mp4,0,6\npart_000002.mp4,6,',encoding='utf8')
-    result=read_fragment_manifest(tmp_path)
-    assert list(result)==[1] and result[1].closed
-    assert result[1].end_pts==6
 
 
 def test_production_capture_command_preserves_encoded_media(monkeypatch, tmp_path):
@@ -64,15 +57,8 @@ def test_production_capture_command_preserves_encoded_media(monkeypatch, tmp_pat
     try:
         pipeline.start()
         muxer, capture = commands
-        def verify_commands(mux, recorder):
-            assert {'--record-format=mkv', '--no-window', '--no-control'} <= set(recorder)
-            assert mux[mux.index('-c') + 1] == 'copy' and '-r' not in mux
-        verify_commands(muxer, capture)
-        for flag in ('--record-format=mkv', '--no-window', '--no-control'):
-            with pytest.raises(AssertionError):
-                verify_commands(muxer, [arg for arg in capture if arg != flag])
-        with pytest.raises(AssertionError):
-            verify_commands([*muxer, '-r', '25'], capture)
+        assert {'--record-format=mkv', '--no-window', '--no-control'} <= set(capture)
+        assert muxer[muxer.index('-c') + 1] == 'copy' and '-r' not in muxer
     finally:
         pipeline._progress_thread.join(2)
         pipeline._mux_log.close()
@@ -136,13 +122,6 @@ def test_real_controller_rotates_without_restarting_capture(monkeypatch,tmp_path
     assert [e['action'] for e in sessions]==['started','stopped']
 
 
-@pytest.mark.parametrize('flag',['--recording-mode','--overlap-duration'])
-def test_worker_cli_has_no_restart_or_overlap_options(flag):
-    from src.worker.cli import build_arg_parser
-    with pytest.raises(SystemExit):
-        build_arg_parser().parse_args(['--vmindex','2','--target','123','--output-dir','unused',flag,'1'])
-
-
 def test_runtime_overlay_recovery_keeps_same_capture_process(tmp_path):
     from types import SimpleNamespace
     from src.worker.continuous_session import ContinuousSession
@@ -179,7 +158,7 @@ def test_runtime_overlay_recovery_keeps_same_capture_process(tmp_path):
         assert [e.action for e in emitted if e.event=='overlay_recovery']==['detected','closed']
         assert {e.segment_index for e in emitted if e.event=='segment_quality_warning'}=={1,2}
     finally:
-        s.probes.shutdown(wait=True);s.pool.shutdown(wait=True)
+        s.identity_probes.shutdown(wait=True);s.probes.shutdown(wait=True);s.pool.shutdown(wait=True)
 
 
 @pytest.mark.parametrize('history', [32, 128, 512, 1024])
@@ -281,10 +260,3 @@ def test_recording_iteration_avoids_history_when_media_is_unchanged(monkeypatch,
         session.identity_probes.shutdown()
         session.probes.shutdown()
         session.pool.shutdown()
-
-
-@pytest.mark.parametrize('flag',['--recording-mode','--overlap-duration'])
-def test_scheduler_cli_has_no_restart_or_overlap_options(flag):
-    from src.orchestrator.cli import build_parser
-    with pytest.raises(SystemExit):
-        build_parser().parse_args(['run','--instances','2','--output-dir','output',flag,'1'])

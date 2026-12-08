@@ -1,67 +1,7 @@
-"""scrcpy 版本与能力探针，及防背压日志排空器 (Ticket 03)。"""
-from dataclasses import dataclass
-import logging
-from pathlib import Path
-import re
+"""子进程管道防背压日志排空器。"""
 import subprocess
 import threading
 from typing import Callable
-
-logger = logging.getLogger("ScrcpyProbe")
-
-
-@dataclass
-class ScrcpyCapabilities:
-    """scrcpy 环境能力快照。"""
-    version: str
-    major: int
-    minor: int
-    patch: int = 0
-    supports_require_audio: bool = False
-
-
-def parse_scrcpy_version_output(output: str) -> ScrcpyCapabilities:
-    """从 `scrcpy --version` 的输出文本中解析出版本号与特性支持。"""
-    # 典型格式: scrcpy 3.1 <https://github.com/Genymobile/scrcpy>
-    match = re.search(r"scrcpy\s+(\d+)\.(\d+)(?:\.(\d+))?", output)
-    if not match:
-        raise ValueError(f"无法从 scrcpy 输出中解析版本: {output[:100]}")
-
-    major = int(match.group(1))
-    minor = int(match.group(2))
-    patch = int(match.group(3)) if match.group(3) else 0
-    version_str = f"{major}.{minor}" if patch == 0 else f"{major}.{minor}.{patch}"
-
-    # scrcpy 从 v2.1 开始引入 --require-audio 参数
-    supports_require_audio = (major > 2) or (major == 2 and minor >= 1)
-
-    return ScrcpyCapabilities(
-        version=version_str,
-        major=major,
-        minor=minor,
-        patch=patch,
-        supports_require_audio=supports_require_audio,
-    )
-
-
-def validate_scrcpy_policy(
-    caps: ScrcpyCapabilities,
-    target_version: str | None = None,
-) -> tuple[bool, str]:
-    """根据本任务安全策略验证 scrcpy 能力。
-
-    返回 (is_valid, reject_reason)。
-    """
-    if caps.major < 2:
-        return False, f"scrcpy 版本过低 (当前为 {caps.version}，要求 major >= 2)"
-
-    if not caps.supports_require_audio:
-        return False, f"scrcpy 缺少必需音频录制能力 (--require-audio，要求版本 >= 2.1，当前为 {caps.version})"
-
-    if target_version and caps.version != target_version:
-        return False, f"scrcpy 版本不符合策略要求 (当前为 {caps.version}，指定版本为 {target_version})"
-
-    return True, ""
 
 
 class PipelineLogDrainer:
