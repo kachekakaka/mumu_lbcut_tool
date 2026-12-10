@@ -260,3 +260,197 @@ def test_recording_iteration_avoids_history_when_media_is_unchanged(monkeypatch,
         session.identity_probes.shutdown()
         session.probes.shutdown()
         session.pool.shutdown()
+
+
+def _make_stoppable_pipeline(tmp_path, *, capture_exit=2, mux_exit=0, log_disconnect=True,
+                             bridge_done=True, bridge_error=None, capture_already_exited=False,
+                             pre_disconnected=False, ignore_signal=False):
+    import threading
+
+    pipeline = ContinuousPipeline('synthetic', tmp_path, 'scrcpy.exe', 'adb.exe', 2, 'ffmpeg.exe')
+    pipeline.directory.mkdir()
+    signals = []
+
+    class FakeBridge:
+        def __init__(self):
+            self.error = bridge_error
+            self.done = threading.Event()
+            self.cancel = threading.Event()
+            self.bytes_forwarded = 2048
+            self.last_read_at = time.monotonic()
+
+        def join(self, timeout):
+            return True
+
+    bridge = FakeBridge()
+    if capture_already_exited and bridge_done:
+        bridge.done.set()
+
+    class FakeProc:
+        def __init__(self, pid, initial_code=None):
+            self.pid = pid
+            self.code = initial_code
+            self.killed = False
+
+        def poll(self):
+            return self.code
+
+        def wait(self, timeout=None):
+            if self.code is None:
+                raise subprocess.TimeoutExpired(['fake'], timeout)
+            return self.code
+
+        def kill(self):
+            self.killed = True
+            self.code = capture_exit
+
+    mux = FakeProc(2002, initial_code=0 if capture_already_exited else None)
+
+    class FakeCapture(FakeProc):
+        def send_signal(self, sig):
+            signals.append(sig)
+            if not ignore_signal:
+                self.code = capture_exit
+                if bridge_done:
+                    bridge.done.set()
+                mux.code = mux_exit
+
+        def kill(self):
+            super().kill()
+            if bridge_done:
+                bridge.done.set()
+            mux.code = mux_exit
+
+    class FakeDrainer:
+        def __init__(self):
+            self.joined_timeout = None
+
+        def join(self, timeout=2.0):
+            self.joined_timeout = timeout
+            if log_disconnect:
+                pipeline._log_capture_line('WARN: Device disconnected')
+
+    pipeline._proc = FakeCapture(1001, initial_code=capture_exit if capture_already_exited else None)
+    pipeline._mux = mux
+    pipeline.bridge = bridge
+    pipeline._capture_drainer = FakeDrainer()
+    if pre_disconnected:
+        pipeline.device_disconnected = True
+    return pipeline, signals
+
+
+def test_stop_treats_windows_ctrl_break_disconnect_exit_2_as_graceful(monkeypatch, tmp_path):
+    import signal
+    import src.worker.continuous_pipeline as module
+
+    monkeypatch.setattr(module.os, 'name', 'nt')
+    expected_sig = getattr(signal, 'CTRL_BREAK_EVENT', signal.SIGINT)
+    monkeypatch.setattr(module.signal, 'CTRL_BREAK_EVENT', expected_sig, raising=False)
+
+    pipeline, signals = _make_stoppable_pipeline(tmp_path)
+    assert pipeline.stop(timeout_sec=2) is True
+    assert pipeline.get_exit_code() == 0
+    # 二次调用 stop 应保持幂等且仍返回正常退出。
+    assert pipeline.stop(timeout_sec=2) is True
+    assert signals == [expected_sig]
+    assert pipeline._capture_drainer.joined_timeout >= 1.0
+    assert pipeline.stop_details['capture_exit'] == 2
+    assert pipeline.stop_details['mux_exit'] == 0
+    assert pipeline.stop_details['bridge_eof'] is True
+    assert pipeline.stop_details['device_disconnected'] is True
+    assert pipeline.stop_details['graceful_disconnect_on_stop'] is True
+
+
+@pytest.mark.parametrize('scenario', ['already_exited', 'pre_disconnected'])
+def test_stop_does_not_mask_preexisting_device_disconnect(monkeypatch, tmp_path, scenario):
+    import signal
+    import src.worker.continuous_pipeline as module
+
+    monkeypatch.setattr(module.os, 'name', 'nt')
+    monkeypatch.setattr(module.signal, 'CTRL_BREAK_EVENT',
+                        getattr(signal, 'CTRL_BREAK_EVENT', signal.SIGINT), raising=False)
+
+    pipeline, signals = _make_stoppable_pipeline(
+        tmp_path,
+        capture_already_exited=(scenario == 'already_exited'),
+        pre_disconnected=True,
+    )
+    assert pipeline.stop(timeout_sec=2) is False
+    assert pipeline.get_exit_code() == 2
+    assert pipeline.stop_details['device_disconnected'] is True
+    assert pipeline.stop_details['graceful_disconnect_on_stop'] is False
+    if scenario == 'already_exited':
+        assert signals == []
+
+
+@pytest.mark.parametrize('case,kwargs,expected_code', [
+    ('mux_failed', {'mux_exit': 1}, 2),
+    ('bridge_not_eof', {'bridge_done': False}, 2),
+    ('bridge_error', {'bridge_error': 'pipe broken'}, 30),
+    ('capture_exit_1', {'capture_exit': 1}, 1),
+    ('missing_disconnect_log', {'log_disconnect': False}, 2),
+    ('capture_force_killed', {'ignore_signal': True}, 30),
+    ('non_windows', {'os_name': 'posix'}, 2),
+])
+def test_stop_rejects_non_graceful_exit_2_variants(monkeypatch, tmp_path, case, kwargs, expected_code):
+    import signal
+    import src.worker.continuous_pipeline as module
+
+    opts = dict(kwargs)
+    os_name = opts.pop('os_name', 'nt')
+    monkeypatch.setattr(module.signal, 'CTRL_BREAK_EVENT',
+                        getattr(signal, 'CTRL_BREAK_EVENT', signal.SIGINT), raising=False)
+
+    pipeline, _ = _make_stoppable_pipeline(tmp_path, **opts)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(module.os, 'name', os_name)
+        stopped = pipeline.stop(timeout_sec=0.05)
+    assert stopped is False
+    assert pipeline.get_exit_code() == expected_code
+    assert pipeline.stop_details['graceful_disconnect_on_stop'] is False
+
+
+def test_end_epoch_finishes_normally_after_windows_ctrl_break_disconnect(monkeypatch, tmp_path):
+    import signal
+    from types import SimpleNamespace
+    import src.worker.continuous_pipeline as module
+    from src.worker.continuous_session import ContinuousSession
+
+    monkeypatch.setattr(module.os, 'name', 'nt')
+    monkeypatch.setattr(module.signal, 'CTRL_BREAK_EVENT',
+                        getattr(signal, 'CTRL_BREAK_EVENT', signal.SIGINT), raising=False)
+
+    emitted = []
+    sync_calls = []
+    controller = SimpleNamespace(
+        stop_requested=True,
+        current_generation_id=1,
+        _watchdog=None,
+        _wait_reason='',
+        _failure_reason='',
+        _pipeline_wait_tick=lambda: None,
+        wait_status=lambda _msg: None,
+        target_room_id='123',
+        config=SimpleNamespace(session_key='s1', allow_unconfirmed_identity=False),
+        emitter=SimpleNamespace(emit=emitted.append),
+    )
+    session = ContinuousSession(controller, 'serial', Path('scrcpy'), Path('adb'),
+                                MediaTools(Path('ffmpeg.exe'), Path('ffprobe.exe')))
+    pipeline, _ = _make_stoppable_pipeline(tmp_path)
+    pipeline.progress['out_time_us'] = '5000000'
+    session.pipe = pipeline
+    session.epoch = 1
+    session.epoch_accepted = True
+    session.sync = lambda **kw: sync_calls.append(kw)
+    try:
+        session.end_epoch(final=True, interrupted='')
+        assert sync_calls == [{'ending': True, 'final': True, 'interrupted': ''}]
+        assert session.last_error == ''
+        stopped_events = [e for e in emitted if e.event == 'capture_session' and e.action == 'stopped']
+        assert len(stopped_events) == 1
+        assert stopped_events[0].reason == ''
+        assert stopped_events[0].stop_details['graceful_disconnect_on_stop'] is True
+    finally:
+        session.identity_probes.shutdown(wait=True)
+        session.probes.shutdown(wait=True)
+        session.pool.shutdown(wait=True)

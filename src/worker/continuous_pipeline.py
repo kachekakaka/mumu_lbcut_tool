@@ -29,7 +29,9 @@ log = logging.getLogger(__name__)
 
 SEGMENT_TIME_DELTA = 0.05
 RECOVERY_OBSERVATION_SEC = 10
-RECOVERY_STALL_SEC = 2
+# 采集使用 2 秒关键帧间隔（i-frame-interval=2）和 MKV Cluster 缓冲（默认上限 5 秒），
+# 恢复观察单路停滞阈值必须高于正常 Cluster/关键帧刷新节奏，避免把健康录像误杀成卡死。
+RECOVERY_STALL_SEC = 6
 
 
 class RecoveryTimeout(TimeoutError):
@@ -39,11 +41,20 @@ class RecoveryTimeout(TimeoutError):
         self.progress = progress
 
     @classmethod
-    def from_sample(cls, reason, detail, view, media, now, first, last_seq=None, last_media=None, last_advance=None):
-        progress = dict(analyzer_available=view.available, frame_seq=view.frame_seq, mux_seconds=media,
-                        last_frame_seq=last_seq, last_mux_seconds=last_media,
-                        since_first_frame_sec=None if first is None else round(now - first, 3),
-                        since_joint_advance_sec=None if last_advance is None else round(now - last_advance, 3))
+    def from_sample(cls, reason, detail, view, media, now, first,
+                    last_seq=None, last_media=None, last_frame_advance=None,
+                    last_media_advance=None, last_valid=None):
+        progress = dict(
+            analyzer_available=view.available,
+            frame_seq=view.frame_seq,
+            mux_seconds=media,
+            last_frame_seq=last_seq,
+            last_mux_seconds=last_media,
+            since_first_frame_sec=None if first is None else round(now - first, 3),
+            since_frame_advance_sec=None if last_frame_advance is None else round(now - last_frame_advance, 3),
+            since_mux_advance_sec=None if last_media_advance is None else round(now - last_media_advance, 3),
+            since_valid_sec=None if last_valid is None else round(now - last_valid, 3),
+        )
         return cls(reason, detail + ' ' + json.dumps(progress, ensure_ascii=False), progress)
 
 
@@ -182,6 +193,7 @@ class ContinuousPipeline:
         self._mux_log = None
         self.logs = deque(maxlen=40)
         self.device_disconnected = False
+        self._graceful_disconnect_on_stop = False
         self.progress = {}
         self.last_mux_advance = None
         self.command = []
@@ -302,11 +314,13 @@ class ContinuousPipeline:
     def observe_restart(self, first_deadline, clock=time.monotonic, pause=time.sleep):
         previous_seq = previous_media = None
         baseline = None
-        last_advance = None
+        last_frame_advance = last_media_advance = last_valid = None
 
         def failure(reason, detail):
-            return RecoveryTimeout.from_sample(reason, detail, view, media, now, first,
-                                               previous_seq, previous_media, last_advance)
+            return RecoveryTimeout.from_sample(
+                reason, detail, view, media, now, first,
+                previous_seq, previous_media, last_frame_advance, last_media_advance, last_valid,
+            )
 
         while True:
             if self.wait_hook and self.wait_hook() is False:
@@ -323,24 +337,34 @@ class ContinuousPipeline:
             elif baseline is None:
                 # 分装器首次报告可能晚于首帧。两路都有有效读数后才开始十秒观察。
                 if view.available and view.frame_seq > 0 and media is not None and media > 0:
-                    baseline = last_advance = now
+                    baseline = last_frame_advance = last_media_advance = last_valid = now
                     previous_seq, previous_media = view.frame_seq, media
                 elif now >= first + RECOVERY_OBSERVATION_SEC:
                     raise failure('recovery_progress_unconfirmed', '恢复采集未取得有效的首笔分装与视频进度')
             else:
-                if view.available and view.frame_seq > previous_seq and media is not None and media > previous_media:
-                    previous_seq, previous_media = view.frame_seq, media
-                    last_advance = now
-                    if now - baseline >= RECOVERY_OBSERVATION_SEC:
+                # 视频帧和分装时长分别计时，允许关键帧与 MKV Cluster 错峰刷新；两路均须持续推进至观察期满。
+                valid = view.available and media is not None and media >= previous_media
+                if valid:
+                    last_valid = now
+                    if view.frame_seq > previous_seq:
+                        previous_seq = view.frame_seq
+                        last_frame_advance = now
+                    if media > previous_media:
+                        previous_media = media
+                        last_media_advance = now
+                    if (last_frame_advance - baseline >= RECOVERY_OBSERVATION_SEC
+                            and last_media_advance - baseline >= RECOVERY_OBSERVATION_SEC):
                         return
-                if now - last_advance > RECOVERY_STALL_SEC:
-                    if not view.available or media is None or media < previous_media:
-                        reason = 'recovery_progress_unconfirmed'
-                    elif view.frame_seq <= previous_seq:
-                        reason = 'video_frozen'
-                    else:
-                        reason = 'file_progress_stalled'
-                    raise failure(reason, '恢复观察期间视频帧或切片时长已停止增长')
+                if now - last_valid > RECOVERY_STALL_SEC:
+                    raise failure('recovery_progress_unconfirmed', '恢复观察期间无法确认有效视频与分装进度')
+                if now - last_frame_advance > RECOVERY_STALL_SEC:
+                    if not view.available:
+                        raise failure('recovery_progress_unconfirmed', '恢复观察期间画面分析不可用，无法确认视频帧增长')
+                    raise failure('video_frozen', '恢复观察期间视频帧已停止增长')
+                if now - last_media_advance > RECOVERY_STALL_SEC:
+                    if media is None or media < previous_media:
+                        raise failure('recovery_progress_unconfirmed', '恢复观察期间分装进度读数无效')
+                    raise failure('file_progress_stalled', '恢复观察期间切片时长已停止增长')
             pause(.25)
 
     def _log_capture_line(self, line):
@@ -429,6 +453,8 @@ class ContinuousPipeline:
             # 分装器截止后字节桥写入失败、scrcpy 随之报错都是预期收尾，只看分装器是否正常结束。
             return 0 if self._mux and self._mux.poll()==0 else 30
         if self.forced_stop or (self.bridge and self.bridge.error):return 30
+        if self._graceful_disconnect_on_stop:
+            return 0
         codes=[p.poll() for p in (self._proc,self._mux) if p]
         if any(c not in (None,0) for c in codes):return next(c for c in codes if c not in (None,0))
         return 0 if len(codes)==2 and all(c==0 for c in codes) else None
@@ -509,8 +535,11 @@ class ContinuousPipeline:
         started=time.monotonic()
         deadline=started+timeout_sec
         capture_killed = mux_killed = False
+        was_healthy_before_stop = self.is_recording() and not self.device_disconnected
+        signaled_capture = False
         # 先停止唯一采集进程，等 MKV 字节桥自然 EOF，再让封装器写完最后一片。
         if self._proc and self._proc.poll() is None:
+            signaled_capture = True
             self._proc.send_signal(signal.CTRL_BREAK_EVENT if os.name=='nt' else signal.SIGINT)
         while self._proc and self._proc.poll() is None and time.monotonic()<deadline:
             if self.stop_wait_hook:self.stop_wait_hook()
@@ -549,8 +578,23 @@ class ContinuousPipeline:
             while not self.bridge.join(.5):
                 if self.stop_wait_hook:
                     self.stop_wait_hook()
-        if self._capture_drainer:self._capture_drainer.join(timeout=max(0,deadline-time.monotonic()))
+        if self._capture_drainer:self._capture_drainer.join(timeout=max(1.0,deadline-time.monotonic()))
         self.stop_details['device_disconnected'] = self.device_disconnected
+        # Windows 下向 scrcpy 进程组发 CTRL_BREAK_EVENT 会波及同组子进程 adb.exe，
+        # 使 scrcpy 在写完 MKV 尾后以 Device disconnected (2) 退出；发信号前健康且管道自然 EOF、封装退出 0 时视为正常收尾。
+        self._graceful_disconnect_on_stop = bool(
+            os.name == 'nt'
+            and was_healthy_before_stop
+            and signaled_capture
+            and not self.forced_stop
+            and not capture_killed
+            and not mux_killed
+            and self.stop_details['bridge_eof']
+            and self.stop_details['capture_exit'] == 2
+            and self.stop_details['mux_exit'] == 0
+            and self.device_disconnected
+        )
+        self.stop_details['graceful_disconnect_on_stop'] = self._graceful_disconnect_on_stop
         if self._progress_thread:self._progress_thread.join(timeout=max(0,deadline-time.monotonic()))
         self.capture_stopped_at=time.time()
         self.capture_stopped_mono=time.monotonic()

@@ -51,8 +51,73 @@ def test_first_mux_progress_and_recovery_evidence(case):
         assert sample['analyzer_available'] == view().available
         if case in ('无回报','始终为零'):
             assert elapsed() == 10 and sample['last_mux_seconds'] is None
+        elif case == '停写':
+            assert sample['last_mux_seconds'] > 0 and sample['since_mux_advance_sec'] > 6
+            assert sample['since_frame_advance_sec'] == 0
+        elif case == '停帧':
+            assert sample['last_mux_seconds'] > 0 and sample['since_frame_advance_sec'] > 6
+            assert sample['since_mux_advance_sec'] == 0
         else:
-            assert sample['last_mux_seconds'] > 0 and sample['since_joint_advance_sec'] > 2
+            assert sample['last_mux_seconds'] > 0 and sample['since_valid_sec'] > 6
+
+
+def test_observe_restart_allows_keyframe_cluster_bursts_and_staggered_progress():
+    """两路按 2.5~5 秒关键帧/MKV Cluster 节奏错峰刷新时，应稳定通过十秒观察而非误杀。"""
+    clock = FakeClock()
+    start = clock.now
+    elapsed = lambda: clock.now - start
+    # 视频每 2.5 秒成批解码，分装每 3.0 秒刷新一次（均超旧的 2 秒阈值且互相错峰）
+    def media():
+        t = elapsed()
+        if t < 0.5:
+            return 0.5
+        return 0.5 + 3.0 * int(t // 3.0)
+    def view():
+        t = elapsed()
+        return SimpleNamespace(available=True, frame_seq=1 + 60 * int(t // 2.5))
+    monitor = SimpleNamespace(first_video_at=start, view=view)
+    pipe = SimpleNamespace(monitor=monitor, media_time=media, is_recording=lambda: True, wait_hook=None)
+    ContinuousPipeline.observe_restart(pipe, start + 25, clock.monotonic, clock.sleep)
+    assert 10 <= elapsed() <= 13
+
+
+@pytest.mark.parametrize('stalled_side', ['停帧', '停写'])
+def test_observe_restart_catches_late_stall_near_end_of_window(stalled_side):
+    """观察期第 9 秒临门一脚才停滞时，不会在满 10 秒时漏放，而是等待停滞超限后判失败。"""
+    clock = FakeClock()
+    start = clock.now
+    elapsed = lambda: clock.now - start
+    def media():
+        t = elapsed()
+        return min(t, 9.0) if stalled_side == '停写' else t
+    def view():
+        t = elapsed()
+        frames = min(t, 9.0) if stalled_side == '停帧' else t
+        return SimpleNamespace(available=True, frame_seq=1 + int(frames * 24))
+    monitor = SimpleNamespace(first_video_at=start, view=view)
+    pipe = SimpleNamespace(monitor=monitor, media_time=media, is_recording=lambda: True, wait_hook=None)
+    with pytest.raises(RecoveryTimeout) as error:
+        ContinuousPipeline.observe_restart(pipe, start + 25, clock.monotonic, clock.sleep)
+    assert error.value.reason == ('video_frozen' if stalled_side == '停帧' else 'file_progress_stalled')
+    assert elapsed() > 15
+
+
+def test_observe_restart_reports_unconfirmed_when_analyzer_unavailable_after_pause():
+    """视频帧停滞尚未超限时分析器先不可用，超限时须归类为 recovery_progress_unconfirmed 而非误报 video_frozen。"""
+    clock = FakeClock()
+    start = clock.now
+    elapsed = lambda: clock.now - start
+    def media():
+        return 0.5 + elapsed()
+    def view():
+        t = elapsed()
+        return SimpleNamespace(available=t < 4.0, frame_seq=1 + int(min(t, 3.0) * 24))
+    monitor = SimpleNamespace(first_video_at=start, view=view)
+    pipe = SimpleNamespace(monitor=monitor, media_time=media, is_recording=lambda: True, wait_hook=None)
+    with pytest.raises(RecoveryTimeout) as error:
+        ContinuousPipeline.observe_restart(pipe, start + 25, clock.monotonic, clock.sleep)
+    assert error.value.reason == 'recovery_progress_unconfirmed'
+    assert error.value.progress['analyzer_available'] is False
 
 
 @pytest.mark.parametrize("outcome", ["首帧超时", "推进后停滞", "stop", "ended", "退出后停止", "退出后下播", "resume", "已离房"])
