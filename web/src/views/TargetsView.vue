@@ -203,7 +203,7 @@ async function remove(t: Target) {
           <span v-if="!notices(row).length">—</span>
         </template>
       </el-table-column>
-      <el-table-column label="操作" :min-width="onLocalConsole() ? 290 : 220" :fixed="mobile ? false : 'right'">
+      <el-table-column label="操作" :min-width="onLocalConsole() ? 360 : 290" :fixed="mobile ? false : 'right'">
         <template #default="{ row }">
           <el-tooltip content="后端会重新确认开播；已抑制或需要修正的主播同样可用" placement="top">
             <el-button size="small" :disabled="!canControl" :loading="ops.busy(row.id, 'record')" @click="record(row)">立即开录</el-button>
@@ -217,6 +217,9 @@ async function remove(t: Target) {
           >
             停止本场
           </el-button>
+          <router-link :to="{ path: '/rooms', query: { target_id: row.id } }" class="room-shortcut-link">
+            <el-button size="small">房间数据</el-button>
+          </router-link>
           <el-button v-if="onLocalConsole()" size="small" @click="openPosting(row)">自动投稿</el-button>
           <el-button size="small" type="danger" :disabled="!canControl" :loading="ops.busy(row.id, 'remove')" @click="remove(row)">删除</el-button>
         </template>

@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import logging
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Path as ApiPath
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -18,6 +19,10 @@ from src.companion.credentials import (
     sanitize_cookie,
     verify_cookie_live,
 )
+from src.orchestrator.desktop import reveal_in_file_manager
+from src.orchestrator.storage import ControlError
+
+logger = logging.getLogger(__name__)
 
 LOCAL_COMPANION_BASE = "/api/local/companion"
 CONSOLE_HOST = "127.0.0.1:8000"
@@ -83,7 +88,11 @@ def install_companion_api(app, config, manager):
             return await handler(req)
         if not is_local_console_request(req):
             return _failure("local_only", "请在录制机打开 http://127.0.0.1:8000", 403)
-        if req.method in ("POST", "PUT") and req.url.path != LOCAL_COMPANION_BASE + "/credential/verify":
+        if (
+            req.method in ("POST", "PUT")
+            and req.url.path != LOCAL_COMPANION_BASE + "/credential/verify"
+            and not req.url.path.endswith("/open-folder")
+        ):
             content_type = req.headers.get("content-type", "").split(";")[0].strip().lower()
             if content_type != "application/json":
                 return _failure("invalid_request", "伴随采集本机设置需要 JSON 请求", 415)
@@ -91,6 +100,8 @@ def install_companion_api(app, config, manager):
             response = await handler(req)
         except CredentialError as exc:
             return _failure(exc.code, str(exc), exc.status)
+        except ControlError as exc:
+            return _failure(exc.code, exc.message, exc.status)
         except ValueError as exc:
             return _failure("invalid_parameters", str(exc), 422)
         response.headers["Cache-Control"] = "no-store"
@@ -173,5 +184,21 @@ def install_companion_api(app, config, manager):
         )
         manager.notify_credential_updated()
         return {"credential": saved}
+
+    @router.post("/rooms/{target_id}/{room_id}/open-folder")
+    async def open_room_folder(
+        target_id: str = ApiPath(min_length=1, max_length=128),
+        room_id: str = ApiPath(min_length=1, max_length=128),
+    ):
+        reader = getattr(app.state, "companion_reader", None)
+        if reader is None:
+            raise ControlError("service_unavailable", "房间数据读取服务尚未就绪", 503)
+        dir_path = await asyncio.to_thread(reader.resolve_room_folder, target_id, room_id)
+        try:
+            await asyncio.to_thread(reveal_in_file_manager, dir_path, False)
+        except Exception as exc:
+            logger.warning("拉起宿主机文件管理器失败: %s", exc, exc_info=True)
+            raise ControlError("desktop_open_failed", "无法启动录制机文件管理器，请查看服务日志", 500) from exc
+        return {"status": "succeeded", "file_path": str(dir_path), "folder_path": str(dir_path), "revealed": True}
 
     app.include_router(router)

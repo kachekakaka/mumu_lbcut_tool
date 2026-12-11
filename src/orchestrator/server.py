@@ -179,9 +179,11 @@ def create_app(config, runtime=None, *, platform=None, companion_transport=None)
     app.state.runtime = runtime
     from src.companion.manager import CompanionManager
     from src.orchestrator.companion_api import install_companion_api
+    from src.orchestrator.companion_rooms_api import install_companion_rooms_api
     app.state.companion_manager = CompanionManager(runtime, transport=companion_transport)
     install_api(app, runtime)
     install_companion_api(app, config, app.state.companion_manager)
+    install_companion_rooms_api(app, runtime)
     from src.orchestrator.segment_upload_api import install_uploads
     install_uploads(app, config, runtime, platform)
 

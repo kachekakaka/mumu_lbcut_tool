@@ -6,7 +6,7 @@ body { font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei",
 .status { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .el-aside { background: #fff; border-right: 1px solid #e4e7ed; }
 .el-main { padding: 12px 16px; min-width: 0; }
-.mobile-nav { margin-bottom: 8px; overflow-x: auto; }
+.mobile-nav { margin-bottom: 8px; overflow-x: auto; overflow-y: hidden; }
 .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; }
 .muted { color: #909399; font-size: 12px; }
 .gap-left { margin-left: 6px; }
@@ -24,8 +24,57 @@ body { font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei",
 .copy-text { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; }
 .copy-value { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .focus-row td { background: #fdf6ec !important; }
-.section-head { display: flex; align-items: center; justify-content: space-between; margin-top: 12px; }
+.section-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-top: 12px; }
 .section-head h4 { margin: 8px 0; }
+.section-head-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.room-shortcut-link { text-decoration: none; display: inline-block; margin-left: 6px; }
+.room-shortcut-link:first-child { margin-left: 0; }
+.rooms-layout { display: grid; grid-template-columns: 276px minmax(0, 1fr); gap: 12px; align-items: start; }
+.rooms-sidebar { background: #fff; border: 1px solid #e4e7ed; border-radius: 6px; padding: 10px; max-height: calc(100vh - 88px); display: flex; flex-direction: column; gap: 8px; position: sticky; top: 10px; }
+.rooms-sidebar-head { display: flex; flex-direction: column; gap: 6px; }
+.rooms-sidebar-filters { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.room-list { display: flex; flex-direction: column; gap: 6px; overflow-y: auto; padding-right: 2px; }
+.room-list-item { text-align: left; border: 1px solid #e4e7ed; background: #fff; border-radius: 6px; padding: 8px 10px; cursor: pointer; display: flex; flex-direction: column; gap: 4px; transition: border-color 0.15s, background-color 0.15s; }
+.room-list-item:hover { border-color: #409eff; background: #f5f9ff; }
+.room-list-item.active { border-color: #409eff; background: #ecf5ff; }
+.room-item-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.room-item-name { font-weight: 600; font-size: 13px; color: #303133; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.room-item-meta, .room-item-counts { display: flex; flex-wrap: wrap; gap: 8px; }
+.rooms-main { min-width: 0; display: flex; flex-direction: column; gap: 10px; }
+.room-header-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; background: #fff; border: 1px solid #e4e7ed; border-radius: 6px; padding: 10px 14px; }
+.room-header-info { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.room-title { margin: 0; font-size: 17px; font-weight: 600; }
+.room-header-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.room-metric-cards { grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); }
+.metric-gold { color: #d48806; }
+.room-section-card { border-radius: 6px; }
+.room-section-card .section-head { margin-top: 0; margin-bottom: 8px; }
+.trend-head, .rank-head { align-items: center; }
+.trend-title-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }
+.trend-controls, .msg-right-controls, .rank-tabs, .rank-stepper { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.trend-chart-wrap { width: 100%; }
+.trend-chart-canvas { width: 100%; height: 300px; }
+.empty-chart { height: 140px; display: flex; align-items: center; justify-content: center; border: 1px dashed #dcdfe6; border-radius: 6px; }
+.msg-filter-bar { justify-content: space-between; }
+.type-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.active-filter-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.user-filter-link { border: none; background: transparent; color: #409eff; padding: 0; font: inherit; cursor: pointer; text-align: left; }
+.user-filter-link:hover { text-decoration: underline; }
+.gift-text { color: #b88230; font-weight: 500; }
+.seg-chip { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; color: #606266; }
+.rank-seq-select { width: 250px; }
+.rank-history-banner { background: #fdf6ec; color: #b88230; font-size: 12px; padding: 6px 10px; border-radius: 4px; margin-bottom: 8px; }
+.rank-group-summary { margin-bottom: 8px; }
+.rank-split { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.rank-sub-title { margin: 0 0 6px; font-size: 13px; color: #606266; }
+.rank-row-new td { background: #fdf6ec !important; }
+.rank-row-up td { background: #f0f9eb !important; }
+.rank-row-down td { background: #fef0f0 !important; }
+.mobile-room-picker { background: #fff; border: 1px solid #e4e7ed; border-radius: 6px; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+.mobile-msg-list { display: flex; flex-direction: column; gap: 8px; }
+.mobile-msg-item { border: 1px solid #ebeef5; border-radius: 6px; padding: 8px 10px; background: #fafafa; display: flex; flex-direction: column; gap: 4px; }
+.mobile-msg-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+.mobile-msg-body { font-size: 13px; word-break: break-word; }
 .log-text { background: #1e1e1e; color: #d4d4d4; padding: 8px; font-size: 12px; white-space: pre-wrap; word-break: break-all; max-height: 70vh; overflow: auto; }
 .op-card { margin-bottom: 8px; }
 .op-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
@@ -37,4 +86,9 @@ h3 { margin: 16px 0 8px; font-size: 15px; }
   .el-main { padding: 8px; }
   .metric { font-size: 22px; }
   .el-date-editor.el-input__wrapper { width: 100% !important; }
+  .rooms-layout { grid-template-columns: minmax(0, 1fr); }
+  .room-metric-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .trend-chart-canvas { height: 240px; }
+  .rank-split { grid-template-columns: minmax(0, 1fr); }
+  .rank-seq-select { width: 100%; }
 }

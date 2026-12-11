@@ -25,7 +25,7 @@ New-Item -ItemType Directory -Path $TestRoot | Out-Null
 py -3.11 -m pytest tests -q -p no:cacheprovider --basetemp "$TestRoot/work" --junitxml "$TestRoot/results.xml"
 ```
 
-定向回归时将 `tests` 替换为具体文件（例如 `tests/test_recording_resume_tail.py`）。全部 57 个后端测试文件按领域索引如下：
+定向回归时将 `tests` 替换为具体文件（例如 `tests/test_recording_resume_tail.py`）。全部 58 个后端测试文件按领域索引如下：
 
 | 领域 | 测试文件 | 验证边界 |
 | --- | --- | --- |
@@ -33,7 +33,7 @@ py -3.11 -m pytest tests -q -p no:cacheprovider --basetemp "$TestRoot/work" --ju
 | 调度与控制台核心 | `test_console_api.py`、`test_console_controls.py`、`test_scheduler_integration.py`、`test_quality_delivery.py` | FastAPI 参数与响应契约、分页筛选、北京时间统计、告警、桌面定位、日志尾部、静态托管；真实 SQLite 本场意图、失败退避、命令原子性与幂等、跨来源迟到观测、强制 `event_id` 去重与迟到质量回标 |
 | 控制台进程与查询隔离 | `test_console_browser.py`、`test_console_lifecycle.py`、`test_console_query_process.py`、`test_real_process_delivery.py` | 浏览器就绪打开与关闭守卫；Windows 宿主端口/锁冲突、信号回收与 11 槽查询进程 Job Object 隔离；分阶段阻塞、IPC 截断与超时回收；真实 Worker 句柄、事件回放与 SQLite 故障恢复 |
 | 切片归档与上传交接 | `test_recording_archive.py`、`test_archive_retry.py`、`test_segment_uploads.py`、`test_session_deliveries.py`、`test_room_merge_window.py` | 跨午夜与 `<YYYY-MM-DD_HHMM>_<room_id>` 场次目录归口、同房号顺延片号、自然下播合场静默等待期与超期复播转待核对、中断片与待核对原片保存、原盘缺失重试归档；与录制台账共用 SQLite 的本机上传保护、真实 YAML 与录像引用、部署绑定与幂等查回；开录标题冻结、跨任务分 P 顺序、关闭开关与手动入口竞争 |
-| 场次伴随采集 | `test_companion_capture.py` | 协议签名（QuickJS 沙箱）与 `OwnRoom.room_ids` 解码、7 类互动消息与点赞过滤、无哈希榜单精确结构变更判定与下播空榜保护、单账号串行门禁与 429/401 恢复、跨重试续采、无视频场次归口、主控重启缺口续写与本机 `local_only` 凭据安全边界 |
+| 场次伴随采集 | `test_companion_capture.py`、`test_companion_rooms_api.py` | 协议签名（QuickJS 沙箱）与 `OwnRoom.room_ids` 解码、7 类互动消息与点赞过滤、无哈希榜单精确结构变更判定与下播空榜保护、单账号串行门禁与 429/401 恢复、跨重试续采、无视频场次归口、主控重启缺口续写与本机 `local_only` 凭据安全边界；单场房间数据归口列表、无哈希增量缓存、残缺尾行容错、连击折叠估算、分钟趋势桶、切片偏移映射、榜单历史升降 diff 及本机打开目录守卫 |
 | Worker 生命周期与恢复 | `test_worker_cli.py`、`test_worker_controller.py`、`test_worker_state_machine.py`、`test_worker_lifecycle_state.py`、`test_worker_events.py`、`test_worker_cleanup.py`、`test_worker_startup_gate.py`、`test_recording_resume_tail.py`、`test_t26_recovery.py`、`test_task_diagnostics.py` | CLI 参数与合法身份校验；状态机单向迁移、有界告警队列与退出顺序；stdout 断管切日志补账；收尾强制关闭抖音边界；开录三轮窗口门禁；同任务断线续录、滚动冷却、60 秒下播尾片与回房首帧失败重试；诊断日志按分钟汇总与实时开关 |
 | 导航、身份与画面监测 | `test_room_locator.py`、`test_worker_navigator.py`、`test_navigation_budget.py`、`test_identity_stability.py`、`test_runtime_identity.py`、`test_preflight_gate_popup.py`、`test_live_surface_probe.py`、`test_worker_watchdog.py`、`test_stream_monitor.py`、`test_continuous_and_overlay.py` | 目标定位与资料页回退、共享总预算、双标识稳定复核与冲突宽限；运行期 10 秒周期只读身份核验与风险区间回标；弹窗白名单安全消解；窗口焦点/首页 1.5 秒复查与面板遮挡关闭；看门狗分级动作与录像流冻结/静止/低帧率判定 |
 | 真实媒体与传输 | `test_pinned_media_tools.py`、`test_segment_integrity.py`、`test_aac_without_keyflag.py`、`test_continuous_real_transport.py`、`test_stream_monitor_media.py` | 固定 FFmpeg/ffprobe 校验；fMP4 无重编码整理与双轨首尾解码；无关键帧标记 AAC-LC 逐包与 DTS 校验；真实 Windows 命名管道传输、总时长封口与分析进程重建 |
@@ -52,7 +52,7 @@ npm test            # Vitest 单元与组件测试
 npm run build       # 生产构建（输出至 web/dist/）
 ```
 
-前端 13 个测试文件覆盖：`client.test.ts`（HTTP 客户端与错误封装）、`commands.test.ts`（命令轮询与去重状态）、`companion.test.ts`（本机/局域网伴随配置隔离、脱敏凭据提交流程与任务详情伴随卡片）、`format.test.ts`（时长/时间/数值格式化）、`instances.test.ts`（实例状态与筛选）、`jobs.test.ts`（任务展示与恢复原因）、`job_identity.test.ts`（运行期身份、风险保留与完整性失败展示）、`labels.test.ts`（状态/原因映射防原型污染与前缀回退）、`quality_flags.test.ts`（质量标记分组汇总与未知时间展示）、`segments.test.ts`（切片筛选、分组与桌面定位交互）、`session_posting.test.ts`（主播整场自动投稿设置、状态与等待合场倒计时展示）、`upload.test.ts`（本机切片上传列与操作状态）、`upload_panel.test.ts`（内嵌上传平台面板切换与延迟响应保护）。
+前端 14 个测试文件覆盖：`client.test.ts`（HTTP 客户端与错误封装）、`commands.test.ts`（命令轮询与去重状态）、`companion.test.ts`（本机/局域网伴随配置隔离、脱敏凭据提交流程与任务详情伴随卡片及房间数据直达链接）、`format.test.ts`（时长/时间/数值格式化）、`instances.test.ts`（实例状态与筛选）、`jobs.test.ts`（任务展示与恢复原因）、`job_identity.test.ts`（运行期身份、风险保留与完整性失败展示）、`labels.test.ts`（状态/原因映射防原型污染与前缀回退）、`quality_flags.test.ts`（质量标记分组汇总与未知时间展示）、`rooms.test.ts`（房间数据纯逻辑格式化、ECharts 双轴与切片/缺口配置、时间定位、观众筛选、在播 5 秒自动刷新暂停、榜单历史切换与非本机隐藏桌面按钮）、`segments.test.ts`（切片筛选、分组与桌面定位交互）、`session_posting.test.ts`（主播整场自动投稿设置、状态与等待合场倒计时展示）、`upload.test.ts`（本机切片上传列与操作状态）、`upload_panel.test.ts`（内嵌上传平台面板切换与延迟响应保护）。
 
 组件测试使用 jsdom 与接口替身，不替代录制机真实桌面操作、跨设备网络连通或真实手机布局验收。
 

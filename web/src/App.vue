@@ -26,8 +26,11 @@ const NAV = [
   { path: '/targets', label: '主播' },
   { path: '/jobs', label: '任务' },
   { path: '/segments', label: '切片' },
+  { path: '/rooms', label: '房间数据' },
   { path: '/uploads', label: '上传平台' },
 ]
+
+const activeNav = computed(() => (route.path.startsWith('/rooms') ? '/rooms' : route.path))
 
 const serviceWarning = computed(() => {
   const s = connection.system
@@ -75,12 +78,12 @@ onUnmounted(() => {
     <el-alert v-else-if="serviceWarning" type="warning" :closable="false" show-icon :title="serviceWarning" />
     <el-container>
       <el-aside v-if="!mobile" width="120px">
-        <el-menu router :default-active="route.path">
+        <el-menu router :default-active="activeNav">
           <el-menu-item v-for="n in NAV" :key="n.path" :index="n.path">{{ n.label }}</el-menu-item>
         </el-menu>
       </el-aside>
       <el-main>
-        <el-menu v-if="mobile" router mode="horizontal" :default-active="route.path" :ellipsis="false" class="mobile-nav">
+        <el-menu v-if="mobile" router mode="horizontal" :default-active="activeNav" :ellipsis="false" class="mobile-nav">
           <el-menu-item v-for="n in NAV" :key="n.path" :index="n.path">{{ n.label }}</el-menu-item>
         </el-menu>
         <el-alert v-if="pageError" type="error" :closable="false" show-icon :title="`数据读取失败：${pageError}`" />

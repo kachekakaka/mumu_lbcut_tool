@@ -149,15 +149,24 @@ watch([tick, segPage], () => void load())
       <template v-if="job.companion">
         <div class="section-head">
           <h4>本场伴随采集</h4>
-          <el-button
-            v-if="job.companion.directory"
-            size="small"
-            :disabled="connection.ok !== true || openingCompanion"
-            :loading="openingCompanion"
-            @click="openCompanionFolder(job.id)"
-          >
-            打开目录
-          </el-button>
+          <div class="section-head-actions">
+            <router-link
+              v-if="job.companion.room_id"
+              :to="`/rooms/${encodeURIComponent(job.target_id)}/${encodeURIComponent(job.companion.room_id)}`"
+              class="room-shortcut-link"
+            >
+              <el-button size="small" type="primary" plain>查看房间数据</el-button>
+            </router-link>
+            <el-button
+              v-if="job.companion.directory"
+              size="small"
+              :disabled="connection.ok !== true || openingCompanion"
+              :loading="openingCompanion"
+              @click="openCompanionFolder(job.id)"
+            >
+              打开目录
+            </el-button>
+          </div>
         </div>
         <el-descriptions :column="2" size="small" border>
           <el-descriptions-item label="采集状态">

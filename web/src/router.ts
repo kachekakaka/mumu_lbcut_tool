@@ -13,6 +13,8 @@ export const router = createRouter({
     { path: '/targets', component: TargetsView },
     { path: '/jobs', component: JobsView },
     { path: '/segments', component: SegmentsView },
+    { path: '/rooms', component: () => import('./views/RoomsView.vue') },
+    { path: '/rooms/:targetId/:roomId', component: () => import('./views/RoomsView.vue') },
     { path: '/accounts', component: () => import('./views/UploadsView.vue'), meta: { uploadPage: 'accounts' } },
     { path: '/uploads', component: () => import('./views/UploadsView.vue'), meta: { uploadPage: 'overview' } },
     { path: '/uploads/works/:workId?', component: () => import('./views/UploadsView.vue'), meta: { uploadPage: 'works' } },

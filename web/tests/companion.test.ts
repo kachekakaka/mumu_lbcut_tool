@@ -162,10 +162,15 @@ describe('伴随采集本机设置与状态展示', () => {
     const wrapper = mount(JobDetail, {
       attachTo: document.body,
       props: { jobId: 'job-1' },
-      global: { plugins: [ElementPlus], stubs: { RouterLink: true } },
+      global: {
+        plugins: [ElementPlus],
+        stubs: { RouterLink: { props: ['to'], template: '<a class="router-link-stub" :data-to="to"><slot /></a>' } },
+      },
     })
     await flushPromises()
     expect(wrapper.text()).toContain('本场伴随采集')
+    expect(wrapper.text()).toContain('查看房间数据')
+    expect(wrapper.get('.router-link-stub').attributes('data-to')).toBe('/rooms/t-1/1200')
     expect(wrapper.text()).toContain('采集中')
     expect(wrapper.text()).toContain('42 条')
     expect(wrapper.text()).toContain('变更 3 次')

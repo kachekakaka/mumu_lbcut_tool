@@ -1,0 +1,138 @@
+"""房间数据只读可视化接口（局域网免登录只读访问，绝不暴露网页采集凭据）。"""
+
+from __future__ import annotations
+
+import asyncio
+
+from typing import Literal
+
+from fastapi import APIRouter, Path, Request
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+
+from src.companion.reader import ALL_EVENT_TYPES, CompanionRoomReader
+from src.orchestrator.storage import ControlError
+
+
+class _StrictQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+
+class RoomsListQuery(_StrictQuery):
+    target_id: str | None = Field(default=None, max_length=128)
+    q: str | None = Field(default=None, max_length=200)
+    live_only: bool | None = None
+    limit: int = Field(default=50, ge=1, le=200)
+    offset: int = Field(default=0, ge=0)
+
+
+class SummaryQuery(_StrictQuery):
+    bucket_sec: int = 60
+
+    @model_validator(mode="after")
+    def _validate_bucket(self) -> "SummaryQuery":
+        if self.bucket_sec not in (60, 300):
+            raise ValueError("bucket_sec 仅支持 60 或 300")
+        return self
+
+
+class RankQuery(_StrictQuery):
+    change_seq: int | None = Field(default=None, ge=1)
+
+
+class MessagesQuery(_StrictQuery):
+    types: str | None = Field(default=None, max_length=200)
+    collapse_gifts: bool = True
+    q: str | None = Field(default=None, max_length=200)
+    user_key: str | None = Field(default=None, max_length=256)
+    from_time: float | None = None
+    to_time: float | None = None
+    order: Literal["asc", "desc"] = "desc"
+    limit: int = Field(default=100, ge=1, le=500)
+    offset: int = Field(default=0, ge=0)
+
+    @model_validator(mode="after")
+    def _validate_extra(self) -> "MessagesQuery":
+        if self.from_time is not None and self.to_time is not None and self.from_time >= self.to_time:
+            raise ValueError("开始时间必须早于结束时间")
+        if self.types is not None and self.types.strip() != "":
+            allowed = set(ALL_EVENT_TYPES)
+            parts = [p.strip() for p in self.types.split(",") if p.strip()]
+            bad = [p for p in parts if p not in allowed]
+            if bad:
+                raise ValueError(f"不支持的消息类型：{', '.join(bad)}")
+        return self
+
+    def parsed_types(self) -> set[str] | None:
+        if self.types is None or self.types.strip() == "":
+            return None
+        return {p.strip() for p in self.types.split(",") if p.strip()}
+
+
+def _parse_query(request: Request, model_cls):
+    params = dict(request.query_params)
+    try:
+        return model_cls.model_validate(params)
+    except ValidationError as exc:
+        raise ControlError("invalid_parameters", "请求参数不合法", 422) from exc
+
+
+def install_companion_rooms_api(app, runtime) -> CompanionRoomReader:
+    reader = CompanionRoomReader(runtime)
+    app.state.companion_reader = reader
+    router = APIRouter(prefix="/api/companion/rooms")
+
+    @router.get("")
+    async def list_rooms(request: Request):
+        q = _parse_query(request, RoomsListQuery)
+        return await asyncio.to_thread(
+            reader.list_rooms,
+            target_id=q.target_id,
+            q=q.q,
+            live_only=q.live_only,
+            limit=q.limit,
+            offset=q.offset,
+        )
+
+    @router.get("/{target_id}/{room_id}/summary")
+    async def room_summary(
+        request: Request,
+        target_id: str = Path(min_length=1, max_length=128),
+        room_id: str = Path(min_length=1, max_length=128),
+    ):
+        q = _parse_query(request, SummaryQuery)
+        return await asyncio.to_thread(reader.get_summary, target_id, room_id, bucket_sec=q.bucket_sec)
+
+    @router.get("/{target_id}/{room_id}/messages")
+    async def room_messages(
+        request: Request,
+        target_id: str = Path(min_length=1, max_length=128),
+        room_id: str = Path(min_length=1, max_length=128),
+    ):
+        q = _parse_query(request, MessagesQuery)
+        return await asyncio.to_thread(
+            reader.get_messages,
+            target_id,
+            room_id,
+            types=q.parsed_types(),
+            collapse_gifts=q.collapse_gifts,
+            q=q.q,
+            user_key=q.user_key,
+            from_time=q.from_time,
+            to_time=q.to_time,
+            order=q.order,
+            limit=q.limit,
+            offset=q.offset,
+        )
+
+    @router.get("/{target_id}/{room_id}/ranks/{source}")
+    async def room_ranks(
+        request: Request,
+        target_id: str = Path(min_length=1, max_length=128),
+        room_id: str = Path(min_length=1, max_length=128),
+        source: Literal["thousand", "audience34"] = Path(...),
+    ):
+        q = _parse_query(request, RankQuery)
+        return await asyncio.to_thread(reader.get_ranks, target_id, room_id, source, change_seq=q.change_seq)
+
+    app.include_router(router)
+    return reader

@@ -1,0 +1,221 @@
+import { request, type Query } from './client'
+import { localCompanionRequest } from './companion'
+import type { OpenFolderResponse, Page, Reason } from './types'
+
+export type CompanionEventType = 'chat' | 'emoji_chat' | 'gift' | 'light_gift' | 'member' | 'social' | 'fansclub'
+
+export interface RoomListItem {
+  target_id: string
+  room_id: string
+  nickname: string | null
+  web_rid: string | null
+  is_live: boolean
+  state: string
+  started_at: number | null
+  ended_at: number | null
+  updated_at: number
+  message_count: number
+  thousand_updated_at: number | null
+  thousand_changes: number
+  audience34_updated_at: number | null
+  audience34_changes: number
+  gap_count: number
+  segment_count: number
+  has_directory: boolean
+  last_error: Reason | null
+}
+
+export interface RoomBucket {
+  bucket_start: number
+  chat_count: number
+  gift_count: number
+  gift_diamonds: number
+  member_count: number
+  other_count: number
+  peak_room_members: number | null
+}
+
+export interface RoomSegmentSpan {
+  session_index: number | null
+  file_name: string
+  started_at: number | null
+  ended_at: number | null
+  duration_sec: number | null
+}
+
+export interface RoomGapSpan {
+  started_at: number | null
+  ended_at: number | null
+  duration_sec: number
+  reason: string
+}
+
+export interface RoomSummaryResponse {
+  room: {
+    target_id: string
+    room_id: string
+    nickname: string | null
+    web_rid: string | null
+    is_live: boolean
+    state: string
+    directory_ready: boolean
+    started_at: number | null
+    ended_at: number | null
+    duration_sec: number | null
+    data_updated_at: number
+    thousand_changes: number
+    audience34_changes: number
+    last_error: Reason | null
+    has_partial_line_skipped: boolean
+  }
+  metrics: {
+    chat_count: number
+    emoji_chat_count: number
+    total_chat_count: number
+    standard_gift_groups: number
+    light_gift_count: number
+    standard_gift_diamonds: number
+    light_gift_diamonds: number
+    estimated_total_diamonds: number
+    gift_sender_count: number
+    member_events: number
+    unique_member_users: number
+    social_count: number
+    fansclub_count: number
+    thousand_count: number
+    thousand_online_count: number
+    audience34_count: number
+    gap_count: number
+    gap_total_sec: number
+    total_messages: number
+  }
+  type_counts: Record<CompanionEventType, number>
+  bucket_sec: 60 | 300
+  buckets: RoomBucket[]
+  segments: RoomSegmentSpan[]
+  gaps: RoomGapSpan[]
+  generated_at: number
+}
+
+export interface RoomUserInfo {
+  uid: string | null
+  sec_uid: string | null
+  webcast_uid: string | null
+  nickname: string | null
+  desensitized_nickname: string | null
+  mystery_man: number | null
+}
+
+export interface GiftSummary {
+  effective_count: number
+  diamond_unit: number | null
+  estimated_diamonds: number | null
+  combo_finalized: boolean
+  frame_count: number
+  is_light_gift: boolean
+}
+
+export interface SegmentRef {
+  session_index: number | null
+  file_name: string
+  offset_sec: number
+}
+
+export interface RoomMessageItem {
+  seq: number
+  event_type: CompanionEventType
+  message_id: string | null
+  received_at: number | null
+  received_at_bj: string | null
+  platform_time: number | null
+  platform_time_unit: string | null
+  sender: RoomUserInfo | null
+  user_key: string | null
+  recipient: RoomUserInfo | null
+  content: string | null
+  detail: Record<string, unknown>
+  gift_summary: GiftSummary | null
+  segment_ref: SegmentRef | null
+}
+
+export interface RoomMessagesResponse {
+  items: RoomMessageItem[]
+  total: number
+  limit: number
+  offset: number
+  collapse_gifts: boolean
+  order: 'asc' | 'desc'
+  generated_at: number
+}
+
+export type RankSource = 'thousand' | 'audience34'
+export type RankDiffStatus = 'initial' | 'new' | 'up' | 'down' | 'same'
+
+export interface RankTimelineItem {
+  change_seq: number
+  observed_at: number | null
+  observed_at_bj: string | null
+  capture_phase: string
+  entry_count: number
+  added_count: number
+  moved_count: number
+}
+
+export interface RankEntry {
+  rank: string | null
+  uid: string | null
+  sec_uid: string | null
+  webcast_uid: string | null
+  nickname: string | null
+  hidden: boolean
+  score: string | null
+  exactly_score: string | null
+  score_description: string | null
+  gap_description: string | null
+  online?: boolean | null
+  user_key: string | null
+  diff_status: RankDiffStatus
+  prev_rank: string | null
+  rank_delta: number | null
+  score_changed: boolean
+  score_delta: number | null
+  online_changed?: boolean
+}
+
+export interface RankSnapshot {
+  change_seq: number
+  observed_at: number | null
+  observed_at_bj: string | null
+  capture_phase: string
+  groups?: { index: number; online: boolean | null; count: number }[]
+  platform_total?: string | null
+  has_more?: boolean | null
+  entries: RankEntry[]
+}
+
+export interface RoomRanksResponse {
+  source: RankSource
+  latest_checked_at: number | null
+  latest_changed_at: number | null
+  timeline: RankTimelineItem[]
+  snapshot: RankSnapshot | null
+  generated_at: number
+}
+
+const enc = (value: string) => encodeURIComponent(value)
+const get = <T>(path: string, query?: Query) => request<T>('GET', path, { query, timeoutMs: 15000 }).then((r) => r.data)
+
+export const roomsApi = {
+  list: (query?: Query) => get<Page<RoomListItem>>('/api/companion/rooms', query),
+  summary: (targetId: string, roomId: string, bucketSec: 60 | 300 = 60) =>
+    get<RoomSummaryResponse>(`/api/companion/rooms/${enc(targetId)}/${enc(roomId)}/summary`, { bucket_sec: bucketSec }),
+  messages: (targetId: string, roomId: string, query?: Query) =>
+    get<RoomMessagesResponse>(`/api/companion/rooms/${enc(targetId)}/${enc(roomId)}/messages`, query),
+  ranks: (targetId: string, roomId: string, source: RankSource, changeSeq?: number) =>
+    get<RoomRanksResponse>(
+      `/api/companion/rooms/${enc(targetId)}/${enc(roomId)}/ranks/${source}`,
+      changeSeq !== undefined ? { change_seq: changeSeq } : undefined,
+    ),
+  openFolder: (targetId: string, roomId: string) =>
+    localCompanionRequest<OpenFolderResponse>('POST', `/rooms/${enc(targetId)}/${enc(roomId)}/open-folder`),
+}
