@@ -127,8 +127,17 @@ def test_opening_title_is_frozen_and_replay_and_reused_rooms_stay_separate(tmp_p
         observe_room(store, target, ResolvedRoom("live-a", RoomStatus.ENDED), STARTED + 11)
         observe_room(store, target, ResolvedRoom("live-a", RoomStatus.ENDED), STARTED + 13)
         assert current(store, target)["status"] == "only_record"
+        # ADR 0025：同 room_id 未交单复播沿用原场次与已冻结标题；换新 room_id 才建立独立新场次。
         c = add_job(store, target, room(), STARTED + 14)
         start_clip(store, c, 1, tmp_path / "c.mp4", STARTED + 15)
+        assert current(store, target)["session_key"] == old
+        assert current(store, target)["title"] == "首片开录标题"
+        finish_clip(store, c, 1, tmp_path / "c.mp4", STARTED + 16)
+        finish_worker(store, c, STARTED + 17)
+        observe_room(store, target, ResolvedRoom("live-a", RoomStatus.ENDED), STARTED + 18)
+        observe_room(store, target, ResolvedRoom("live-a", RoomStatus.ENDED), STARTED + 30)
+        d = add_job(store, target, room(number="1300"), STARTED + 31)
+        start_clip(store, d, 1, tmp_path / "d.mp4", STARTED + 32)
         assert current(store, target)["session_key"] != old
         assert current(store, target)["title"] is None
     finally:
@@ -341,9 +350,11 @@ def test_live_room_change_closes_old_session_independently(delivery, posting, mi
         scheduler._reconcile_targets()
         finish_worker(store, new, STARTED+32)
         assert session(new)['close_reason'] == 'anchor_offline'
-        assert session(new)['status'] == ('checking' if posting else 'only_record')
+        assert session(new)['status'] == ('waiting_merge' if posting else 'only_record')
         if posting:
-            _, service = services()
+            _, service = services(clock=lambda: STARTED + 400)
+            service.advance_merge_windows()
+            assert session(new)['status'] == 'checking'
             for _ in range(2):
                 asyncio.run(service.deliver(session(new)))
             assert session(new)['status'] == 'delivered' and len(platform.tasks) == 1

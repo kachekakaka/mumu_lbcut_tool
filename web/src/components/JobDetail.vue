@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
+import { ElMessage } from 'element-plus'
 import { api } from '../api'
 import type { DiagnosticState, JobDetail, Segment } from '../api/types'
 import { fmtDuration, fmtFps, fmtTime } from '../format'
 import { endText, heartbeatAge, jobName, STALE_HEARTBEAT_SEC } from '../jobs'
-import { eventLabel, identityLabel, identityType, jobStatusLabel, jobStatusType, reasonLabel } from '../labels'
+import { companionStateLabel, companionStateType, eventLabel, identityLabel, identityType, jobStatusLabel, jobStatusType, reasonLabel } from '../labels'
 import { canControl, connection, errorText, tick } from '../poller'
 import { ops } from '../operations'
 import CopyText from './CopyText.vue'
@@ -22,10 +23,24 @@ const error = ref('')
 let busy = false
 const diagnostic = ref<DiagnosticState | null>(null)
 const controlling = ref(false)
+const openingCompanion = ref(false)
 let controlGeneration = 0
 
 function retryArchive(jobId: string) {
   ops.start('reconcile', jobId, '重试归档', (key) => api.retryArchive(jobId, key))
+}
+
+async function openCompanionFolder(jobId: string) {
+  if (connection.ok !== true || openingCompanion.value) return
+  openingCompanion.value = true
+  try {
+    await api.openCompanionFolder(jobId)
+    ElMessage.success('已发送打开伴随目录请求，请在录制机桌面确认')
+  } catch (err: any) {
+    ElMessage.error(err?.message || '打开伴随目录失败')
+  } finally {
+    setTimeout(() => { openingCompanion.value = false }, 1500)
+  }
 }
 
 async function control(enabled?: boolean) {
@@ -130,6 +145,43 @@ watch([tick, segPage], () => void load())
           </span>
         </el-descriptions-item>
       </el-descriptions>
+
+      <template v-if="job.companion">
+        <div class="section-head">
+          <h4>本场伴随采集</h4>
+          <el-button
+            v-if="job.companion.directory"
+            size="small"
+            :disabled="connection.ok !== true || openingCompanion"
+            :loading="openingCompanion"
+            @click="openCompanionFolder(job.id)"
+          >
+            打开目录
+          </el-button>
+        </div>
+        <el-descriptions :column="2" size="small" border>
+          <el-descriptions-item label="采集状态">
+            <el-tag :type="companionStateType(job.companion.state)" size="small">
+              {{ companionStateLabel(job.companion.state) }}
+            </el-tag>
+            <span v-if="!job.companion.enabled" class="muted gap-left">（主播开关已关闭）</span>
+          </el-descriptions-item>
+          <el-descriptions-item label="已记互动消息">{{ job.companion.message_count }} 条</el-descriptions-item>
+          <el-descriptions-item label="千钻排行">
+            变更 {{ job.companion.thousand_changes }} 次
+            <span class="muted gap-left">更新于 {{ fmtTime(job.companion.thousand_updated_at) }}</span>
+          </el-descriptions-item>
+          <el-descriptions-item label="34 榜单">
+            变更 {{ job.companion.audience34_changes }} 次
+            <span class="muted gap-left">更新于 {{ fmtTime(job.companion.audience34_updated_at) }}</span>
+          </el-descriptions-item>
+          <el-descriptions-item label="中断缺口">{{ job.companion.gap_count }} 次</el-descriptions-item>
+          <el-descriptions-item label="异常提示">
+            <span v-if="job.companion.last_error" class="warn-text">{{ reasonLabel(job.companion.last_error) }}</span>
+            <span v-else>—</span>
+          </el-descriptions-item>
+        </el-descriptions>
+      </template>
 
       <div class="section-head">
         <h4>最近事件</h4>

@@ -1,0 +1,496 @@
+"""互动消息 Protobuf 解码（过滤点赞）与榜单解析/无哈希业务变更判定。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+import gzip
+import json
+import re
+from typing import Any
+
+from .protocol import load_webcast_proto
+
+BEIJING = timezone(timedelta(hours=8))
+SCHEMA_VERSION = 1
+MAX_WIRE_FIELDS = 100_000
+MAX_LENGTH_DELIMITED_BYTES = 64 * 1024 * 1024
+MAX_RANK_ROWS = 2000
+
+SUPPORTED_METHODS: dict[str, tuple[str, str]] = {
+    "WebcastChatMessage": ("chat", "ChatMessage"),
+    "WebcastEmojiChatMessage": ("emoji_chat", "EmojiChatMessage"),
+    "WebcastGiftMessage": ("gift", "GiftMessage"),
+    "WebcastLightGiftMessage": ("light_gift", "LightGiftMessage"),
+    "WebcastMemberMessage": ("member", "MemberMessage"),
+    "WebcastSocialMessage": ("social", "SocialMessage"),
+    "WebcastFansclubMessage": ("fansclub", "FansclubMessage"),
+}
+
+
+class WireDecodeError(ValueError):
+    pass
+
+
+class RankParseError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class WireField:
+    number: int
+    wire_type: int
+    value: int | bytes
+
+
+def _read_varint(data: bytes, pos: int) -> tuple[int, int]:
+    value = 0
+    for shift in range(0, 70, 7):
+        if pos >= len(data):
+            raise WireDecodeError("varint 截断")
+        byte = data[pos]
+        pos += 1
+        value |= (byte & 0x7F) << shift
+        if byte < 0x80:
+            return value, pos
+    raise WireDecodeError("varint 超过 64 位限制")
+
+
+def parse_wire_fields(data: bytes) -> tuple[WireField, ...]:
+    pos = 0
+    fields: list[WireField] = []
+    while pos < len(data):
+        if len(fields) >= MAX_WIRE_FIELDS:
+            raise WireDecodeError("wire 字段数超过限制")
+        tag, pos = _read_varint(data, pos)
+        number, wire_type = tag >> 3, tag & 0x07
+        if number == 0:
+            raise WireDecodeError("wire 字段号不能为 0")
+        if wire_type == 0:
+            val, pos = _read_varint(data, pos)
+        elif wire_type == 1:
+            end = pos + 8
+            if end > len(data):
+                raise WireDecodeError("fixed64 截断")
+            val, pos = data[pos:end], end
+        elif wire_type == 2:
+            length, pos = _read_varint(data, pos)
+            if length > MAX_LENGTH_DELIMITED_BYTES or pos + length > len(data):
+                raise WireDecodeError("长度字段越界或截断")
+            val, pos = data[pos : pos + length], pos + length
+        elif wire_type == 5:
+            end = pos + 4
+            if end > len(data):
+                raise WireDecodeError("fixed32 截断")
+            val, pos = data[pos:end], end
+        else:
+            raise WireDecodeError(f"不支持的 wire type {wire_type}")
+        fields.append(WireField(number, wire_type, val))
+    return tuple(fields)
+
+
+def first_varint(data: bytes | None, field_number: int) -> int | None:
+    if not data:
+        return None
+    for f in parse_wire_fields(data):
+        if f.number == field_number and f.wire_type == 0:
+            return int(f.value)
+    return None
+
+
+def first_bytes(data: bytes | None, field_number: int) -> bytes | None:
+    if not data:
+        return None
+    for f in parse_wire_fields(data):
+        if f.number == field_number and f.wire_type == 2:
+            return bytes(f.value)
+    return None
+
+
+def _text(raw: bytes | None) -> str | None:
+    if raw is None:
+        return None
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _numeric_value(data: bytes | None, field_number: int) -> int | None:
+    if not data:
+        return None
+    val = first_varint(data, field_number)
+    if val is not None:
+        return val
+    text = _text(first_bytes(data, field_number))
+    return int(text) if text and text.isascii() and text.isdecimal() else None
+
+
+def format_bj_iso(timestamp: float) -> str:
+    return datetime.fromtimestamp(timestamp, tz=BEIJING).isoformat(timespec="milliseconds")
+
+
+def _extract_user(user_obj: Any, user_wire: bytes | None) -> dict[str, Any] | None:
+    if user_wire is None and user_obj is None:
+        return None
+    uid_var = first_varint(user_wire, 1) if user_wire else None
+    uid_str = _text(first_bytes(user_wire, 1)) if user_wire else None
+    uid = (
+        str(uid_var)
+        if uid_var is not None
+        else uid_str
+        or str(getattr(user_obj, "id_str", "") or getattr(user_obj, "id", "") or "")
+        or None
+    )
+    sec_uid = (_text(first_bytes(user_wire, 46)) if user_wire else None) or str(
+        getattr(user_obj, "sec_uid", "") or ""
+    ) or None
+    webcast_uid = (_text(first_bytes(user_wire, 73)) if user_wire else None) or str(
+        getattr(user_obj, "webcast_uid", "") or ""
+    ) or None
+    nickname = (_text(first_bytes(user_wire, 3)) if user_wire else None)
+    if nickname is None and user_obj is not None:
+        raw_nick = getattr(user_obj, "nickname", "")
+        nickname = str(raw_nick) if raw_nick else None
+    desensitized = _text(first_bytes(user_wire, 68)) if user_wire else None
+    mystery_man = first_varint(user_wire, 66) if user_wire else None
+    return {
+        "uid": uid,
+        "sec_uid": sec_uid,
+        "webcast_uid": webcast_uid,
+        "nickname": nickname,
+        "desensitized_nickname": desensitized,
+        "mystery_man": mystery_man,
+    }
+
+
+def _platform_time(payload: bytes, method: str) -> tuple[int | None, str | None]:
+    common = first_bytes(payload, 1)
+    raw = first_varint(common, 4) if common is not None else None
+    unit: str | None = "ms" if raw is not None else None
+    if method == "WebcastChatMessage" and raw in (None, 0):
+        event_time = first_varint(payload, 15)
+        if event_time is not None:
+            raw = event_time
+            unit = "s" if 946684800 <= raw < 4102444800 else "unknown"
+    elif method in ("WebcastGiftMessage", "WebcastLightGiftMessage") and raw is not None:
+        if 946684800 <= raw < 4102444800:
+            unit = "s"
+        elif 946684800000 <= raw < 4102444800000:
+            unit = "ms"
+        else:
+            unit = "unknown"
+    return raw, unit
+
+
+def parse_webcast_message(
+    raw_message: Any, *, room_id: str, received_at: float
+) -> dict[str, Any] | None:
+    """解析单条 Response.messages 条目；显式过滤点赞与范围外消息。"""
+    method = str(getattr(raw_message, "method", "") or "")
+    if method == "WebcastLikeMessage" or method not in SUPPORTED_METHODS:
+        return None
+    event_type, class_name = SUPPORTED_METHODS[method]
+    proto = load_webcast_proto()
+    cls = proto.get(class_name)
+    if cls is None:
+        return None
+    payload = bytes(raw_message.payload)
+    decoded = cls()
+    decoded.ParseFromString(payload)
+
+    msg_id_val = getattr(raw_message, "msg_id", 0)
+    message_id = str(msg_id_val) if isinstance(msg_id_val, int) and not isinstance(msg_id_val, bool) and msg_id_val > 0 else None
+    ptime, punit = _platform_time(payload, method)
+    common = first_bytes(payload, 1)
+    msg_room = first_varint(common, 3) if common is not None else None
+    effective_room = str(msg_room) if msg_room else room_id
+
+    sender: dict[str, Any] | None = None
+    recipient: dict[str, Any] | None = None
+    content: str | None = None
+    detail: dict[str, Any] = {}
+
+    if method == "WebcastChatMessage":
+        sender = _extract_user(decoded.user, first_bytes(payload, 2))
+        content = str(decoded.content)
+    elif method == "WebcastEmojiChatMessage":
+        sender = _extract_user(decoded.user, first_bytes(payload, 2))
+        text = str(decoded.default_content or "")
+        if not text and decoded.emoji_content.default_pattern:
+            pieces = decoded.emoji_content.pieces
+
+            def _replace(match: re.Match[str]) -> str:
+                idx = int(match.group(1))
+                if idx < len(pieces):
+                    return pieces[idx].string_value or pieces[idx].user_value.user.nickname or "[表情]"
+                return "[表情]"
+
+            text = re.sub(r"\{(\d+)(?::[^}]+)?\}", _replace, decoded.emoji_content.default_pattern)
+        content = text or "[表情]"
+        detail = {"emoji_id": str(decoded.emoji_id) if decoded.emoji_id else None}
+    elif method == "WebcastGiftMessage":
+        sender = _extract_user(decoded.user, first_bytes(payload, 7))
+        recipient = _extract_user(decoded.to_user, first_bytes(payload, 8)) if first_bytes(payload, 8) is not None else None
+        gift_wire = first_bytes(payload, 15)
+        gift_name = str(decoded.gift.name) or None
+        content = gift_name
+        detail = {
+            "gift_id": _numeric_value(payload, 2),
+            "gift_name": gift_name,
+            "diamond_count": _numeric_value(gift_wire, 12),
+            "gift_type": _numeric_value(gift_wire, 11),
+            "group_id": _numeric_value(payload, 11),
+            "group_count": _numeric_value(payload, 4),
+            "repeat_count": _numeric_value(payload, 5),
+            "combo_count": _numeric_value(payload, 6),
+            "total_count": _numeric_value(payload, 29),
+            "repeat_end": val if (val := _numeric_value(payload, 9)) is not None else int(decoded.repeat_end),
+        }
+    elif method == "WebcastLightGiftMessage":
+        gift_info_wire = first_bytes(payload, 7)
+        gift_struct_wire = first_bytes(payload, 13)
+        gift_name = str(decoded.gift_struct.name) or None
+        content = gift_name
+        gift_id = (
+            int(decoded.gift_info.gift_id)
+            if gift_info_wire is not None and decoded.gift_info.gift_id
+            else _numeric_value(gift_struct_wire, 5)
+        )
+        diamond_count = _numeric_value(gift_struct_wire, 12)
+        if diamond_count is None and gift_struct_wire is not None and decoded.gift_struct.diamond_count:
+            diamond_count = int(decoded.gift_struct.diamond_count)
+        detail = {
+            "gift_id": gift_id,
+            "gift_name": gift_name,
+            "diamond_count": diamond_count,
+            "group_count": _numeric_value(payload, 2),
+            "repeat_count": _numeric_value(payload, 3),
+            "combo_count": _numeric_value(payload, 4),
+            "to_user_id": str(val) if (val := _numeric_value(payload, 5)) is not None else None,
+            "count": _numeric_value(payload, 10),
+            "sender_unavailable": True,
+        }
+    elif method == "WebcastMemberMessage":
+        sender = _extract_user(decoded.user, first_bytes(payload, 2))
+        action = _numeric_value(payload, 10)
+        content = "来了" if action == 1 else (str(decoded.action_description) or None)
+        detail = {
+            "action": action,
+            "enter_type": _numeric_value(payload, 9),
+            "member_count": _numeric_value(payload, 3),
+        }
+    elif method == "WebcastSocialMessage":
+        sender = _extract_user(decoded.user, first_bytes(payload, 2))
+        action = int(decoded.action)
+        kind = {1: "follow", 3: "share"}.get(action, "other")
+        content = {1: "关注了主播", 3: "分享了直播间"}.get(action, f"社交互动({action})")
+        detail = {"action": action, "kind": kind}
+    elif method == "WebcastFansclubMessage":
+        sender = _extract_user(decoded.user, first_bytes(payload, 4))
+        action = _numeric_value(payload, 2)
+        content = str(decoded.content) or "粉丝团通知"
+        detail = {"action": action}
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "event_type": event_type,
+        "method": method,
+        "message_id": message_id,
+        "room_id": effective_room,
+        "platform_time": ptime,
+        "platform_time_unit": punit,
+        "received_at": received_at,
+        "received_at_bj": format_bj_iso(received_at),
+        "sender": sender,
+        "recipient": recipient,
+        "content": content,
+        "detail": detail,
+    }
+
+
+@dataclass(frozen=True)
+class DecodedPushFrame:
+    log_id: int
+    payload_type: str
+    need_ack: bool
+    internal_ext: str
+    cursor: str
+    messages: tuple[Any, ...]
+
+
+def decode_push_frame(frame_bytes: bytes) -> DecodedPushFrame:
+    """解码 WebSocket 二进制 PushFrame，解压 gzip 并解析内部 Response。"""
+    proto = load_webcast_proto()
+    frame = proto.PushFrame()
+    frame.ParseFromString(frame_bytes)
+    payload = bytes(frame.payload)
+    if not payload:
+        return DecodedPushFrame(int(frame.logId), str(frame.payloadType), False, "", "", ())
+    if payload.startswith(b"\x1f\x8b"):
+        payload = gzip.decompress(payload)
+    response = proto.Response()
+    response.ParseFromString(payload)
+    return DecodedPushFrame(
+        log_id=int(frame.logId),
+        payload_type=str(frame.payloadType),
+        need_ack=bool(response.need_ack),
+        internal_ext=str(response.internal_ext),
+        cursor=str(response.cursor),
+        messages=tuple(response.messages),
+    )
+
+
+def _scalar_str(value: object) -> str | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float, str)):
+        text = str(value).strip()
+        return text if text != "" else None
+    return None
+
+
+def _is_hidden(row: dict[str, Any], user: dict[str, Any]) -> bool:
+    return bool(
+        row.get("is_hidden") is True
+        or user.get("is_anonymous") is True
+        or user.get("mystery_man") in (True, 1, 2)
+    )
+
+
+def _rank_entry(row: dict[str, Any], *, source: str, online: bool | None) -> dict[str, Any]:
+    user_key = "user_info" if source == "thousand" else "user"
+    user = row.get(user_key)
+    user = user if isinstance(user, dict) else {}
+    if source == "thousand":
+        uid = _scalar_str(user.get("user_id"))
+        sec_uid = _scalar_str(user.get("sec_id"))
+        nickname = _scalar_str(user.get("nick_name"))
+    else:
+        uid = _scalar_str(user.get("id_str") if "id_str" in user else user.get("id"))
+        sec_uid = _scalar_str(user.get("sec_uid"))
+        nickname = _scalar_str(user.get("nickname"))
+    webcast_uid = _scalar_str(user.get("webcast_uid"))
+    hidden = _is_hidden(row, user)
+    placeholder = uid in ("0", "111111", "-1")
+    entry: dict[str, Any] = {
+        "rank": _scalar_str(row.get("rank")),
+        "uid": None if placeholder else uid,
+        "sec_uid": sec_uid,
+        "webcast_uid": webcast_uid,
+        "nickname": nickname,
+        "hidden": hidden,
+        "score": _scalar_str(row.get("score")),
+        "exactly_score": _scalar_str(row.get("exactly_score")),
+        "score_description": _scalar_str(row.get("score_description")),
+        "gap_description": _scalar_str(row.get("gap_description")),
+    }
+    if source == "thousand":
+        entry["online"] = online
+    return entry
+
+
+@dataclass(frozen=True)
+class ParsedRank:
+    source: str  # "thousand" | "audience34"
+    observed_at: float
+    observed_at_bj: str
+    capture_phase: str  # "live" | "after_end"
+    entries: list[dict[str, Any]]
+    groups: list[dict[str, Any]] | None = None
+    platform_total: str | None = None
+    has_more: bool | None = None
+
+
+def canonical_rank_entries(entries: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
+    """提取用于无哈希精确相等比较的业务关键字段，排除时间戳与头像签名链接噪音。"""
+    result: list[tuple[Any, ...]] = []
+    for item in entries:
+        result.append(
+            (
+                item.get("online"),
+                item.get("rank"),
+                item.get("uid"),
+                item.get("sec_uid"),
+                item.get("webcast_uid"),
+                item.get("nickname"),
+                bool(item.get("hidden", False)),
+                item.get("score"),
+                item.get("exactly_score"),
+                item.get("score_description"),
+                item.get("gap_description"),
+            )
+        )
+    return result
+
+
+def rank_entries_changed(previous: list[dict[str, Any]] | None, current: list[dict[str, Any]]) -> bool:
+    """严格结构相等比对，不使用 SHA-256 或任何哈希摘要。"""
+    if previous is None:
+        return True
+    return canonical_rank_entries(previous) != canonical_rank_entries(current)
+
+
+def _decode_rank_json(body: bytes) -> dict[str, Any]:
+    try:
+        raw = json.loads(body.decode("utf-8"))
+    except (ValueError, UnicodeError) as exc:
+        raise RankParseError("榜单响应 JSON 无效") from exc
+    if not isinstance(raw, dict):
+        raise RankParseError("榜单响应根节点不是对象")
+    status_code = raw.get("status_code")
+    if type(status_code) is not int or status_code != 0:
+        raise RankParseError(f"榜单接口返回业务错误 status_code={status_code}")
+    data = raw.get("data")
+    if not isinstance(data, dict):
+        raise RankParseError("榜单响应缺少 data 对象")
+    return data
+
+
+def parse_thousand_rank(body: bytes, *, observed_at: float, capture_phase: str = "live") -> ParsedRank:
+    data = _decode_rank_json(body)
+    stalls = data.get("stalls")
+    if not isinstance(stalls, list):
+        raise RankParseError("千钻排行缺少 stalls 列表")
+    groups: list[dict[str, Any]] = []
+    entries: list[dict[str, Any]] = []
+    for idx, stall in enumerate(stalls):
+        if not isinstance(stall, dict) or not isinstance(stall.get("seats"), list):
+            continue
+        online = stall.get("online") if type(stall.get("online")) is bool else None
+        seats = [row for row in stall["seats"] if isinstance(row, dict)]
+        groups.append({"index": idx, "online": online, "count": len(seats)})
+        for row in seats:
+            if len(entries) >= MAX_RANK_ROWS:
+                break
+            entries.append(_rank_entry(row, source="thousand", online=online))
+    return ParsedRank(
+        source="thousand",
+        observed_at=observed_at,
+        observed_at_bj=format_bj_iso(observed_at),
+        capture_phase=capture_phase,
+        entries=entries,
+        groups=groups,
+    )
+
+
+def parse_audience34_rank(body: bytes, *, observed_at: float, capture_phase: str = "live") -> ParsedRank:
+    data = _decode_rank_json(body)
+    ranks = data.get("ranks")
+    if not isinstance(ranks, list):
+        raise RankParseError("34 榜单缺少 ranks 列表")
+    entries = [
+        _rank_entry(row, source="audience34", online=None)
+        for row in ranks[:MAX_RANK_ROWS]
+        if isinstance(row, dict)
+    ]
+    has_more = data.get("has_more") if type(data.get("has_more")) is bool else None
+    return ParsedRank(
+        source="audience34",
+        observed_at=observed_at,
+        observed_at_bj=format_bj_iso(observed_at),
+        capture_phase=capture_phase,
+        entries=entries,
+        platform_total=_scalar_str(data.get("total")),
+        has_more=has_more,
+    )

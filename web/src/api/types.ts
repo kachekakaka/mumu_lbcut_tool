@@ -48,6 +48,7 @@ export interface Overview {
   today_finished_segments: number
   statistics_timezone: string
   generated_at: number
+  companion_credential_state?: 'unconfigured' | 'valid' | 'invalid'
   alerts: Page<Alert>
 }
 
@@ -74,6 +75,7 @@ export interface Target {
   observed_at: number | null
   confirmed_at: number | null
   auto_record: boolean
+  companion_enabled?: boolean
   room_id: string | null
   anchor_uid: string | null
   session_key: string | null
@@ -141,9 +143,24 @@ export interface JobEvent {
   attempt: number | null
 }
 
+export interface CompanionSummary {
+  enabled: boolean
+  state: string
+  room_id: string | null
+  message_count: number
+  thousand_updated_at: number | null
+  thousand_changes: number
+  audience34_updated_at: number | null
+  audience34_changes: number
+  gap_count: number
+  directory: string | null
+  last_error: Reason | null
+}
+
 export interface JobDetail extends Job {
   recent_events: JobEvent[]
   diagnostics?: DiagnosticSnapshot | null
+  companion?: CompanionSummary | null
 }
 
 export interface DiagnosticSnapshot {

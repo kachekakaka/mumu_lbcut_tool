@@ -81,9 +81,34 @@ const OVERLAY_KIND: Record<string, string> = { live_panel_window: '直播面板'
 export const ALERT_TYPE: Record<string, string> = {
   retrying: '失败重试中', needs_fix: '需要修正', needs_reconcile: '需要对账', archive_failed: '录像归档失败',
   segment_quality: '切片质量标记', segment_aborted: '切片中止',
+  companion_credential_invalid: '伴随凭据失效', companion_rate_limited: '伴随采集限流', companion_disconnected: '伴随弹幕断连',
 }
 const ALERT_TAG: Record<string, TagType> = {
   retrying: 'warning', needs_fix: 'danger', needs_reconcile: 'danger', archive_failed: 'danger', segment_quality: 'warning', segment_aborted: 'danger',
+  companion_credential_invalid: 'danger', companion_rate_limited: 'warning', companion_disconnected: 'warning',
+}
+
+export const COMPANION_STATE: Record<string, string> = {
+  idle: '待命',
+  connecting: '连接中',
+  collecting: '采集中',
+  reconnecting: '重连中',
+  credential_invalid: '凭据失效',
+  rate_limited: '限流冷却',
+  closing: '收尾补拉中',
+  finished: '已归档',
+  stopped: '已停止',
+}
+const COMPANION_TAG: Record<string, TagType> = {
+  idle: 'info',
+  connecting: 'warning',
+  collecting: 'success',
+  reconnecting: 'warning',
+  credential_invalid: 'danger',
+  rate_limited: 'warning',
+  closing: 'info',
+  finished: 'success',
+  stopped: 'info',
 }
 
 export const EVENT: Record<string, string> = {
@@ -104,7 +129,7 @@ const COMMAND_TAG: Record<string, TagType> = {
 }
 
 export const COMMAND_KIND: Record<string, string> = {
-  add: '新增主播', update: '自动录制开关', remove: '删除主播', record: '立即开录',
+  add: '新增主播', update: '主播设置', remove: '删除主播', record: '立即开录',
   stop_target: '停止本场', stop: '平滑停止任务', reconcile: '对账', instance: '实例录播开关',
 }
 
@@ -157,6 +182,8 @@ export const trustedStatusType = (v: unknown) => tag(TRUSTED_TAG, v)
 export const stopReasonLabel = (v: Reason | null | undefined) => reasonLabel(v)
 export const alertTypeLabel = (v: unknown) => pick(ALERT_TYPE, v)
 export const alertTypeType = (v: unknown) => tag(ALERT_TAG, v)
+export const companionStateLabel = (v: unknown) => pick(COMPANION_STATE, v)
+export const companionStateType = (v: unknown) => tag(COMPANION_TAG, v)
 export const eventLabel = (v: unknown) => pick(EVENT, v)
 export const recoveryOutcomeLabel = (v: unknown) => pick({ recovering: '恢复中', recovered: '已恢复', failed: '恢复失败', cancelled: '已取消' }, v)
 export const commandStatusLabel = (v: unknown) => pick(COMMAND_STATUS, v)
@@ -254,6 +281,10 @@ export const WORKER_REASON: Record<string, string> = {
   segment_quality: '切片存在质量标记',
   segment_aborted: '切片中止',
   target_invalid: '目标无效',
+  credential_invalid: '抖音网页凭据无效或已过期',
+  credential_unconfigured: '未配置本机网页采集凭据',
+  rate_limited: '触发抖音接口限流',
+  ws_disconnected: '弹幕连接断开',
   unspecified: '其他原因',
 }
 

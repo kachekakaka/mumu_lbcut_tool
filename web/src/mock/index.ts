@@ -12,7 +12,7 @@ const nextId = (prefix: string) => `${prefix}${(++seq).toString(16).padStart(6, 
 function target(id: string, raw: string, nickname: string | null, extra: Partial<Target> = {}): Target {
   return {
     id, raw, nickname, created_at: t0 - 86400, updated_at: t0 - 60, trusted_status: 'live', observed_status: 'live',
-    observed_at: t0 - 30, confirmed_at: t0 - 30, auto_record: true, room_id: '7300000000', anchor_uid: '100000',
+    observed_at: t0 - 30, confirmed_at: t0 - 30, auto_record: true, companion_enabled: false, room_id: '7300000000', anchor_uid: '100000',
     session_key: `${raw}:7300000000`, recording_intent: false, suppressed: false, needs_fix_reason: null, note: null,
     attempts: 0, retry_at: 0, is_retrying: false, last_failure_reason: null, active_job_id: null, active_job_status: null, ...extra,
   }
@@ -115,8 +115,9 @@ function execute(command: Command, body: Record<string, unknown>) {
     }
     case 'update':
       if (!t) return fail('target_not_found', '主播不存在或已移除')
-      t.auto_record = body.auto_record as boolean
-      return ok({ target_id: t.id, auto_record: t.auto_record })
+      if (typeof body.auto_record === 'boolean') t.auto_record = body.auto_record
+      if (typeof body.companion_enabled === 'boolean') t.companion_enabled = body.companion_enabled
+      return ok({ target_id: t.id, auto_record: t.auto_record, companion_enabled: Boolean(t.companion_enabled) })
     case 'remove':
       if (!t) return fail('target_not_found', '主播不存在或已移除')
       t.enabled = false
@@ -224,7 +225,7 @@ function route(method: string, path: string, options: RequestOptions): Response<
       },
       job_counts: jc, recording_count: jc.running ?? 0, pending_count: jc.pending ?? 0,
       today_finished_segments: segments.filter((s) => s.status === 'finished').length, statistics_timezone: 'Asia/Shanghai',
-      generated_at: now(), alerts: page(alerts, q),
+      generated_at: now(), companion_credential_state: 'unconfigured', alerts: page(alerts, q),
     } }
   }
   if (method === 'GET' && path === '/api/instances') {

@@ -9,6 +9,7 @@ import threading
 import time
 import uuid
 
+from src.companion.config import load_companion_config
 from src.mvp.room_resolver import ResolvedRoom
 from src.worker.room_locator import valid_identity_id
 from . import session_ledger
@@ -194,7 +195,10 @@ class Store:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")
         from .segment_upload_store import SCHEMA as DELIVERY_SCHEMA
-        self.db.executescript(SCHEMA + session_ledger.SCHEMA + DELIVERY_SCHEMA + recording_archive.SCHEMA + recording_tail.SCHEMA)
+        from src.companion.manager import SCHEMA as COMPANION_SCHEMA
+        self.db.executescript(
+            SCHEMA + session_ledger.SCHEMA + DELIVERY_SCHEMA + recording_archive.SCHEMA + recording_tail.SCHEMA + COMPANION_SCHEMA
+        )
         self.db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     @contextmanager
@@ -240,6 +244,9 @@ class Store:
         rows = self.rows(sql, params)
         return rows[0] if rows else None
 
+    def merge_grace_sec(self) -> int:
+        return load_companion_config(self.path.parent).merge_grace_sec
+
     def save_posting_settings(self, target_id, enabled, binding=None):
         with self.transaction() as db:
             if not db.execute("SELECT 1 FROM targets WHERE id=? AND enabled=1", (target_id,)).fetchone():
@@ -253,11 +260,12 @@ class Store:
                     WHERE auto_target=? AND sent=0 AND task_id IS NULL""", (target_id,))
                 db.execute("""DELETE FROM delivery_segments WHERE delivery_id IN
                     (SELECT id FROM deliveries WHERE auto_target=? AND stopped=1)""", (target_id,))
+                db.execute("DELETE FROM session_merge_windows WHERE target_id=?", (target_id,))
                 db.execute("""UPDATE recording_sessions SET stopped=1,
                     status=CASE WHEN status NOT IN ('recording','waiting_archive') AND (arrangement_id IS NULL OR arrangement_id IN
                        (SELECT id FROM deliveries WHERE auto_target=? AND stopped=1))
                        THEN 'only_record' ELSE status END
-                    WHERE target_id=? AND status IN ('recording','waiting_archive','checking','pending','review')""",
+                    WHERE target_id=? AND status IN ('recording','waiting_archive','waiting_merge','checking','pending','review')""",
                            (target_id, target_id))
 
     def add_target(self, raw: str, auto_record=True, allow_unconfirmed=False, now=None) -> str:
@@ -348,7 +356,7 @@ class Store:
 
             if value == "live":
                 room_id = room.room_id if valid_identity_id(room.room_id) else None
-                # 同一房间持续在播沿用场次。已结束后即使复用房间 ID，也建立新场次。
+                # 同一房间持续在播沿用场次；下播后若同一 room_id 存在未交单场次，合回原 session_key。
                 previous_room = (t['session_key'] or '').split(':')[1:2]
                 new_session = bool(room_id) and (t['trusted_status'] != 'live' or previous_room != [room_id])
                 session = t['session_key'] if t['trusted_status'] == 'live' else None
@@ -358,10 +366,31 @@ class Store:
                             WHERE target_id=? AND session_key=? AND status IN
                             ('pending','starting','running','stopping','needs_reconcile','archive_failed')""",
                                    (target_id, session))
-                        session_ledger.close_session(db, target_id, session, "live_session_changed")
-                    session = 'room:' + room_id
-                    if db.execute("SELECT 1 FROM jobs WHERE target_id=? AND session_key=?", (target_id, session)).fetchone():
-                        session += ':' + uuid.uuid4().hex
+                        session_ledger.close_session(db, target_id, session, "live_session_changed",
+                                                     now=now, merge_grace_sec=self.merge_grace_sec())
+                    for waiting in db.execute(
+                        "SELECT session_key FROM recording_sessions WHERE target_id=? AND status='waiting_merge' AND room_id<>?",
+                        (target_id, room_id),
+                    ).fetchall():
+                        session_ledger.promote_merge_window(db, target_id, waiting["session_key"], now=now)
+                    reusable = db.execute("""SELECT session_key FROM recording_sessions
+                        WHERE target_id=? AND room_id=? AND arrangement_id IS NULL
+                          AND status IN ('waiting_merge','only_record','waiting_archive','recording')
+                        ORDER BY started_at DESC, rowid DESC LIMIT 1""", (target_id, room_id)).fetchone()
+                    if reusable:
+                        session = reusable["session_key"]
+                        db.execute("""UPDATE session_merge_windows
+                            SET grace_until=0, reopened_count=reopened_count+1, updated_at=?
+                            WHERE target_id=? AND session_key=?""", (now, target_id, session))
+                        db.execute("""UPDATE recording_sessions
+                            SET status='recording',close_reason=NULL,stopped=0,binding=NULL,evidence=NULL,problem=NULL
+                            WHERE target_id=? AND session_key=?""", (target_id, session))
+                    else:
+                        session = 'room:' + room_id
+                        if db.execute("""SELECT 1 FROM jobs WHERE target_id=? AND session_key=?
+                            UNION ALL SELECT 1 FROM recording_sessions WHERE target_id=? AND session_key=? LIMIT 1""",
+                                      (target_id, session, target_id, session)).fetchone():
+                            session += ':' + uuid.uuid4().hex
                 db.execute("""UPDATE targets SET trusted_status='live',confirmed_at=?,room_id=?,anchor_uid=?,
                     session_key=?,ended_count=0,ended_since=0 WHERE id=?""",
                     (now, room_id, uid, session, target_id))
@@ -374,7 +403,8 @@ class Store:
                 if count >= ended_confirmations and now - since >= ended_interval_sec:
                     db.execute("""UPDATE targets SET trusted_status='ended',confirmed_at=?,suppressed_session=NULL,
                         record_session_key=NULL,attempts=0,retry_at=0,control_revision=control_revision+1 WHERE id=?""", (now, target_id))
-                    session_ledger.close_session(db, target_id, t["session_key"], "anchor_offline")
+                    session_ledger.close_session(db, target_id, t["session_key"], "anchor_offline",
+                                                 now=now, merge_grace_sec=self.merge_grace_sec())
 
     def _instance_busy_or_reconcile(self, db, row, *, allow_booting: bool = False) -> bool:
         if row["job_id"] or row["status"] == "reconcile":
@@ -807,7 +837,8 @@ class Store:
                            (job_id, process_code, context))
                 db.execute("UPDATE instances SET status='idle',job_id=NULL,reason=NULL,updated_at=? WHERE job_id=?",
                            (now, job_id))
-                session_ledger.close_session(db, updated["target_id"], updated["session_key"])
+                session_ledger.close_session(db, updated["target_id"], updated["session_key"],
+                                             now=now, merge_grace_sec=self.merge_grace_sec())
 
     def finish_job(self, job_id: str, code: int, now: float, collection_complete: bool,
                    reason: str = "", hold_instance: bool = False, ended_at: float | None = None,
@@ -871,7 +902,8 @@ class Store:
                 attempts = db.execute("SELECT attempts FROM targets WHERE id=?", (job["target_id"],)).fetchone()[0]
                 db.execute("UPDATE targets SET retry_at=?,attempts=MAX(1,attempts),updated_at=? WHERE id=? AND session_key=?", (now + retry_delay(attempts), now, job["target_id"], job["session_key"]))
             session_ledger.close_session(db, job["target_id"], job["session_key"],
-                                         "manual_stop" if stop == "manual_stop" or duration_stop else None)
+                                         "manual_stop" if stop == "manual_stop" or duration_stop else None,
+                                         now=now, merge_grace_sec=self.merge_grace_sec())
 
     def mark_waiting_exit(self, job_id, now, *, deadline=None, reason="waiting_old_worker_exit", quarantine=False):
         with self.transaction() as db:
@@ -986,8 +1018,21 @@ class Store:
                 items.append(dict(input=raw, target_id=target_id, outcome=outcome, message={"created":"已新增监控", "existing":"已存在", "restored":"已恢复监控"}[outcome], code=None))
             return dict(items=items)
         if kind == "update":
-            db.execute("UPDATE targets SET auto_record=?,updated_at=?,control_revision=control_revision+1 WHERE id=?", (int(payload["auto_record"]), now, subject))
-            return dict(target_id=subject, auto_record=payload["auto_record"])
+            if "auto_record" in payload and payload["auto_record"] is not None:
+                db.execute("UPDATE targets SET auto_record=?,updated_at=?,control_revision=control_revision+1 WHERE id=?",
+                           (int(payload["auto_record"]), now, subject))
+            if "companion_enabled" in payload and payload["companion_enabled"] is not None:
+                db.execute("""INSERT INTO companion_settings(target_id,enabled,updated_at) VALUES(?,?,?)
+                    ON CONFLICT(target_id) DO UPDATE SET enabled=excluded.enabled,updated_at=excluded.updated_at""",
+                    (subject, int(payload["companion_enabled"]), now))
+                db.execute("UPDATE targets SET updated_at=? WHERE id=?", (now, subject))
+            row_t = db.execute("""SELECT t.auto_record, COALESCE(cs.enabled, 0) AS companion_enabled
+                FROM targets t LEFT JOIN companion_settings cs ON cs.target_id=t.id WHERE t.id=?""", (subject,)).fetchone()
+            return dict(
+                target_id=subject,
+                auto_record=bool(row_t["auto_record"]),
+                companion_enabled=bool(row_t["companion_enabled"]),
+            )
         if kind == "remove":
             db.execute("UPDATE targets SET enabled=0,record_session_key=NULL,updated_at=?,control_revision=control_revision+1 WHERE id=?", (now, subject))
             jobs = self.rows("SELECT * FROM jobs WHERE target_id=? AND status IN ('pending','starting','running','stopping')", (subject,))

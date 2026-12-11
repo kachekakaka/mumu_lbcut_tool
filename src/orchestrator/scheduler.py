@@ -424,7 +424,7 @@ class Scheduler:
                 if title and room.status in (RoomStatus.LIVE, RoomStatus.ENDED):
                     db.execute("""UPDATE recording_sessions SET title=?,title_observed_at=?,title_step='done'
                         WHERE target_id=? AND session_key=? AND room_id=? AND anchor_uid=? AND title IS NULL
-                          AND title_step=? AND status IN ('recording','checking','only_record','review')
+                          AND title_step=? AND status IN ('recording','waiting_merge','checking','only_record','review')
                           AND EXISTS (SELECT 1 FROM targets WHERE id=? AND session_key=?)""",
                                (title, now, *key, room.room_id, room.anchor_uid, step, *key))
                 db.execute("""UPDATE recording_sessions SET title_step=? WHERE target_id=? AND session_key=?
@@ -872,7 +872,9 @@ class Scheduler:
             AND (s.archive_state IN ('preparing','review_preparing') OR
                  (s.status<>'aborted' AND s.archive_state IN ('pending','published')) OR j.status IN
             ('finished','finished_with_warnings','failed','cancelled')) LIMIT 1""", (time.time(),)):
-            self._archive_future = self._media_pool.submit(recording_archive.publish, self.store, scheduled=True)
+            self._archive_future = self._media_pool.submit(
+                recording_archive.publish, self.store, scheduled=True, now=self.clock()
+            )
 
     def tick(self):
         self._collect()
@@ -969,7 +971,7 @@ class Scheduler:
                 try:
                     if self._archive_future is not None:
                         self._archive_future.result()
-                    recording_archive.publish(self.store)
+                    recording_archive.publish(self.store, now=self.clock())
                 except Exception as exc:
                     shutdown_errors.append(str(exc))
         finally:

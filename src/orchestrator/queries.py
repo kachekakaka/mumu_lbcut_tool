@@ -5,12 +5,13 @@ import math
 from pathlib import Path
 import time
 
+from src.companion.credentials import CredentialStore
 from src.orchestrator.storage import ACTIVE, NEEDS_FIX, ControlError
 from src.orchestrator.reasons import reason_object
 from src.orchestrator import recording_archive, recording_review
 
 ACTIVE_SQL = "('pending','starting','running','stopping','needs_reconcile')"
-TARGET_SQL = f"""SELECT t.*, j.id active_job_id,j.status active_job_status,
+TARGET_SQL = f"""SELECT t.*, COALESCE(cs.enabled,0) companion_enabled, j.id active_job_id,j.status active_job_status,
  (SELECT error_reason FROM jobs f WHERE f.target_id=t.id AND f.session_key=t.session_key
   AND (f.status IN ('failed','needs_reconcile') OR (f.status IN ('finished','finished_with_warnings') AND f.stop_reason IS NULL)) ORDER BY ended_at DESC,id DESC LIMIT 1) last_failure_reason,
  (SELECT ended_at FROM jobs f WHERE f.target_id=t.id AND f.session_key=t.session_key
@@ -19,7 +20,7 @@ TARGET_SQL = f"""SELECT t.*, j.id active_job_id,j.status active_job_status,
  (t.record_session_key IS NOT NULL AND t.record_session_key=t.session_key) recording_intent,
  (t.suppressed_session IS NOT NULL AND t.suppressed_session=t.session_key) suppressed,
  CASE WHEN t.note LIKE 'needs_fix: %' THEN substr(t.note,12) ELSE NULL END needs_fix_reason
- FROM targets t LEFT JOIN jobs j ON j.target_id=t.id AND j.status IN {ACTIVE_SQL}"""
+ FROM targets t LEFT JOIN companion_settings cs ON cs.target_id=t.id LEFT JOIN jobs j ON j.target_id=t.id AND j.status IN {ACTIVE_SQL}"""
 TARGET_VIEW = f"""WITH base AS ({TARGET_SQL}), targets_view AS (SELECT *,
  (recording_intent AND attempts>0 AND failure_at IS NOT NULL AND NOT suppressed AND needs_fix_reason IS NULL
   AND COALESCE(active_job_status,'') NOT IN ('running','stopping','needs_reconcile')) is_retrying FROM base)
@@ -90,8 +91,8 @@ def fields(row, names):
 
 
 def target_object(row):
-    data = fields(row, "id,raw,nickname,created_at,updated_at,trusted_status,observed_status,observed_at,confirmed_at,auto_record,room_id,anchor_uid,session_key,recording_intent,suppressed,needs_fix_reason,note,attempts,retry_at,is_retrying,last_failure_reason,active_job_id,active_job_status")
-    for key in ("auto_record", "recording_intent", "suppressed", "is_retrying"):
+    data = fields(row, "id,raw,nickname,created_at,updated_at,trusted_status,observed_status,observed_at,confirmed_at,auto_record,companion_enabled,room_id,anchor_uid,session_key,recording_intent,suppressed,needs_fix_reason,note,attempts,retry_at,is_retrying,last_failure_reason,active_job_id,active_job_status")
+    for key in ("auto_record", "companion_enabled", "recording_intent", "suppressed", "is_retrying"):
         data[key] = bool(data[key])
     for key in ("observed_at", "confirmed_at"):
         data[key] = data[key] or None
@@ -373,6 +374,39 @@ class Queries:
                 raise ControlError("job_not_found", "任务不存在", 404)
             data = job_object(row)
             data["diagnostics"] = json.loads(row["heartbeat_json"] or "{}").get("diagnostics")
+            comp_setting = db.execute("SELECT enabled FROM companion_settings WHERE target_id=?", (row["target_id"],)).fetchone()
+            comp_session = db.execute(
+                "SELECT * FROM companion_sessions WHERE target_id=? AND session_key=?",
+                (row["target_id"], row["session_key"]),
+            ).fetchone()
+            comp_enabled = bool(comp_setting and comp_setting["enabled"])
+            if comp_session or comp_enabled:
+                last_error = None
+                if comp_session and (comp_session["last_error_code"] or comp_session["last_error_detail"]):
+                    if comp_session["last_error_code"]:
+                        raw_err = (
+                            f"{comp_session['last_error_code']}: {comp_session['last_error_detail']}"
+                            if comp_session["last_error_detail"]
+                            else comp_session["last_error_code"]
+                        )
+                        last_error = reason_object(raw_err)
+                    else:
+                        last_error = reason_object(comp_session["last_error_detail"])
+                data["companion"] = dict(
+                    enabled=comp_enabled,
+                    state=comp_session["state"] if comp_session else "idle",
+                    room_id=comp_session["room_id"] if comp_session else row["room_id"],
+                    message_count=int(comp_session["message_count"]) if comp_session else 0,
+                    thousand_updated_at=comp_session["thousand_updated_at"] if comp_session else None,
+                    thousand_changes=int(comp_session["thousand_changes"]) if comp_session else 0,
+                    audience34_updated_at=comp_session["audience34_updated_at"] if comp_session else None,
+                    audience34_changes=int(comp_session["audience34_changes"]) if comp_session else 0,
+                    gap_count=int(comp_session["gap_count"]) if comp_session else 0,
+                    directory=comp_session["directory"] if comp_session else None,
+                    last_error=last_error,
+                )
+            else:
+                data["companion"] = None
             events = db.execute("SELECT * FROM events WHERE job_id=? AND kind<>'heartbeat' AND kind NOT LIKE 'segment_%' ORDER BY received_at DESC,id DESC LIMIT 50", (key,))
             data["recent_events"] = []
             for event in events:
@@ -442,7 +476,55 @@ class Queries:
                         continue
                     alerts.append(dict(type=kind, object_type="segment", target_id=s["target_id"], nickname=s["nickname"], target_raw=s["target_raw"], job_id=s["job_id"], segment_index=s["segment_index"],
                                        reason=reason_object(message), attempts=None, retry_at=None, timestamp=stamp))
+            cred_status = CredentialStore(self.store.path.parent).public_status()
+            cred_state = cred_status["state"]
+            if cred_state == "invalid":
+                alerts.append(dict(
+                    type="companion_credential_invalid",
+                    object_type="companion",
+                    target_id=None,
+                    nickname=cred_status.get("nickname"),
+                    target_raw=None,
+                    job_id=None,
+                    segment_index=None,
+                    reason=reason_object(cred_status.get("last_error") or "credential_invalid", "credential_invalid"),
+                    attempts=None,
+                    retry_at=None,
+                    timestamp=cred_status.get("verified_at") or now,
+                ))
+            for c in db.execute(f"""SELECT cs.*, t.nickname, t.raw target_raw, j.id active_job_id
+                    FROM companion_sessions cs
+                    JOIN targets t ON t.id=cs.target_id
+                    LEFT JOIN jobs j ON j.target_id=t.id AND j.session_key=cs.session_key AND j.status IN {ACTIVE_SQL}
+                    WHERE t.enabled=1 AND t.trusted_status='live' AND t.session_key=cs.session_key
+                      AND cs.state IN ('credential_invalid','rate_limited','reconnecting')"""):
+                if c["state"] == "credential_invalid" and cred_state == "invalid":
+                    continue
+                alert_type = {
+                    "credential_invalid": "companion_credential_invalid",
+                    "rate_limited": "companion_rate_limited",
+                    "reconnecting": "companion_disconnected",
+                }[c["state"]]
+                err_text = (
+                    f"{c['last_error_code']}: {c['last_error_detail']}"
+                    if c["last_error_code"] and c["last_error_detail"]
+                    else (c["last_error_code"] or c["last_error_detail"] or alert_type)
+                )
+                alerts.append(dict(
+                    type=alert_type,
+                    object_type="target",
+                    target_id=c["target_id"],
+                    nickname=c["nickname"],
+                    target_raw=c["target_raw"],
+                    job_id=c["active_job_id"],
+                    segment_index=None,
+                    reason=reason_object(err_text, alert_type),
+                    attempts=None,
+                    retry_at=None,
+                    timestamp=c["updated_at"] or now,
+                ))
             alerts.sort(key=lambda a: (a["timestamp"], a["type"], a["target_id"] or "", a["job_id"] or "", a["segment_index"] or 0), reverse=True)
             return dict(instance_counts=instances, job_counts=jobs, recording_count=jobs["running"], pending_count=jobs["pending"], today_finished_segments=today,
                         statistics_timezone="Asia/Shanghai", generated_at=now,
+                        companion_credential_state=cred_state,
                         alerts=dict(items=alerts[offset:offset + limit], total=len(alerts), limit=limit, offset=offset, generated_at=now))

@@ -1,0 +1,177 @@
+"""本机伴随采集设置与网页凭据管理接口（严格限定录制机本机回环访问，绝不回传 Cookie 明文）。"""
+
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+from pathlib import Path
+from typing import Literal
+
+from fastapi import APIRouter
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from src.companion.config import CompanionConfig, load_companion_config, save_companion_config
+from src.companion.credentials import (
+    CredentialError,
+    extract_cookie_from_yaml,
+    sanitize_cookie,
+    verify_cookie_live,
+)
+
+LOCAL_COMPANION_BASE = "/api/local/companion"
+CONSOLE_HOST = "127.0.0.1:8000"
+CONSOLE_ORIGIN = "http://127.0.0.1:8000"
+
+
+class _StrictDTO(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+
+class CompanionSettingsPayload(_StrictDTO):
+    thousand_interval_sec: int = Field(strict=True, ge=15, le=3600)
+    audience34_interval_sec: int = Field(strict=True, ge=30, le=3600)
+    http_min_interval_sec: float = Field(ge=0.5, le=60.0)
+    merge_grace_sec: int = Field(strict=True, ge=0, le=3600)
+
+
+class CredentialUpdatePayload(_StrictDTO):
+    mode: Literal["inline", "import_yaml", "external_yaml"]
+    cookie: str | None = Field(default=None, max_length=16384)
+    path: str | None = Field(default=None, max_length=2048)
+
+    @model_validator(mode="after")
+    def _check_fields(self) -> "CredentialUpdatePayload":
+        if self.mode == "inline":
+            if not self.cookie or not self.cookie.strip():
+                raise ValueError("inline 模式必须提供非空 cookie")
+        else:
+            if not self.path or not self.path.strip():
+                raise ValueError(f"{self.mode} 模式必须提供凭据路径")
+        return self
+
+
+def is_local_console_request(req) -> bool:
+    headers = req.headers
+    try:
+        loopback = ipaddress.ip_address(req.client.host).is_loopback
+    except (ValueError, AttributeError):
+        loopback = False
+    return (
+        loopback
+        and headers.get("host") == CONSOLE_HOST
+        and headers.get("origin", CONSOLE_ORIGIN) == CONSOLE_ORIGIN
+        and headers.get("sec-fetch-site", "same-origin") == "same-origin"
+        and not any(k.startswith("x-forwarded") or k in ("forwarded", "via", "x-real-ip") for k in headers)
+    )
+
+
+def _failure(code: str, message: str, status: int) -> JSONResponse:
+    return JSONResponse(
+        {"code": code, "message": message, "details": None},
+        status_code=status,
+        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+    )
+
+
+def install_companion_api(app, config, manager):
+    router = APIRouter(prefix=LOCAL_COMPANION_BASE)
+
+    @app.middleware("http")
+    async def protect_local_companion(req, handler):
+        if req.url.path != LOCAL_COMPANION_BASE and not req.url.path.startswith(LOCAL_COMPANION_BASE + "/"):
+            return await handler(req)
+        if not is_local_console_request(req):
+            return _failure("local_only", "请在录制机打开 http://127.0.0.1:8000", 403)
+        if req.method in ("POST", "PUT") and req.url.path != LOCAL_COMPANION_BASE + "/credential/verify":
+            content_type = req.headers.get("content-type", "").split(";")[0].strip().lower()
+            if content_type != "application/json":
+                return _failure("invalid_request", "伴随采集本机设置需要 JSON 请求", 415)
+        try:
+            response = await handler(req)
+        except CredentialError as exc:
+            return _failure(exc.code, str(exc), exc.status)
+        except ValueError as exc:
+            return _failure("invalid_parameters", str(exc), 422)
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        return response
+
+    def _settings_view() -> dict:
+        cfg = load_companion_config(config.data_dir)
+        return {
+            **cfg.to_dict(),
+            "credential": manager.credentials.public_status(),
+        }
+
+    @router.get("/settings")
+    async def get_settings():
+        return await asyncio.to_thread(_settings_view)
+
+    @router.put("/settings")
+    async def put_settings(body: CompanionSettingsPayload):
+        updated = CompanionConfig(
+            thousand_interval_sec=body.thousand_interval_sec,
+            audience34_interval_sec=body.audience34_interval_sec,
+            http_min_interval_sec=float(body.http_min_interval_sec),
+            merge_grace_sec=body.merge_grace_sec,
+        )
+        await asyncio.to_thread(save_companion_config, config.data_dir, updated)
+        manager.wake()
+        return await asyncio.to_thread(_settings_view)
+
+    @router.post("/credential")
+    async def set_credential(body: CredentialUpdatePayload):
+        source_path: str | None = None
+        if body.mode == "inline":
+            cookie = sanitize_cookie(body.cookie or "")
+        else:
+            raw_path = (body.path or "").strip()
+            cookie, resolved_yaml = await asyncio.to_thread(extract_cookie_from_yaml, raw_path)
+            # external_yaml 保留用户指定的目录或 YAML 路径（便于目录自动跟踪最新凭据）；import_yaml 记录实际导入的文件。
+            source_path = str(Path(raw_path).resolve()) if body.mode == "external_yaml" else str(resolved_yaml)
+
+        account = await verify_cookie_live(cookie, manager.transport)
+        saved = await asyncio.to_thread(
+            manager.credentials.save_verified,
+            mode=body.mode,
+            cookie=None if body.mode == "external_yaml" else cookie,
+            source_path=source_path,
+            account=account,
+        )
+        manager.notify_credential_updated()
+        return {"credential": saved}
+
+    @router.delete("/credential")
+    async def delete_credential():
+        cleared = await asyncio.to_thread(manager.credentials.clear)
+        manager.notify_credential_updated()
+        return {"credential": cleared}
+
+    @router.post("/credential/verify")
+    async def verify_credential():
+        loaded = await asyncio.to_thread(manager.credentials.load_active)
+        if loaded is None:
+            raise CredentialError("credential_unconfigured", "尚未配置本机网页采集凭据", status=409)
+        if not loaded.cookie:
+            detail = loaded.last_error or "当前网页采集凭据不可读或已失效，请重新配置"
+            manager.gate.mark_credential_invalid(detail, persist=False)
+            raise CredentialError("credential_invalid", detail, status=422)
+        try:
+            account = await verify_cookie_live(loaded.cookie, manager.transport)
+        except CredentialError as exc:
+            if exc.code == "credential_invalid":
+                await asyncio.to_thread(manager.credentials.mark_invalid, str(exc))
+                manager.gate.mark_credential_invalid(str(exc), persist=False)
+            raise
+        saved = await asyncio.to_thread(
+            manager.credentials.save_verified,
+            mode=loaded.mode,
+            cookie=None if loaded.mode == "external_yaml" else loaded.cookie,
+            source_path=loaded.source_path,
+            account=account,
+        )
+        manager.notify_credential_updated()
+        return {"credential": saved}
+
+    app.include_router(router)

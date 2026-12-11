@@ -149,7 +149,7 @@ class Runtime:
                     statistics_timezone="Asia/Shanghai", frontend_available=(self.config.static_root / "index.html").is_file())
 
 
-def create_app(config, runtime=None, *, platform=None):
+def create_app(config, runtime=None, *, platform=None, companion_transport=None):
     runtime = runtime or Runtime(config)
     if not hasattr(runtime, "config"):
         runtime.config = config
@@ -157,22 +157,31 @@ def create_app(config, runtime=None, *, platform=None):
     @asynccontextmanager
     async def lifespan(app):
         deliveries = None
+        companion = None
         stop_deliveries = asyncio.Event()
+        stop_companion = asyncio.Event()
         try:
             await asyncio.to_thread(runtime.start)
             deliveries = asyncio.create_task(app.state.session_deliveries.run(stop_deliveries))
+            companion = asyncio.create_task(app.state.companion_manager.run(stop_companion))
             yield
         finally:
             stop_deliveries.set()
+            stop_companion.set()
             try:
-                if deliveries:
-                    await deliveries
+                tasks = [t for t in (deliveries, companion) if t is not None]
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
             finally:
                 await asyncio.to_thread(runtime.close)
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.runtime = runtime
+    from src.companion.manager import CompanionManager
+    from src.orchestrator.companion_api import install_companion_api
+    app.state.companion_manager = CompanionManager(runtime, transport=companion_transport)
     install_api(app, runtime)
+    install_companion_api(app, config, app.state.companion_manager)
     from src.orchestrator.segment_upload_api import install_uploads
     install_uploads(app, config, runtime, platform)
 

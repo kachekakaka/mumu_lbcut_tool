@@ -1,6 +1,7 @@
 """开录资料、正常收尾和自动投稿意图。调用方负责调度库事务。"""
 
 import json
+import time
 
 
 SCHEMA = """
@@ -27,6 +28,14 @@ CREATE INDEX IF NOT EXISTS jobs_session ON jobs(target_id, session_key);
 CREATE TABLE IF NOT EXISTS job_session_endings (
  job_id TEXT PRIMARY KEY REFERENCES jobs(id), reason TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS session_merge_windows (
+ target_id TEXT NOT NULL, session_key TEXT NOT NULL,
+ room_id TEXT NOT NULL, grace_until REAL NOT NULL,
+ reopened_count INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL,
+ PRIMARY KEY(target_id, session_key),
+ FOREIGN KEY(target_id, session_key) REFERENCES recording_sessions(target_id, session_key)
+);
+CREATE INDEX IF NOT EXISTS session_merge_windows_room ON session_merge_windows(target_id, room_id);
 """
 
 
@@ -114,7 +123,35 @@ def gather_evidence(db, session):
     return clips, '；'.join(issues) or None
 
 
-def close_session(db, target_id, session_key, reason=None):
+def promote_merge_window(db, target_id, session_key, *, now=None):
+    """合场静默期满或观测到新 room_id 时，复核条件并将 waiting_merge 推进至 checking / review / only_record。"""
+    key = (target_id, session_key)
+    session = db.execute("SELECT * FROM recording_sessions WHERE target_id=? AND session_key=?", key).fetchone()
+    if not session or session['status'] != 'waiting_merge':
+        db.execute("DELETE FROM session_merge_windows WHERE target_id=? AND session_key=?", key)
+        return
+    if db.execute("""SELECT 1 FROM jobs WHERE target_id=? AND session_key=?
+        AND status IN ('pending','starting','running','stopping','needs_reconcile','archive_failed')""",
+                  key).fetchone():
+        return
+    if db.execute("""SELECT 1 FROM segments s JOIN jobs j ON j.id=s.job_id
+        WHERE j.target_id=? AND j.session_key=? AND s.archive_state IN
+        ('preparing','pending','published','review_preparing','review_pending','review_published') LIMIT 1""",
+                  key).fetchone():
+        return
+    db.execute("DELETE FROM session_merge_windows WHERE target_id=? AND session_key=?", key)
+    setting = db.execute("SELECT enabled FROM posting_settings WHERE target_id=?", (target_id,)).fetchone()
+    if session['stopped'] or not session['binding'] or not (setting and setting['enabled']):
+        db.execute("UPDATE recording_sessions SET status='only_record',binding=NULL WHERE target_id=? AND session_key=?",
+                   key)
+        return
+    clips, problem = gather_evidence(db, session)
+    status = 'review' if problem else 'checking'
+    db.execute("""UPDATE recording_sessions SET status=?,evidence=?,problem=?
+        WHERE target_id=? AND session_key=?""", (status, json.dumps(clips), problem, *key))
+
+
+def close_session(db, target_id, session_key, reason=None, *, now=None, merge_grace_sec=300):
     key = (target_id, session_key)
     if reason:
         saved = db.execute("""UPDATE recording_sessions SET close_reason=COALESCE(close_reason,?)
@@ -146,9 +183,36 @@ def close_session(db, target_id, session_key, reason=None):
             WHERE target_id=? AND session_key=?""", (binding, *key))
         return
     switched = session['close_reason'] == 'live_session_changed'
-    clips, problem = gather_evidence(db, session) if binding or session['recording_directory'] or switched else (None, None)
+    prior_submitted = db.execute("""SELECT 1 FROM recording_sessions
+        WHERE target_id=? AND room_id=? AND session_key<>?
+          AND (arrangement_id IS NOT NULL OR status IN ('checking','pending','delivered','review'))
+        LIMIT 1""", (target_id, session['room_id'], session_key)).fetchone()
+    clips, problem = gather_evidence(db, session) if binding or session['recording_directory'] or switched or prior_submitted else (None, None)
     if switched and binding:
         problem = '已换场，未确认旧场下播' + ('。' + problem if problem else '')
+    if prior_submitted:
+        note = '同房号原场次已提交投稿，续录段已归入同目录待人工核对'
+        problem = note + ('。' + problem if problem else '')
+    if not problem and binding and session['close_reason'] == 'anchor_offline' and merge_grace_sec and merge_grace_sec > 0:
+        target = db.execute("SELECT trusted_status, room_id FROM targets WHERE id=?", (target_id,)).fetchone()
+        newer_room_live = bool(
+            target and target['trusted_status'] == 'live'
+            and target['room_id'] and target['room_id'] != session['room_id']
+        )
+        if not newer_room_live:
+            now_ts = time.time() if now is None else now
+            grace_until = now_ts + merge_grace_sec
+            db.execute("""UPDATE recording_sessions SET status='waiting_merge',binding=?,evidence=?,problem=NULL
+                WHERE target_id=? AND session_key=?""", (binding, json.dumps(clips), *key))
+            db.execute("""INSERT INTO session_merge_windows(target_id,session_key,room_id,grace_until,reopened_count,updated_at)
+                VALUES(?,?,?,?,0,?)
+                ON CONFLICT(target_id,session_key) DO UPDATE SET
+                    room_id=excluded.room_id,
+                    grace_until=excluded.grace_until,
+                    updated_at=excluded.updated_at""",
+                (target_id, session_key, session['room_id'], grace_until, now_ts))
+            return
     status = 'review' if problem else 'checking' if binding else 'only_record'
+    db.execute("DELETE FROM session_merge_windows WHERE target_id=? AND session_key=?", key)
     db.execute("""UPDATE recording_sessions SET status=?,binding=?,evidence=?,problem=?
         WHERE target_id=? AND session_key=?""", (status, binding, json.dumps(clips), problem, *key))

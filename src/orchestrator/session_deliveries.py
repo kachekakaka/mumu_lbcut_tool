@@ -11,6 +11,7 @@ import time
 from src.mvp.dep_manager import DependencyManager
 from src.worker.segment_verifier import verify_segment_file
 
+from . import session_ledger
 from .upload_manifest import manifest_for, save_manifest
 from .upload_platform import BridgeError
 
@@ -137,10 +138,25 @@ class SessionDeliveries:
         except (OSError, RuntimeError):
             await asyncio.to_thread(self.update, session, "review", problem="无法保存本场作品 YAML")
 
+    def advance_merge_windows(self):
+        """将已到期的自然下播合场静默等待场次推进至 checking / review / only_record。"""
+        if self.ledger is None:
+            return
+        now = self.clock()
+        with self.ledger.transaction() as db:
+            expired = list(db.execute("""SELECT w.target_id, w.session_key
+                FROM session_merge_windows w
+                JOIN recording_sessions s ON s.target_id=w.target_id AND s.session_key=w.session_key
+                WHERE s.status='waiting_merge' AND w.grace_until<=?
+                ORDER BY w.grace_until, s.started_at""", (now,)))
+            for row in expired:
+                session_ledger.promote_merge_window(db, row["target_id"], row["session_key"], now=now)
+
     async def run(self, stop):
         while not stop.is_set():
             if self.ledger is not None and self.uploads.writable():
                 try:
+                    await asyncio.to_thread(self.advance_merge_windows)
                     sessions = await asyncio.to_thread(self.ledger.rows, """SELECT s.* FROM recording_sessions s
                         LEFT JOIN deliveries d ON d.id=s.arrangement_id
                         WHERE (s.status='pending' OR (s.status='checking' AND s.title_step='done')

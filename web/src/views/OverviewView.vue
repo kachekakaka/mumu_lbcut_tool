@@ -8,10 +8,13 @@ import { alertTypeLabel, alertTypeType, instanceReasonLabel, instanceStatusLabel
 import { disabledInstanceCount, visibleOverviewInstances } from '../instances'
 import { usePageLoader } from '../poller'
 import { PAGE_SIZES, usePager } from '../pager'
+import { onLocalConsole } from '../api/segmentUploads'
+import CompanionSettingsDialog from '../components/CompanionSettingsDialog.vue'
 
 const router = useRouter()
 const overview = ref<Overview | null>(null)
 const instances = ref<Instance[]>([])
+const companionSettingsOpen = ref(false)
 const { page, size, total, query, fit } = usePager(20)
 
 usePageLoader(async () => {
@@ -29,6 +32,7 @@ const visibleInstances = computed(() => visibleOverviewInstances(instances.value
 const disabledCount = computed(() => disabledInstanceCount(instances.value))
 
 function objectName(a: Alert): string {
+  if (a.object_type === 'companion') return a.nickname ? `网页采集账号 · ${a.nickname}` : '网页采集凭据'
   const name = a.nickname || a.target_raw || (a.target_id ? `主播 ${shortId(a.target_id)}` : '')
   if (a.object_type === 'segment') return `${name} · 任务 ${shortId(a.job_id)} 第 ${a.segment_index} 片`
   if (a.object_type === 'job') return `${name} · 任务 ${shortId(a.job_id)}`
@@ -44,7 +48,9 @@ function detail(a: Alert): string {
 }
 
 function open(a: Alert) {
-  if (a.type === 'retrying' || a.type === 'needs_fix') {
+  if (a.object_type === 'companion' || a.type === 'companion_credential_invalid') {
+    if (onLocalConsole()) companionSettingsOpen.value = true
+  } else if (a.type === 'retrying' || a.type === 'needs_fix') {
     router.push({ path: '/targets', query: { notice: 'true', focus: a.target_id ?? '' } })
   } else if (a.object_type === 'segment' && a.job_id) {
     router.push({ path: '/segments', query: { job_id: a.job_id, focus: String(a.segment_index ?? '') } })
@@ -56,6 +62,18 @@ function open(a: Alert) {
 
 <template>
   <div>
+    <el-alert
+      v-if="overview?.companion_credential_state === 'invalid'"
+      type="error"
+      :closable="false"
+      show-icon
+      title="抖音网页采集凭据已失效，伴随采集已暂停重试（视频录制与自动投稿不受影响）"
+    >
+      <el-button v-if="onLocalConsole()" size="small" type="primary" @click="companionSettingsOpen = true">
+        更新网页采集凭据
+      </el-button>
+      <span v-else class="muted">请在录制机本机 http://127.0.0.1:8000 更新凭据</span>
+    </el-alert>
     <div class="cards">
       <el-card shadow="never"><div class="metric-label">正在录制</div><div class="metric">{{ overview?.recording_count ?? '—' }}</div></el-card>
       <el-card shadow="never"><div class="metric-label">排队任务</div><div class="metric">{{ overview?.pending_count ?? '—' }}</div></el-card>
@@ -121,5 +139,6 @@ function open(a: Alert) {
       layout="total, sizes, prev, pager, next"
       small
     />
+    <CompanionSettingsDialog v-model="companionSettingsOpen" />
   </div>
 </template>

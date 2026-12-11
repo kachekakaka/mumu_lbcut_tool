@@ -33,7 +33,14 @@ class Add(StrictModel):
 
 
 class Update(StrictModel):
-    auto_record: StrictBool
+    auto_record: StrictBool | None = None
+    companion_enabled: StrictBool | None = None
+
+    @model_validator(mode="after")
+    def at_least_one(self):
+        if self.auto_record is None and self.companion_enabled is None:
+            raise ValueError("至少提供一个待更新字段")
+        return self
 
 
 class InstanceUpdate(StrictModel):
@@ -139,6 +146,7 @@ class TargetResponse(StrictModel):
     observed_at: float | None
     confirmed_at: float | None
     auto_record: bool
+    companion_enabled: bool = False
     room_id: str | None
     anchor_uid: str | None
     session_key: str | None
@@ -211,8 +219,23 @@ class EventResponse(StrictModel):
     attempt: int | None
 
 
+class CompanionSummaryResponse(StrictModel):
+    enabled: bool
+    state: str
+    room_id: str | None
+    message_count: int
+    thousand_updated_at: float | None
+    thousand_changes: int
+    audience34_updated_at: float | None
+    audience34_changes: int
+    gap_count: int
+    directory: str | None
+    last_error: ReasonResponse | None
+
+
 class JobDetailResponse(JobResponse):
     diagnostics: dict | None = None
+    companion: CompanionSummaryResponse | None = None
     recent_events: list[EventResponse]
 
 
@@ -417,7 +440,12 @@ def install_api(app: FastAPI, runtime):
     @router.patch("/targets/{key}")
     def update(key: str, body: Update, request: Request, idempotency_key: str | None = Header(default=None)):
         parameters(request, Empty)
-        return submit("update", key, body.model_dump(), idempotency_key)
+        payload = body.model_dump(exclude_none=True)
+        resp = submit("update", key, payload, idempotency_key)
+        manager = getattr(app.state, "companion_manager", None)
+        if manager is not None and "companion_enabled" in payload:
+            manager.wake()
+        return resp
 
     @router.patch("/instances/{vmindex}")
     def update_instance(vmindex: Annotated[int, Path(ge=0)], body: InstanceUpdate, request: Request, idempotency_key: str | None = Header(default=None)):
@@ -518,5 +546,35 @@ def install_api(app: FastAPI, runtime):
             logger.warning("拉起宿主机文件管理器失败: %s", exc, exc_info=True)
             raise ControlError("desktop_open_failed", "无法启动录制机文件管理器，请查看服务日志", 500) from exc
         return OpenFolderResponse(status="succeeded", file_path=str(file_path), folder_path=str(file_path.parent), revealed=True)
+
+    @router.post("/jobs/{key}/companion/open-folder", response_model=OpenFolderResponse)
+    def open_companion_folder(key: str, request: Request, body: Empty | None = Body(default=None)):
+        parameters(request, Empty)
+        if runtime.store is None:
+            raise ControlError("service_unavailable", "服务尚未就绪", 503)
+        with runtime.store.read_snapshot() as db:
+            job_row = db.execute("SELECT target_id, session_key, recording_root FROM jobs WHERE id=?", (key,)).fetchone()
+            if not job_row:
+                raise ControlError("job_not_found", "任务不存在", 404)
+            comp = db.execute(
+                "SELECT directory FROM companion_sessions WHERE target_id=? AND session_key=?",
+                (job_row["target_id"], job_row["session_key"]),
+            ).fetchone()
+        if not comp or not comp["directory"]:
+            raise ControlError("companion_folder_not_ready", "当前场次尚无伴随数据目录", 404)
+        output_root = FilePath(job_row["recording_root"] or runtime.config.output_dir).resolve()
+        dir_path = FilePath(comp["directory"])
+        if not output_root.is_dir():
+            raise ControlError("folder_not_found", f"原录像根不可用：{output_root}", 404)
+        if not recording_archive.stable(dir_path) or not dir_path.is_relative_to(output_root):
+            raise ControlError("path_forbidden", "伴随数据目录不在录像输出目录内", 403)
+        if not dir_path.is_dir():
+            raise ControlError("folder_not_found", f"伴随数据目录不存在：{dir_path}", 404)
+        try:
+            reveal_in_file_manager(dir_path, is_file=False)
+        except Exception as exc:
+            logger.warning("拉起宿主机文件管理器失败: %s", exc, exc_info=True)
+            raise ControlError("desktop_open_failed", "无法启动录制机文件管理器，请查看服务日志", 500) from exc
+        return OpenFolderResponse(status="succeeded", file_path=str(dir_path), folder_path=str(dir_path), revealed=True)
 
     app.include_router(router)

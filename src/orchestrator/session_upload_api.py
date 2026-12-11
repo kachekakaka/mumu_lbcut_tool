@@ -60,16 +60,19 @@ def install_session_uploads(router, uploads):
     @router.get(base)
     def recent(target_id: TargetId):
         rows = uploads.store.ledger.rows("""SELECT s.session_key,s.started_at,s.title,s.status,s.stopped,s.problem,
-            s.arrangement_id,d.task_id,d.observed,
+            s.arrangement_id,d.task_id,d.observed,w.grace_until AS merge_grace_until,
             EXISTS (SELECT 1 FROM jobs j WHERE j.target_id=s.target_id AND j.session_key=s.session_key
                 AND j.status IN ('pending','starting','running','stopping','needs_reconcile')) AS active
             FROM recording_sessions s LEFT JOIN deliveries d ON d.id=s.arrangement_id
+            LEFT JOIN session_merge_windows w ON w.target_id=s.target_id AND w.session_key=s.session_key
             WHERE s.target_id=? ORDER BY s.started_at DESC,s.session_key LIMIT 30""", (target_id,))
         for row in rows:
             stopped = row.pop("stopped")
             active = row.pop("active")
             if row["status"] == "recording" and not active:
                 row["status"] = "waiting_close"
+            if row["status"] != "waiting_merge":
+                row["merge_grace_until"] = None
             if row["status"] == "pending" and stopped and not row["problem"]:
                 row["problem"] = "仅查回原请求"
         return {"items": rows}

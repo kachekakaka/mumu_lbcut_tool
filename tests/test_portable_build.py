@@ -1,10 +1,11 @@
 """用小型 ZIP 验证正式制包的最后一道核对和成品移入。"""
 import json
+from pathlib import Path
 from zipfile import ZipFile
 
 import pytest
 
-from scripts.portable.build import COMBINED_ROOT, finish_package
+from scripts.portable.build import COMBINED_ROOT, ROOT, TEMPLATES, finish_package, is_portable_app_file
 
 
 UPLOAD = {"release.json": b'{"release":"fixture.6"}', "bin/core.dat": b"abc"}
@@ -97,3 +98,30 @@ def test_standalone_package_is_published(tmp_path):
     with ZipFile(output) as archive:
         assert archive.read("录播/release.json") == b"{}"
     assert not staged.exists()
+
+
+def test_portable_lock_and_whitelist_include_companion_assets():
+    lock_lines = {
+        line.strip().lower().replace("_", "-")
+        for line in (TEMPLATES / "requirements-win311.lock").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    }
+    lock_names = {line.partition("==")[0] for line in lock_lines}
+    assert {"websockets", "protobuf", "quickjs"} <= lock_names
+
+    req_text = (ROOT / "requirements.txt").read_text(encoding="utf-8").lower()
+    for pkg in ("websockets", "protobuf", "quickjs"):
+        assert pkg in req_text
+
+    companion_py_files = sorted((ROOT / "src/companion").glob("*.py"))
+    assert len(companion_py_files) >= 8
+    for py_file in companion_py_files:
+        assert is_portable_app_file(py_file.relative_to(ROOT))
+
+    for vendor_name in ("webcast.pb", "webcast_signature.js", "abogus.py", "NOTICE.md", "LICENSE"):
+        vendor_file = ROOT / "src/mvp/vendor" / vendor_name
+        assert vendor_file.is_file(), f"缺少便携包 vendor 文件：{vendor_name}"
+        assert is_portable_app_file(vendor_file.relative_to(ROOT))
+
+    assert not is_portable_app_file(Path("src/companion/scratch.txt"))
+    assert not is_portable_app_file(Path("src/mvp/vendor/unexpected.bin"))

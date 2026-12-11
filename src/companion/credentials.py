@@ -1,0 +1,360 @@
+"""本机网页采集凭据管理：支持粘贴 Cookie、导入或只读引用 douyin_live_lab YAML，经 /webcast/user/me/ 核验。"""
+
+from __future__ import annotations
+
+from contextlib import closing
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+import time
+from typing import Any
+
+import yaml
+
+from .protocol import CompanionTransport, DefaultCompanionTransport, account_me_request
+
+CREDENTIAL_FILENAME = "douyin_web_credential.yaml"
+
+
+class CredentialError(ValueError):
+    def __init__(self, code: str, message: str, status: int = 422):
+        super().__init__(message)
+        self.code = code
+        self.status = status
+
+
+@dataclass(frozen=True)
+class VerifiedAccount:
+    collector_uid: str
+    sec_user_id: str | None
+    nickname: str | None
+
+
+@dataclass(frozen=True)
+class LoadedCredential:
+    mode: str
+    cookie: str
+    state: str
+    collector_uid: str | None
+    sec_user_id: str | None
+    nickname: str | None
+    source_path: str | None
+    verified_at: float | None
+    last_error: str | None
+
+
+def sanitize_cookie(raw: str) -> str:
+    if not isinstance(raw, str):
+        raise CredentialError("invalid_cookie", "Cookie 必须是字符串")
+    value = raw.strip()
+    if value.lower().startswith("cookie:"):
+        value = value[7:].strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        value = value[1:-1].strip()
+    if not value:
+        raise CredentialError("invalid_cookie", "Cookie 不能为空")
+    if "\r" in value or "\n" in value:
+        raise CredentialError("invalid_cookie", "Cookie 不能包含换行符")
+    if "=" not in value:
+        raise CredentialError("invalid_cookie", "Cookie 格式无效，缺少键值项")
+    return value
+
+
+def extract_cookie_from_yaml(path: Path | str) -> tuple[str, Path]:
+    """只读读取 YAML 凭据文件（或 douyin_live_lab 自由版账号目录）中的有效 Cookie。"""
+    source = Path(str(path).strip())
+    if not str(path).strip():
+        raise CredentialError("invalid_path", "请提供凭据 YAML 或账号目录路径")
+    try:
+        resolved = source.resolve(strict=True)
+    except OSError as exc:
+        raise CredentialError("path_not_found", f"找不到指定路径：{source}", status=422) from exc
+
+    yaml_file: Path
+    if resolved.is_dir():
+        yaml_file = _resolve_from_account_directory(resolved)
+    elif resolved.suffix.lower() in (".yaml", ".yml"):
+        yaml_file = resolved
+    elif resolved.name == "directory.sqlite3":
+        yaml_file = _resolve_from_directory_db(resolved)
+    else:
+        raise CredentialError("invalid_path", "只支持 .yaml/.yml 凭据文件或 douyin_live_lab 账号目录")
+
+    try:
+        root = yaml.safe_load(yaml_file.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeError, yaml.YAMLError) as exc:
+        raise CredentialError("invalid_yaml", f"无法读取或解析凭据 YAML：{yaml_file.name}") from exc
+
+    matches: list[str] = []
+
+    def _visit(node: Any) -> None:
+        if isinstance(node, dict):
+            for key, child in node.items():
+                if str(key).lower() in ("cookie", "cookies", "cookie_header") and isinstance(child, str):
+                    if child.strip():
+                        matches.append(child.strip())
+                elif isinstance(child, (dict, list)):
+                    _visit(child)
+        elif isinstance(node, list):
+            for child in node:
+                _visit(child)
+
+    _visit(root)
+    if len(matches) != 1:
+        raise CredentialError("invalid_yaml", "凭据 YAML 必须恰好包含一个非空 cookie 字符串")
+    return sanitize_cookie(matches[0]), yaml_file
+
+
+def _resolve_from_account_directory(directory: Path) -> Path:
+    db_candidates = [
+        directory / "directory.sqlite3",
+        directory / "private" / "accounts" / "directory.sqlite3",
+    ]
+    for db_path in db_candidates:
+        if db_path.is_file():
+            return _resolve_from_directory_db(db_path)
+    yaml_files = sorted(
+        (p for p in directory.glob("*.y*ml") if p.is_file() and p.suffix.lower() in (".yaml", ".yml")),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    if yaml_files:
+        return yaml_files[0]
+    raise CredentialError("path_not_found", f"目录下未找到可用的凭据 YAML 或账号目录库：{directory}")
+
+
+def _resolve_from_directory_db(db_path: Path) -> Path:
+    try:
+        with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as conn:
+            has_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='credential'"
+            ).fetchone()
+            if not has_table:
+                raise CredentialError("invalid_account_directory", "账号目录库缺少 credential 表")
+            rows = conn.execute(
+                """SELECT c.slot, c.number, c.version, c.path, c.state
+                   FROM credential c
+                   WHERE c.version = (
+                       SELECT MAX(v.version) FROM credential v
+                       WHERE v.slot = c.slot AND v.number = c.number
+                   )
+                     AND c.state NOT IN ('expired', 'wrong_account')
+                   ORDER BY (c.slot != 'A') ASC, c.number ASC, c.version DESC"""
+            ).fetchall()
+    except sqlite3.Error as exc:
+        raise CredentialError("invalid_account_directory", f"只读打开账号目录库失败：{db_path.name}") from exc
+
+    for _, _, _, raw_path, _ in rows:
+        candidate = Path(str(raw_path))
+        if not candidate.is_absolute():
+            candidate = (db_path.parent / candidate).resolve()
+        if candidate.is_file():
+            return candidate
+    raise CredentialError("credential_unavailable", "账号目录中未找到有效且可读的凭据文件")
+
+
+def _extract_id(user: dict[str, Any]) -> str:
+    for key in ("id_str", "id", "uid"):
+        val = user.get(key)
+        if val is not None and not isinstance(val, bool):
+            text = str(val).strip()
+            if text:
+                return text
+    return ""
+
+
+async def verify_cookie_live(
+    cookie: str, transport: CompanionTransport | None = None, *, timeout: float = 10.0
+) -> VerifiedAccount:
+    """调用 /webcast/user/me/ 实时核验抖音网页 Cookie 登录状态。"""
+    clean_cookie = sanitize_cookie(cookie)
+    tx = transport or DefaultCompanionTransport()
+    req = account_me_request(clean_cookie)
+    try:
+        resp = await tx.http_get(req, timeout=timeout)
+    except Exception as exc:
+        raise CredentialError("network_error", f"无法连接抖音账号核验接口：{type(exc).__name__}", status=409) from exc
+
+    if resp.status in (401, 403):
+        raise CredentialError("credential_invalid", "抖音网页凭据无效或已过期，请重新获取 Cookie", status=422)
+    if resp.status == 429:
+        raise CredentialError("rate_limited", "触发抖音请求限流（429），请稍后再试", status=409)
+    if resp.status != 200:
+        raise CredentialError("network_error", f"账号核验请求返回 HTTP {resp.status}", status=409)
+
+    try:
+        payload = json.loads(resp.body.decode("utf-8"))
+    except (ValueError, UnicodeError) as exc:
+        raise CredentialError("invalid_response", "账号核验接口返回无法解析的数据", status=409) from exc
+
+    if not isinstance(payload, dict) or type(payload.get("status_code")) is not int:
+        raise CredentialError("invalid_response", "账号核验接口返回结构异常", status=409)
+    if payload["status_code"] != 0:
+        raise CredentialError("credential_invalid", "抖音账号核验未通过（可能未登录或登录态失效）", status=422)
+
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        raise CredentialError("credential_invalid", "账号核验未返回登录账号信息", status=422)
+    uid = _extract_id(data)
+    if not uid or not uid.isascii() or not uid.isdigit() or uid in ("0", "111111"):
+        raise CredentialError("credential_invalid", "当前 Cookie 属于游客态或登录已失效，未识别到账号 UID", status=422)
+    sec_raw = data.get("sec_uid") or data.get("sec_user_id")
+    sec_uid = str(sec_raw).strip() if isinstance(sec_raw, str) and sec_raw.strip() else None
+    nick_raw = data.get("nickname")
+    nickname = str(nick_raw).strip() if isinstance(nick_raw, str) and nick_raw.strip() else None
+    return VerifiedAccount(collector_uid=uid, sec_user_id=sec_uid, nickname=nickname)
+
+
+class CredentialStore:
+    """工作目录下的单个当前生效网页采集凭据存储（绝不对外暴露 Cookie 明文）。"""
+
+    def __init__(self, data_dir: Path):
+        self.data_dir = Path(data_dir)
+        self.path = self.data_dir / CREDENTIAL_FILENAME
+
+    def _read_raw(self) -> dict[str, Any] | None:
+        try:
+            text = self.path.read_text(encoding="utf-8-sig")
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return None
+        try:
+            data = yaml.safe_load(text)
+        except yaml.YAMLError:
+            return None
+        return data if isinstance(data, dict) else None
+
+    def _write_raw(self, payload: dict[str, Any]) -> None:
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        encoded = yaml.safe_dump(payload, allow_unicode=True, sort_keys=False).encode("utf-8")
+        fd, tmp_name = tempfile.mkstemp(dir=self.data_dir, prefix=".douyin_web_cred-", suffix=".tmp")
+        tmp_path = Path(tmp_name)
+        try:
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(encoded)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp_path, self.path)
+            try:
+                os.chmod(self.path, 0o600)
+            except OSError:
+                pass
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+    def public_status(self) -> dict[str, Any]:
+        """脱敏状态摘要，绝不返回 Cookie 原文。"""
+        raw = self._read_raw()
+        if not raw:
+            return {
+                "mode": None,
+                "state": "unconfigured",
+                "collector_uid": None,
+                "nickname": None,
+                "source_path": None,
+                "verified_at": None,
+                "last_error": None,
+            }
+        state = raw.get("state")
+        if state not in ("valid", "invalid"):
+            state = "invalid"
+        return {
+            "mode": raw.get("mode"),
+            "state": state,
+            "collector_uid": raw.get("collector_uid"),
+            "nickname": raw.get("nickname"),
+            "source_path": raw.get("source_path"),
+            "verified_at": raw.get("verified_at"),
+            "last_error": raw.get("last_error"),
+        }
+
+    def load_active(self) -> LoadedCredential | None:
+        """读取供内部伴随采集使用的凭据（含实时解析 external_yaml 只读引用）；仅未配置时返回 None。"""
+        raw = self._read_raw()
+        if not raw:
+            return None
+        mode = str(raw.get("mode") or "")
+        source_path = raw.get("source_path")
+        state = raw.get("state") if raw.get("state") in ("valid", "invalid") else "invalid"
+        last_error = raw.get("last_error")
+        cookie = ""
+        if mode == "external_yaml":
+            if not source_path:
+                last_error = "外部凭据路径缺失"
+                self.mark_invalid(last_error)
+                state = "invalid"
+            else:
+                try:
+                    cookie, _ = extract_cookie_from_yaml(source_path)
+                except CredentialError as exc:
+                    last_error = str(exc)
+                    self.mark_invalid(last_error)
+                    state = "invalid"
+        else:
+            cookie_val = raw.get("cookie")
+            if isinstance(cookie_val, str) and cookie_val.strip():
+                cookie = cookie_val.strip()
+            else:
+                last_error = "凭据文件缺少有效 Cookie"
+                self.mark_invalid(last_error)
+                state = "invalid"
+        return LoadedCredential(
+            mode=mode,
+            cookie=cookie,
+            state=state,
+            collector_uid=raw.get("collector_uid"),
+            sec_user_id=raw.get("sec_user_id"),
+            nickname=raw.get("nickname"),
+            source_path=source_path,
+            verified_at=raw.get("verified_at"),
+            last_error=last_error,
+        )
+
+    def save_verified(
+        self,
+        *,
+        mode: str,
+        cookie: str | None,
+        source_path: str | None,
+        account: VerifiedAccount,
+        verified_at: float | None = None,
+    ) -> dict[str, Any]:
+        if mode not in ("inline", "import_yaml", "external_yaml"):
+            raise CredentialError("invalid_mode", "不支持的凭据来源模式")
+        payload: dict[str, Any] = {
+            "version": 1,
+            "mode": mode,
+            "state": "valid",
+            "collector_uid": account.collector_uid,
+            "sec_user_id": account.sec_user_id,
+            "nickname": account.nickname,
+            "source_path": str(source_path) if source_path else None,
+            "verified_at": time.time() if verified_at is None else verified_at,
+            "last_error": None,
+        }
+        if mode != "external_yaml":
+            payload["cookie"] = sanitize_cookie(cookie or "")
+        self._write_raw(payload)
+        return self.public_status()
+
+    def mark_invalid(self, error_message: str) -> dict[str, Any]:
+        raw = self._read_raw()
+        if not raw:
+            return self.public_status()
+        updated = dict(raw)
+        updated["state"] = "invalid"
+        updated["last_error"] = error_message
+        self._write_raw(updated)
+        return self.public_status()
+
+    def clear(self) -> dict[str, Any]:
+        self.path.unlink(missing_ok=True)
+        return self.public_status()

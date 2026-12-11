@@ -11,6 +11,7 @@ import { canControl, connection, refreshNow, usePageLoader } from '../poller'
 import { ops } from '../operations'
 import { useMobile } from '../mobile'
 import AddTargetsDialog from '../components/AddTargetsDialog.vue'
+import CompanionSettingsDialog from '../components/CompanionSettingsDialog.vue'
 import SessionPostingDialog from '../components/SessionPostingDialog.vue'
 import { onLocalConsole } from '../api/segmentUploads'
 
@@ -26,6 +27,8 @@ const filters = reactive({
 const focus = computed(() => String(route.query.focus ?? ''))
 const items = ref<Target[]>([])
 const addOpen = ref(false)
+const companionSettingsOpen = ref(false)
+const companionCredentialState = ref<'unconfigured' | 'valid' | 'invalid'>('unconfigured')
 const postingOpen = ref(false)
 const postingTarget = ref<Target>()
 const callbackOwner = Symbol('targets')
@@ -33,14 +36,20 @@ onUnmounted(() => ops.detachOwner(callbackOwner))
 const { page, size, total, query, fit } = usePager()
 
 usePageLoader(async () => {
-  const p = await api.targets({
-    ...query(),
-    q: filters.q.trim() || undefined,
-    trusted_status: filters.trusted_status || undefined,
-    auto_record: boolParam(filters.auto_record),
-    has_notice: boolParam(filters.has_notice),
-  })
+  const [p, ov] = await Promise.all([
+    api.targets({
+      ...query(),
+      q: filters.q.trim() || undefined,
+      trusted_status: filters.trusted_status || undefined,
+      auto_record: boolParam(filters.auto_record),
+      has_notice: boolParam(filters.has_notice),
+    }),
+    api.overview({ limit: 1 }).catch(() => null),
+  ])
   items.value = p.items
+  if (ov?.companion_credential_state) {
+    companionCredentialState.value = ov.companion_credential_state
+  }
   fit(p)
 })
 watch(filters, () => {
@@ -79,6 +88,18 @@ function toggleAuto(t: Target) {
   const next = !t.auto_record
   ops.start('update', t.id, `${next ? '开启' : '关闭'}自动录制：${name(t)}`, (key) => api.setAutoRecord(t.id, next, key))
   if (!next) ElMessage.info('关闭自动录制不会停止已承接的本场；如需结束本场，请用“停止本场”或任务页平滑停止')
+  return false
+}
+
+function toggleCompanion(t: Target) {
+  const next = !t.companion_enabled
+  ops.start('update', t.id, `${next ? '开启' : '关闭'}伴随采集：${name(t)}`, (key) => api.setCompanionEnabled(t.id, next, key))
+  if (next && companionCredentialState.value !== 'valid') {
+    const tip = onLocalConsole()
+      ? '已保存伴随采集开关；当前网页采集凭据未就绪，请点击右上角“伴随与合场设置”配置并核验凭据'
+      : '已保存伴随采集开关；当前网页采集凭据未就绪，请在录制机本机 http://127.0.0.1:8000 配置凭据'
+    ElMessage.warning(tip)
+  }
   return false
 }
 
@@ -133,6 +154,7 @@ async function remove(t: Target) {
         <el-option label="无提示" value="false" />
       </el-select>
       <el-button type="primary" size="small" :disabled="!canControl" @click="addOpen = true">新增主播</el-button>
+      <el-button size="small" @click="companionSettingsOpen = true">伴随与合场设置</el-button>
     </div>
     <el-table :data="items" :row-class-name="rowClass" row-key="id" size="small" stripe empty-text="暂无主播">
       <el-table-column label="昵称" min-width="120">
@@ -153,6 +175,17 @@ async function remove(t: Target) {
             :loading="ops.busy(row.id, 'update')"
             :disabled="!canControl"
             :before-change="() => toggleAuto(row)"
+          />
+        </template>
+      </el-table-column>
+      <el-table-column label="伴随采集" width="90">
+        <template #default="{ row }">
+          <el-switch
+            :model-value="Boolean(row.companion_enabled)"
+            :loading="ops.busy(row.id, 'update')"
+            :disabled="!canControl"
+            aria-label="伴随采集"
+            :before-change="() => toggleCompanion(row)"
           />
         </template>
       </el-table-column>
@@ -192,6 +225,10 @@ async function remove(t: Target) {
     <el-pagination v-model:current-page="page" v-model:page-size="size" :total="total" :page-sizes="PAGE_SIZES" layout="total, sizes, prev, pager, next" small />
     <p class="muted">“停止本场”在本场录制意图有效时可用（包括失败重试中、等待对账），确认后固定停止点击时看到的场次。</p>
     <AddTargetsDialog v-model="addOpen" />
+    <CompanionSettingsDialog
+      v-model="companionSettingsOpen"
+      @updated="(status) => { companionCredentialState = status.state }"
+    />
     <SessionPostingDialog v-if="postingTarget" v-model="postingOpen" :target-id="postingTarget.id" :nickname="name(postingTarget)" />
   </div>
 </template>

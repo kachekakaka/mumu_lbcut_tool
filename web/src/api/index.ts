@@ -33,6 +33,8 @@ export const api = {
   removeTarget: (targetId: string, requestId: string) => write('DELETE', `/api/targets/${id(targetId)}`, requestId),
   setAutoRecord: (targetId: string, autoRecord: boolean, requestId: string) =>
     write('PATCH', `/api/targets/${id(targetId)}`, requestId, { auto_record: autoRecord }),
+  setCompanionEnabled: (targetId: string, companionEnabled: boolean, requestId: string) =>
+    write('PATCH', `/api/targets/${id(targetId)}`, requestId, { companion_enabled: companionEnabled }),
   setInstanceEnabled: (vmindex: number, enabled: boolean, requestId: string) =>
     write('PATCH', `/api/instances/${vmindex}`, requestId, { enabled }),
   record: (targetId: string, requestId: string) => write('POST', `/api/targets/${id(targetId)}/record`, requestId, {}),
@@ -42,6 +44,8 @@ export const api = {
   retryArchive: (jobId: string, requestId: string) => write('POST', '/api/reconcile', requestId, { job_id: jobId }),
   openSegmentFolder: (jobId: string, segmentIndex: number) =>
     request<OpenFolderResponse>('POST', `/api/segments/${id(jobId)}/${segmentIndex}/open-folder`, { timeoutMs: 10000 }).then((r) => r.data),
+  openCompanionFolder: (jobId: string) =>
+    request<OpenFolderResponse>('POST', `/api/jobs/${id(jobId)}/companion/open-folder`, { body: {}, timeoutMs: 10000 }).then((r) => r.data),
   segmentPath: (jobId: string, segmentIndex: number) =>
     request<{file_path: string}>('GET', `/api/segments/${id(jobId)}/${segmentIndex}/file`).then(r => r.data.file_path),
 }

@@ -33,6 +33,12 @@ CREATE TABLE IF NOT EXISTS archive_preparations (
  job_id TEXT NOT NULL, segment_index INTEGER NOT NULL, proof TEXT NOT NULL,
  PRIMARY KEY(job_id,segment_index), FOREIGN KEY(job_id,segment_index) REFERENCES segments(job_id,segment_index)
 );
+CREATE TABLE IF NOT EXISTS session_room_bindings (
+ recording_root TEXT NOT NULL, anchor_uid TEXT NOT NULL, room_id TEXT NOT NULL,
+ directory TEXT NOT NULL, primary_session_key TEXT NOT NULL,
+ first_started_at REAL NOT NULL, created_at REAL NOT NULL,
+ PRIMARY KEY(recording_root,anchor_uid,room_id)
+);
 """
 
 
@@ -78,11 +84,113 @@ def number(db, job_id, index):
     row = db.execute("SELECT session_index FROM segments WHERE job_id=? AND segment_index=?", (job_id, index)).fetchone()
     current = row["session_index"]
     if current is None:
-        current = db.execute("""SELECT COALESCE(MAX(s.session_index),0)+1 FROM segments s JOIN jobs j ON j.id=s.job_id
-            WHERE j.target_id=? AND j.session_key=?""", key).fetchone()[0]
+        current = db.execute("""SELECT COALESCE(MAX(s.session_index),0)+1
+            FROM segments s JOIN jobs j ON j.id=s.job_id
+            LEFT JOIN recording_sessions rs ON rs.target_id=j.target_id AND rs.session_key=j.session_key
+            WHERE j.target_id=? AND j.recording_root=?
+              AND (j.session_key=? OR COALESCE(rs.room_id,j.room_id)=?)""",
+            (job["target_id"], job["recording_root"], job["session_key"], session["room_id"])).fetchone()[0]
         db.execute("""UPDATE segments SET session_index=?,archive_state=COALESCE(archive_state,'preparing')
             WHERE job_id=? AND segment_index=?""", (current, job_id, index))
     return current
+
+
+def _ensure_anchor_dir(store, root, anchor_uid, nickname):
+    anchor_key = (str(root), anchor_uid)
+    anchor = store.row("SELECT directory FROM recording_anchors WHERE recording_root=? AND anchor_uid=?", anchor_key)
+    if anchor:
+        anchor_dir = root / anchor["directory"]
+        if not stable(anchor_dir):
+            raise OSError(f"主播目录已指向其他位置：{anchor_dir}")
+        anchor_dir.mkdir(exist_ok=True)
+        return anchor_dir
+    prior = store.row("SELECT directory FROM recording_anchors WHERE anchor_uid=? LIMIT 1", (anchor_uid,))
+    reserved = [row["directory"] for row in store.rows(
+        "SELECT directory FROM recording_anchors WHERE recording_root=?", (str(root),))]
+    anchor_dir = reserve_directory(root, prior["directory"] if prior else component(nickname),
+                                   ["_录制中", *reserved])
+    with store.transaction() as db:
+        existing = db.execute("SELECT directory FROM recording_anchors WHERE recording_root=? AND anchor_uid=?",
+                              anchor_key).fetchone()
+        if existing:
+            candidate = root / existing["directory"]
+            if candidate != anchor_dir:
+                try:
+                    anchor_dir.rmdir()
+                except OSError:
+                    pass
+            candidate.mkdir(exist_ok=True)
+            return candidate
+        db.execute("INSERT INTO recording_anchors VALUES(?,?,?)", (*anchor_key, anchor_dir.name))
+    return anchor_dir
+
+
+def resolve_room_directory(store, recording_root, anchor_uid, room_id, nickname, started_at, session_key):
+    """按 (recording_root, anchor_uid, room_id) 唯一解析或创建场次目录，供录像归档与无视频伴随档案共用。"""
+    root = Path(recording_root).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    if not stable(root):
+        raise ValueError(f"录像根路径无效：{root}")
+    bind_key = (str(root), anchor_uid, room_id)
+    binding = store.row(
+        "SELECT directory FROM session_room_bindings WHERE recording_root=? AND anchor_uid=? AND room_id=?",
+        bind_key,
+    )
+    if binding:
+        directory = Path(binding["directory"])
+        if not stable(directory) or not directory.is_relative_to(root):
+            raise ValueError(f"场次目录已指向其他位置：{directory}")
+        directory.parent.mkdir(exist_ok=True)
+        directory.mkdir(exist_ok=True, parents=False)
+        return directory
+
+    legacy = store.row("""SELECT recording_directory, session_key, started_at FROM recording_sessions
+        WHERE recording_root=? AND anchor_uid=? AND room_id=? AND recording_directory IS NOT NULL
+        ORDER BY started_at ASC, rowid ASC LIMIT 1""", bind_key)
+    if legacy:
+        directory = Path(legacy["recording_directory"])
+        if not stable(directory) or not directory.is_relative_to(root):
+            raise ValueError(f"场次目录已指向其他位置：{directory}")
+        directory.parent.mkdir(exist_ok=True)
+        directory.mkdir(exist_ok=True, parents=False)
+        with store.transaction() as db:
+            db.execute("""INSERT OR IGNORE INTO session_room_bindings
+                (recording_root,anchor_uid,room_id,directory,primary_session_key,first_started_at,created_at)
+                VALUES(?,?,?,?,?,?,?)""",
+                (*bind_key, str(directory), legacy["session_key"], legacy["started_at"], time.time()))
+        return directory
+
+    anchor_dir = _ensure_anchor_dir(store, root, anchor_uid, nickname)
+    room_part = component(room_id)
+    name = f"{datetime.fromtimestamp(started_at, BEIJING).strftime('%Y-%m-%d_%H%M')}_{room_part}"
+    reserved = [Path(row["recording_directory"]).name for row in store.rows(
+        "SELECT recording_directory FROM recording_sessions WHERE recording_root=? AND recording_directory IS NOT NULL",
+        (str(root),)) if Path(row["recording_directory"]).parent == anchor_dir]
+    reserved.extend(Path(row["directory"]).name for row in store.rows(
+        "SELECT directory FROM session_room_bindings WHERE recording_root=?",
+        (str(root),)) if Path(row["directory"]).parent == anchor_dir)
+    directory = reserve_directory(anchor_dir, name, reserved)
+    now = time.time()
+    with store.transaction() as db:
+        existing = db.execute(
+            "SELECT directory FROM session_room_bindings WHERE recording_root=? AND anchor_uid=? AND room_id=?",
+            bind_key,
+        ).fetchone()
+        if existing:
+            bound = Path(existing["directory"])
+            if bound != directory:
+                try:
+                    directory.rmdir()
+                except OSError:
+                    pass
+            bound.parent.mkdir(exist_ok=True)
+            bound.mkdir(exist_ok=True, parents=False)
+            return bound
+        db.execute("""INSERT INTO session_room_bindings
+            (recording_root,anchor_uid,room_id,directory,primary_session_key,first_started_at,created_at)
+            VALUES(?,?,?,?,?,?,?)""",
+            (*bind_key, str(directory), session_key, started_at, now))
+    return directory
 
 
 def directory_for(store, job):
@@ -97,31 +205,26 @@ def directory_for(store, job):
             raise ValueError(f"场次目录已指向其他位置：{directory}")
         directory.parent.mkdir(exist_ok=True)
         directory.mkdir(exist_ok=True, parents=False)
-    else:
-        anchor_key = (str(root), session["anchor_uid"])
-        anchor = store.row("SELECT directory FROM recording_anchors WHERE recording_root=? AND anchor_uid=?", anchor_key)
-        if anchor:
-            anchor_dir = root / anchor["directory"]
-            if not stable(anchor_dir):
-                raise OSError(f"主播目录已指向其他位置：{anchor_dir}")
-            anchor_dir.mkdir(exist_ok=True)
-        else:
-            prior = store.row("SELECT directory FROM recording_anchors WHERE anchor_uid=? LIMIT 1",
-                              (session["anchor_uid"],))
-            reserved = [row["directory"] for row in store.rows(
-                "SELECT directory FROM recording_anchors WHERE recording_root=?", (str(root),))]
-            anchor_dir = reserve_directory(root, prior["directory"] if prior else component(session["nickname"]),
-                                           ["_录制中", *reserved])
+        if session["anchor_uid"] and session["room_id"]:
             with store.transaction() as db:
-                db.execute("INSERT INTO recording_anchors VALUES(?,?,?)", (*anchor_key, anchor_dir.name))
-        name = datetime.fromtimestamp(session["started_at"], BEIJING).strftime("%Y-%m-%d_%H%M")
-        reserved = [Path(row["recording_directory"]).name for row in store.rows(
-            "SELECT recording_directory FROM recording_sessions WHERE recording_root=? AND recording_directory IS NOT NULL",
-            (str(root),)) if Path(row["recording_directory"]).parent == anchor_dir]
-        directory = reserve_directory(anchor_dir, name, reserved)
-        with store.transaction() as db:
-            db.execute("UPDATE recording_sessions SET recording_directory=? WHERE target_id=? AND session_key=?",
-                       (str(directory), *key))
+                db.execute("""INSERT OR IGNORE INTO session_room_bindings
+                    (recording_root,anchor_uid,room_id,directory,primary_session_key,first_started_at,created_at)
+                    VALUES(?,?,?,?,?,?,?)""",
+                    (str(root), session["anchor_uid"], session["room_id"], str(directory),
+                     session["session_key"], session["started_at"], time.time()))
+        return directory
+    directory = resolve_room_directory(
+        store,
+        root,
+        session["anchor_uid"],
+        session["room_id"],
+        session["nickname"],
+        session["started_at"],
+        session["session_key"],
+    )
+    with store.transaction() as db:
+        db.execute("UPDATE recording_sessions SET recording_directory=? WHERE target_id=? AND session_key=?",
+                   (str(directory), *key))
     return directory
 
 
@@ -365,8 +468,9 @@ def check_review_owner(store, job, source, capture, info):
         raise ValueError("已测量的原片与当前文件身份不符")
 
 
-def prepare(store, *, scheduled=False):
+def prepare(store, *, scheduled=False, now=None):
     missing = set()
+    now_ts = time.time() if now is None else now
     rows = store.rows("""SELECT s.*,p.proof,j.target_id,j.session_key,j.recording_root,j.worker_run_id,
         j.id,j.room_id,a.anchor_uid FROM segments s JOIN jobs j ON j.id=s.job_id
         LEFT JOIN recording_admissions a ON a.job_id=j.id LEFT JOIN archive_preparations p USING(job_id,segment_index)
@@ -409,9 +513,10 @@ def prepare(store, *, scheduled=False):
                     if row["session_index"] is None:
                         first = first_media(source.parent)
                         with store.transaction() as db:
-                            session_ledger.first_segment(db, key[0], first, time.time(), True)
+                            session_ledger.first_segment(db, key[0], first, now_ts, True)
                             row["session_index"] = number(db, *key)
-                            session_ledger.close_session(db, row["target_id"], row["session_key"])
+                            session_ledger.close_session(db, row["target_id"], row["session_key"],
+                                                         now=now_ts, merge_grace_sec=store.merge_grace_sec())
                         if row["session_index"] is None:
                             raise ValueError("缺少已核实的场次")
                 except FileNotFoundError as exc:
@@ -466,9 +571,9 @@ def prepare(store, *, scheduled=False):
     return missing
 
 
-def publish(store, *, scheduled=False):
+def publish(store, *, scheduled=False, now=None):
     """用已提交的意图发布目标。发布记账后才释放原始名字。"""
-    missing = prepare(store, scheduled=scheduled)
+    missing = prepare(store, scheduled=scheduled, now=now)
     rows = store.rows("""SELECT s.*,j.id,j.target_id,j.session_key,j.recording_root,j.worker_run_id,j.room_id,a.anchor_uid,
         r.recording_directory,p.proof FROM segments s
         JOIN jobs j ON j.id=s.job_id LEFT JOIN archive_file_errors f USING(job_id,segment_index)
@@ -595,8 +700,10 @@ def publish(store, *, scheduled=False):
             current = store.row("SELECT archive_state FROM segments WHERE job_id=? AND segment_index=?", key)
             if current and current["archive_state"] in (pending_state, published_state):
                 retry_file(store, key, current["archive_state"], exc)
+    now_ts = time.time() if now is None else now
+    grace_sec = store.merge_grace_sec()
     with store.transaction() as db:
         for session in list(db.execute("""SELECT target_id,session_key FROM recording_sessions
                                          WHERE status='waiting_archive'""")):
-            session_ledger.close_session(db, *session)
+            session_ledger.close_session(db, *session, now=now_ts, merge_grace_sec=grace_sec)
     return missing

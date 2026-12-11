@@ -1,0 +1,353 @@
+"""抖音直播网页伴随采集协议、签名、Protobuf 描述符加载与可注入传输边界。"""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from functools import lru_cache
+import gzip
+import hashlib
+import inspect
+import json
+from pathlib import Path
+from typing import Any, AsyncIterator, Protocol
+from urllib.parse import quote, urlencode
+
+from src.mvp.vendor.abogus import ABogus, BrowserFingerprintGenerator
+
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/130.0.0.0 Safari/537.36"
+)
+LIVE_ORIGIN = "https://live.douyin.com"
+ACCOUNT_ME_PATH = "/webcast/user/me/"
+IM_FETCH_PATH = "/webcast/im/fetch/"
+RANK_THOUSAND_PATH = "/webcast/ranklist/paygrade_seats/"
+RANK_AUDIENCE_PATH = "/webcast/ranklist/audience/"
+WS_PUSH_URL = "wss://webcast5-ws-web-hl.douyin.com/webcast/im/push/v2/"
+
+VENDOR_DIR = Path(__file__).resolve().parents[1] / "mvp" / "vendor"
+WEBCAST_PB_PATH = VENDOR_DIR / "webcast.pb"
+WEBCAST_SIGNATURE_JS_PATH = VENDOR_DIR / "webcast_signature.js"
+
+
+class ProtocolError(RuntimeError):
+    """协议解析、签名或握手错误。"""
+
+
+@dataclass(frozen=True)
+class PreparedRequest:
+    url: str
+    headers: dict[str, str]
+
+
+@dataclass(frozen=True)
+class HttpResponse:
+    status: int
+    headers: dict[str, str]
+    body: bytes
+
+
+class WebSocketLike(Protocol):
+    async def recv(self) -> bytes | str: ...
+    async def send(self, data: bytes) -> None: ...
+
+
+class CompanionTransport(Protocol):
+    """伴随采集唯一网络传输 Seam：用于生产真实请求与测试合成注入。"""
+
+    async def http_get(self, request: PreparedRequest, *, timeout: float = 10.0) -> HttpResponse: ...
+
+    def ws_connect(self, request: PreparedRequest, *, timeout: float = 15.0) -> Any: ...
+
+
+class WebcastProto:
+    """隔离描述符池构建的抖音直播 Protobuf 消息类型集合。"""
+
+    def __init__(self, classes: dict[str, Any]):
+        self._classes = classes
+        for name, cls in classes.items():
+            setattr(self, name, cls)
+
+    def get(self, name: str) -> Any | None:
+        return self._classes.get(name)
+
+
+@lru_cache(maxsize=1)
+def load_webcast_proto() -> WebcastProto:
+    """加载 src/mvp/vendor/webcast.pb 并应用 OwnRoom.room_ids 本地运行时修正。"""
+    from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
+
+    descriptor = descriptor_pb2.FileDescriptorProto.FromString(WEBCAST_PB_PATH.read_bytes())
+    own_room = next((m for m in descriptor.message_type if m.name == "OwnRoom"), None)
+    if own_room is None:
+        raise ProtocolError("webcast.pb 缺少 OwnRoom 定义")
+    field = next((f for f in own_room.field if f.number == 1), None)
+    if field is None or (descriptor.package, field.name, field.type, field.label) != (
+        "douyin",
+        "room_ids",
+        field.TYPE_STRING,
+        field.LABEL_REPEATED,
+    ):
+        raise ProtocolError("OwnRoom.room_ids 原描述符与预期不符，拒绝加载")
+    field.type = field.TYPE_INT64
+    field.options.packed = True
+
+    pool = descriptor_pool.DescriptorPool()
+    file_desc = pool.AddSerializedFile(descriptor.SerializeToString())
+    classes = {
+        name: message_factory.GetMessageClass(msg_desc)
+        for name, msg_desc in file_desc.message_types_by_name.items()
+    }
+    return WebcastProto(classes)
+
+
+def _headers(cookie: str, user_agent: str = USER_AGENT, origin: str = LIVE_ORIGIN) -> dict[str, str]:
+    return {
+        "User-Agent": user_agent,
+        "Referer": origin + "/",
+        "Cookie": cookie,
+    }
+
+
+def _serialize_query(params: dict[str, object]) -> str:
+    return urlencode(list(params.items()), quote_via=quote, safe="")
+
+
+def _live_params() -> dict[str, object]:
+    return dict(
+        aid="6383",
+        app_name="douyin_web",
+        live_id=1,
+        device_platform="web",
+        language="zh-CN",
+        cookie_enabled="true",
+        screen_width=1920,
+        screen_height=1080,
+        browser_language="zh-CN",
+        browser_platform="Win32",
+        browser_name="Edge",
+        browser_version="130.0.0.0",
+        enter_source="",
+        is_need_double_stream="false",
+    )
+
+
+def _webcast_params(room_id: str, collector_uid: str, user_agent: str = USER_AGENT) -> dict[str, object]:
+    return dict(
+        app_name="douyin_web",
+        version_code="180800",
+        device_platform="web",
+        cookie_enabled="true",
+        screen_width=1920,
+        screen_height=1080,
+        browser_language="zh-CN",
+        browser_platform="Win32",
+        browser_name="Mozilla",
+        browser_version=user_agent.removeprefix("Mozilla/"),
+        browser_online="true",
+        tz_name="Asia/Hong_Kong",
+        host=LIVE_ORIGIN,
+        aid=6383,
+        live_id=1,
+        did_rule=3,
+        endpoint="live_pc",
+        support_wrds=1,
+        identity="audience",
+        need_persist_msg_count=15,
+        insert_task_id="",
+        live_reason="",
+        room_id=room_id,
+        user_unique_id=collector_uid,
+    )
+
+
+def signed_http(path: str, params: dict[str, object], cookie: str, user_agent: str = USER_AGENT) -> PreparedRequest:
+    query = _serialize_query(params)
+    fp = BrowserFingerprintGenerator.generate_fingerprint("Edge")
+    signature = ABogus(fp=fp, user_agent=user_agent).generate_abogus(query)[1]
+    url = LIVE_ORIGIN + path + "?" + query + "&a_bogus=" + quote(signature, safe="")
+    return PreparedRequest(url=url, headers=_headers(cookie, user_agent))
+
+
+def account_me_request(cookie: str, *, web_rid: str = "", room_id: str = "", user_agent: str = USER_AGENT) -> PreparedRequest:
+    params = dict(_live_params(), web_rid=web_rid, room_id_str=room_id or "")
+    if room_id:
+        params["room_id"] = room_id
+    return signed_http(ACCOUNT_ME_PATH, params, cookie, user_agent)
+
+
+def im_fetch_request(room_id: str, collector_uid: str, cookie: str, user_agent: str = USER_AGENT) -> PreparedRequest:
+    params = dict(
+        _webcast_params(room_id, collector_uid, user_agent),
+        resp_content_type="protobuf",
+        fetch_rule=1,
+        last_rtt=0,
+        cursor="",
+        internal_ext="",
+    )
+    return signed_http(IM_FETCH_PATH, params, cookie, user_agent)
+
+
+def thousand_rank_request(
+    web_rid: str, room_id: str, anchor_uid: str, cookie: str, user_agent: str = USER_AGENT
+) -> PreparedRequest:
+    params = dict(
+        _live_params(),
+        web_rid=web_rid,
+        room_id_str=room_id,
+        room_id=room_id,
+        anchor_id=anchor_uid,
+        webcast_sdk_version="2450",
+        avatar_format="normal",
+        seats_type=2,
+    )
+    return signed_http(RANK_THOUSAND_PATH, params, cookie, user_agent)
+
+
+def audience34_rank_request(
+    web_rid: str, room_id: str, anchor_uid: str, cookie: str, user_agent: str = USER_AGENT
+) -> PreparedRequest:
+    params = dict(
+        _live_params(),
+        web_rid=web_rid,
+        room_id_str=room_id,
+        room_id=room_id,
+        anchor_id=anchor_uid,
+        webcast_sdk_version="2450",
+        avatar_format="normal",
+        rank_type=34,
+    )
+    return signed_http(RANK_AUDIENCE_PATH, params, cookie, user_agent)
+
+
+@lru_cache(maxsize=1)
+def _load_signature_js() -> str:
+    return WEBCAST_SIGNATURE_JS_PATH.read_text(encoding="utf-8")
+
+
+def websocket_signature(room_id: str, collector_uid: str, *, user_agent: str = USER_AGENT) -> str:
+    """在带 32 MiB 内存与 5 秒超时限制的 QuickJS 沙箱内生成 WebSocket X-Bogus 签名。"""
+    import quickjs
+
+    raw = (
+        "live_id=1,aid=6383,version_code=180800,webcast_sdk_version=1.0.14-beta.0,"
+        f"room_id={room_id},sub_room_id=,sub_channel_id=,did_rule=3,"
+        f"user_unique_id={collector_uid},device_platform=web,device_type=,ac=,identity=audience"
+    )
+    stub = hashlib.md5(raw.encode("utf-8")).hexdigest()
+    js_code = _load_signature_js()
+    ctx = quickjs.Context()
+    ctx.set_memory_limit(32 * 1024 * 1024)
+    ctx.set_time_limit(5)
+    ctx.eval(
+        "var global=globalThis;var console={log:function(){}};"
+        "var _window,_document,_history,_screen,_location,window,document,navigator,history;"
+        f"var _navigator={{userAgent:{json.dumps(user_agent)}}};\n{js_code}"
+    )
+    encoded = ctx.eval(f"JSON.stringify(get_signature({json.dumps(stub)}))")
+    try:
+        result = json.loads(encoded)
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise ProtocolError("WebSocket 签名运行返回无效 JSON") from exc
+    sig = result.get("X-Bogus") if isinstance(result, dict) else None
+    if not isinstance(sig, str) or not sig:
+        raise ProtocolError("WebSocket 签名未返回 X-Bogus")
+    return sig
+
+
+def websocket_request(
+    room_id: str,
+    collector_uid: str,
+    cursor: str,
+    internal_ext: str,
+    signature: str,
+    cookie: str,
+    user_agent: str = USER_AGENT,
+) -> PreparedRequest:
+    params = dict(
+        _webcast_params(room_id, collector_uid, user_agent),
+        webcast_sdk_version="1.0.14-beta.0",
+        update_version_code="1.0.14-beta.0",
+        compress="gzip",
+        im_path=IM_FETCH_PATH,
+        heartbeatDuration=0,
+        cursor=cursor,
+        internal_ext=internal_ext,
+        signature=signature,
+    )
+    return PreparedRequest(url=WS_PUSH_URL + "?" + _serialize_query(params), headers=_headers(cookie, user_agent))
+
+
+def parse_im_fetch_response(body: bytes, expected_room_id: str) -> tuple[str, str, list[Any]]:
+    """解析 /webcast/im/fetch/ Protobuf 响应，提取 cursor、internal_ext 与初始消息。"""
+    from .parser import first_bytes, first_varint
+
+    proto = load_webcast_proto()
+    raw = gzip.decompress(body) if body.startswith(b"\x1f\x8b") else body
+    response = proto.Response()
+    response.ParseFromString(raw)
+    rooms: set[str] = set()
+    for msg in response.messages:
+        msg_type = proto.get(str(msg.method).removeprefix("Webcast"))
+        fields = getattr(getattr(msg_type, "DESCRIPTOR", None), "fields_by_name", {})
+        if "common" not in fields or fields["common"].number != 1:
+            continue
+        common = first_bytes(bytes(msg.payload), 1)
+        room_num = first_varint(common, 3) if common is not None else None
+        if room_num:
+            rooms.add(str(room_num))
+    if rooms and rooms != {expected_room_id}:
+        raise ProtocolError(f"初始化消息房间号不匹配：预期 {expected_room_id}，实际 {sorted(rooms)}")
+    if not response.cursor or not response.internal_ext:
+        raise ProtocolError("初始化响应缺少 cursor 或 internal_ext")
+    return str(response.cursor), str(response.internal_ext), list(response.messages)
+
+
+def build_ack_frame(log_id: int, internal_ext: str) -> bytes:
+    proto = load_webcast_proto()
+    ack = proto.PushFrame()
+    ack.logId = log_id
+    ack.payloadType = "ack"
+    ack.payload = internal_ext.encode("utf-8")
+    return ack.SerializeToString()
+
+
+def build_heartbeat_frame(seq_id: int) -> bytes:
+    proto = load_webcast_proto()
+    ping = proto.PushFrame()
+    ping.payloadType = "hb"
+    ping.seqId = seq_id
+    return ping.SerializeToString()
+
+
+class DefaultCompanionTransport:
+    """生产默认异步传输实现：HTTP 使用 httpx，WebSocket 使用 websockets。"""
+
+    async def http_get(self, request: PreparedRequest, *, timeout: float = 10.0) -> HttpResponse:
+        import httpx
+
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=False) as client:
+            resp = await client.get(request.url, headers=request.headers)
+        return HttpResponse(status=resp.status_code, headers=dict(resp.headers), body=resp.content)
+
+    @asynccontextmanager
+    async def ws_connect(self, request: PreparedRequest, *, timeout: float = 15.0) -> AsyncIterator[Any]:
+        import websockets
+
+        kwargs: dict[str, Any] = {
+            "origin": LIVE_ORIGIN,
+            "open_timeout": timeout,
+            "close_timeout": 2,
+            "ping_interval": None,
+            "max_queue": 64,
+            "max_size": None,
+        }
+        sig = inspect.signature(websockets.connect)
+        if "additional_headers" in sig.parameters:
+            kwargs["additional_headers"] = request.headers
+        else:
+            kwargs["extra_headers"] = request.headers
+        async with websockets.connect(request.url, **kwargs) as ws:
+            yield ws

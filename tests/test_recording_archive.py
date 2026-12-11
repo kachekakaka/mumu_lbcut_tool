@@ -115,9 +115,11 @@ def test_same_name_same_minute_and_rename_keep_distinct_directories(tmp_path):
 
     a = make(first, "1200", "9001", "CON", STARTED)
     b = make(second, "1300", "9002", "con", STARTED)
+    (a.parent / "2026-11-20_2009_1400").mkdir()
     c = make(first, "1400", "9001", "改名了", STARTED + 10)
     assert a.parent.name == "_CON-2" and b.parent.name == "_con-3"
-    assert a.parent == c.parent and c.name == a.name + "-2"
+    assert a.name == "2026-11-20_2009_1200"
+    assert a.parent == c.parent and c.name == "2026-11-20_2009_1400-2"
     assert (root / "_CON").is_dir()
     store.close()
 

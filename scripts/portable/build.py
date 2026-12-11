@@ -86,6 +86,17 @@ def runtime(stage, work, embed, wheelhouse):
     return sorted(actual)
 
 
+def is_portable_app_file(file):
+    directory = file.parent.as_posix()
+    return (
+        (directory in {"src/orchestrator", "src/worker", "src/companion"} and file.suffix == ".py")
+        or (directory == "src/mvp" and file.suffix == ".py" and file.stem in MVP)
+        or (directory == "src/mvp/vendor" and file.name in {
+            "__init__.py", "abogus.py", "webcast.pb", "webcast_signature.js", "NOTICE.md", "LICENSE",
+        })
+    )
+
+
 def application(stage, work):
     for name in git("ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "src", "web").split("\0"):
         if not name:
@@ -96,9 +107,7 @@ def application(stage, work):
             # 只从受版本控制的源码构建，不带开发机的 .env 或原 dist。
             if not any(p in {"dist", "node_modules"} or p.startswith(".env") for p in file.parts):
                 copy(ROOT / file, work / file)
-        elif ((directory in {"src/orchestrator", "src/worker"} and file.suffix == ".py")
-              or (directory == "src/mvp" and file.suffix == ".py" and file.stem in MVP)
-              or (directory == "src/mvp/vendor" and file.name in {"__init__.py", "abogus.py", "NOTICE.md", "LICENSE"})):
+        elif is_portable_app_file(file):
             copy(ROOT / file, stage / "app" / file)
     npm = shutil.which("npm.cmd")
     if not npm:

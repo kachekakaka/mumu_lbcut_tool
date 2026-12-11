@@ -21,6 +21,7 @@ interface Session {
   problem: string | null
   task_id: string | null
   observed?: string
+  merge_grace_until?: number | null
 }
 
 const model = defineModel<boolean>({ required: true })
@@ -41,8 +42,24 @@ let statusGeneration = -1
 const path = computed(() => '/session-uploads/' + props.targetId)
 const statuses: Record<string, string> = {
   recording: '录制中', waiting_close: '等待本场结束', waiting_archive: '等待录像归档',
+  waiting_merge: '等待合场',
   checking: '正在核对切片', only_record: '只录',
   pending: '待交付', review: '待核对', delivered: '平台已受理',
+}
+
+function sessionStatusLabel(row: Session): string {
+  if (row.status === 'waiting_merge') {
+    if (typeof row.merge_grace_until === 'number') {
+      const remainSec = row.merge_grace_until - Date.now() / 1000
+      if (remainSec > 0) {
+        const mins = Math.max(1, Math.ceil(remainSec / 60))
+        return `等待合场（剩余 ${mins} 分）`
+      }
+      return '等待合场（即将交单）'
+    }
+    return '等待合场'
+  }
+  return statuses[row.status] || row.status
 }
 
 function recoverMessage(cause: unknown) {
@@ -170,7 +187,7 @@ onUnmounted(() => { clearInterval(timer); generation++ })
       <el-table-column prop="title" label="直播间标题" min-width="135" show-overflow-tooltip />
       <el-table-column label="交付结果" min-width="210">
         <template #default="{ row }">
-          <div>{{ statuses[row.status] || row.status }}<template v-if="row.observed === 'UNCERTAIN'"> · 平台待核验</template></div>
+          <div>{{ sessionStatusLabel(row) }}<template v-if="row.observed === 'UNCERTAIN'"> · 平台待核验</template></div>
           <router-link v-if="row.task_id" :to="'/uploads/tasks/' + row.task_id">查看任务</router-link>
           <div v-if="row.problem" class="muted">{{ row.problem }}</div>
         </template>
