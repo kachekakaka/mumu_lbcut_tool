@@ -7,7 +7,7 @@
 
 ## 制作 Windows 录播便携包
 
-在 Windows x64 构建机安装 PowerShell 7、Git、带 pip 的 64 位 Python 3.11 与 Node.js/npm，按约定备齐 scrcpy 5.0.1 及固定 Gyan FFmpeg/ffprobe 9.0.2（见[运行说明](../docs/运行说明.md#固定媒体工具部署)），在仓库根目录执行（每次使用新的候选号）：
+在 Windows x64 构建机安装 PowerShell 7、Git、带 pip 的 64 位 Python 3.11 与 Node.js/npm，按[运行说明](../docs/运行说明.md#源码环境与部署)备齐含 PR #7180 修复的 scrcpy 5.0.1 补丁版及固定 Gyan FFmpeg/ffprobe 9.0.2，在仓库根目录执行（每次使用新的候选号）：
 
 ```powershell
 pwsh -NoProfile -File scripts/build_windows_portable.ps1 -Candidate 1
