@@ -6,6 +6,7 @@ import {
   roomsApi,
   type CompanionEventType,
   type RankSource,
+  type RoomHighlight,
   type RoomListItem,
   type RoomMessageItem,
   type RoomRanksResponse,
@@ -21,21 +22,24 @@ import {
   ALL_MESSAGE_TYPES,
   DEFAULT_MESSAGE_TYPES,
   eventTypeLabel,
-  eventTypeTag,
   fmtGiftSummary,
   fmtNumber,
   fmtSegmentOffset,
+  fmtShortMinute,
   fmtUserDisplay,
 } from '../rooms/formatting'
-import RoomRankPanel from '../components/RoomRankPanel.vue'
+import RoomRankPanel, { type RankPanelTab } from '../components/RoomRankPanel.vue'
 import RoomTrendChart from '../components/RoomTrendChart.vue'
+
+type FeedPreset = 'highlights' | 'chat' | 'gifts' | 'all' | 'custom'
 
 const route = useRoute()
 const router = useRouter()
 const mobile = useMobile()
 const isLocal = computed(() => onLocalConsole())
 
-// 左侧场次列表状态
+// 场次切换抽屉状态
+const drawerOpen = ref(false)
 const listQuery = ref('')
 const liveOnly = ref(false)
 const targetFilter = computed(() => {
@@ -51,14 +55,15 @@ const listError = ref('')
 const selectedTargetId = ref<string | null>(null)
 const selectedRoomId = ref<string | null>(null)
 
-// 单场看板状态
+// 单场概览与趋势图
 const summary = ref<RoomSummaryResponse | null>(null)
 const summaryError = ref('')
 const bucketSec = ref<60 | 300>(60)
 const seriesSelection = ref<TrendSeriesKey[]>(['chat', 'diamonds'])
 
-// 互动明细筛选与分页
+// 互动公屏筛选与分页
 const selectedTypes = ref<CompanionEventType[]>([...DEFAULT_MESSAGE_TYPES])
+const showCustomTypes = ref(false)
 const collapseGifts = ref(true)
 const msgKeyword = ref('')
 const msgOrder = ref<'asc' | 'desc'>('desc')
@@ -70,11 +75,14 @@ const messagesLoading = ref(false)
 const timeWindow = ref<ClickedBucketWindow | null>(null)
 const selectedUser = ref<{ userKey: string; label: string } | null>(null)
 
-// 榜单状态
-const rankSource = ref<RankSource>('thousand')
+// 右侧榜单与送礼榜状态
+const rankTab = ref<RankPanelTab>('thousand')
 const selectedRankSeq = ref<number | null>(null)
 const rankData = ref<RoomRanksResponse | null>(null)
 const rankLoading = ref(false)
+
+// 手机窄屏底部双 Tab（公屏 / 榜单）
+const mobileSectionTab = ref<'feed' | 'ranks'>('feed')
 
 // 在播自动刷新
 const autoRefresh = ref(true)
@@ -89,6 +97,26 @@ const currentRoomMeta = computed(() =>
   rooms.value.find((r) => r.target_id === selectedTargetId.value && r.room_id === selectedRoomId.value) ?? null,
 )
 const isCurrentLive = computed(() => Boolean(summary.value?.room.is_live ?? currentRoomMeta.value?.is_live))
+const highlights = computed(() => summary.value?.highlights ?? [])
+const topGifters = computed(() => summary.value?.top_gifters ?? [])
+
+const activePreset = computed<FeedPreset>(() => {
+  const cur = [...selectedTypes.value].sort().join(',')
+  if (cur === [...DEFAULT_MESSAGE_TYPES].sort().join(',')) return 'highlights'
+  if (cur === ['chat', 'emoji_chat'].sort().join(',')) return 'chat'
+  if (cur === ['gift', 'light_gift'].sort().join(',')) return 'gifts'
+  if (cur === [...ALL_MESSAGE_TYPES].sort().join(',')) return 'all'
+  return 'custom'
+})
+
+function applyPreset(preset: Exclude<FeedPreset, 'custom'>) {
+  if (preset === 'highlights') selectedTypes.value = [...DEFAULT_MESSAGE_TYPES]
+  else if (preset === 'chat') selectedTypes.value = ['chat', 'emoji_chat']
+  else if (preset === 'gifts') selectedTypes.value = ['gift', 'light_gift']
+  else selectedTypes.value = [...ALL_MESSAGE_TYPES]
+  msgPage.value = 1
+  void loadMessages()
+}
 
 async function loadRoomList(selectDefault = false) {
   listLoading.value = true
@@ -124,6 +152,7 @@ function selectRoom(targetId: string, roomId: string, pushRoute = true) {
   const changed = selectedTargetId.value !== targetId || selectedRoomId.value !== roomId
   selectedTargetId.value = targetId
   selectedRoomId.value = roomId
+  drawerOpen.value = false
   if (changed) {
     summary.value = null
     summaryError.value = ''
@@ -169,7 +198,6 @@ async function loadMessages() {
   const gen = ++msgGen
   messagesLoading.value = true
   try {
-    // 按观众筛选时放开全部类型，便于一眼看到该观众进房、发言和送礼完整记录
     if (!selectedUser.value && selectedTypes.value.length === 0) {
       messages.value = []
       messagesTotal.value = 0
@@ -191,23 +219,23 @@ async function loadMessages() {
     messages.value = res.items
     messagesTotal.value = res.total
   } catch (err) {
-    if (gen === msgGen) ElMessage.error(`加载互动明细失败：${errorText(err)}`)
+    if (gen === msgGen) ElMessage.error(`加载互动公屏失败：${errorText(err)}`)
   } finally {
     if (gen === msgGen) messagesLoading.value = false
   }
 }
 
 async function loadRanks() {
-  if (!selectedTargetId.value || !selectedRoomId.value) return
+  if (!selectedTargetId.value || !selectedRoomId.value || rankTab.value === 'gifters') return
   const tid = selectedTargetId.value
   const rid = selectedRoomId.value
-  const src = rankSource.value
+  const src: RankSource = rankTab.value
   const seq = selectedRankSeq.value
   const gen = ++rankGen
   rankLoading.value = true
   try {
     const res = await roomsApi.ranks(tid, rid, src, seq ?? undefined)
-    if (gen !== rankGen || tid !== selectedTargetId.value || rid !== selectedRoomId.value || src !== rankSource.value) return
+    if (gen !== rankGen || tid !== selectedTargetId.value || rid !== selectedRoomId.value || src !== rankTab.value) return
     rankData.value = res
   } catch (err) {
     if (gen === rankGen) ElMessage.error(`加载榜单失败：${errorText(err)}`)
@@ -222,8 +250,7 @@ async function refreshSelectedRoom(isAuto = false) {
   refreshing.value = true
   try {
     const tasks: Promise<unknown>[] = [loadSummary(), loadMessages()]
-    // 自动刷新时，如果用户正在回看历史快照，不强制切回最新快照
-    if (!isAuto || selectedRankSeq.value === null) {
+    if (rankTab.value !== 'gifters' && (!isAuto || selectedRankSeq.value === null)) {
       tasks.push(loadRanks())
     }
     await Promise.all(tasks)
@@ -245,7 +272,16 @@ function handleSelectBucket(win: ClickedBucketWindow) {
   timeWindow.value = win
   msgOrder.value = 'asc'
   msgPage.value = 1
+  if (mobile.value) mobileSectionTab.value = 'feed'
   void loadMessages()
+}
+
+function jumpToHighlight(h: RoomHighlight) {
+  handleSelectBucket({
+    fromTime: h.bucket_start,
+    toTime: h.bucket_start + h.bucket_sec,
+    label: `${fmtShortMinute(h.bucket_start)} ~ ${fmtShortMinute(h.bucket_start + h.bucket_sec)}`,
+  })
 }
 
 function clearTimeWindow() {
@@ -258,6 +294,7 @@ function clearTimeWindow() {
 function handleSelectUser(payload: { userKey: string; label: string }) {
   selectedUser.value = payload
   msgPage.value = 1
+  if (mobile.value) mobileSectionTab.value = 'feed'
   void loadMessages()
 }
 
@@ -282,6 +319,22 @@ async function openRoomFolder() {
   } finally {
     setTimeout(() => { openingFolder.value = false }, 1200)
   }
+}
+
+function formatMessageContent(row: RoomMessageItem): string {
+  if (row.gift_summary) {
+    return fmtGiftSummary(row.content || String(row.detail?.gift_name || '礼物'), row.gift_summary)
+  }
+  return row.content || '—'
+}
+
+function feedRowClass(row: RoomMessageItem): string {
+  if (row.event_type === 'gift') return 'feed-row-gift'
+  if (row.event_type === 'light_gift') return 'feed-row-light-gift'
+  if (row.event_type === 'fansclub') return 'feed-row-fansclub'
+  if (row.event_type === 'social') return 'feed-row-social'
+  if (row.event_type === 'member') return 'feed-row-member'
+  return 'feed-row-chat'
 }
 
 function restartLivePolling() {
@@ -309,9 +362,11 @@ watch(
 )
 watch(bucketSec, () => void loadSummary())
 watch([collapseGifts, msgOrder, msgPage, msgPageSize], () => void loadMessages())
-watch(rankSource, () => {
-  selectedRankSeq.value = null
-  void loadRanks()
+watch(rankTab, (next) => {
+  if (next !== 'gifters') {
+    selectedRankSeq.value = null
+    void loadRanks()
+  }
 })
 watch(selectedRankSeq, () => void loadRanks())
 watch([isCurrentLive, autoRefresh], () => restartLivePolling(), { immediate: true })
@@ -325,229 +380,246 @@ onBeforeUnmount(() => {
     pollTimer = null
   }
 })
-
-function roomOptionLabel(item: RoomListItem): string {
-  const liveTag = item.is_live ? '[在播] ' : ''
-  return `${liveTag}${item.nickname || item.web_rid || item.target_id} · ${fmtTime(item.started_at)} (${item.message_count}条)`
-}
-
-function formatMessageContent(row: RoomMessageItem): string {
-  if (row.gift_summary) {
-    return fmtGiftSummary(row.content || String(row.detail?.gift_name || '礼物'), row.gift_summary)
-  }
-  return row.content || '—'
-}
-
-function mobileSelectRoom(val: string) {
-  const [tid, rid] = val.split('::')
-  if (tid && rid) selectRoom(tid, rid)
-}
 </script>
 
 <template>
-  <div class="rooms-layout">
-    <!-- 左侧场次栏（桌面宽屏） -->
-    <aside v-if="!mobile" class="rooms-sidebar">
-      <div class="rooms-sidebar-head">
-        <el-input v-model="listQuery" placeholder="搜主播名 / 房号" clearable size="small" />
-        <div class="rooms-sidebar-filters">
-          <el-checkbox v-model="liveOnly" size="small">仅看在播</el-checkbox>
-          <el-button v-if="targetFilter" size="small" link type="primary" @click="clearTargetFilter">查看全部主播</el-button>
-        </div>
-      </div>
-      <el-alert v-if="listError" type="error" :title="listError" :closable="false" show-icon />
-      <div v-if="listLoading && !rooms.length" class="muted" style="padding: 12px">加载场次中…</div>
-      <div v-else-if="!rooms.length" class="muted" style="padding: 12px">
-        暂无已开启伴随采集的场次数据。请先在「主播」页为主播开启「伴随采集」。
-      </div>
-      <div v-else class="room-list">
-        <button
-          v-for="item in rooms"
-          :key="`${item.target_id}:${item.room_id}`"
-          type="button"
-          class="room-list-item"
-          :class="{ active: item.target_id === selectedTargetId && item.room_id === selectedRoomId }"
-          @click="selectRoom(item.target_id, item.room_id)"
+  <div class="wb-shell">
+    <!-- 顶部工作台切换栏 -->
+    <header class="wb-topbar">
+      <div class="wb-topbar-left">
+        <button type="button" class="room-switcher-pill" @click="drawerOpen = true">
+          <i class="status-dot" :class="isCurrentLive ? 'online pulse' : 'offline'" />
+          <span class="switcher-name">
+            {{ summary?.room.nickname || currentRoomMeta?.nickname || '选择直播场次' }}
+          </span>
+          <span v-if="selectedRoomId" class="switcher-sub">
+            {{ fmtTime(summary?.room.started_at ?? currentRoomMeta?.started_at) }} · 房号 {{ selectedRoomId }}
+          </span>
+          <span class="switcher-caret">切换场次 ({{ roomsTotal }}) ▾</span>
+        </button>
+
+        <el-tag
+          v-if="selectedRoomId"
+          :type="isCurrentLive ? 'success' : companionStateType(summary?.room.state ?? currentRoomMeta?.state)"
+          size="small"
+          effect="light"
         >
-          <div class="room-item-top">
-            <span class="room-item-name">{{ item.nickname || item.web_rid || item.target_id }}</span>
-            <el-tag :type="item.is_live ? 'success' : companionStateType(item.state)" size="small">
-              {{ item.is_live ? '在播采集' : companionStateLabel(item.state) }}
-            </el-tag>
+          {{ isCurrentLive ? '在播采集中' : companionStateLabel(summary?.room.state ?? currentRoomMeta?.state) }}
+        </el-tag>
+        <span v-if="summary?.room.duration_sec !== null && summary?.room.duration_sec !== undefined" class="muted">
+          时长 {{ fmtDuration(summary.room.duration_sec) }}
+        </span>
+        <el-button v-if="targetFilter" size="small" link type="primary" @click="clearTargetFilter">
+          查看全部主播
+        </el-button>
+      </div>
+
+      <div class="wb-topbar-actions">
+        <el-button
+          v-if="isCurrentLive"
+          size="small"
+          :type="autoRefresh ? 'success' : 'info'"
+          plain
+          @click="autoRefresh = !autoRefresh"
+        >
+          {{ autoRefresh ? '暂停刷新 (5s)' : '恢复自动刷新' }}
+        </el-button>
+        <el-button v-if="selectedRoomId" size="small" :loading="refreshing" @click="refreshSelectedRoom(false)">
+          刷新
+        </el-button>
+        <el-button
+          v-if="isLocal && summary?.room.directory_ready"
+          size="small"
+          :loading="openingFolder"
+          @click="openRoomFolder"
+        >
+          打开目录
+        </el-button>
+      </div>
+    </header>
+
+    <el-alert v-if="listError" type="error" :title="listError" :closable="false" show-icon />
+    <el-alert v-if="summaryError" type="error" :title="summaryError" :closable="false" show-icon />
+    <el-alert
+      v-if="summary?.room.has_partial_line_skipped"
+      type="info"
+      title="检测到末尾有正在写入中的不完整记录，已自动忽略并在下次刷新补全"
+      :closable="false"
+      show-icon
+    />
+    <el-alert
+      v-if="summary?.room.last_error"
+      type="warning"
+      :title="`伴随采集提示：${reasonLabel(summary.room.last_error)}`"
+      :closable="false"
+      show-icon
+    />
+
+    <div v-if="!selectedTargetId || !selectedRoomId" class="wb-empty-state">
+      <el-empty description="暂无已选场次；请点击上方「切换场次」选择直播，或先在主播页开启伴随采集" />
+    </div>
+
+    <template v-else>
+      <!-- 一行式紧凑 KPI 指标条 -->
+      <section v-if="summary" class="kpi-strip">
+        <div class="kpi-cell accent-blue">
+          <div class="kpi-label">聊天互动</div>
+          <div class="kpi-value">{{ fmtNumber(summary.metrics.total_chat_count) }}</div>
+          <div class="kpi-sub">文字 {{ fmtNumber(summary.metrics.chat_count) }} · 表情 {{ fmtNumber(summary.metrics.emoji_chat_count) }}</div>
+        </div>
+        <div class="kpi-cell accent-gold">
+          <div class="kpi-label">估算钻数（非平台结算）</div>
+          <div class="kpi-value gold">{{ fmtNumber(summary.metrics.estimated_total_diamonds) }}</div>
+          <div class="kpi-sub">{{ fmtNumber(summary.metrics.gift_sender_count) }} 送礼人 · 标 {{ fmtNumber(summary.metrics.standard_gift_diamonds) }} / 轻 {{ fmtNumber(summary.metrics.light_gift_diamonds) }}</div>
+        </div>
+        <div class="kpi-cell accent-green">
+          <div class="kpi-label">进场人次 / 独立观众</div>
+          <div class="kpi-value">{{ fmtNumber(summary.metrics.member_events) }}</div>
+          <div class="kpi-sub">独立 {{ fmtNumber(summary.metrics.unique_member_users) }} 人 · 关注/团 {{ fmtNumber(summary.metrics.social_count + summary.metrics.fansclub_count) }}</div>
+        </div>
+        <div class="kpi-cell accent-indigo">
+          <div class="kpi-label">千钻 / 34 榜单</div>
+          <div class="kpi-value">{{ summary.metrics.thousand_count }} <span class="kpi-slash">/</span> {{ summary.metrics.audience34_count }}</div>
+          <div class="kpi-sub">千钻在线 {{ summary.metrics.thousand_online_count }} · 变动 {{ summary.room.thousand_changes }}/{{ summary.room.audience34_changes }}</div>
+        </div>
+        <div class="kpi-cell accent-slate">
+          <div class="kpi-label">切片与采集缺口</div>
+          <div class="kpi-value">{{ summary.segments.length }}片 <span class="kpi-slash">·</span> {{ summary.metrics.gap_count }}缺口</div>
+          <div class="kpi-sub">共 {{ fmtNumber(summary.metrics.total_messages) }} 条<span v-if="summary.metrics.gap_total_sec > 0"> · 缺 {{ Math.round(summary.metrics.gap_total_sec) }}s</span></div>
+        </div>
+      </section>
+
+      <!-- 紧凑互动趋势图 + 高能时段直达 -->
+      <section v-if="summary" class="wb-trend-box">
+        <div class="wb-trend-head">
+          <div class="wb-trend-left">
+            <span class="wb-block-title">互动趋势</span>
+            <div v-if="highlights.length" class="highlight-chips">
+              <span class="muted">高能直达：</span>
+              <button
+                v-for="h in highlights"
+                :key="h.bucket_start"
+                type="button"
+                class="highlight-chip"
+                :class="{ active: timeWindow?.fromTime === h.bucket_start }"
+                @click="jumpToHighlight(h)"
+              >
+                <span v-if="h.kind === 'gift'">🔥 {{ fmtShortMinute(h.bucket_start) }} · 约 {{ fmtNumber(h.gift_diamonds) }} 钻</span>
+                <span v-else>💬 {{ fmtShortMinute(h.bucket_start) }} · {{ fmtNumber(h.chat_count) }} 弹幕</span>
+              </button>
+            </div>
           </div>
-          <div class="room-item-meta muted">
-            <span>{{ fmtTime(item.started_at) }}</span>
-            <span>房号 {{ item.room_id }}</span>
+
+          <div class="wb-trend-controls">
+            <el-checkbox-group v-model="seriesSelection" size="small">
+              <el-checkbox-button value="chat">聊天</el-checkbox-button>
+              <el-checkbox-button value="diamonds">钻数</el-checkbox-button>
+              <el-checkbox-button value="giftCount">礼次</el-checkbox-button>
+              <el-checkbox-button value="member">进场</el-checkbox-button>
+            </el-checkbox-group>
+            <el-radio-group v-model="bucketSec" size="small">
+              <el-radio-button :value="60">1分</el-radio-button>
+              <el-radio-button :value="300">5分</el-radio-button>
+            </el-radio-group>
           </div>
-          <div class="room-item-counts muted">
-            <span>互动 {{ fmtNumber(item.message_count) }}</span>
-            <span>千钻 {{ item.thousand_changes }}变</span>
-            <span>34榜 {{ item.audience34_changes }}变</span>
-            <span v-if="item.segment_count">切片 {{ item.segment_count }}</span>
-          </div>
+        </div>
+
+        <RoomTrendChart
+          :buckets="summary.buckets"
+          :bucket-sec="summary.bucket_sec"
+          :segments="summary.segments"
+          :gaps="summary.gaps"
+          :series-selection="seriesSelection"
+          :selected-from-time="timeWindow?.fromTime ?? null"
+          @select-bucket="handleSelectBucket"
+        />
+      </section>
+
+      <!-- 手机窄屏 Tab 切换条 -->
+      <div v-if="mobile" class="mobile-section-tabs">
+        <button
+          type="button"
+          class="mobile-sec-btn"
+          :class="{ active: mobileSectionTab === 'feed' }"
+          @click="mobileSectionTab = 'feed'"
+        >
+          互动公屏 ({{ fmtNumber(messagesTotal) }})
+        </button>
+        <button
+          type="button"
+          class="mobile-sec-btn"
+          :class="{ active: mobileSectionTab === 'ranks' }"
+          @click="mobileSectionTab = 'ranks'"
+        >
+          榜单与送礼
         </button>
       </div>
-    </aside>
 
-    <!-- 主内容区 -->
-    <section class="rooms-main">
-      <!-- 手机窄屏场次切换条 -->
-      <div v-if="mobile" class="mobile-room-picker">
-        <div class="toolbar">
-          <el-input v-model="listQuery" placeholder="搜主播/房号" clearable size="small" style="flex: 1" />
-          <el-checkbox v-model="liveOnly" size="small">仅在播</el-checkbox>
-          <el-button v-if="targetFilter" size="small" @click="clearTargetFilter">全部</el-button>
-        </div>
-        <el-select
-          :model-value="selectedTargetId && selectedRoomId ? `${selectedTargetId}::${selectedRoomId}` : ''"
-          placeholder="选择直播场次"
-          size="small"
-          style="width: 100%"
-          @update:model-value="mobileSelectRoom"
-        >
-          <el-option
-            v-for="item in rooms"
-            :key="`${item.target_id}:${item.room_id}`"
-            :value="`${item.target_id}::${item.room_id}`"
-            :label="roomOptionLabel(item)"
-          />
-        </el-select>
-      </div>
+      <!-- 主分栏工作台：左侧 60% 直播公屏流 + 右侧 40% 常驻榜单 -->
+      <section class="wb-split-grid">
+        <!-- 左侧：直播公屏式互动流 -->
+        <div v-show="!mobile || mobileSectionTab === 'feed'" class="wb-pane wb-feed-pane">
+          <div class="wb-pane-head">
+            <div class="feed-head-left">
+              <span class="wb-block-title">互动公屏</span>
+              <span class="muted">{{ fmtNumber(messagesTotal) }} 条</span>
+              <div class="seg-pills">
+                <button
+                  type="button"
+                  class="seg-pill"
+                  :class="{ active: !selectedUser && activePreset === 'highlights' }"
+                  :disabled="Boolean(selectedUser)"
+                  @click="applyPreset('highlights')"
+                >
+                  精华
+                </button>
+                <button
+                  type="button"
+                  class="seg-pill"
+                  :class="{ active: !selectedUser && activePreset === 'chat' }"
+                  :disabled="Boolean(selectedUser)"
+                  @click="applyPreset('chat')"
+                >
+                  仅聊天
+                </button>
+                <button
+                  type="button"
+                  class="seg-pill"
+                  :class="{ active: !selectedUser && activePreset === 'gifts' }"
+                  :disabled="Boolean(selectedUser)"
+                  @click="applyPreset('gifts')"
+                >
+                  仅礼物
+                </button>
+                <button
+                  type="button"
+                  class="seg-pill"
+                  :class="{ active: !selectedUser && activePreset === 'all' }"
+                  :disabled="Boolean(selectedUser)"
+                  @click="applyPreset('all')"
+                >
+                  +进场
+                </button>
+              </div>
+              <button type="button" class="text-toggle-btn" @click="showCustomTypes = !showCustomTypes">
+                {{ showCustomTypes ? '收起细项' : '细选' }}
+              </button>
+            </div>
 
-      <el-empty v-if="!selectedTargetId || !selectedRoomId" description="请选择一场直播查看互动情况与榜单变化" />
-
-      <template v-else>
-        <el-alert v-if="summaryError" type="error" :title="summaryError" :closable="false" show-icon />
-        <el-alert
-          v-if="summary?.room.has_partial_line_skipped"
-          type="info"
-          title="检测到末尾有正在写入中的不完整记录，已自动忽略并在下次刷新自动补全"
-          :closable="false"
-          show-icon
-        />
-        <el-alert
-          v-if="summary?.room.last_error"
-          type="warning"
-          :title="`伴随采集提示：${reasonLabel(summary.room.last_error)}`"
-          :closable="false"
-          show-icon
-        />
-
-        <!-- 场次标题与控制栏 -->
-        <div class="room-header-bar">
-          <div class="room-header-info">
-            <h2 class="room-title">{{ summary?.room.nickname || currentRoomMeta?.nickname || '直播场次' }}</h2>
-            <el-tag :type="isCurrentLive ? 'success' : companionStateType(summary?.room.state ?? currentRoomMeta?.state)" size="small">
-              {{ isCurrentLive ? '在播采集中' : companionStateLabel(summary?.room.state ?? currentRoomMeta?.state) }}
-            </el-tag>
-            <span class="muted">房号 {{ selectedRoomId }}</span>
-            <span v-if="summary?.room.started_at" class="muted">开播 {{ fmtTime(summary.room.started_at) }}</span>
-            <span v-if="summary?.room.duration_sec !== null && summary?.room.duration_sec !== undefined" class="muted">
-              时长 {{ fmtDuration(summary.room.duration_sec) }}
-            </span>
-          </div>
-          <div class="room-header-actions">
-            <template v-if="isCurrentLive">
-              <el-button
-                size="small"
-                :type="autoRefresh ? 'success' : 'info'"
-                plain
-                @click="autoRefresh = !autoRefresh"
+            <div class="feed-head-right">
+              <el-switch v-model="collapseGifts" active-text="合并连击" size="small" />
+              <button
+                type="button"
+                class="icon-step-btn"
+                @click="msgOrder = msgOrder === 'desc' ? 'asc' : 'desc'"
               >
-                {{ autoRefresh ? '暂停刷新（5s）' : '恢复自动刷新' }}
-              </el-button>
-            </template>
-            <el-button size="small" :loading="refreshing" @click="refreshSelectedRoom(false)">立即刷新</el-button>
-            <el-button
-              v-if="isLocal && summary?.room.directory_ready"
-              size="small"
-              :loading="openingFolder"
-              @click="openRoomFolder"
-            >
-              打开目录
-            </el-button>
-          </div>
-        </div>
-
-        <!-- 5 项核心指标卡片 -->
-        <div v-if="summary" class="cards room-metric-cards">
-          <el-card shadow="never">
-            <div class="metric-label">聊天互动（含表情）</div>
-            <div class="metric">{{ fmtNumber(summary.metrics.total_chat_count) }}</div>
-            <div class="muted">文字 {{ fmtNumber(summary.metrics.chat_count) }} · 表情 {{ fmtNumber(summary.metrics.emoji_chat_count) }}</div>
-          </el-card>
-          <el-card shadow="never">
-            <div class="metric-label">送礼估算钻数（非平台结算）</div>
-            <div class="metric metric-gold">{{ fmtNumber(summary.metrics.estimated_total_diamonds) }}</div>
-            <div class="muted">
-              {{ fmtNumber(summary.metrics.gift_sender_count) }} 位标准送礼人 · 标 {{ fmtNumber(summary.metrics.standard_gift_diamonds) }} / 轻 {{ fmtNumber(summary.metrics.light_gift_diamonds) }} 钻
-            </div>
-          </el-card>
-          <el-card shadow="never">
-            <div class="metric-label">进场人次 / 独立观众</div>
-            <div class="metric">{{ fmtNumber(summary.metrics.member_events) }}</div>
-            <div class="muted">独立进场 {{ fmtNumber(summary.metrics.unique_member_users) }} 人 · 关注/粉丝团 {{ fmtNumber(summary.metrics.social_count + summary.metrics.fansclub_count) }}</div>
-          </el-card>
-          <el-card shadow="never">
-            <div class="metric-label">千钻榜 / 34 榜人数</div>
-            <div class="metric">{{ summary.metrics.thousand_count }} / {{ summary.metrics.audience34_count }}</div>
-            <div class="muted">千钻在线 {{ summary.metrics.thousand_online_count }} · 变更 {{ summary.room.thousand_changes }} / {{ summary.room.audience34_changes }} 次</div>
-          </el-card>
-          <el-card shadow="never">
-            <div class="metric-label">本场切片与采集缺口</div>
-            <div class="metric">{{ summary.segments.length }} 片 / {{ summary.metrics.gap_count }} 缺口</div>
-            <div class="muted">
-              总记录 {{ fmtNumber(summary.metrics.total_messages) }} 条<span v-if="summary.metrics.gap_total_sec > 0"> · 缺口共 {{ Math.round(summary.metrics.gap_total_sec) }} 秒</span>
-            </div>
-          </el-card>
-        </div>
-
-        <!-- 互动趋势图 -->
-        <el-card v-if="summary" shadow="never" class="room-section-card">
-          <div class="section-head trend-head">
-            <div class="trend-title-row">
-              <h4>互动趋势时间轴</h4>
-              <span class="muted">点击任意时段可直接定位下方明细 · 支持滚轮/滑块缩放</span>
-            </div>
-            <div class="trend-controls">
-              <el-checkbox-group v-model="seriesSelection" size="small">
-                <el-checkbox-button value="chat">聊天/表情</el-checkbox-button>
-                <el-checkbox-button value="diamonds">估算钻数</el-checkbox-button>
-                <el-checkbox-button value="giftCount">礼物次数</el-checkbox-button>
-                <el-checkbox-button value="member">进场人次</el-checkbox-button>
-              </el-checkbox-group>
-              <el-radio-group v-model="bucketSec" size="small">
-                <el-radio-button :value="60">1 分钟</el-radio-button>
-                <el-radio-button :value="300">5 分钟</el-radio-button>
-              </el-radio-group>
-            </div>
-          </div>
-          <RoomTrendChart
-            :buckets="summary.buckets"
-            :bucket-sec="summary.bucket_sec"
-            :segments="summary.segments"
-            :gaps="summary.gaps"
-            :series-selection="seriesSelection"
-            :selected-from-time="timeWindow?.fromTime ?? null"
-            @select-bucket="handleSelectBucket"
-          />
-        </el-card>
-
-        <!-- 互动内容明细 -->
-        <el-card shadow="never" class="room-section-card">
-          <div class="section-head">
-            <h4>互动内容明细（共 {{ fmtNumber(messagesTotal) }} 条）</h4>
-            <div class="msg-right-controls">
-              <el-switch v-model="collapseGifts" active-text="合并礼物连击" size="small" />
-              <el-radio-group v-model="msgOrder" size="small">
-                <el-radio-button value="desc">最新在前</el-radio-button>
-                <el-radio-button value="asc">按时间正序</el-radio-button>
-              </el-radio-group>
+                {{ msgOrder === 'desc' ? '最新在前 ↓' : '正序时间 ↑' }}
+              </button>
             </div>
           </div>
 
-          <div class="toolbar msg-filter-bar">
-            <div class="type-chips">
+          <div class="wb-pane-subbar">
+            <div v-if="showCustomTypes" class="type-chips">
               <el-check-tag
                 v-for="t in ALL_MESSAGE_TYPES"
                 :key="t"
@@ -555,116 +627,143 @@ function mobileSelectRoom(val: string) {
                 :disabled="Boolean(selectedUser)"
                 @change="toggleEventType(t)"
               >
-                {{ eventTypeLabel(t) }}
-                <span v-if="summary">({{ fmtNumber(summary.type_counts[t]) }})</span>
+                {{ eventTypeLabel(t) }}<span v-if="summary">({{ fmtNumber(summary.type_counts[t]) }})</span>
               </el-check-tag>
             </div>
-            <el-input
-              v-model="msgKeyword"
-              placeholder="搜索弹幕内容 / 礼物 / 昵称"
-              clearable
-              size="small"
-              style="width: 210px"
-              @keyup.enter="msgPage = 1; loadMessages()"
-              @clear="msgPage = 1; loadMessages()"
-            />
-            <el-button size="small" @click="msgPage = 1; loadMessages()">搜索</el-button>
-          </div>
 
-          <div v-if="timeWindow || selectedUser" class="active-filter-tags">
-            <el-tag v-if="timeWindow" type="warning" closable size="small" @close="clearTimeWindow">
-              时间定位：{{ timeWindow.label }}
-            </el-tag>
-            <el-tag v-if="selectedUser" type="primary" closable size="small" @close="clearUserFilter">
-              仅看观众：{{ selectedUser.label }}（含进场/聊天/送礼全记录）
-            </el-tag>
-          </div>
+            <div class="feed-search-row">
+              <el-input
+                v-model="msgKeyword"
+                placeholder="搜弹幕关键词、礼物名或观众昵称…"
+                clearable
+                size="small"
+                class="feed-search-input"
+                @keyup.enter="msgPage = 1; loadMessages()"
+                @clear="msgPage = 1; loadMessages()"
+              />
+              <el-button size="small" @click="msgPage = 1; loadMessages()">搜索</el-button>
+            </div>
 
-          <!-- 桌面表格 -->
-          <el-table v-if="!mobile" :data="messages" v-loading="messagesLoading" size="small" stripe empty-text="当前筛选条件下暂无互动记录">
-            <el-table-column label="时间" width="90">
-              <template #default="{ row }">{{ fmtClock(row.received_at) }}</template>
-            </el-table-column>
-            <el-table-column label="类型" width="88">
-              <template #default="{ row }">
-                <el-tag :type="eventTypeTag(row.event_type)" size="small">{{ eventTypeLabel(row.event_type) }}</el-tag>
-              </template>
-            </el-table-column>
-            <el-table-column label="观众" min-width="130">
-              <template #default="{ row }">
-                <button
-                  v-if="row.user_key"
-                  type="button"
-                  class="user-filter-link"
-                  @click="handleSelectUser({ userKey: row.user_key, label: fmtUserDisplay(row.sender) })"
-                >
-                  {{ fmtUserDisplay(row.sender) }}
-                </button>
-                <span v-else class="muted">{{ row.event_type === 'light_gift' ? '平台未提供' : fmtUserDisplay(row.sender) }}</span>
-              </template>
-            </el-table-column>
-            <el-table-column label="互动内容" min-width="260">
-              <template #default="{ row }">
-                <span :class="{ 'gift-text': Boolean(row.gift_summary) }">{{ formatMessageContent(row) }}</span>
-              </template>
-            </el-table-column>
-            <el-table-column label="对应切片（估算）" width="150">
-              <template #default="{ row }">
-                <span v-if="row.segment_ref" class="seg-chip">{{ fmtSegmentOffset(row.segment_ref) }}</span>
-                <span v-else class="muted">—</span>
-              </template>
-            </el-table-column>
-          </el-table>
-
-          <!-- 手机窄屏卡片流 -->
-          <div v-else class="mobile-msg-list">
-            <div v-if="!messages.length && !messagesLoading" class="muted" style="padding: 12px 0">当前筛选条件下暂无互动记录</div>
-            <div v-for="row in messages" :key="row.seq" class="mobile-msg-item">
-              <div class="mobile-msg-top">
-                <el-tag :type="eventTypeTag(row.event_type)" size="small">{{ eventTypeLabel(row.event_type) }}</el-tag>
-                <button
-                  v-if="row.user_key"
-                  type="button"
-                  class="user-filter-link"
-                  @click="handleSelectUser({ userKey: row.user_key, label: fmtUserDisplay(row.sender) })"
-                >
-                  {{ fmtUserDisplay(row.sender) }}
-                </button>
-                <span v-else class="muted">{{ row.event_type === 'light_gift' ? '平台未提供' : fmtUserDisplay(row.sender) }}</span>
-                <span class="muted">{{ fmtClock(row.received_at) }}</span>
-              </div>
-              <div class="mobile-msg-body">
-                <span :class="{ 'gift-text': Boolean(row.gift_summary) }">{{ formatMessageContent(row) }}</span>
-              </div>
-              <div v-if="row.segment_ref" class="muted">{{ fmtSegmentOffset(row.segment_ref) }}</div>
+            <div v-if="timeWindow || selectedUser" class="active-filter-tags">
+              <el-tag v-if="timeWindow" type="warning" closable size="small" @close="clearTimeWindow">
+                时间定位：{{ timeWindow.label }}
+              </el-tag>
+              <el-tag v-if="selectedUser" type="primary" closable size="small" @close="clearUserFilter">
+                仅看观众：{{ selectedUser.label }}（全类型）
+              </el-tag>
             </div>
           </div>
 
-          <el-pagination
-            v-if="messagesTotal > msgPageSize"
-            v-model:current-page="msgPage"
-            v-model:page-size="msgPageSize"
-            :total="messagesTotal"
-            :page-sizes="[50, 100, 200]"
-            layout="total, sizes, prev, pager, next"
-            small
-          />
-          <p class="muted" style="margin: 8px 0 0">
-            提示：默认隐藏“进场”消息以避免刷屏，点上方「进场」标签可随时展开；礼物钻数按互动流估算（轻量礼物平台不返回发送者），不等同平台精准结算；切片位置按消息接收时刻估算。
-          </p>
-        </el-card>
+          <!-- 公屏消息流主体（独立滚动） -->
+          <div class="wb-pane-scroll" v-loading="messagesLoading">
+            <div v-if="!messages.length && !messagesLoading" class="wb-empty muted">当前筛选条件下暂无互动记录</div>
+            <div v-else class="danmu-feed">
+              <div v-for="row in messages" :key="row.seq" class="danmu-row" :class="feedRowClass(row)">
+                <span class="danmu-time">{{ fmtClock(row.received_at) }}</span>
+                <span class="danmu-kind-dot" :class="`kind-${row.event_type}`">{{ eventTypeLabel(row.event_type) }}</span>
+                <div class="danmu-content-wrap">
+                  <button
+                    v-if="row.user_key"
+                    type="button"
+                    class="user-filter-link danmu-user"
+                    @click="handleSelectUser({ userKey: row.user_key, label: fmtUserDisplay(row.sender) })"
+                  >
+                    {{ fmtUserDisplay(row.sender) }}
+                  </button>
+                  <span v-else class="danmu-user muted">
+                    {{ row.event_type === 'light_gift' ? '轻量礼物' : fmtUserDisplay(row.sender) }}
+                  </span>
+                  <span class="danmu-sep">{{ row.gift_summary ? '送出' : '：' }}</span>
+                  <span class="danmu-body" :class="{ 'gift-highlight-text': Boolean(row.gift_summary) }">
+                    {{ formatMessageContent(row) }}
+                  </span>
+                </div>
+                <span v-if="row.segment_ref" class="danmu-seg-pill" title="按消息接收时刻估算对应录像位置">
+                  {{ fmtSegmentOffset(row.segment_ref) }}
+                </span>
+              </div>
+            </div>
+          </div>
 
-        <!-- 千钻排行与 34 榜单 -->
+          <div class="wb-pane-foot">
+            <el-pagination
+              v-if="messagesTotal > msgPageSize"
+              v-model:current-page="msgPage"
+              v-model:page-size="msgPageSize"
+              :total="messagesTotal"
+              :page-sizes="[50, 100, 200]"
+              layout="total, sizes, prev, pager, next"
+              size="small"
+            />
+            <span class="muted feed-foot-hint">
+              默认「精华」已藏进场 · 钻数为互动流估算 · 点击观众名可查本场全记录
+            </span>
+          </div>
+        </div>
+
+        <!-- 右侧：常驻榜单与本场送礼榜 -->
         <RoomRankPanel
-          :source="rankSource"
+          v-show="!mobile || mobileSectionTab === 'ranks'"
+          v-model:tab="rankTab"
           :data="rankData"
+          :top-gifters="topGifters"
           :selected-seq="selectedRankSeq"
+          :selected-user-key="selectedUser?.userKey ?? null"
           :loading="rankLoading"
-          @update:source="rankSource = $event"
           @select-seq="selectedRankSeq = $event"
           @select-user="handleSelectUser"
         />
-      </template>
-    </section>
+      </section>
+    </template>
+
+    <!-- 切换场次抽屉 -->
+    <el-drawer
+      v-model="drawerOpen"
+      title="选择直播场次"
+      direction="ltr"
+      :size="mobile ? '90%' : '360px'"
+    >
+      <div class="drawer-room-body">
+        <div class="drawer-room-filters">
+          <el-input v-model="listQuery" placeholder="搜主播昵称或房号" clearable size="small" />
+          <div class="rooms-sidebar-filters">
+            <el-checkbox v-model="liveOnly" size="small">仅看正在播</el-checkbox>
+            <el-button v-if="targetFilter" size="small" link type="primary" @click="clearTargetFilter">查看全部主播</el-button>
+          </div>
+        </div>
+        <div v-if="listLoading && !rooms.length" class="wb-empty muted">加载场次中…</div>
+        <div v-else-if="!rooms.length" class="wb-empty muted">暂无符合条件的伴随采集场次</div>
+        <div v-else class="room-list">
+          <button
+            v-for="item in rooms"
+            :key="`${item.target_id}:${item.room_id}`"
+            type="button"
+            class="room-list-item"
+            :class="{ active: item.target_id === selectedTargetId && item.room_id === selectedRoomId }"
+            @click="selectRoom(item.target_id, item.room_id)"
+          >
+            <div class="room-item-top">
+              <span class="room-item-name">
+                <i class="status-dot" :class="item.is_live ? 'online' : 'offline'" />
+                {{ item.nickname || item.web_rid || item.target_id }}
+              </span>
+              <el-tag :type="item.is_live ? 'success' : companionStateType(item.state)" size="small" effect="light">
+                {{ item.is_live ? '在播' : companionStateLabel(item.state) }}
+              </el-tag>
+            </div>
+            <div class="room-item-meta muted">
+              <span>{{ fmtTime(item.started_at) }}</span>
+              <span>房号 {{ item.room_id }}</span>
+            </div>
+            <div class="room-item-counts muted">
+              <span>互动 {{ fmtNumber(item.message_count) }}</span>
+              <span>千钻 {{ item.thousand_changes }}变</span>
+              <span>34榜 {{ item.audience34_changes }}变</span>
+              <span v-if="item.segment_count">{{ item.segment_count }} 片</span>
+            </div>
+          </button>
+        </div>
+      </div>
+    </el-drawer>
   </div>
 </template>

@@ -320,6 +320,16 @@ def test_room_summary_aggregates_metrics_combo_diamonds_buckets_and_segments(tmp
         assert body["segments"][0]["duration_sec"] == 90.0
         assert len(body["gaps"]) == 1
         assert body["gaps"][0]["reason"] == "ws_disconnected"
+        # 本场送礼榜 Top N（按标准礼物估算钻数降序：观众C 200钻 > 观众A 50钻，不含无发送者轻量礼物）
+        assert [g["nickname"] for g in body["top_gifters"]] == ["观众C", "观众A"]
+        assert body["top_gifters"][0]["estimated_diamonds"] == 200
+        assert body["top_gifters"][0]["top_gift_name"] == "跑车"
+        assert body["top_gifters"][1]["estimated_diamonds"] == 50
+        # 高能时段直达（第 1 分钟有 253 钻礼物峰值）
+        assert len(body["highlights"]) == 1
+        assert body["highlights"][0]["bucket_start"] == t0
+        assert body["highlights"][0]["kind"] == "gift"
+        assert body["highlights"][0]["gift_diamonds"] == 253
     finally:
         store.close()
 

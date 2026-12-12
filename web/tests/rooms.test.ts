@@ -225,6 +225,12 @@ function stubRoomResponses(isLive = true) {
       { bucket_start: t0, chat_count: 20, gift_count: 4, gift_diamonds: 800, member_count: 50, other_count: 3, peak_room_members: 120 },
       { bucket_start: t0 + 60, chat_count: 25, gift_count: 5, gift_diamonds: 415, member_count: 50, other_count: 3, peak_room_members: 160 },
     ],
+    highlights: [
+      { bucket_start: t0, bucket_sec: 60, kind: 'gift', chat_count: 20, gift_count: 4, gift_diamonds: 800 },
+    ],
+    top_gifters: [
+      { rank: 1, user_key: 'uid:101', nickname: '大哥甲', estimated_diamonds: 1000, gift_count: 2, top_gift_name: '火箭' },
+    ],
     segments: [{ session_index: 1, file_name: '001.mp4', started_at: t0, ended_at: t0 + 1800, duration_sec: 1800 }],
     gaps: [{ started_at: t0 + 30, ended_at: t0 + 42, duration_sec: 12, reason: 'ws_disconnected' }],
     generated_at: t0 + 120,
@@ -387,6 +393,27 @@ describe('RoomsView 房间数据看板交互', () => {
     await flushPromises()
     expect(mockRoomsApi.ranks).toHaveBeenLastCalledWith('t-1', '7100', 'thousand', 1)
     expect(wrapper.text()).toContain('正在回看第 #1 版历史快照')
+
+    // 7) 切到「本场送礼榜」Tab 展示估算钻数排行，且点击「高能直达」胶囊定位明细
+    const gifterTab = wrapper.findAll('button').find((b) => b.text().includes('本场送礼榜'))
+    expect(gifterTab).toBeTruthy()
+    await gifterTab!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('主力：火箭')
+
+    const hlChip = wrapper.find('.highlight-chip')
+    expect(hlChip.exists()).toBe(true)
+    await hlChip.trigger('click')
+    await flushPromises()
+    expect(mockRoomsApi.messages).toHaveBeenLastCalledWith(
+      't-1',
+      '7100',
+      expect.objectContaining({
+        from_time: 1765400400,
+        to_time: 1765400460,
+        order: 'asc',
+      }),
+    )
   })
 
   it('在播场次默认 5 秒自动刷新且支持一键暂停，本机可打开目录', async () => {

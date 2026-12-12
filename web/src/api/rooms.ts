@@ -50,6 +50,24 @@ export interface RoomGapSpan {
   reason: string
 }
 
+export interface RoomHighlight {
+  bucket_start: number
+  bucket_sec: number
+  kind: 'gift' | 'chat'
+  chat_count: number
+  gift_count: number
+  gift_diamonds: number
+}
+
+export interface TopGifter {
+  rank: number
+  user_key: string
+  nickname: string
+  estimated_diamonds: number
+  gift_count: number
+  top_gift_name: string
+}
+
 export interface RoomSummaryResponse {
   room: {
     target_id: string
@@ -92,6 +110,8 @@ export interface RoomSummaryResponse {
   type_counts: Record<CompanionEventType, number>
   bucket_sec: 60 | 300
   buckets: RoomBucket[]
+  highlights?: RoomHighlight[]
+  top_gifters?: TopGifter[]
   segments: RoomSegmentSpan[]
   gaps: RoomGapSpan[]
   generated_at: number

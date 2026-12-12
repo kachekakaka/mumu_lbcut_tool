@@ -581,6 +581,95 @@ class _ParsedRoomCache:
     def standard_gift_diamonds(self) -> int:
         return sum(c.estimated_diamonds for c in self.combo_groups.values() if c.estimated_diamonds is not None)
 
+    def build_top_gifters(self, limit: int = 20) -> list[dict[str, Any]]:
+        """基于折叠后的标准礼物汇总本场送礼榜 Top N（轻量礼物无发送者不计入）。"""
+        agg: dict[str, dict[str, Any]] = {}
+        for combo in self.combo_groups.values():
+            sender = combo.record.get("sender")
+            ukey = combo.record.get("_user_key") or canonical_user_key(sender)
+            if not ukey:
+                continue
+            nick = None
+            if isinstance(sender, dict):
+                nick = sender.get("nickname") or sender.get("desensitized_nickname") or sender.get("uid")
+            diamonds = combo.estimated_diamonds or 0
+            detail = combo.record.get("detail") if isinstance(combo.record.get("detail"), dict) else {}
+            gift_name = combo.record.get("content") or detail.get("gift_name") or "礼物"
+
+            slot = agg.get(ukey)
+            if slot is None:
+                slot = {
+                    "user_key": ukey,
+                    "nickname": str(nick) if nick else "未知观众",
+                    "estimated_diamonds": 0,
+                    "gift_count": 0,
+                    "top_gift_name": str(gift_name),
+                    "_top_gift_val": -1,
+                }
+                agg[ukey] = slot
+            slot["estimated_diamonds"] += diamonds
+            slot["gift_count"] += 1
+            if diamonds > slot["_top_gift_val"]:
+                slot["_top_gift_val"] = diamonds
+                slot["top_gift_name"] = str(gift_name)
+
+        ranked = sorted(
+            agg.values(),
+            key=lambda it: (it["estimated_diamonds"], it["gift_count"], it["nickname"]),
+            reverse=True,
+        )[:limit]
+        return [
+            {
+                "rank": idx + 1,
+                "user_key": item["user_key"],
+                "nickname": item["nickname"],
+                "estimated_diamonds": item["estimated_diamonds"],
+                "gift_count": item["gift_count"],
+                "top_gift_name": item["top_gift_name"],
+            }
+            for idx, item in enumerate(ranked)
+        ]
+
+    @staticmethod
+    def build_highlights(buckets: list[dict[str, Any]], bucket_sec: int, limit: int = 3) -> list[dict[str, Any]]:
+        """从趋势桶中挑出最多 3 个高能时段（优先礼物峰值，补充聊天峰值）。"""
+        if not buckets:
+            return []
+        picked: dict[float, dict[str, Any]] = {}
+        gift_ranked = sorted(
+            [b for b in buckets if b["gift_diamonds"] > 0],
+            key=lambda b: (b["gift_diamonds"], b["chat_count"]),
+            reverse=True,
+        )
+        for b in gift_ranked[:2]:
+            picked[b["bucket_start"]] = {
+                "bucket_start": b["bucket_start"],
+                "bucket_sec": bucket_sec,
+                "kind": "gift",
+                "chat_count": b["chat_count"],
+                "gift_count": b["gift_count"],
+                "gift_diamonds": b["gift_diamonds"],
+            }
+
+        chat_ranked = sorted(
+            [b for b in buckets if b["chat_count"] > 0 and b["bucket_start"] not in picked],
+            key=lambda b: (b["chat_count"], b["gift_diamonds"]),
+            reverse=True,
+        )
+        for b in chat_ranked:
+            if len(picked) >= limit:
+                break
+            picked[b["bucket_start"]] = {
+                "bucket_start": b["bucket_start"],
+                "bucket_sec": bucket_sec,
+                "kind": "chat",
+                "chat_count": b["chat_count"],
+                "gift_count": b["gift_count"],
+                "gift_diamonds": b["gift_diamonds"],
+            }
+
+        return [picked[k] for k in sorted(picked)]
+
     def build_buckets(self, bucket_sec: int) -> list[dict[str, Any]]:
         buckets: dict[int, dict[str, Any]] = {}
 
@@ -1023,6 +1112,8 @@ class CompanionRoomReader:
                 unique_members = len(parsed.member_user_keys)
                 total_msgs = len(parsed.raw_messages)
                 buckets = parsed.build_buckets(bucket_sec)
+                top_gifters = parsed.build_top_gifters()
+                highlights = parsed.build_highlights(buckets, bucket_sec)
                 first_msg_ts = parsed.first_msg_ts
                 last_msg_ts = parsed.last_msg_ts
                 partial_skipped = parsed.has_partial_line_skipped
@@ -1031,6 +1122,8 @@ class CompanionRoomReader:
             std_diamonds = light_diamonds = std_groups = light_cnt = gift_senders = unique_members = 0
             total_msgs = ident.message_count
             buckets = []
+            top_gifters = []
+            highlights = []
             first_msg_ts = last_msg_ts = None
             partial_skipped = False
 
@@ -1081,6 +1174,8 @@ class CompanionRoomReader:
             "type_counts": type_counts,
             "bucket_sec": bucket_sec,
             "buckets": buckets,
+            "highlights": highlights,
+            "top_gifters": top_gifters,
             "segments": segments,
             "gaps": gaps,
             "generated_at": now,
