@@ -41,6 +41,7 @@ export interface RoomBucket {
 export interface RoomSegmentSpan {
   segment_kind: 'normal' | 'aborted' | 'review'
   position_unavailable_reason: string | null
+  notes?: string[]
   session_index: number | null
   file_name: string
   started_at: number | null
@@ -165,6 +166,7 @@ export interface RoomMessageItem {
   detail: Record<string, unknown>
   gift_summary: GiftSummary | null
   segment_ref: SegmentRef | null
+  position_unavailable_reason?: string | null
 }
 
 export interface RoomMessagesResponse {

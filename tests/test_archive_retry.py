@@ -327,6 +327,59 @@ def test_task_archive_error_rolls_back_and_retries_without_claiming_slot(tmp_pat
         store.close()
 
 
+def test_due_archive_retry_recovers_once_after_volume_returns(tmp_path, valid_media, monkeypatch):
+    from test_scheduler_integration import Clock
+    clock = Clock()
+    root, away = tmp_path/'录像', tmp_path/'离线'
+    original = recording_archive.recover_recording
+    attempts = []
+
+    def recover(store, key, now):
+        attempts.append(key)
+        if not root.exists():
+            raise OSError('录像盘未就绪')
+        return original(store, key, now)
+
+    monkeypatch.setattr(recording_archive, 'recover_recording', recover)
+    with closing(Store(tmp_path/'state.db')) as store, closing(Scheduler(
+            store, root, pool=SimpleNamespace(refresh=lambda: []), query_executor=DeferredQueries(),
+            clock=clock, process_probe=lambda job: 'absent', auto_scan=False)) as scheduler:
+        target, job, source = prepare(store, root, valid_media)
+        root.rename(away)
+        scheduler._finish_recording(job, 0, '')
+        with pytest.raises(OSError, match='录像盘未就绪'):
+            scheduler._media_repairs[job][0].result(timeout=5)
+        scheduler._collect()
+        assert store.row('SELECT status FROM jobs')['status'] == 'archive_failed'
+        assert store.row('SELECT status,job_id FROM instances') == dict(status='idle', job_id=None)
+        retry = store.row('SELECT * FROM job_rechecks')
+        assert retry['job_id'] == job and retry['due'] > clock()
+        assert '录像盘未就绪' in retry['reason']
+        assert not Queries(store, clock=clock).job(job)['automatic_retry']['alert']
+        clock.advance(5)
+        scheduler._retry_jobs()
+        assert attempts == [job] and not scheduler._media_repairs
+        clock.advance(300)
+        assert Queries(store, clock=clock).job(job)['automatic_retry']['alert']
+        away.rename(root)
+        scheduler._retry_jobs()
+        future = scheduler._media_repairs[job][0]
+        scheduler.reconcile(job)
+        assert scheduler._media_repairs[job][0] is future
+        future.result(timeout=5)
+        scheduler._collect()
+        recording_archive.publish(store)
+        clock.advance(300)
+        scheduler._retry_jobs()
+        assert attempts == [job, job] and not scheduler._media_repairs
+        assert not store.rows('SELECT * FROM job_rechecks') and not store.rows('SELECT * FROM job_archive_retries')
+        assert Queries(store, clock=clock).job(job)['automatic_retry'] is None
+        clip = recording_archive.location(store, job, 1)
+        assert clip['session_index'] == 1 and Path(clip['file_path']).read_bytes() == valid_media.read_bytes()
+        assert not source.exists() and store.row('SELECT status FROM jobs')['status'] == 'finished_with_warnings'
+        assert store.row('SELECT status FROM recording_sessions WHERE target_id=?', (target,))['status'] == 'only_record'
+
+
 def test_archive_retry_allows_safe_continuation(tmp_path, valid_media):
     with closing(Store(tmp_path/'state.db')) as store:
         target, old, source = prepare(store, tmp_path/'录像', valid_media)

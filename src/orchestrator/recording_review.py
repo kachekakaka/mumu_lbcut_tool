@@ -74,7 +74,8 @@ def _write_summary(store, job, session_dir):
         try:
             matches = identity(path) == json.loads(row["archive_identity"])
         except FileNotFoundError:
-            if job.get("phase") != "archived" or row["archive_state"] != "review_saved":
+            if (row["archive_state"] != "review_saved" or not session_dir.is_dir()
+                    or (row["job_id"], idx) == (job.get("job_id"), job.get("session_index"))):
                 raise
             row["reason"] = "原文件不存在或已移动，保留原登记。" + (row["reason"] or "")
         else:

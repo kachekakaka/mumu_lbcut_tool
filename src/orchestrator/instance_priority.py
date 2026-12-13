@@ -63,6 +63,8 @@ def status(runtime):
 
 
 class DailyObserver:
+    CONTACT_GRACE_SEC = 10
+
     def __init__(self, url, vmindex, directory=None):
         parsed = urlsplit(url)
         if (parsed.scheme != "http" or parsed.hostname != "127.0.0.1" or not parsed.port
@@ -74,6 +76,7 @@ class DailyObserver:
         self.client.trust_env = False
         self.boot_id = None
         self.failed = 0
+        self.failed_since = None
         self.next_at = 0
 
     def read(self, path):
@@ -89,11 +92,10 @@ class DailyObserver:
             if not system["scheduler_running"] or abs(time.time()-system["last_tick_at"])>5:
                 return "日常控制台状态过期"
             jobs = self.read("jobs?active=true&limit=100").json()
-            slots = self.read("instances?limit=100").json()
             if (jobs["total"] != len(jobs["items"]) or
                     any(j["status"]=="pending" or j["vmindex"] == self.vmindex for j in jobs["items"])):
                 return "旧版日常有录制需求"
-            instances = slots["items"]
+            instances = self.read("instances?limit=100").json()["items"]
         else:
             response.raise_for_status()
             info = response.json()
@@ -110,15 +112,24 @@ class DailyObserver:
         return ""
 
     def poll(self, force=False):
-        if not force and time.monotonic() < self.next_at:
+        now = time.monotonic()
+        if not force and now < self.next_at:
             return None
-        self.next_at = time.monotonic()+1
+        self.next_at = now + 1
         try:
             reason = self.inspect()
-        except (requests.RequestException, ValueError, OSError, KeyError, TypeError):
+        except (requests.RequestException, ValueError, OSError, KeyError, TypeError) as exc:
+            if self.failed_since is None:
+                self.failed_since = now
             self.failed += 1
+            # 暂时失联立即暂停新准入。已在录的测试按连续失联时间让位，强制复查不缩短窗口。
+            if isinstance(exc, (requests.Timeout, requests.ConnectionError, TimeoutError, ConnectionError)):
+                deadline = self.failed_since + self.CONTACT_GRACE_SEC
+                self.next_at = min(self.next_at, deadline)
+                return "日常控制台失联" if time.monotonic() >= deadline else None
             return "日常控制台失联" if self.failed >= 3 else None
         self.failed = 0
+        self.failed_since = None
         return reason
 
 
@@ -185,9 +196,17 @@ def finish(store, job, now, code, isolated):
         state = db.execute("""SELECT j.*,t.enabled,t.trusted_status,t.session_key current_session FROM jobs j
             JOIN targets t ON t.id=j.target_id WHERE j.id=?""", (job,)).fetchone()
         if not valid or outcome not in ("busy","error"):
-            if state["stop_reason"] and not any(e["event"].startswith("segment_") for e in entries):
-                db.execute("UPDATE launch_attempts SET ended=?,reason='cancelled' WHERE job_id=? AND attempt=?", (now,*key))
-                store.finish_job(job,0,now,True,"cancelled_before_launch")
+            # Worker 启动后可能在取锁前就响应停止。仅完整、同一次的正常退出能证明这条路径。
+            if (not outcome and state["stop_reason"] and code in (None, 0)
+                    and [e["event"] for e in entries] == ["worker_started", "worker_stopped"]
+                    and entries[0].get("run_id") and entries[1].get("exit_code") == 0
+                    and entries[0].get("vmindex") == launch["vmindex"] == state["vmindex"]
+                    and (not launch["pid"] or entries[0].get("pid") == launch["pid"])
+                    and all(e.get("run_id") == entries[0]["run_id"] and e.get("job_id") == job
+                            and e.get("event_seq") == i for i, e in enumerate(entries, 1))):
+                db.execute("""UPDATE launch_attempts SET ended=?,run_id=?,reason='cancelled'
+                              WHERE job_id=? AND attempt=?""", (now, entries[0]["run_id"], *key))
+                store.finish_job(job, 0, now, True, "cancelled_before_launch")
                 return "cancelled"
             store.mark_waiting_exit(job,now,reason="instance_lock_unconfirmed",quarantine=True)
             return "unknown"
@@ -205,5 +224,7 @@ def finish(store, job, now, code, isolated):
                 (job, launch["journal"]))
             db.execute("""UPDATE instances SET job_id=NULL,status='idle',reason='instance_busy',updated_at=?
                 WHERE vmindex=? AND job_id=?""", (now,launch["vmindex"],job))
+            # 取锁结果已经补齐。同一任务再次排队时不沿用上一次的日志长度和告警。
+            db.execute("DELETE FROM job_rechecks WHERE job_id=?", (job,))
             demand(store, job, launch["vmindex"], now)
         return "busy"

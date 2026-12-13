@@ -1,5 +1,6 @@
 """实机长测按场次跟踪调度重试和后续常规片。只读查询，不发起录制。"""
 import json
+from pathlib import Path
 
 
 def stoppable_sessions(rows):
@@ -19,21 +20,37 @@ def stopped_while_recording(attempt):
             and attempt['job'] in result.get('affected_job_ids', []))
 
 
-def verified_normal(rows, segment):
-    """用开片、封口事件及已归档文件身份核对常规片。"""
-    events = rows("""SELECT kind,payload FROM events WHERE job_id=? AND kind IN
-        ('segment_started','segment_finished') AND json_extract(payload,'$.segment_index')=? ORDER BY rowid""",
-        (segment['job_id'], segment['segment_index']))
+def verified_normal(db, segment):
+    """未归档返回 False，证据冲突报错。调用方另做双轨完整解码。"""
+    from src.orchestrator import recording_archive, segment_checks
+    key = segment['job_id'], segment['segment_index']
+    events = list(db.execute("""SELECT kind,payload FROM events WHERE job_id=? AND kind IN
+        ('segment_started','segment_handed_off','segment_finished','segment_aborted','segment_tail_candidate')
+        AND json_extract(payload,'$.segment_index')=? ORDER BY rowid""", key))
     proof = {row['kind']: json.loads(row['payload']) for row in events}
-    start, finish = proof.get('segment_started'), proof.get('segment_finished')
-    if (not start or not finish or start['run_id'] != segment['worker_run_id']
+    start, finish = proof.get('segment_started'), proof.get('segment_handed_off')
+    if len(events) == 1 and start and segment['status'] == 'started':
+        return False
+    if (len(events) != 2 or not start or not finish or start['run_id'] != segment['worker_run_id']
             or finish['run_id'] != start['run_id'] or type(start.get('generation_id')) is not int or start['generation_id'] < 1
             or finish.get('generation_id') != start['generation_id']
-            or not finish.get('decoded_file') or finish['decoded_file'] != json.loads(segment['archive_identity'])):
-        raise ValueError('常规片的采集事件、运行编号或已解码文件身份不匹配')
-    return (not finish['is_final'] and not segment['is_final'] and segment['status'] == 'finished'
-            and segment['archive_state'] == 'archived' and start['room_identity_status'] == finish['room_identity_status'] == 'verified'
-            and not any(r['flag'] in ('identity_unconfirmed', 'identity_mismatch') for r in json.loads(segment['risk_json'] or '[]')))
+            or not finish.get('source_identity') or start.get('file_path') != finish.get('file_path')):
+        raise ValueError('常规片开片与交接证据不匹配')
+    check = segment_checks.get(db, key)
+    if (not check or check['generation'] != start['generation_id'] or check['run_id'] != start['run_id']
+            or json.loads(check['handoff'] or '{}') != finish or check['raw_path'] != finish['file_path']
+            or json.loads(check['source_id'] or 'null') != finish['source_identity']
+            or check['phase'] in ('review', 'reviewing', 'held') or check['status'] == 'conflicted'):
+        raise ValueError('交接与后台结论不匹配或需要人工核对')
+    if check['phase'] in ('ready', 'running', 'retry', 'validated', 'publishing'):
+        return False
+    if (finish['is_final'] or check['is_final'] or not finish.get('closed') or finish.get('interruption_reason')
+            or finish.get('tail') or check['status'] != 'finished'):
+        return False
+    error = segment_checks.proof_error(db, check, archived=True)
+    if error or recording_archive.identity(Path(check['archive_path'])) != json.loads(check['archive_identity']):
+        raise ValueError(error or '正式录像与后台校验文件身份不匹配')
+    return True
 
 
 def retry_job(one, failed_job):

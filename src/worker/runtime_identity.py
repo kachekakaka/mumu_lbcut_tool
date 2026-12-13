@@ -39,6 +39,8 @@ class RuntimeIdentity:
         self.next_at = 0.0
         self.round_started = None
         self.pending_reason = ''
+        self.sample_status = IdentityStatus.UNCONFIRMED
+        self.last_sample_end = None
 
     def adopt(self, landing):
         self.status = landing.status
@@ -81,6 +83,7 @@ class RuntimeIdentity:
 
     def invalidate_samples(self):
         self.matches = self.conflicts = 0
+        self.last_sample_end = None
         self.conflict_key = None
         self.round_started = None
         self.next_at = 0.0
@@ -88,12 +91,16 @@ class RuntimeIdentity:
     def accept(self, observation):
         """返回 confirmed / recovered / suspect；恢复只清当前身份，不清媒体风险。"""
         o = observation
+        if self.last_sample_end is not None and o.started < self.last_sample_end:
+            return 'discarded'
+        self.last_sample_end = o.finished
         if self.round_started is None:
             self.round_started = o.started
         self.checked_at = o.wall_finished if o.wall_finished is not None else o.wall_started+o.finished-o.started
-        usable = (o.evidence and o.reason != "identity_probe_timeout" and
+        usable = (o.evidence and not o.reason and o.evidence.source == 'live_fragment_arguments' and
                   0 <= o.finished-o.started <= OBSERVATION_BUDGET)
         candidate = compare_evidence(o.evidence, self.room_id, self.uid) if usable else IdentityStatus.UNCONFIRMED
+        self.sample_status = candidate
         self.next_at = o.finished+SAMPLE_INTERVAL
         if candidate == IdentityStatus.VERIFIED:
             self.matches += 1

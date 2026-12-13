@@ -20,6 +20,34 @@ logger = logging.getLogger(__name__)
 BEIJING = timezone(timedelta(hours=8))
 
 
+def session_name(db, session):
+    key = session["target_id"],session["session_key"]
+    name = (session["nickname"] or "").strip()
+    if name:
+        source = db.execute("SELECT source FROM session_names WHERE target_id=? AND session_key=?",key).fetchone()
+        return name, source[0] if source else "开录核实"
+    prior = db.execute("""SELECT nickname FROM recording_admissions
+        WHERE anchor_uid=? AND length(trim(nickname))>0 ORDER BY observed_at DESC LIMIT 1""",
+        (session["anchor_uid"],)).fetchone()
+    if not prior:
+        prior = db.execute("""SELECT t.nickname FROM target_nickname_owners n JOIN targets t ON t.id=n.target_id
+            WHERE n.anchor_uid=? AND length(trim(t.nickname))>0 ORDER BY t.updated_at DESC LIMIT 1""",
+            (session["anchor_uid"],)).fetchone()
+    return (prior[0].strip(),"同 UID 历史昵称") if prior else (session["anchor_uid"],"主播 UID")
+
+
+def frozen_session(db, session, binding, clips, evidence):
+    name, source = session_name(db,session)
+    started = datetime.fromtimestamp(session["started_at"], tz=BEIJING).strftime("%Y-%m-%d %H:%M")
+    title = "｜".join(filter(None, (name, session["title"], started, "直播回放")))
+    return {
+        "recording_root":session["recording_root"], "asset_root":session["recording_directory"],
+        "clips":clips, "evidence":evidence, "account":binding["account"], "nickname_source":source,
+        "parameters": dict(title=title,description="",tags=["直播回放", name],category_id=binding["category_id"],
+                           copyright=2,source="转载",publish_mode="self_only"),
+    }
+
+
 class SessionDeliveries:
     def __init__(self, runtime, uploads, *, verify_media=None, clock=time.time):
         self.runtime, self.uploads = runtime, uploads
@@ -29,35 +57,65 @@ class SessionDeliveries:
     def ledger(self):
         return self.runtime.store
 
+    def verify(self, clip, path):
+        key = clip["job_id"],clip["segment_index"]
+        identity = clip["archive_identity"]
+        previous = self.ledger.row("""SELECT decoded FROM segment_checks WHERE job_id=? AND segment_index=?
+            AND phase='archived'""",key)
+        if previous:
+            info = json.loads(previous["decoded"] or "{}")
+            if (info.get("identity") == json.loads(identity) and info.get("format") == "mp4"
+                    and info.get("has_video") and "has_audio" in info and info.get("duration",0)>0):
+                return
+        if self.ledger.row("SELECT 1 FROM upload_media_checks WHERE job_id=? AND segment_index=? AND identity=?",
+                           (*key,identity)):
+            return
+        if self.verify_media is None:
+            try:
+                probe = DependencyManager().get_media_tools().ffprobe
+            except (OSError,RuntimeError) as exc:
+                raise OSError("固定媒体工具不可用") from exc
+            result = verify_segment_file(path,ffprobe_exe=probe,require_mp4=True,timeout=PROBE_TIMEOUT,
+                                         allow_video_only=True)
+        else:
+            result = self.verify_media(path)
+        if not result.is_valid:
+            if getattr(result,"failure",None) and result.failure["kind"] != "invalid":
+                raise OSError(result.reject_reason)
+            raise BridgeError("invalid_media",result.reject_reason)
+        from .recording_archive import identity as file_identity
+        if file_identity(path) != json.loads(identity):
+            raise BridgeError("segment_changed","媒体检查期间录像已变化")
+        with self.ledger.transaction() as db:
+            db.execute("INSERT OR REPLACE INTO upload_media_checks VALUES(?,?,?)",(*key,identity))
+
     def prepare(self, session):
         key = session["target_id"], session["session_key"]
         with self.ledger.read_snapshot() as db:
             session.setdefault("check_version", session_ledger.check_version(db, key))
-            if session_ledger.unresolved(db, key) or session_ledger.manual_reason(db, session):
+            if session["check_version"] != session_ledger.check_version(db,key):
+                return
+            if session_ledger.unresolved(db, key):
+                self.update(session,"checking",problem="等待切片归档",retry_at=self.clock()+15)
+                return
+            if reason := session_ledger.manual_reason(db, session):
+                self.update(session,"review",problem=reason)
                 return
             setting = db.execute("SELECT * FROM posting_settings WHERE target_id=?", (key[0],)).fetchone()
-            if (not setting or not setting["enabled"] or session["binding"] != setting["binding"]
-                    or session["check_version"] != session_ledger.check_version(db, key)):
+            if not setting or not setting["enabled"] or session["stopped"]:
+                self.update(session,"only_record",problem="本场已停止自动投稿")
+                return
+            if not session["binding"] or session["binding"] != setting["binding"]:
+                self.update(session,"review",problem="本场原账号或分区与当前设置不符，请核对原绑定")
                 return
         evidence = json.loads(session["evidence"])
         binding = json.loads(session["binding"])
         root, asset_root = session["recording_root"], session["recording_directory"]
         clips, problems = [], []
         seen = set()
-        verify = self.verify_media
-        if verify is None:
-            try:
-                probe = DependencyManager().get_media_tools().ffprobe
-            except (OSError, RuntimeError):
-                self.update(session, "checking", problem="固定媒体工具不可用，等待重新核对", retry_at=self.clock()+60)
-                return
-
-            def verify(path):
-                return verify_segment_file(path, ffprobe_exe=probe, require_mp4=True, timeout=PROBE_TIMEOUT)
-
         for clip in evidence:
             try:
-                current = self.uploads.clip(clip["job_id"], clip["segment_index"])
+                current = self.uploads.session_clip(clip["job_id"], clip["segment_index"])
                 info = current["file"]
                 path = Path(info["path"])
                 if current["recording_root"] != root or current["asset_root"] != asset_root or (
@@ -66,53 +124,62 @@ class SessionDeliveries:
                 if path in seen:
                     raise BridgeError("invalid_path", "同一录像被多次引用")
                 seen.add(path)
-                result = verify(path)
-                if not result.is_valid:
-                    if getattr(result, "failure", None) and result.failure["kind"] != "invalid":
-                        self.update(session, "checking", problem=result.reject_reason, retry_at=self.clock()+15)
-                        return
-                    raise BridgeError("invalid_media", result.reject_reason)
-                if self.uploads.clip(clip["job_id"], clip["segment_index"]) != current:
-                    raise BridgeError("segment_changed", "文件在校验期间发生变化")
+                self.verify(clip,path)
                 clips.append(current)
             except (TimeoutError, OSError) as exc:
-                self.update(session, "checking", problem=f"投稿前媒体核对暂不可用：{exc}", retry_at=self.clock()+15)
+                self.retry(session,"投稿前媒体核对",exc)
                 return
             except BridgeError as exc:
+                if exc.status >= 500:
+                    self.retry(session,"读取归档文件",exc)
+                    return
                 problems.append(f"任务 {clip['job_id']} 第 {clip['segment_index']} 片：{exc.message}")
         if not problems:
             try:
                 for clip, previous in zip(evidence, clips, strict=True):
-                    if self.uploads.clip(clip["job_id"], clip["segment_index"]) != previous:
+                    if self.uploads.session_clip(clip["job_id"], clip["segment_index"]) != previous:
                         raise BridgeError("segment_changed", "冻结前录像文件已变化")
             except BridgeError as exc:
+                if exc.status >= 500:
+                    self.retry(session,"冻结前核对",exc)
+                    return
                 problems.append(exc.message)
             except OSError as exc:
-                self.update(session, "checking", problem=f"冻结前文件暂不可读：{exc}", retry_at=self.clock()+15)
+                self.retry(session,"冻结前核对",exc)
                 return
-        name = (session["nickname"] or "").strip()
-        if not name:
-            problems.append("开录时缺少已核实的主播昵称")
         if problems:
             self.update(session, "review", problem="；".join(problems))
             return
         try:
-            started = datetime.fromtimestamp(session["started_at"], tz=BEIJING).strftime("%Y-%m-%d %H:%M")
+            with self.ledger.read_snapshot() as db:
+                frozen = frozen_session(db,session,binding,clips,evidence)
         except (OverflowError, OSError, ValueError):
             self.update(session, "review", problem="首片开录时间无效")
             return
-        title = "｜".join(filter(None, (name, session["title"], started, "直播回放")))
-        frozen = {
-            "recording_root": root, "asset_root": asset_root, "clips": clips, "evidence": evidence,
-            "account": binding["account"],
-            "parameters": {
-                "title": title, "description": "", "tags": ["直播回放", name],
-                "category_id": binding["category_id"], "copyright": 2,
-                "source": "转载", "publish_mode": "self_only",
-            },
-        }
         return self.uploads.store.freeze_session((session["target_id"], session["session_key"]),
                                                  binding["deployment"], frozen, session)
+
+    def retry(self, session, stage, exc):
+        key,now = (session["target_id"],session["session_key"]),self.clock()
+        with self.ledger.transaction() as db:
+            if ("check_version" in session and session["check_version"] != session_ledger.check_version(db,key)
+                    and not session["arrangement_id"]):
+                return
+            if not db.execute("""SELECT 1 FROM recording_sessions WHERE target_id=? AND session_key=?
+                    AND status=? AND arrangement_id IS ? AND stopped=? AND binding IS ?""",
+                    (*key,session["status"],session["arrangement_id"],session["stopped"],session["binding"])).fetchone():
+                return
+            detail = str(exc)[:500]
+            first,count = db.execute("""INSERT INTO session_failures VALUES(?,?,?,?,?,?,?,1,NULL)
+                ON CONFLICT(target_id,session_key) DO UPDATE SET
+                first_at=CASE WHEN recovered IS NULL THEN first_at ELSE excluded.first_at END,
+                first_error=CASE WHEN recovered IS NULL THEN first_error ELSE excluded.first_error END,
+                last_at=excluded.last_at,last_error=excluded.last_error,stage=excluded.stage,
+                attempts=CASE WHEN recovered IS NULL THEN attempts+1 ELSE 1 END,recovered=NULL
+                RETURNING first_at,attempts""", (*key,now,detail,now,detail,stage)).fetchone()
+            alert = "故障已持续超过 5 分钟，" if now-first>=300 else ""
+            self.update(session,session["status"],problem=f"{alert}{stage}暂时失败，仍在自动重试。{detail}",
+                        retry_at=now+min(300,15*2**min(5,count-1)))
 
     def update(self, session, status, **values):
         values["status"] = status
@@ -141,32 +208,58 @@ class SessionDeliveries:
 
     async def deliver(self, session):
         uploads = self.uploads
+        stage = "核对投稿账号"
         try:
             record_id = session["arrangement_id"]
             if session["status"] == "checking":
+                if not record_id and session["binding"]:
+                    binding = json.loads(session["binding"])
+                    settings = await asyncio.to_thread(self.ledger.row,
+                        "SELECT enabled,binding FROM posting_settings WHERE target_id=?", (session["target_id"],))
+                    if settings and settings["enabled"] and settings["binding"] == session["binding"]:
+                        uploads.expected_deployment(binding["deployment"])
+                        await uploads.core.check_account(binding["deployment"], binding["account"])
+                stage = "冻结片单"
                 record_id = record_id or await asyncio.to_thread(self.prepare, session)
                 if record_id:
+                    stage = "保存作品清单"
+                    session = await asyncio.to_thread(self.ledger.row,
+                        "SELECT * FROM recording_sessions WHERE arrangement_id=?", (record_id,))
                     row = await asyncio.to_thread(uploads.store.get, record_id)
                     if row["auto_target"] and not row["stopped"]:
                         await asyncio.to_thread(self.write_manifest, row)
                 return
+            stage = "派发或查回原单"
             row = await asyncio.to_thread(uploads.store.get, record_id)
             replay = bool(row["auto_target"] and not session["stopped"] and session["status"] == "pending")
             row = await uploads.drive(record_id, replay=replay)
             if row["task_id"]:
                 # 开关可能在请求发出后关闭，此时仍关联无法撤回的原任务。
                 with self.ledger.transaction() as db:
-                    db.execute("""UPDATE recording_sessions SET status='delivered', problem=NULL
+                    db.execute("UPDATE session_failures SET recovered=? WHERE target_id=? AND session_key=? AND recovered IS NULL",
+                               (self.clock(),session["target_id"],session["session_key"]))
+                    db.execute("""UPDATE recording_sessions SET status='delivered',
+                        problem=CASE WHEN problem LIKE '迟到的身份冲突%' THEN problem ELSE NULL END
                         WHERE arrangement_id=? AND status IN ('pending','review')""", (record_id,))
             else:
+                if not row["sent"] and not row["rejected"] and row["problem_code"] in (
+                        "platform_offline","file_busy","platform_error","service_unavailable","upload_paused","protocol"):
+                    await asyncio.to_thread(self.retry,session,"派发前核对",row["problem"])
+                    return
                 review = row["rejected"] or session["stopped"] or row["problem_code"] not in (None, "platform_offline")
                 status = "review" if review else session["status"]
-                await asyncio.to_thread(self.update, session, status, problem=row["problem"], retry_at=self.clock() + 5)
+                problem = row["problem"]
+                if row["sent"] and not row["rejected"] and problem:
+                    problem = ("迟到的身份冲突，请核对本场录像，" if
+                               (session["problem"] or "").startswith("迟到的身份冲突") else "") + "仅查询原单，"+problem
+                await asyncio.to_thread(self.update, session, status, problem=problem, retry_at=self.clock() + 5)
         except BridgeError as exc:
-            if exc.code != "posting_stopped":
+            if exc.status >= 500:
+                await asyncio.to_thread(self.retry,session,stage,exc)
+            elif exc.code != "posting_stopped":
                 await asyncio.to_thread(self.update, session, "review", problem=exc.message)
-        except (OSError, RuntimeError):
-            await asyncio.to_thread(self.update, session, "review", problem="无法保存本场作品 YAML")
+        except (OSError, RuntimeError) as exc:
+            await asyncio.to_thread(self.retry,session,stage,exc)
 
     def advance_merge_windows(self):
         """将已到期的自然下播合场静默等待场次推进至 checking / review / only_record。"""

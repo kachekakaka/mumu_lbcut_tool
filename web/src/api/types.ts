@@ -158,6 +158,8 @@ export interface CompanionSummary {
 }
 
 export interface JobDetail extends Job {
+  session_key?: string | null
+  automatic_retry?: { due: number; alert: boolean } | null
   account_expired?: boolean
   instance_wait?: { requested: number; acquired: number | null; first_media: number | null; seconds: number | null }
   posting_decision?: string | null
@@ -192,6 +194,16 @@ export interface MediaProblem {
   reap?: { exited: boolean; errors: string[] } | null
 }
 export interface SegmentVerification {
+  has_audio?: boolean | null
+  bounds?: Record<string, number[]> | null
+  warnings?: string[]
+  audio_action?: string | null
+  preserve_reason?: string | null
+  needs_attention?: boolean
+  identity_resolved?: boolean
+  session_eligible?: boolean
+  single_eligible?: boolean
+  recheck_reason?: string | null
   state: string
   label: string
   origin: string

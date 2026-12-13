@@ -110,15 +110,23 @@ def canonical_user_key(user: dict[str, Any] | None) -> str | None:
 
 def _locate_segment(ts, segments):
     if ts is None:
-        return None
+        return None, "消息时刻不明"
     matches = [s for s in segments if s["started_at"] is not None and s["started_at"] <= ts < s["ended_at"]]
-    if len(matches) != 1:
-        return None
+    if len(matches) > 1:
+        return None, "多片时间重叠"
+    if not matches:
+        if not segments or any(s["started_at"] is None for s in segments):
+            return None, "没有可核实的录像位置"
+        if ts < min(s["started_at"] for s in segments):
+            return None, "录像开始前"
+        if ts >= max(s["ended_at"] for s in segments):
+            return None, "已验画面结束后"
+        return None, "片间空档"
     seg = matches[0]
     offset = ts - seg["started_at"]
     if not 0 <= offset < seg["duration_sec"]:
-        return None
-    return {k: seg[k] for k in ("session_index", "file_name", "segment_kind")} | {"offset_sec": offset}
+        return None, "超出可播范围"
+    return {k: seg[k] for k in ("session_index", "file_name", "segment_kind")} | {"offset_sec": offset}, None
 
 
 def _matches_user_key(rec: dict[str, Any], user_key: str) -> bool:
@@ -158,7 +166,8 @@ def _matches_query(rec: dict[str, Any], needle: str) -> bool:
     return needle in " ".join(parts).lower()
 
 
-def _public_message(rec: dict[str, Any], gift_summary: dict[str, Any] | None, seg_ref: dict[str, Any] | None) -> dict[str, Any]:
+def _public_message(rec, gift_summary, location) -> dict[str, Any]:
+    seg_ref, reason = location
     return {
         "seq": rec["_seq"],
         "event_type": rec.get("event_type"),
@@ -174,6 +183,7 @@ def _public_message(rec: dict[str, Any], gift_summary: dict[str, Any] | None, se
         "detail": rec.get("detail") or {},
         "gift_summary": gift_summary,
         "segment_ref": seg_ref,
+        "position_unavailable_reason": reason,
     }
 
 

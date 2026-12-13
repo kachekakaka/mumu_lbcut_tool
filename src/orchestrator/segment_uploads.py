@@ -92,6 +92,37 @@ class SegmentUploads:
     def clip(self, job, index):
         return self.current_clip(job, index)[1]
 
+    def session_clip(self, job, index):
+        """只从本机台账解析整场素材，手动单片仍由 current_clip 单独把关。"""
+        from . import segment_checks
+        with self.store.ledger.read_snapshot() as db:
+            row = segment_checks.get(db,(job,index))
+            if (not row or row["archive_state"] != "archived" or row["status"] not in ("finished","aborted")
+                    or not row["started_at"] or not row["session_index"] or not row["recording_root"]
+                    or not row["recording_directory"] or row["session_root"] != row["recording_root"]
+                    or row["room_id"] != row["session_room"] or row["anchor_uid"] != row["session_uid"]):
+                raise BridgeError("segment_unfinished", "未找到本场可用的已归档切片")
+            if row["phase"]:
+                error = segment_checks.proof_error(db,row,archived=True)
+                if error:
+                    raise BridgeError("segment_changed",error)
+            elif row["status"] != "finished" or segment_checks.risk(row):
+                raise BridgeError("segment_changed","缺少该片的有效核验结论")
+        root, directory = Path(row["recording_root"]),Path(row["recording_directory"])
+        suffix = "-中断" if row["status"] == "aborted" else ""
+        expected = directory / f"{row['session_index']:03d}{suffix}.mp4"
+        if (directory.parent.parent != root or not recording_archive.stable(directory)
+                or not recording_archive.stable(root) or row["archive_path"] != str(expected)
+                or row["file_path"] != str(expected)):
+            raise BridgeError("invalid_path","登记文件与本场目录、片号或类型不符")
+        if not recording_archive.root_available(root):
+            raise BridgeError("file_busy","原录像盘暂不可用",503)
+        file = file_snapshot(str(expected),directory)
+        if [file["device"],file["file_id"],file["size"],file["mtime_ns"]] != json.loads(row["archive_identity"]):
+            raise BridgeError("segment_changed","归档文件已被替换")
+        return dict(job_id=job, segment_index=index, recording_root=str(root), asset_root=str(directory),
+                    file=file, session_index=row["session_index"], quality_flags=[])
+
     async def context(self, job, index, revise=None):
         self.require_writable()
         row, clip = await asyncio.to_thread(self.current_clip, job, index)
@@ -319,14 +350,17 @@ class SegmentUploads:
         try:
             if version(read_yaml(Path(path))) == expected:
                 return
-        except OSError:
-            pass
+        except FileNotFoundError:
+            raise BridgeError("version_conflict", "登记的作品 YAML 已移走") from None
+        except OSError as exc:
+            raise BridgeError("file_busy","作品 YAML 暂不可读",503) from exc
         raise BridgeError("version_conflict", "作品 YAML 已变化或不可读，请重新预览")
 
     def preflight(self, row):
         frozen = json.loads(row["frozen"])
         for clip in frozen["clips"]:
-            current = self.clip(clip["job_id"], clip["segment_index"])
+            getter = self.session_clip if row["auto_target"] else self.clip
+            current = getter(clip["job_id"], clip["segment_index"])
             if (current["recording_root"] != frozen["recording_root"] or current["asset_root"] != frozen["asset_root"]
                     or current["session_index"] != clip["session_index"] or current["file"] != clip["file"]):
                 raise BridgeError("segment_changed", f"任务 {clip['job_id']} 第 {clip['segment_index']} 片已变化")
@@ -362,8 +396,8 @@ class SegmentUploads:
                 return row
             self.require_writable()
             self.expected_deployment(row["deployment"])
-            await asyncio.to_thread(self.preflight, row)
             await self.core.check_account(row["deployment"], json.loads(row["frozen"])["account"])
+            await asyncio.to_thread(self.preflight, row)
             self.require_writable()
             if await asyncio.to_thread(self.store.mark_sent, row, self.clip):
                 sent_now = True
@@ -379,6 +413,9 @@ class SegmentUploads:
                         expired_unaccepted = True
                         raise
                 await self.link(row, receipt)
+        except OSError as exc:
+            await asyncio.to_thread(self.store.update, record_id,problem=str(exc),problem_code="file_busy",
+                                    retry_at=time.time()+15)
         except BridgeError as exc:
             rejected = expired_unaccepted or (
                 not row["sent"] and ((not sent_now and exc.code in {

@@ -58,23 +58,29 @@ def _position(db, row, path, kind):
     number = row["session_index"]
     expected = (recording_review.destination(directory, number) if kind == "review" else
                 directory / (f"{number:03d}-中断.mp4" if kind == "aborted" else f"{number:03d}.mp4"))
-    if path != expected or recording_archive.identity(path) != json.loads(row["archive_identity"] or "null"):
+    if (path != expected or not recording_archive.stable(path)
+            or recording_archive.identity(path) != json.loads(row["archive_identity"] or "null")):
         return "文件已变化"
     if not row["worker_run_id"] or not row["raw_path"] or row["raw_path"] != row["terminal_path"]:
         return "缺少原片归属证据"
-    if any(r.get("flag") in ("identity_unconfirmed", "identity_mismatch")
-           for r in json.loads(row["risk_json"] or "[]")):
-        return "画面身份未确认"
     from . import segment_checks
     current = segment_checks.get(db, (row["job_id"], row["segment_index"]))
     if current and current["phase"]:
-        problem = segment_checks.proof_error(db, current, archived=True)
+        problem = segment_checks.proof_error(db, current, archived=kind != "review")
         if problem:
             return problem
+        if kind == "review":
+            return row["reason"] or "原片待核对"
         origin, duration = finite_time(row["playback_origin"]), finite_time(row["duration_sec"])
+        video = (json.loads(current["decoded"] or "{}").get("bounds") or {}).get("video")
+        if video and duration:
+            # 消息以首个视频帧为起点，不能把音频单独延长的部分算成可回看的画面。
+            duration = min(duration,video[1]-video[0])
         if not origin or origin <= 0 or not duration or duration <= 0 or not math.isfinite(origin + duration):
             return "缺少可核对的媒体起点或时长"
         return None, origin, duration
+    if segment_checks.risk(row):
+        return "画面身份未确认"
     events = [json.loads(r[0]) for r in db.execute("""SELECT payload FROM events WHERE job_id=?
         AND kind IN ('segment_started','segment_finished','segment_aborted','segment_measured','segment_tail_candidate')
         AND json_extract(payload,'$.segment_index')=? AND json_extract(payload,'$.run_id')=?
@@ -117,7 +123,8 @@ def _position(db, row, path, kind):
 
 def room_segments(db, target_id, room_id, anchor_uid):
     rows = db.execute(f"""SELECT s.*,j.worker_run_id,j.recording_root,p.started_at playback_origin,
-        b.directory,a.anchor_uid,a.room_id admitted_room FROM jobs j JOIN segments s ON s.job_id=j.id
+        b.directory,a.anchor_uid,a.room_id admitted_room,c.decoded FROM jobs j JOIN segments s ON s.job_id=j.id
+        LEFT JOIN segment_checks c ON c.job_id=s.job_id AND c.segment_index=s.segment_index
         LEFT JOIN recording_admissions a ON a.job_id=j.id
         LEFT JOIN segment_playback p ON p.job_id=s.job_id AND p.segment_index=s.segment_index
         LEFT JOIN session_room_bindings b ON b.recording_root=j.recording_root AND b.anchor_uid=a.anchor_uid
@@ -139,7 +146,15 @@ def room_segments(db, target_id, room_id, anchor_uid):
         reason, start, duration = (proof, None, None) if isinstance(proof, str) else proof
         if review and row["reason"] and reason and row["reason"] != reason:
             reason = row["reason"] + "，" + reason
-        segments.append(dict(session_index=row["session_index"], segment_kind=kind,
+        info = json.loads(row["decoded"] or "{}")
+        notes = list(filter(None,[info.get("audio_action"),*info.get("warnings",[])]))
+        if not reason and info.get("has_audio") and not notes:
+            notes.append("双轨")
+        if not reason and any(r.get("flag")=="identity_unconfirmed" for r in json.loads(row["risk_json"] or "[]")):
+            notes.append("身份已复核")
+        if row["reason"] and "末尾可能漏录" in row["reason"]:
+            notes.append("末尾可能漏录")
+        segments.append(dict(session_index=row["session_index"], segment_kind=kind,notes=notes,
             file_name=path.name if path else f"{row['session_index']:03d}.mp4",
             started_at=start, ended_at=start + duration if start is not None else None,
             duration_sec=duration, position_unavailable_reason=reason))

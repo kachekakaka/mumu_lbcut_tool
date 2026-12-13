@@ -4,7 +4,10 @@ import asyncio
 from contextlib import asynccontextmanager, closing
 from datetime import datetime
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import httpx
@@ -236,6 +239,134 @@ def close_recording(store, target, root, *, multipart=False, flag=None, identity
     with store.transaction() as db:
         db.execute("UPDATE recording_sessions SET title_step='done' WHERE target_id=?", (target,))
     return a, b
+
+
+@pytest.mark.parametrize("mode,expected,source", [
+    ("lookup", "补查昵称", "同 UID 补查"), ("history", "测试主播", "同 UID 历史昵称"),
+    ("missing", "9001", "主播 UID"), ("other", "9001", "主播 UID")])
+def test_frozen_name_does_not_follow_other_anchor(delivery, mode, expected, source):
+    store, target, root, platform, services = delivery
+    queries = DeferredQueries()
+    scheduler = Scheduler(store, root, pool=SimpleNamespace(refresh=lambda: []), auto_scan=False,
+                          query_executor=queries, clock=lambda: STARTED+5)
+    try:
+        job = add_job(store, target, room(), STARTED-1)
+        path = capture(store, job, root)/"part_000001.mp4"
+        with store.transaction() as db:
+            db.execute("UPDATE recording_admissions SET nickname=NULL WHERE job_id=?", (job,))
+            if mode != "history":
+                db.execute("DELETE FROM target_nickname_owners WHERE target_id=?", (target,))
+        start_clip(store, job, 1, path, STARTED)
+        finish_clip(store, job, 1, path, STARTED+2)
+        store.request_stop(job, "manual_stop")
+        finish_worker(store, job, STARTED+4)
+        recording_archive.publish(store)
+        for attempt in range(2):
+            scheduler._session_titles()
+            future = queries.calls[-1][-1]
+            assert not future.done()
+            same = mode=="lookup" and attempt==1
+            observed = ResolvedRoom("live-a", RoomStatus.LIVE, "1200", None, "补查昵称" if same else
+                                    "其他主播" if mode=="other" else None, "9901" if mode=="other" else "9001")
+            future.set_result(QueryResult(observed))
+        scheduler._session_titles()
+        _, service = services()
+        asyncio.run(service.deliver(current(store, target)))
+        original = store.row("SELECT frozen FROM deliveries")["frozen"]
+        frozen = json.loads(original)
+        assert frozen["nickname_source"] == source
+        assert frozen["parameters"]["title"] == expected+"｜2026-11-20 20:09｜直播回放"
+        assert frozen["parameters"]["tags"] == ["直播回放", expected]
+        with store.transaction() as db:
+            db.execute("UPDATE recording_admissions SET nickname='后来改名'")
+        asyncio.run(service.deliver(current(store, target)))
+        assert store.row("SELECT frozen FROM deliveries")["frozen"]==original and len(platform.tasks)==1
+    finally:
+        scheduler.close()
+
+
+def test_retry_last_probe_reuses_nine_across_restart(delivery):
+    store, target, root, platform, services = delivery
+    job = add_job(store, target, room(), STARTED - 1)
+    directory = capture(store, job, root)
+    for i in range(1, 11):
+        path = directory / f"part_{i:06d}.mp4"
+        start_clip(store, job, i, path, STARTED + i*2)
+        finish_clip(store, job, i, path, STARTED + i*2 + 2)
+    store.request_stop(job, "manual_stop")
+    finish_worker(store, job, STARTED + 23)
+    recording_archive.publish(store)
+    calls = []
+    def verify(path):
+        calls.append(path.name)
+        if len(calls) in (10, 11):
+            raise TimeoutError("末片探测暂时超时")
+        return SimpleNamespace(is_valid=True)
+    for n, delay in enumerate((0, 300, 350)):
+        with closing(Store(store.path)) as ledger:
+            _, service = services(ledger=ledger, clock=lambda: STARTED+100+delay)
+            service.verify_media = verify
+            asyncio.run(service.deliver(current(ledger, target)))
+            status = current(ledger, target)
+            if n < 2:
+                assert status["status"] == "checking" and status["retry_at"] > STARTED+100+delay
+                assert ("5 分钟" in status["problem"]) == bool(n)
+                assert not platform.tasks
+            else:
+                assert status["status"] == "pending", status
+                asyncio.run(service.deliver(status))
+    assert calls == [f"{i:03d}.mp4" for i in range(1, 11)] + ["010.mp4"] * 2
+    assert len(platform.tasks) == 1
+    failure = store.row("SELECT * FROM session_failures")
+    assert failure["first_at"] == STARTED+100 and failure["recovered"] and failure["attempts"] == 2
+
+
+@pytest.mark.parametrize("temporary", [False, True])
+def test_four_blocked_sessions_leave_room_for_fifth(delivery, temporary):
+    store, first, root, platform, services = delivery
+    targets = [first]
+    for i in range(1, 5):
+        target = store.add_target(f"live-{i}")
+        store.save_posting_settings(target, True, BINDING)
+        targets.append(target)
+    for i, target in enumerate(targets):
+        stamp = STARTED + 10*i
+        observed = ResolvedRoom("live-a" if i == 0 else f"live-{i}", RoomStatus.LIVE,
+                                str(1200+i), None, "测试主播", str(9001+i))
+        job = add_job(store, target, observed, stamp-1)
+        path = capture(store, job, root, first_media=stamp) / "part_000001.mp4"
+        start_clip(store, job, 1, path, stamp)
+        finish_clip(store, job, 1, path, stamp+2)
+        store.request_stop(job, "manual_stop")
+        finish_worker(store, job, stamp+3)
+        recording_archive.publish(store)
+        with store.transaction() as db:
+            db.execute("UPDATE recording_sessions SET title_step='done' WHERE target_id=?", (target,))
+            if not temporary and i < 4:
+                db.execute("UPDATE posting_settings SET binding=? WHERE target_id=?",
+                           (json.dumps(dict(BINDING, category_id=99)), target))
+    _, service = services(clock=lambda: STARTED+500)
+    def verify(path):
+        if temporary and not path.parent.name.endswith("_1204"):
+            raise TimeoutError("归档盘暂时不可用")
+        return SimpleNamespace(is_valid=True)
+    service.verify_media = verify
+    batches = []
+    class Turns:
+        def is_set(self):
+            return len(batches) >= 3
+        async def wait(self):
+            batches.append([current(store, target)["status"] for target in targets])
+    asyncio.run(service.run(Turns()))
+    assert batches[0] == (["checking" if temporary else "review"]*4 + ["checking"])
+    assert [row[-1] for row in batches] == ["checking", "pending", "delivered"], batches
+    assert len(platform.tasks) == 1
+    for target in targets[:4]:
+        row = current(store, target)
+        if temporary:
+            assert row["retry_at"] > STARTED+500 and "自动重试" in row["problem"]
+        else:
+            assert "原账号" in row["problem"]
 
 
 @pytest.mark.parametrize("change",["retry","stop","account","replace","late_risk"])
@@ -741,6 +872,55 @@ def test_automatic_delivery_finds_concurrent_identical_manual_order(delivery):
     asyncio.run(scenario())
 
 
+@pytest.mark.skipif(os.name != "nt", reason="验证 Windows 共享冲突")
+@pytest.mark.parametrize("locked", ["before_freeze", "last_clip", "manifest"])
+def test_exclusive_file_holder_defers_only_current_step(delivery, locked):
+    store, target, root, platform, services = delivery
+    close_recording(store, target, root, multipart=True)
+    _, service = services()
+    last = Path(store.row("SELECT file_path FROM segments WHERE session_index=3")["file_path"])
+    original = None
+    if locked != "before_freeze":
+        asyncio.run(service.deliver(current(store,target)))
+        original = store.row("SELECT * FROM deliveries")
+        assert original and not original["sent"] and not original["rejected"]
+    path = Path(original["manifest_path"]) if locked == "manifest" else last
+    program = """
+import ctypes,sys
+from ctypes import wintypes as w
+open_file=ctypes.WinDLL("kernel32",use_last_error=True).CreateFileW
+open_file.argtypes=[w.LPCWSTR,w.DWORD,w.DWORD,w.LPVOID,w.DWORD,w.DWORD,w.HANDLE]
+open_file.restype=w.HANDLE
+handle=open_file(sys.argv[1],0x80000000,0,None,3,0,None)
+if handle==w.HANDLE(-1).value:
+    raise ctypes.WinError(ctypes.get_last_error())
+print("locked",flush=True)
+sys.stdin.readline()
+"""
+    with subprocess.Popen([sys.executable, "-B","-c",program,str(path)],stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE) as holder:
+        try:
+            assert holder.stdout.readline().strip()==b"locked"
+            with pytest.raises(PermissionError):
+                path.read_bytes()
+            asyncio.run(service.deliver(current(store,target)))
+            stalled=current(store,target)
+            assert "自动重试" in stalled["problem"] and stalled["retry_at"]>0, stalled
+            assert stalled["status"]==("pending" if original else "checking")
+            assert not store.rows("SELECT * FROM deliveries WHERE sent OR rejected") and not platform.tasks
+        finally:
+            holder.communicate(b"release\n",timeout=8)
+    with closing(Store(store.path)) as ledger:
+        _, restored=services(ledger=ledger,clock=lambda:stalled["retry_at"]+1)
+        for _ in range(1 if original else 2):
+            asyncio.run(restored.deliver(current(ledger,target)))
+        final=ledger.row("SELECT * FROM deliveries")
+        assert current(ledger,target)["status"]=="delivered" and len(platform.tasks)==1
+        assert len(ledger.rows("SELECT * FROM deliveries"))==1
+        if original:
+            assert all(original[k]==final[k] for k in ("work_id","request_key","frozen","config_version"))
+
+
 @pytest.mark.parametrize("file_written", [False, True])
 def test_frozen_manifest_resumes_with_original_work_and_colon_session(delivery, monkeypatch, file_written):
     store, target, root, platform, services = delivery
@@ -754,6 +934,10 @@ def test_frozen_manifest_resumes_with_original_work_and_colon_session(delivery, 
 
     async def scenario():
         uploads, service = services()
+        await service.deliver(session)
+        assert current(store,target)["status"] == "checking"
+        assert not store.rows("SELECT * FROM deliveries") and not list(root.rglob("upload.yaml"))
+        platform.available = True
         with monkeypatch.context() as patch:
             if file_written:
                 patch.setattr(uploads.store, "save_session_manifest", lambda *_: interrupt())
@@ -763,6 +947,7 @@ def test_frozen_manifest_resumes_with_original_work_and_colon_session(delivery, 
                 await service.deliver(session)
         saved = current(store, target)
         original = uploads.store.get(saved["arrangement_id"])
+        platform.available = False
         path = Path(saved["recording_directory"]) / "upload.yaml"
         assert path.is_file() == file_written
         content = path.read_bytes() if file_written else None

@@ -213,6 +213,16 @@ class RoomIdentityCheckEvent(BaseWorkerEvent):
     reason: str = ''
     generation_id: int = 0
     probe_id: int = 0
+    identity_risk_number: int | None = None
+    expected_room_id: str | None = None
+    expected_anchor_uid: str | None = None
+    prior_confirmed_at: float | None = None
+    sample_status: str | None = None
+    sample_started_mono: float | None = None
+    sample_finished_mono: float | None = None
+    media_lower: float | None = None
+    media_upper: float | None = None
+    continuous: bool = False
     observed_room_id: str | None = None
     observed_anchor_uid: str | None = None
     sample_started_at: float = 0.0

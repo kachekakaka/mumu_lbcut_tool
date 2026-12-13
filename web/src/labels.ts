@@ -75,6 +75,7 @@ export const QUALITY_FLAG: Record<string, string> = {
   terminal_stall: '末段画面卡顿',
   visual_check_unavailable: '画面检查不可用',
   identity_unconfirmed: '身份待核对',
+  audio_unavailable: '音频启动失败，正在保留画面',
   identity_mismatch: '身份不符',
 }
 const OVERLAY_KIND: Record<string, string> = { live_panel_window: '直播面板' }

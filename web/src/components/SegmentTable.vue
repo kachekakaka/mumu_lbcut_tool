@@ -110,6 +110,8 @@ async function handleOpenFolder(row: Segment) {
         <el-tag :type="segmentStatusType(row.status)" size="small">{{ row.verification?.state === 'archived'
           ? segmentStatusLabel(row.status) : row.verification?.label ?? segmentStatusLabel(row.status) }}</el-tag>
         <div v-if="row.verification?.cleanup" class="warn-text">清理待重试</div>
+        <div v-if="row.verification?.needs_attention" class="warn-text">长时间未恢复，仍在重试</div>
+        <div v-if="row.verification?.recheck_reason" class="muted">暂不能复验 · {{ row.verification.recheck_reason }}</div>
         <div v-if="row.verification?.actions.length" class="media-actions">
           <el-button v-for="action in row.verification.actions" :key="action" link type="primary" size="small"
             :disabled="!canControl || ops.busy(subject(row))" @click.stop="operate(row, action)">
@@ -134,7 +136,12 @@ async function handleOpenFolder(row: Segment) {
       <template #default="{ row }">{{ row.is_final ? '是' : '否' }}</template>
     </el-table-column>
     <el-table-column label="质量标记" min-width="140">
-      <template #default="{ row }"><QualityFlags :flags="row.quality_flags" :saved-offline-tail="row.saved_offline_tail" /></template>
+      <template #default="{ row }">
+        <div v-if="row.verification?.has_audio === true">双轨</div>
+        <div v-if="row.verification?.audio_action">{{ row.verification.audio_action }}</div>
+        <div v-for="warning in row.verification?.warnings" :key="warning" class="warn-text">{{ warning }}</div>
+        <QualityFlags :flags="row.quality_flags" :saved-offline-tail="row.saved_offline_tail" :resolved="row.verification?.identity_resolved" />
+      </template>
     </el-table-column>
     <el-table-column label="中止原因" min-width="140">
       <template #default="{ row }">{{ row.verification && !row.interruption_reason ? '—' : row.interruption_reason ? reasonLabel(row.interruption_reason)
@@ -145,6 +152,9 @@ async function handleOpenFolder(row: Segment) {
         <div v-if="row.resumed_index">短片已保存，已从 {{ String(row.resumed_index).padStart(3, '0') }} 续录</div>
         <div v-if="row.retry_failure">续录尝试中断，原任务正在重试。{{ reasonLabel(row.retry_failure) }}</div>
         <div v-if="row.verification" class="media-detail">
+          <div v-if="row.verification.session_eligible">{{ row.verification.single_eligible ? '可随场或单片投稿' : '仅可随场投稿' }}</div>
+          <div v-else-if="row.verification.unavailable" class="warn-text">{{ row.verification.unavailable }}</div>
+          <div v-if="row.verification.original_reason?.includes('末尾可能漏录')">末尾可能漏录</div>
           <div v-if="row.verification.first">首次失败为{{ row.verification.first.stage }}{{ row.verification.first.kind === 'timeout' ? '超时' : '' }}</div>
           <div v-if="row.verification.cleanup">临时副本待清理{{ row.verification.cleanup.code === 32 ? '，文件仍被占用' : '' }}</div>
           <div v-if="row.verification.next_at">下次复查 {{ fmtTime(row.verification.next_at) }}</div>
@@ -159,7 +169,10 @@ async function handleOpenFolder(row: Segment) {
             <div v-if="row.verification.cleanup">{{ row.verification.cleanup.detail }}</div>
             <div v-else-if="row.verification.previous_cleanup">之前清理失败，现已处理。{{ row.verification.previous_cleanup.detail }}</div>
             <div v-for="stage in row.verification.trace" :key="stage.stage">{{ stage.stage }} {{ stage.elapsed.toFixed(2) }} / {{ stage.limit }} 秒</div>
-            <div v-if="row.verification.origin === 'manual'">保留原件 {{ row.verification.source }}</div>
+            <div v-if="row.verification.origin === 'manual' || row.verification.preserve_reason">保留原件 {{ row.verification.source }}</div>
+            <div v-for="(range, kind) in row.verification.bounds" :key="kind">
+              {{ String(kind) === 'video' ? '视频' : '音频' }} {{ range[0].toFixed(3) }}～{{ range[1].toFixed(3) }} 秒
+            </div>
           </details>
         </div>
         <span v-else-if="row.reason && (!row.retry_failure || row.reason.code !== 'unspecified')

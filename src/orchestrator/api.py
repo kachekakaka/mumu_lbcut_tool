@@ -238,6 +238,8 @@ class CompanionSummaryResponse(StrictModel):
 
 
 class JobDetailResponse(JobResponse):
+    session_key: str | None = None
+    automatic_retry: dict | None = None
     posting_decision: str | None = None
     file_progress: dict | None = None
     account_expired: bool = False

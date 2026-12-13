@@ -722,7 +722,8 @@ def test_reconcile_waits_for_owned_old_worker_then_resumes(system):
     pump(e, lambda: len(e.children) == 2)
 
 
-def test_reconcile_old_worker_not_exiting_or_unowned_needs_manual(system):
+@pytest.mark.parametrize("manual", [True, False])
+def test_reconcile_old_worker_not_exiting_or_unowned_rechecks(system, manual):
     e = system
     target, job = start_one(e)
     e.scheduler._handles.clear()
@@ -740,7 +741,7 @@ def test_reconcile_old_worker_not_exiting_or_unowned_needs_manual(system):
     assert held['exit_code'] is None and held['ended_at'] is None
     assert row(e, 'SELECT attempts,retry_at,control_revision,suppressed_session,record_session_key FROM targets WHERE id=?', target) == state
     assert row(e, 'SELECT status FROM instances WHERE vmindex=?', job['vmindex'])['status'] == 'reconcile'
-    # 归属无法确认：保持人工对账，不派新任务，也不终止进程。
+    # 归属无法确认时仍保持隔离，不派新任务，也不终止进程。
     e.scheduler.process_probe = lambda record: 'unknown'
     e.scheduler.reconcile(job['id'])
     assert job_status(e, job['id']) == 'needs_reconcile'
@@ -750,8 +751,14 @@ def test_reconcile_old_worker_not_exiting_or_unowned_needs_manual(system):
         e.scheduler.tick()
     assert len(e.children) == 1 and e.children[0].alive
     e.scheduler.process_probe = lambda record: 'absent'
-    e.scheduler.reconcile(job['id'])
+    retry = row(e, 'SELECT due FROM job_rechecks WHERE job_id=?', job['id'])
+    assert retry
+    if manual:
+        e.scheduler.reconcile(job['id'])
+    else:
+        e.clock.advance(max(0, retry['due']-e.clock())+5)
     pump(e, lambda: job_status(e, job['id']) == 'failed')
+    assert not row(e, 'SELECT * FROM job_rechecks WHERE job_id=?', job['id'])
     assert job_status(e, job['id']) == 'failed'
     assert row(e, 'SELECT suppressed_session FROM targets WHERE id=?', target)['suppressed_session'] is None
 

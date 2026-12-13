@@ -291,9 +291,19 @@ class ContinuousSession:
 
     def emit_identity_observation(self, observation, action, accepted=True, request=None):
         evidence=observation.evidence
+        risks = self.identity_risks.get(self.epoch)
+        risk = risks[-1] if risks and accepted and action in ('suspect','sample','recovered') else None
         self.c.emitter.emit(RoomIdentityCheckEvent(action=action,reason=observation.reason or self.identity.reason,
             generation_id=request[1] if request else self.c.current_generation_id,
             probe_id=request[0] if request else self.identity_token,
+            identity_risk_number=risk.number if risk else None,
+            expected_room_id=self.identity.room_id, expected_anchor_uid=self.identity.uid,
+            prior_confirmed_at=risk.wall if risk else None,
+            sample_status=self.identity.sample_status.value.lower() if accepted else None,
+            sample_started_mono=observation.started,sample_finished_mono=observation.finished,
+            continuous=bool(self.epoch_accepted and not self.epoch_ended),
+            media_lower=risk.lower if risk and self.epoch not in self.identity_invalid_timeline else None,
+            media_upper=risk.upper if risk and self.epoch not in self.identity_invalid_timeline else None,
             observed_room_id=evidence.room_id if evidence else None,
             observed_anchor_uid=evidence.anchor_uid if evidence else None,
             sample_started_at=observation.wall_started,
@@ -303,6 +313,9 @@ class ContinuousSession:
 
     def accept_identity(self, observation, media):
         result=self.identity.accept(observation)
+        if result == 'discarded':
+            self.emit_identity_observation(observation, result, False)
+            return
         if result=='suspect':self.mark_identity_risk(self.identity.status==IdentityStatus.MISMATCH)
         if result in ('confirmed','recovered'):
             self.identity_checkpoint=(self.epoch,media) if media is not None and self.identity_media_highwater is not None else None
@@ -314,7 +327,8 @@ class ContinuousSession:
         if diagnostics.current:
             diagnostics.current.identity(result, (observation.finished - observation.started) * 1000,
                                          self.identity.checked_at)
-        if result != 'sample' and (result != 'confirmed' or not self.reported_confirmation):
+        if ((result == 'sample' and self.identity.issue_since is not None)
+                or (result != 'sample' and (result != 'confirmed' or not self.reported_confirmation))):
             self.emit_identity_observation(observation, result)
         if result in ('recovered', 'confirmed'):
             self.reported_confirmation = True
@@ -367,6 +381,7 @@ class ContinuousSession:
                          c.config.job_id,request[1],request[0],max(0,observation.started-request[3])*1000,
                          max(0,self.clock()-observation.started)*1000)
             if (observation and request[0]==self.identity_token and request[1]==self.epoch
+                    and observation.finished <= self.identity.deadline()
                     and self.clock()-observation.started < MAX_AGE and not c.stop_requested):
                 self.accept_identity(observation,request[2])
             elif observation:self.emit_identity_observation(observation,'discarded',False,request)
@@ -426,7 +441,11 @@ class ContinuousSession:
         """启动期间持续复核页面；最多三轮准备，不消耗运行期恢复次数。"""
         c=self.c
         self.preparation_deadline=None
-        for attempt in range(1,4):
+        audio_failures = 0
+        self.video_only = False
+        surface_failures = 0
+        # 两次音频失败与最多三次页面拒绝独立计数，均在同一轮准备内有界处理。
+        for attempt in range(1,6):
             if not self.epoch_ended and self.pipe is not None:
                 raise RuntimeError('上一代采集尚未完成收尾')
             self.startup_attempt=attempt
@@ -449,7 +468,8 @@ class ContinuousSession:
                     raise
                 if not self.device_online():
                     self.device_lost();return False
-                if attempt==3:
+                surface_failures += 1
+                if surface_failures >= 3:
                     c._failure_reason='startup_gate_exhausted: '+str(exc)
                     c._fatal_error=True
                     c.request_stop()
@@ -464,10 +484,28 @@ class ContinuousSession:
                     c._fatal_error=True
                     c.request_stop()
                     return False
-            except (RuntimeError, OSError):
+            except (RuntimeError, OSError) as exc:
                 if self.stop_on_write_failure():
                     return False
-                raise
+                audio_error = getattr(self.pipe, 'audio_start_error', '')
+                if (not self.handoff or self.epoch_accepted or not audio_error or self.video_only
+                        or isinstance(exc, InterruptedError) or getattr(self.pipe, 'device_disconnected', False)
+                        or c.stop_requested):
+                    raise
+                self.startup_reason = 'audio_capture_failed'
+                self.end_epoch(interrupted=self.startup_reason)
+                if c.stop_requested:
+                    return False
+                if not self.device_online():
+                    self.device_lost()
+                    return False
+                audio_failures += 1
+                self.video_only = audio_failures >= 2
+                c.emitter.emit(CaptureStartupEvent(action='video_only' if self.video_only else 'retry_audio',
+                    phase='audio', attempt=attempt, generation_id=c.current_generation_id,
+                    capture_launch_at=getattr(self.pipe,'capture_launch_at',0.0),
+                    reason=self.startup_reason, detail=audio_error))
+                continue
         return False
 
     def _check_startup_surface(self, phase):
@@ -541,6 +579,7 @@ class ContinuousSession:
                 'anchor_uid': c.config.expected_anchor_uid, 'generation': c.current_generation_id,
             }
         c._pipeline=self.pipe
+        self.pipe.video_only = getattr(self, 'video_only', False)
         self.pipe.verify_restart = local_restart or self.resuming
         self.pipe.observe_after_admission = self.resuming
         self.pipe.stop_wait_hook = lambda: c.wait_status("正在等待旧采集退出")
@@ -561,12 +600,7 @@ class ContinuousSession:
                 stream.flush()
                 os.fsync(stream.fileno())
         c.state_machine.transition_to(WorkerState.RECORDING)
-        c.emitter.emit(CaptureSessionEvent(action='started',capture_pid=self.pipe._proc.pid,
-            muxer_pid=self.pipe._mux.pid,generation_id=c.current_generation_id,
-            directory=str(self.pipe.directory),
-            capture_launch_at=getattr(self.pipe,'capture_launch_at',0.0),
-            first_media_observed_at=getattr(self.pipe,'first_media_observed_at',0.0),
-            surface_verified_at=self.surface_verified_at))
+        self.record_capture_start()
         if self.identity.issue_since is not None:self.mark_identity_risk()
         self.identity.next_at=0.0
         self.identity_context()
@@ -608,6 +642,15 @@ class ContinuousSession:
         self.last_surface=self.clock()
         self.last_clear_wall=time.time()
 
+    def record_capture_start(self, reason=''):
+        self.c.emitter.emit(CaptureSessionEvent(action='started', reason=reason,
+            capture_pid=self.pipe._proc.pid if self.pipe._proc else 0,
+            muxer_pid=self.pipe._mux.pid if self.pipe._mux else 0,generation_id=self.c.current_generation_id,
+            directory=str(self.pipe.directory),
+            capture_launch_at=getattr(self.pipe,'capture_launch_at',0.0),
+            first_media_observed_at=getattr(self.pipe,'first_media_observed_at',0.0),
+            surface_verified_at=self.surface_verified_at))
+
     def sync(self, ending=False, final=False, interrupted=''):
         if not self.pipe:return
         self.identity_media_position()
@@ -643,11 +686,16 @@ class ContinuousSession:
                     'epoch':self.epoch,'generation':c.current_generation_id,'wall':time.time(),
                     'identity_context':self.identity.context(self.clock()),
                     'start_pts':f.start_pts,'end_pts':f.end_pts,'closed':f.closed}
-                if any(self.overlapping_risks(f.index, self.ledger[f.index])):
+                # 片内风险单独回标。交接必须带开片当时的快照，不能用后来的观察改写。
+                self.ledger[f.index]['opening'] = dict(self.ledger[f.index]['identity_context'])
+                if not self.handoff and any(self.overlapping_risks(f.index, self.ledger[f.index])):
                     self.ledger[f.index]['identity_context']['room_identity_status']='unconfirmed'
                 c.emitter.emit(SegmentStartedEvent(segment_index=f.index,file_path=str(f.path),playback_started_at=playback,
                     generation_id=c.current_generation_id,
                     target_duration_sec=c.config.segment_duration_sec),context=self.ledger[f.index]['identity_context'])
+                if getattr(self.pipe, 'video_only', False):
+                    c.emitter.emit(SegmentQualityWarningEvent(segment_index=f.index, flag='audio_unavailable',
+                        suspected_start_time=playback or self.ledger[f.index]['wall']))
             row=self.ledger[f.index]
             row['playback_started_at'] = playback
             row['closed']=f.closed
@@ -698,7 +746,7 @@ class ContinuousSession:
                     error = getattr(exc, 'winerror', None) or exc.errno
                 c.emitter.emit(SegmentHandedOffEvent(
                     segment_index=f.index, file_path=str(f.path), generation_id=row['generation'],
-                    playback_started_at=row.get('playback_started_at'), start_identity=row['identity_context'],
+                    playback_started_at=row.get('playback_started_at'), start_identity=row['opening'],
                     source_identity=source, source_error=error, closed=bool(f.closed), is_final=row['final'],
                     interruption_reason=row.get('interruption_reason') or row.get('interrupted', ''),
                     tail=row.get('tail')), context=self.identity.context(self.clock()))
@@ -779,6 +827,15 @@ class ContinuousSession:
         ok=self.pipe.stop(timeout_sec=max(.001,8-(self.clock()-stop_started)))
         if c._wait_reason == "正在等待旧采集退出":
             c.wait_status("")
+        if (self.handoff and interrupted == 'audio_capture_failed' and not self.epoch_accepted
+                and not self.pipe.is_recording()
+                and any(p.stat().st_size for p in self.pipe.directory.glob('part_*.mp4'))):
+            # 音频启动失败前可能已落盘。按实际片号交接，缺乏可靠身份时保留待核对。
+            self.epoch_accepted = True
+            if (self.identity.stale(self.clock()) or self.epoch in self.identity_risks
+                    or getattr(getattr(self.pipe, 'monitor', None), 'first_video_at', None) is None):
+                self.identity.suspect(self.clock(), 'startup_unconfirmed')
+            self.record_capture_start(interrupted)
         if not self.epoch_accepted:
             self.epoch_ended=True
             monitor = getattr(self.pipe, 'monitor', None)
@@ -833,7 +890,7 @@ class ContinuousSession:
         managed = bool(c.config.session_key)
         if self.identity.conflict_since is not None or self.identity.recovery_reason(self.clock()):
             relocate=True
-            self.mark_identity_risk(self.identity.conflict_since is not None)
+            self.mark_identity_risk(self.identity.status == IdentityStatus.MISMATCH)
             if not managed:
                 reason=self.identity.recovery_reason(self.clock()) or 'runtime_identity_conflict_unresolved'
         self.invalidate_identity_probe()

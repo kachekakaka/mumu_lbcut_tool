@@ -25,6 +25,10 @@ CREATE INDEX IF NOT EXISTS segment_archive_queue ON segments(archive_state,job_i
 CREATE TABLE IF NOT EXISTS job_archive_retries (
  job_id TEXT PRIMARY KEY REFERENCES jobs(id), process_code INTEGER, context TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS job_rechecks (
+ job_id TEXT PRIMARY KEY REFERENCES jobs(id), since REAL NOT NULL, due REAL NOT NULL,
+ attempts INTEGER NOT NULL, reason TEXT NOT NULL, journal_size INTEGER
+);
 CREATE TABLE IF NOT EXISTS archive_file_errors (
  job_id TEXT NOT NULL, segment_index INTEGER NOT NULL, detail TEXT NOT NULL, retry_at REAL NOT NULL,
  PRIMARY KEY(job_id,segment_index), FOREIGN KEY(job_id,segment_index) REFERENCES segments(job_id,segment_index)
@@ -71,9 +75,8 @@ def reserve_directory(parent, name, reserved):
         suffix += 1
 
 
-def continuation_problem(db, target):
-    """已退出任务的文件可独立重试，但不能借用未核实的编号或目录。"""
-    rows = db.execute("""SELECT j.id,j.recording_root,j.status,a.anchor_uid,a.room_id,r.recording_directory,
+def continuation_rows(db, target):
+    return db.execute("""SELECT j.id,j.recording_root,j.status,a.anchor_uid,a.room_id,r.recording_directory,
         s.session_index,s.raw_path,b.directory,q.job_id AS retry_job FROM jobs j
         LEFT JOIN recording_admissions a ON a.job_id=j.id
         LEFT JOIN recording_sessions r ON r.target_id=j.target_id AND r.session_key=j.session_key
@@ -81,8 +84,12 @@ def continuation_problem(db, target):
         LEFT JOIN job_archive_retries q ON q.job_id=j.id
         LEFT JOIN session_room_bindings b ON b.recording_root=j.recording_root AND b.anchor_uid=a.anchor_uid AND b.room_id=a.room_id
         WHERE j.target_id=? AND j.room_id=? AND (a.anchor_uid=? OR a.anchor_uid IS NULL)
-            AND (s.session_index IS NOT NULL OR j.status='archive_failed')""",
+            AND (s.session_index IS NOT NULL OR j.status='archive_failed') ORDER BY j.rowid,s.segment_index""",
         (target["id"], target["room_id"], target["anchor_uid"])).fetchall()
+
+
+def continuation_problem(rows, target):
+    """暂存按任务独立。成品名只在发布时检查，旧片的清理不影响开录。"""
     seen, directories, roots = set(), set(), set()
     try:
         for row in rows:
@@ -92,28 +99,27 @@ def continuation_problem(db, target):
             if not row["recording_root"]:
                 continue
             root = Path(row["recording_root"])
-            roots.add(root)
-            if not stable(root) or not root.is_dir() or len(roots) != 1:
-                return f"原录像根不可用或不一致：{root}"
+            if root not in roots:
+                roots.add(root)
+                stage = root / "_录制中"
+                if (len(roots) != 1 or not root_available(root) or not stable(stage)
+                        or stage.exists() and not stage.is_dir() or not os.access(stage if stage.exists() else root, os.W_OK)):
+                    return f"原录像根或暂存目录不可用：{root}"
             for path in (row["recording_directory"], row["directory"]):
                 if path:
                     directory = Path(path)
-                    directories.add(directory)
-                    if not stable(directory) or not directory.is_relative_to(root) or len(directories) != 1:
+                    if directory not in directories and (directories or not stable(directory)
+                            or directory.parent.parent != root):
                         return "本场录像目录绑定冲突"
+                    directories.add(directory)
             idx = row["session_index"]
             if not idx or idx in seen:
                 return "旧片片号缺失或重复，请核对归档"
             seen.add(idx)
             if row["status"] == "archive_failed":
                 source = Path(row["raw_path"])
-                if not stable(source) or not source.is_relative_to(task_directory(row)) or not source.is_file():
+                if not stable(source) or not source.is_relative_to(task_directory(row)):
                     return "旧片路径或归属无法核实"
-        if directories:
-            directory = next(iter(directories))
-            nxt = max(seen) + 1
-            if (directory / f"{nxt:03d}.mp4").exists() or recording_review.destination(directory, nxt).exists():
-                return f"场内第 {nxt} 片位置已被占用"
     except (OSError, RuntimeError) as exc:
         return f"无法核实旧片路径：{exc}"
     return None
@@ -379,26 +385,43 @@ def first_media(directory):
     return stamp
 
 
-def prepare_interrupted_files(items):
+def prepare_interrupted_files(store, job_id, now, items):
+    """未交接原片使用同一副本台账。文件队列只在抢救结束后接手发布或说明。"""
+    import threading
     from src.worker.executor import media_cancel
-    from src.worker.segment_verifier import prepare_recorded_mp4
-    results = {}
-    for path, expected in items.items():
-        if media_cancel.get() is not None and media_cancel.get().is_set():
+    from . import media_queue, segment_checks
+    cancel = media_cancel.get() or threading.Event()
+    errors = []
+    for path, (index, expected, generation) in items.items():
+        if cancel.is_set():
             raise InterruptedError("主控关停，保留未交接原片")
-        try:
-            if identity(path) != expected:
-                raise ValueError("原片已变化")
-            media = prepare_recorded_mp4(path, salvage=True)
-            results[path] = (identity(path), media.duration, media.size_mb, "")
-        except Exception as exc:
-            if media_cancel.get() is not None and media_cancel.get().is_set():
-                raise InterruptedError("主控关停，保留未交接原片") from exc
-            results[path] = (None, None, None, f"中断片整理失败：{exc}")
-    return results
+        key = job_id, index
+        with store.transaction() as db:
+            row = segment_checks.get(db,key)
+            if (not row or row["origin"] not in (None, "salvage") or
+                    db.execute("""SELECT 1 FROM events WHERE job_id=? AND kind='segment_handed_off'
+                        AND json_extract(payload,'$.segment_index')=?""", key).fetchone()):
+                continue
+            if not row["phase"]:
+                # 只登记实际发现的文件，绝不写入虚构的 Worker 封口事件。
+                db.execute("""UPDATE segments SET terminal_path=raw_path,status='aborted',archive_state='checking',
+                    ended_at=?,reason='缺少终态，正在抢救原片' WHERE job_id=? AND segment_index=?""", (now,*key))
+                db.execute("""INSERT INTO segment_checks(job_id,segment_index,run_id,generation,origin,source,source_id,
+                    handoff,phase,verdict,created,original_reason) VALUES(?,?,?,?,'salvage',?,?,?,'ready','aborted',?,?)""",
+                    (*key,row["worker_run_id"],generation,str(path),json.dumps(expected),
+                     json.dumps(dict(file_path=str(path),run_id=row["worker_run_id"],generation_id=generation,
+                                     closed=False)),now,"缺少终态，保留原件及已抢救副本"))
+            elif row["phase"] not in ("ready","retry"):
+                continue
+        media_queue.process(store,key,lambda: now,cancel)
+        row = store.row(segment_checks.ROW,key)
+        if row["phase"] in ("ready","retry","running"):
+            errors.append(f"第 {index} 片 {row['detail'] or '等待抢救进程退出'}")
+    if errors:
+        raise OSError("，".join(errors))
 
 
-def recover_unfinished(store, job_id, now, prepared=None):
+def recover_unfinished(store, job_id, now):
     """须先完成日志重放并确认 Worker 和采集进程都已退出。"""
     pending = {}
     with store.read_snapshot() as snapshot:
@@ -430,6 +453,12 @@ def recover_unfinished(store, job_id, now, prepared=None):
             while True:
                 source = directory / f"part_{index:06d}.mp4"
                 clip = store.row("SELECT * FROM segments WHERE job_id=? AND segment_index=?", (job_id, index))
+                rescue = store.row("""SELECT * FROM segment_checks WHERE job_id=? AND segment_index=?
+                    AND origin='salvage' AND phase IN ('ready','retry','running')""", (job_id,index))
+                if rescue and rescue["source"] == str(source):
+                    pending[source] = (index,json.loads(rescue["source_id"]),rescue["generation"])
+                    index += 1
+                    continue
                 if store.row("""SELECT 1 FROM events WHERE job_id=? AND kind='segment_handed_off'
                         AND json_extract(payload,'$.segment_index')=? UNION ALL
                         SELECT 1 FROM segment_checks WHERE job_id=? AND segment_index=?""",
@@ -449,33 +478,23 @@ def recover_unfinished(store, job_id, now, prepared=None):
                         break
                     uncertain = clip and any(risk.get("flag") in ("identity_unconfirmed", "identity_mismatch")
                                              for risk in json.loads(clip["risk_json"] or "[]"))
-                    measured = None
-                    if not uncertain and record.get("media_format") == "fragmented_mp4":
-                        measured = (prepared or {}).get(source)
-                        if not measured:
-                            pending[source] = info
-                            index += 1
-                            continue
                     with store.transaction() as db:
                         session_ledger.first_segment(db, job_id, stamp, now, True)
                         db.execute("""INSERT OR IGNORE INTO segments(job_id,segment_index,raw_path,created_at,updated_at)
                             VALUES(?,?,?,?,?)""", (job_id, index, str(source), stamp, now))
                         if number(db, job_id, index) is None:
                             break
+                        if not uncertain and record.get("media_format") == "fragmented_mp4":
+                            pending[source] = (index,info,record["generation"])
+                            index += 1
+                            continue
                         updated = db.execute("""UPDATE segments SET status='aborted',terminal_path=?,ended_at=?,reason=?
                             WHERE job_id=? AND segment_index=? AND status='started' AND raw_path=?""",
                             (str(source), now, "缺少终态，待核对", job_id, index, str(source)))
                         if updated.rowcount:
-                            if measured and not measured[3] and measured[0] != info:
-                                hold(db, job_id, index, "整理结果与原片身份不符")
-                            else:
-                                if measured and not measured[3]:
-                                    db.execute("UPDATE segments SET duration_sec=?,file_size_mb=? WHERE job_id=? AND segment_index=?",
-                                               (measured[1], measured[2], job_id, index))
-                                queue_terminal(db, job_id, index, dict(file_path=str(source), run_id=record["run_id"],
-                                    generation_id=record["generation"]), expected=info,
-                                    review_reason="直播间身份待核对，缺少封口事件" if uncertain else
-                                                  measured[3] if measured else None)
+                            queue_terminal(db, job_id, index, dict(file_path=str(source), run_id=record["run_id"],
+                                generation_id=record["generation"]), expected=info,
+                                review_reason="直播间身份待核对，缺少封口事件" if uncertain else None)
                 except (FileNotFoundError, ValueError):
                     break
                 index += 1
@@ -495,13 +514,8 @@ def recover_unfinished(store, job_id, now, prepared=None):
 def recover_recording(store, job_id, now):
     pending = recover_unfinished(store, job_id, now)
     if pending:
-        for path in list(pending):
-            if store.row("""SELECT 1 FROM segment_checks WHERE job_id=? AND source=? UNION ALL
-                SELECT 1 FROM events WHERE job_id=? AND kind='segment_handed_off'
-                AND json_extract(payload,'$.file_path')=?""", (job_id,str(path),job_id,str(path))):
-                del pending[path]
-        prepared = prepare_interrupted_files(pending)
-        recover_unfinished(store, job_id, now, prepared)
+        prepare_interrupted_files(store, job_id, now, pending)
+        recover_unfinished(store, job_id, now)
 
 
 def root_available(root):
@@ -693,14 +707,8 @@ def publish(store, *, scheduled=False, now=None, clock=None):
                 try:
                     os.link(source, target)
                 except FileExistsError:
-                    if not review and source.exists() and not source.samefile(target) and identity(source) == expected:
-                        # 正式文件重名时保留两份。原件已有采集台账及文件身份，可另存到待核对目录。
-                        with store.transaction() as db:
-                            current = db.execute("SELECT archive_state FROM segments WHERE job_id=? AND segment_index=?", key).fetchone()
-                            if current and current[0] == pending_state:
-                                queue_terminal(db, *key, dict(file_path=str(source), run_id=row['worker_run_id']),
-                                               expected=expected, review_reason="正式位置已有其他文件")
-                        continue
+                    if source.exists() and not source.samefile(target) and identity(source) == expected:
+                        raise OSError(f"目标已被占用，等待按原片号发布：{target}")
                 except FileNotFoundError:
                     if not target.exists():
                         if not root_available(root):

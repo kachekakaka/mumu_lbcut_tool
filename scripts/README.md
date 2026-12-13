@@ -35,7 +35,7 @@ pwsh -NoProfile -File scripts/build_windows_portable.ps1 -Candidate $Candidate -
 | `inspect_recording.py` | `--input` | 只读检查单个 MP4 的音视频轨与时长信息；时长差不等于音画同步测量 |
 | `inspect_events.py` | `--input` | 只读统计 NDJSON 事件与生命周期序列并报告坏行；支持 UTF-8/UTF-16 BOM |
 | `scan_samples.py` | `--input` | 执行时逐项查询输入名单，脚本本身不筛除目标。[输入格式](#选房名单输入)及并发设置见下文 |
-| `check_recovery_capture.py` | `--database --job-id --after-generation --media-bin` | 只读回放使用旧冷却规则和完成事件的短测。当前录制按[续录验收](../tests/README.md#原任务恢复短测与长测脚本复验)判定 |
+| `check_recovery_capture.py` | `--database --job-id --after-generation --media-bin` | 只读回放原任务恢复短测，按[续录验收](../tests/README.md#原任务恢复短测与长测脚本复验)核对停写交接、后台归档、文件身份及双轨完整解码 |
 | `_longrun_recovery.py` | 供验收包导入 | 跟踪同场重试、后继任务和到点停止。常规片检查的适用范围见[续录验收](../tests/README.md#原任务恢复短测与长测脚本复验) |
 | `verify_worker_e2e_live.py` | `--vmindex --target --output-dir` | 对指定目标执行受控短录制与主动停录验证，无自动选房或旧房间兜底 |
 

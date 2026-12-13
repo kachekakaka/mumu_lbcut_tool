@@ -5,6 +5,7 @@ import { request } from '../api/segmentUploads'
 import type { UploadAccount } from '../api/segmentUploads'
 import { fmtTime } from '../format'
 import UploadPanel from './UploadPanel.vue'
+import SessionChoicePanel from './SessionChoicePanel.vue'
 
 interface Settings {
   enabled: boolean
@@ -23,10 +24,20 @@ interface Session {
   task_id: string | null
   observed?: string
   merge_grace_until?: number | null
+  can_choose?: boolean
+  excluded?: {number: number; reason: string}[]
+  retry_at?: number | null
+  first_at?: number | null
+  recovered?: number | null
+  stage?: string
 }
 
 const model = defineModel<boolean>({ required: true })
-const props = defineProps<{ targetId: string; nickname: string }>()
+const props = defineProps<{ targetId: string; nickname: string; sessionKey?: string }>()
+const choosing = ref('')
+const offset = ref(0)
+const review = ref(false)
+const hasMore = ref(false)
 const settings = ref<Settings>()
 const sessions = ref<Session[]>([])
 const enabled = ref(false)
@@ -73,15 +84,30 @@ async function loadSessions() {
   if (statusGeneration === current) return
   statusGeneration = current
   try {
-    const { items } = await request<{items: Session[]}>(path.value)
-    if (current !== generation) return
+    const query = offset.value || review.value ? '?offset=' + offset.value + '&review=' + review.value : ''
+    const { items, has_more } = await request<{items: Session[]; has_more?: boolean}>(path.value + query)
+    if (current !== generation || query !== (offset.value || review.value ? '?offset=' + offset.value + '&review=' + review.value : '')) return
     sessions.value = items
+    hasMore.value = !!has_more
     statusError.value = ''
   } catch (cause) {
     if (current === generation) statusError.value = recoverMessage(cause)
   } finally {
     if (statusGeneration === current) statusGeneration = -1
   }
+}
+
+function page(start: number) {
+  offset.value = start
+  statusGeneration = -1
+  sessions.value = []
+  void loadSessions()
+}
+
+function returnToList() {
+  choosing.value = ''
+  page(offset.value)
+  void refreshAccounts()
 }
 
 async function open() {
@@ -146,8 +172,11 @@ async function refreshAccounts() {
 watch(() => [model.value, props.targetId], () => {
   clearInterval(timer)
   if (model.value) {
+    choosing.value = props.sessionKey ?? ''
+    offset.value = 0
+    review.value = false
     void open()
-    timer = setInterval(() => void loadSessions(), 4000)
+    timer = setInterval(() => { if (!choosing.value && !document.hidden) void loadSessions() }, 4000)
   } else {
     generation++
   }
@@ -156,8 +185,11 @@ onUnmounted(() => { clearInterval(timer); generation++ })
 </script>
 
 <template>
-  <el-dialog v-model="model" :title="'自动投稿 · ' + nickname" width="min(720px, 96vw)">
+  <el-dialog v-model="model" :title="(choosing ? '本场录像 · ' : '自动投稿 · ') + nickname" width="min(720px, 96vw)" destroy-on-close>
     <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon />
+    <SessionChoicePanel v-if="choosing" :path="path" :session-key="choosing" :accounts="settings?.accounts ?? []"
+      :deployment="settings?.deployment" @close="returnToList" @refresh="refreshAccounts" />
+    <template v-else>
     <div v-loading="loading">
       <template v-if="settings">
         <el-form label-position="top" @submit.prevent="save">
@@ -184,7 +216,7 @@ onUnmounted(() => { clearInterval(timer); generation++ })
             本场将使用账号 {{ selectedAccount.display_name }} 投稿，包含此前已录的片段和后续录像。
             本场已开始录制 {{ settings.preview.clip_count }} 片，交付前还会核对完整性。
           </p>
-          <p class="muted">发布范围为仅自己可见。关闭会取消未派发的自动安排，已发出的请求只查回原单。录制继续。</p>
+          <p class="muted">发布范围为仅自己可见。保存关闭会取消本主播未派发的整场安排，已发出的请求只查回原单。录制继续。</p>
           <p v-if="settings.problem" class="muted">{{ settings.problem }}</p>
           <el-button @click="accountsOpen = true">管理投稿账号</el-button>
           <el-button native-type="submit" type="primary" :loading="saving"
@@ -195,22 +227,42 @@ onUnmounted(() => { clearInterval(timer); generation++ })
       </template>
     </div>
     <h3>最近场次</h3>
+    <div class="pages">
+      <el-checkbox v-model="review" @change="page(0)">只看待核对</el-checkbox>
+      <el-button size="small" :disabled="!offset" @click="page(offset - 30)">上一页</el-button>
+      第 {{ offset / 30 + 1 }} 页
+      <el-button size="small" :disabled="!hasMore" @click="page(offset + 30)">下一页</el-button>
+    </div>
     <el-alert v-if="statusError" :title="statusError" type="warning" :closable="false" />
     <el-table :data="sessions" size="small" empty-text="暂无场次记录">
-      <el-table-column label="开录时间" min-width="135">
-        <template #default="{ row }">{{ fmtTime(row.started_at) }}</template>
+      <el-table-column label="开录时间 / 标题" min-width="120">
+        <template #default="{ row }">{{ fmtTime(row.started_at) }}<div>{{ row.title }}</div>
+          <el-button v-if="row.can_choose" link type="primary" @click="choosing = row.session_key">选择录像</el-button>
+        </template>
       </el-table-column>
-      <el-table-column prop="title" label="直播间标题" min-width="135" show-overflow-tooltip />
-      <el-table-column label="交付结果" min-width="210">
+      <el-table-column label="交付结果" min-width="150">
         <template #default="{ row }">
           <div>{{ sessionStatusLabel(row) }}<template v-if="row.observed === 'UNCERTAIN'"> · 平台待核验</template></div>
           <router-link v-if="row.task_id" :to="'/uploads/tasks/' + row.task_id">查看任务</router-link>
           <div v-if="row.problem" class="muted">{{ row.problem }}</div>
+          <div v-if="row.can_choose && row.status === 'review'">等待选择录像</div>
+          <div v-if="row.first_at && !row.recovered && row.retry_at" class="warn-text">
+            {{ row.stage }} · 仍在自动重试，下次 {{ fmtTime(row.retry_at) }}
+          </div>
+          <details v-if="row.excluded?.length"><summary>查看未选录像</summary>
+            <div v-for="item in row.excluded" :key="item.number">{{ String(item.number).padStart(3, '0') }} · {{ item.reason }}</div>
+          </details>
         </template>
       </el-table-column>
     </el-table>
+    </template>
     <el-dialog v-model="accountsOpen" title="上传平台账号" width="min(960px, 96vw)" append-to-body destroy-on-close>
       <UploadPanel v-if="accountsOpen" page="accounts" compact @account-updated="refreshAccounts" />
     </el-dialog>
   </el-dialog>
 </template>
+
+<style scoped>
+.pages { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.pages .el-button { margin: 0; }
+</style>

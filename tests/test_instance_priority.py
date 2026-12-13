@@ -6,12 +6,13 @@ import shutil
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
 from src.mvp.room_resolver import RoomStatus
 from src.orchestrator import instance_priority, recording_archive
-from src.orchestrator.scheduler import Scheduler
+from src.orchestrator.scheduler import Scheduler, inspect_job_process
 from src.worker.naming_lock import WorkerInstanceLock, LockAcquisitionError
 from console_helpers import DeferredQueries, ImmediateQueries
 from test_scheduler_integration import system, new_scheduler, observe, pump, Child, wait_for_first_snapshot
@@ -39,6 +40,30 @@ def one_device(e, monkeypatch):
         db.execute("UPDATE instances SET enabled=0 WHERE vmindex=2")
     e.store.add_target("A", now=e.clock())
     observe(e, {"A": RoomStatus.LIVE})
+
+
+@pytest.mark.parametrize("case,expected", [
+    ("probe", "absent"), ("decode", "absent"), ("remux", "absent"), ("reuse", "alive"),
+    ("other", "alive"), ("capture", "alive"), ("missing", "alive"), ("output", "alive"),
+])
+def test_only_registered_media_reader_may_outlive_worker(tmp_path, monkeypatch, case, expected):
+    source = str(tmp_path / "job_1" / "part_000001.mp4")
+    work = str(tmp_path / "job_1" / "work.mp4")
+    registered = dict(process=json.dumps(dict(pid=123, created=100)), source=source, work=work)
+    cmd = ["ffmpeg.exe", "-i", source, "-f", "null", "-"]
+    if case == "probe":
+        cmd = ["ffprobe.exe", "-show_entries", "stream=codec_type", source]
+    if case == "remux":
+        cmd = ["ffmpeg.exe", "-i", source, "-c", "copy", work]
+    if case == "capture":
+        cmd = ["ffmpeg.exe", "-i", source, "-f", "segment", work]
+    if case == "other":
+        cmd[2] = source + ".other"
+    if case == "output":
+        cmd[-1] = work + ".other"
+    proc = SimpleNamespace(info=dict(pid=123,name=cmd[0],cmdline=cmd,create_time=110 if case=="reuse" else 100))
+    monkeypatch.setattr("src.orchestrator.scheduler.psutil.process_iter", lambda *a,**kw: [proc])
+    assert inspect_job_process(dict(id="job_1",vmindex=1,checks=[] if case=="missing" else [registered])) == expected
 
 
 def test_three_races_then_one_real_archive(system, monkeypatch, valid_media):
@@ -146,6 +171,79 @@ def test_three_races_then_one_real_archive(system, monkeypatch, valid_media):
                 c.lock.release()
 
 
+@pytest.mark.parametrize("fault", ["", "replay", "missing", "run", "gap", "job", "pid", "vm", "code", "failed", "no_stop"])
+def test_stop_before_lock_requires_complete_attempt(system, monkeypatch, fault):
+    e = system
+    one_device(e, monkeypatch)
+    store, now = e.store, e.clock()
+    job = store.create_pending(store.row("SELECT id FROM targets")["id"], now)
+    with store.transaction() as db:
+        db.execute("UPDATE jobs SET status='stopping',vmindex=1,stop_reason=? WHERE id=?",
+                   (None if fault == "no_stop" else "manual_stop", job))
+        db.execute("UPDATE instances SET status='busy',job_id=? WHERE vmindex=1", (job,))
+        db.execute("INSERT INTO launch_attempts(job_id,attempt,vmindex,journal,pid) VALUES(?,1,1,'journal',42)", (job,))
+    start = dict(job_id=job, run_id="r", event="worker_started", event_id="r:1", event_seq=1,
+                 pid=43 if fault == "pid" else 42, vmindex=2 if fault == "vm" else 1)
+    stop = dict(job_id="other" if fault == "job" else job, run_id="x" if fault == "run" else "r",
+                event="worker_stopped", event_id="r:2", event_seq=3 if fault == "gap" else 2,
+                exit_code=1 if fault == "failed" else 0)
+    instance_priority.record(store, job, start, now)
+    if fault != "missing":
+        instance_priority.record(store, job, stop, now)
+    code = None if fault == "replay" else 1 if fault == "code" else 0
+    result = instance_priority.finish(store, job, now, code, False)
+    clean = fault in ("", "replay")
+    assert result == ("cancelled" if clean else "unknown")
+    assert store.row("SELECT status FROM jobs WHERE id=?", (job,))["status"] == (
+        "cancelled" if clean else "needs_reconcile")
+    assert store.row("SELECT job_id FROM instances WHERE vmindex=1")["job_id"] == (None if clean else job)
+    assert (store.row("SELECT ended FROM launch_attempts")["ended"] is not None) == clean
+
+
+def test_missing_lock_result_waits_for_journal_then_releases_once(system, monkeypatch):
+    from src.orchestrator.queries import Queries
+    e = system
+    one_device(e, monkeypatch)
+
+    def start(child):
+        path = child.spec.event_log_path
+        path.parent.mkdir(exist_ok=True)
+        event = child.emit("worker_started", pid=child.proc.pid, vmindex=1)
+        path.write_text(json.dumps(event)+"\n", encoding="utf8")
+        child.code, child.events_complete = 21, True
+
+    monkeypatch.setattr(Child, "start", start)
+    pump(e, lambda: e.store.row("SELECT 1 FROM jobs WHERE status='needs_reconcile'"))
+    child, = e.children
+    job, path = child.spec.job_id, child.spec.event_log_path
+    check = e.store.row("SELECT * FROM job_rechecks")
+    assert check["journal_size"] == path.stat().st_size
+    e.clock.advance(11)
+    e.scheduler._retry_jobs()
+    assert job not in e.scheduler._replays
+    assert e.store.row("SELECT job_id FROM instances WHERE vmindex=1")["job_id"] == job
+    assert e.store.row("SELECT attempts FROM job_rechecks")["attempts"] == 2
+    assert len(e.store.rows("SELECT * FROM launch_events")) == 1
+    with path.open("a", encoding="utf8") as stream:
+        for seq, kind in enumerate(["instance_lock", "worker_failed", "worker_stopped"], 2):
+            fields = dict(vmindex=1, result="busy") if seq == 2 else dict(exit_code=21)
+            event = dict(event=kind, event_seq=seq, event_id=f"{job}:{seq}", job_id=job, run_id=job,
+                         reason="instance_busy", timestamp=e.clock(), **fields)
+            stream.write(json.dumps(event)+"\n")
+    e.clock.advance(21)
+    e.scheduler._retry_jobs()
+    assert e.scheduler._replays == {job: 0}
+    e.scheduler._finish_orphan(e.store.row("SELECT * FROM jobs"))
+    assert e.store.row("SELECT status FROM jobs")["status"] == "pending"
+    assert e.store.row("SELECT job_id FROM instances WHERE vmindex=1")["job_id"] is None
+    assert e.store.row("SELECT outcome FROM launch_attempts WHERE ended IS NOT NULL")["outcome"] == "busy"
+    assert len(e.store.rows("SELECT * FROM launch_events")) == 4
+    assert Queries(e.store, e.clock).job(job)["automatic_retry"] is None
+    assert not e.store.rows("SELECT * FROM job_rechecks")
+    assert not e.store.rows("SELECT * FROM events") and not e.store.rows("SELECT * FROM recording_admissions")
+    assert len(e.children) == 1
+
+
 @pytest.mark.parametrize("cancel",[True,False])
 def test_wait_restart_cancel_and_holder_exit(system, monkeypatch,cancel):
     e=system
@@ -173,7 +271,77 @@ def test_wait_restart_cancel_and_holder_exit(system, monkeypatch,cancel):
     assert not e.store.rows("SELECT * FROM instance_demand")
 
 
-@pytest.mark.parametrize("phase",["pending","running","disconnected"])
+@pytest.mark.parametrize("error", [instance_priority.requests.ReadTimeout,
+                                   instance_priority.requests.ConnectionError, TimeoutError, ConnectionError])
+def test_daily_contact_loss_counts_elapsed_time_and_resets(monkeypatch, error):
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(instance_priority, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    observer = instance_priority.DailyObserver("http://127.0.0.1:18001", 1)
+    calls = []
+
+    def fail():
+        calls.append(clock.now)
+        raise error("测试日常控制台暂时没有响应")
+
+    monkeypatch.setattr(observer, "inspect", fail)
+    for i in range(10):
+        clock.now = i
+        assert observer.poll() is None and observer.failed
+        assert observer.poll() is None and len(calls) == i+1
+    clock.now = 9.99
+    assert observer.poll(force=True) is None
+    clock.now = 10.0
+    assert observer.poll() == "日常控制台失联"
+    monkeypatch.setattr(observer, "inspect", lambda: "")
+    assert observer.poll(force=True) == "" and not observer.failed
+    monkeypatch.setattr(observer, "inspect", fail)
+    for t in (20, 20.1, 20.2, 26):
+        clock.now = t
+        assert observer.poll(force=True) is None
+    monkeypatch.setattr(observer, "inspect", lambda: "")
+    assert observer.poll(force=True) == "" and not observer.failed
+    monkeypatch.setattr(observer, "inspect", fail)
+    clock.now = 32
+    assert observer.poll() is None
+    clock.now = 42
+    assert observer.poll() == "日常控制台失联"
+
+
+@pytest.mark.parametrize("signal,expected", [
+    ("waiting", "日常正在等待实例"), ("busy", "日常实例正在使用或无法核实"),
+    ("stale", "日常控制台状态或实例锁目录无法确认"), ("directory", "日常控制台状态或实例锁目录无法确认"),
+    ("old", "旧版日常有录制需求"), ("old_stale", "日常控制台状态过期"),
+])
+def test_daily_positive_signal_during_timeout_grace_is_immediate(tmp_path, monkeypatch, signal, expected):
+    monkeypatch.setenv("MUMU_LBCUT_INSTANCE_LOCK_DIR", str(tmp_path))
+    observer = instance_priority.DailyObserver("http://127.0.0.1:18001", 1, tmp_path)
+    now = time.time()
+    payload = dict(boot_id="run", running=True, updated_at=now-6 if signal=="stale" else now,
+                   lock_dir=str(tmp_path/"other" if signal=="directory" else tmp_path),
+                   demands=[dict(vmindex=1)] if signal=="waiting" else [],
+                   instances=[dict(vmindex=1, status="busy" if signal=="busy" else "idle")])
+    initial = True
+
+    def reply(path):
+        if initial:
+            raise instance_priority.requests.ReadTimeout()
+        if path == "instance-demand":
+            return SimpleNamespace(status_code=404 if signal.startswith("old") else 200,
+                                   raise_for_status=lambda: None, json=lambda: payload)
+        if path == "system":
+            return SimpleNamespace(json=lambda: dict(scheduler_running=True,
+                                   last_tick_at=now-6 if signal=="old_stale" else now))
+        if path.startswith("jobs?"):
+            return SimpleNamespace(json=lambda: dict(total=1, items=[dict(status="pending", vmindex=None)]))
+        pytest.fail("已读到日常需求，不应再等待实例接口")
+
+    monkeypatch.setattr(observer, "read", reply)
+    assert observer.poll() is None and observer.failed
+    initial = False
+    assert observer.poll(force=True) == expected
+
+
+@pytest.mark.parametrize("phase",["pending","running","disconnected","timeout"])
 def test_yield_before_and_after_start_is_durable(system,monkeypatch,phase):
     from types import SimpleNamespace
     from src.companion.manager import CompanionManager
@@ -198,7 +366,17 @@ def test_yield_before_and_after_start_is_durable(system,monkeypatch,phase):
         db.execute("INSERT OR REPLACE INTO companion_settings(target_id,enabled,updated_at) SELECT id,1,? FROM targets",
                    (e.clock(),))
     assert manager._discover_active_targets()
-    if phase=="disconnected":
+    if phase=="timeout":
+        def timeout():
+            raise instance_priority.requests.ReadTimeout()
+        monkeypatch.setattr(observer,"inspect",timeout)
+        monkeypatch.setattr(instance_priority,"time",SimpleNamespace(monotonic=e.clock, time=time.time))
+        for delta in (0,1,1,4,3):
+            e.clock.advance(delta)
+            assert not e.scheduler._daily_ready(force=True) and not e.scheduler.test_ended
+            assert e.children[0].alive
+        e.clock.advance(1)
+    elif phase=="disconnected":
         def failed():
             raise OSError("日常失联")
         monkeypatch.setattr(observer,"inspect",failed)

@@ -111,4 +111,5 @@ py -3.11 scripts/scan_samples.py --input $Rooms --execute
 - **恢复短测准备。** 仅中断已核实归当前任务持有的采集进程并用其 Windows 句柄确认退出。若采集已自行中断，核对同一采集编号的停止事件后继续等待原任务重试。核对同一任务、实例、逐次放行回执、10 秒稳定观察与常规片双轨完整解码。受调度的原任务没有按次数冷却的等待阶段。
 - **同场接录。** 组装长测脚本时，可用 [`_longrun_recovery.py`](../scripts/_longrun_recovery.py) 跟踪本场重试、后继任务和到点停止。主控已安排重试时继续等待，原任务与后继任务各自保留退出结果。到点按场次撤销录制意图，退避期同样可停。
 - **继续出片。** 核对同一主播、房间和场次。待核对片之后要有场内片号更大的常规片。若由后继任务接录，常规片的采集起点不得早于原任务退出。按[交接与校验流程](../docs/设计说明.md#采集封装fmp4-整理与代际)核对该片开片、交接、身份、后台校验及实际归档文件，常规片通过双轨完整解码才算恢复。
-- **脚本适用范围。** [短测回放](../scripts/check_recovery_capture.py)和长测模块的 `verified_normal` 仍读取旧事件 `segment_finished`，短测回放还检查旧的次数冷却。当前调度录制使用 `segment_handed_off`，按上一条核对真实出片。脚本缺口见[待办 T58](../docs/待办.md#独立排查)。
+- **脚本适用范围**。[短测回放](../scripts/check_recovery_capture.py)与长测模块的 `verified_normal` 按 `segment_handed_off`、后台结论和正式文件身份核对。仅交接时继续等待，矛盾证据判失败。恢复常规片需另过双轨完整解码。音频故障注入单列，纯视频片不能代替恢复双轨的证据。
+- **异常分级回归**。用 [test_session_grading.py](test_session_grading.py) 复核跨片身份、迟到冲突、末尾覆盖与一次性合投，用 [test_recording_audio.py](test_recording_audio.py) 检查真实坏 AAC、纯视频、局部缺音、启动恢复和转封装复用。整场排队见 [test_session_deliveries.py](test_session_deliveries.py)，锁归属与让位见 [test_instance_priority.py](test_instance_priority.py)。

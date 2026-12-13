@@ -119,13 +119,83 @@ def test_handoff_replay_and_mixed_unfinished_capture(tmp_path, valid_media, regi
         assert store.row("SELECT COUNT(*) n FROM segment_checks")["n"] == 1
         pending = recording_archive.recover_unfinished(store, job, STARTED+7)
         assert list(pending) == [paths[1]]
-        prepared = recording_archive.prepare_interrupted_files(pending)
-        recording_archive.recover_unfinished(store, job, STARTED+8, prepared)
+        recording_archive.prepare_interrupted_files(store, job, STARTED+8, pending)
+        recording_archive.recover_unfinished(store, job, STARTED+8)
         assert store.row("SELECT status FROM segments WHERE segment_index=2")["status"] == "aborted"
         assert step(store, job, 1, STARTED+9)["phase"] == "validated"
         assert step(store, job, 1, STARTED+10)["phase"] == "archived"
         assert not recording_archive.recover_unfinished(store, job, STARTED+11)
-        assert store.row("SELECT attempt FROM segment_checks")["attempt"] == 1
+        assert [r["attempt"] for r in store.rows("SELECT attempt FROM segment_checks")] == [1,1]
+
+
+def test_unsealed_salvage_retries_after_restart_without_inventing_handoff(tmp_path, valid_media, monkeypatch):
+    state = tmp_path / "rescue.db"
+    with closing(Store(state)) as store:
+        target = store.add_target("live-a")
+        store.save_posting_settings(target, True, BINDING)
+        job = add_job(store, target, room(), STARTED)
+        directory = capture(store, job, tmp_path / "录像")
+        marker = directory / "capture.json"
+        marker.write_text(json.dumps(dict(json.loads(marker.read_text("utf8")), media_format="fragmented_mp4")), "utf8")
+        path = directory / "part_000001.mp4"
+        shutil.copyfile(valid_media,path)
+        before = recording_archive.identity(path)
+        emit(store, job, "segment_started", STARTED+1, generation_id=1, segment_index=1,
+             file_path=str(path), room_identity_status="verified")
+        def fail(*args, **kwargs):
+            raise TimeoutError("抢救时探测超时")
+        with monkeypatch.context() as mp:
+            mp.setattr(media, "prepare_recorded_mp4", fail)
+            with pytest.raises(OSError):
+                recording_archive.recover_recording(store, job, STARTED+2)
+        row = store.row(segment_checks.ROW, (job,1))
+        assert row["origin"] == "salvage" and row["phase"] == "retry" and row["attempt"] == 1
+        assert recording_archive.identity(path) == before
+    with closing(Store(state)) as store:
+        recording_archive.recover_recording(store, job, STARTED+90)
+        recording_archive.recover_recording(store, job, STARTED+91)
+        row = store.row(segment_checks.ROW, (job,1))
+        # 抢救副本可归档为中断片，不能据此证明有正常封口或允许交付。
+        assert row["origin"] == "salvage" and row["attempt"] == 2 and row["phase"] == "validated", row
+        assert row["decoded"] and recording_archive.identity(path) == before
+        store.request_stop(job, "manual_stop")
+        finish_worker(store, job, STARTED+92)
+        assert step(store,job,1,STARTED+93)["phase"]=="archived"
+        kept = step(store,job,1,STARTED+94)
+        assert kept["status"]=="aborted" and Path(kept["archive_path"]).name=="001-中断.mp4"
+        assert not kept["work"] and recording_archive.identity(path)==before
+        assert current(store,target)["status"]=="review" and "封口" in current(store,target)["problem"]
+        with store.read_snapshot() as db:
+            assert segment_checks.proof_error(db, kept, archived=True)=="缺少唯一开片和封口记录"
+        assert not store.rows("SELECT * FROM events WHERE kind='segment_handed_off'")
+        assert not store.rows("SELECT * FROM deliveries")
+
+
+def test_busy_destination_preserves_both_files_and_retries_same_number(tmp_path,valid_media):
+    state = tmp_path/"name.db"
+    with closing(Store(state)) as store:
+        target,job,directory=sample(store,tmp_path,valid_media,n=2)
+        row=step(store,job,1,STARTED+90)
+        original=Path(row["source"])
+        work=Path(row["work"])
+        identity=recording_archive.identity(work)
+        occupied=recording_archive.directory_for(store,row)/"001.mp4"
+        occupied.write_bytes(b"existing")
+        row=step(store,job,1,STARTED+91)
+        assert row["phase"]=="publishing" and row["last_error"] and row["due"]>STARTED+91
+        assert occupied.read_bytes()==b"existing" and original.is_file()
+        assert step(store,job,2,STARTED+92)["phase"]=="validated"
+        assert step(store,job,2,STARTED+93)["phase"]=="archived"
+        assert current(store,target)["status"]=="waiting_archive"
+    with closing(Store(state)) as store:
+        assert step(store,job,1,STARTED+140)["phase"]=="publishing"
+        assert recording_archive.identity(work)==identity and original.read_bytes()==valid_media.read_bytes()
+        retained=occupied.with_suffix(".kept")
+        occupied.rename(retained)
+        row=step(store,job,1,STARTED+155)
+        assert (row["phase"],row["attempt"],row["session_index"])==("archived",1,1)
+        assert recording_archive.identity(occupied)==identity and retained.read_bytes()==b"existing"
+        assert current(store,target)["status"]=="waiting_merge"
 
 
 @pytest.mark.parametrize("early_check", [False, True])
@@ -367,8 +437,12 @@ def test_history_boundaries(tmp_path, valid_media, changed):
             apply(store,job,"recheck",0)
             step(store,job,1,STARTED+95)
             held = step(store,job,1,STARTED+100)
-            assert held["phase"] == "held" and held["archive_path"] == str(old)
+            assert held["phase"] == "publishing" and held["archive_path"] == str(old)
             assert old.read_bytes() == valid_media.read_bytes() and target.read_bytes() == b"foreign"
+            target.rename(target.with_suffix(".occupied"))
+            saved = step(store,job,1,STARTED+120)
+            assert saved["phase"] == "archived" and saved["attempt"] == 1
+            assert old.exists() and target.read_bytes() == valid_media.read_bytes()
             return
         if changed == "offline":
             (tmp_path/"录像").rename(tmp_path/"离线")

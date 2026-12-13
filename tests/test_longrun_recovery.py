@@ -12,6 +12,7 @@ from scripts._longrun_recovery import (
 )
 from src.orchestrator import recording_archive
 from test_scheduler_integration import system
+from test_media_queue import step
 from test_session_deliveries import add_job, capture, emit, finish_worker, room
 
 
@@ -40,7 +41,14 @@ def test_failed_worker_backoff_then_same_session_archives_009(system, valid_medi
             emit(store,job,'segment_aborted',e.clock(),reason='runtime_left_live_page',**fields)
             finish_worker(store,job,e.clock(),30)
         else:
-            emit(store,job,'segment_finished',e.clock(),is_final=False,**fields)
+            emit(store,job,'segment_handed_off',e.clock(),is_final=False,closed=True,
+                 source_identity=recording_archive.identity(raw),start_identity={'room_identity_status':'verified'},**fields)
+            pending = store.row("""SELECT s.*,j.worker_run_id FROM segments s JOIN jobs j ON j.id=s.job_id
+                WHERE s.job_id=? AND s.segment_index=?""", (job,index))
+            with store.read_snapshot() as db:
+                assert not verified_normal(db,pending)
+            assert step(store,job,index,e.clock())['phase'] == 'validated'
+            assert step(store,job,index,e.clock())['phase'] == 'archived'
         recording_archive.publish(store)
         row = store.row("""SELECT s.*, j.worker_run_id FROM segments s JOIN jobs j ON j.id=s.job_id
             WHERE s.job_id=? AND s.segment_index=?""", (job,index))
@@ -49,9 +57,11 @@ def test_failed_worker_backoff_then_same_session_archives_009(system, valid_medi
         if decode:
             subprocess.run([media_tools.ffmpeg, '-nostdin', '-v','error','-xerror','-i',file,'-map','0:v:0',
                             '-map','0:a:0','-abort_on','empty_output_stream','-f','null','-'],check=True,timeout=15)
+        with store.read_snapshot() as db:
+            verified = not review and verified_normal(db,row)
         return dict(owner,job=job,index=index,number=row['session_index'],captured_at=row['started_at'],
                     status=row['status'],state=row['archive_state'],final=bool(row['is_final']),fully_decoded=True,
-                    verified=not review and verified_normal(store.rows,row), file=file)
+                    verified=verified, file=file)
 
     clips = [record(first,directory,i,review=i==8,decode=i==8) for i in range(1,9)]
     review = clips[-1]
@@ -98,17 +108,17 @@ def test_old_or_unverified_clip_cannot_complete_recovery(change):
 
 
 @pytest.mark.parametrize('change', [
-    {'run_id':'上轮运行'}, {'generation_id':2}, {'decoded_file':None}, {'decoded_file':[1,4,8,32]},
+    {'run_id':'上轮运行'}, {'generation_id':2}, {'source_identity':None}, {'file_path':'other.mp4'},
 ])
 def test_mismatched_events_cannot_certify_archived_file(change):
     started = dict(run_id='本次运行',generation_id=1,room_identity_status='verified')
-    ended = dict(started,is_final=False,decoded_file=[1,2,8,32])
+    ended = dict(started,is_final=False,source_identity=[1,2,8,32])
     segment = dict(job_id='任务',segment_index=1,worker_run_id='本次运行',archive_identity='[1,2,8,32]',
                    is_final=0,status='finished',archive_state='archived',risk_json='[]')
     events = [{'kind':'segment_started','payload':json.dumps(started)},
-              {'kind':'segment_finished','payload':json.dumps(dict(ended,**change))}]
+              {'kind':'segment_handed_off','payload':json.dumps(dict(ended,**change))}]
     with pytest.raises(ValueError, match='不匹配'):
-        verified_normal(lambda sql,params:events,segment)
+        verified_normal(SimpleNamespace(execute=lambda sql,params:events),segment)
 
 
 @pytest.mark.parametrize('end', ['人工停止','换场','已下播','目标停用','需处理','事件未收齐'])

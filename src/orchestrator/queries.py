@@ -257,7 +257,7 @@ def segment_object(row, db=None):
                 data.update(playback_error=None,playback_state="pending")
             if phase in ("ready","running","retry","validated","publishing","review"):
                 issue = media_queue.available(check)
-            if phase == "held" and check["origin"] == "manual":
+            if phase == "held" and not history and check["origin"] == "manual":
                 issue = media_queue.available(check)
                 if not issue:
                     data["file_path"] = check["source"]
@@ -271,6 +271,16 @@ def segment_object(row, db=None):
                 first=json.loads(check["first_error"] or "null"), latest=json.loads(check["last_error"] or "null"),
                 cleanup=json.loads(check["cleanup_error"] or "null"), trace=json.loads(check["trace"] or "[]"),
                 detail=check["detail"] or row["reason"], original_reason=check["original_reason"])
+            info = json.loads(check["decoded"] or "{}")
+            first = data["verification"]["first"] or {}
+            data["verification"].update(
+                has_audio=info.get("has_audio"),bounds=info.get("bounds"),warnings=info.get("warnings",[]),
+                audio_action=info.get("audio_action"),preserve_reason=check["preserve_reason"],
+                needs_attention=bool(check["last_error"] and first.get("at") and time.time()-first["at"]>=300),
+                session_eligible=phase=="archived" and not issue,
+                single_eligible=phase=="archived" and not issue and row["status"]=="finished",
+                identity_resolved=bool(phase=="archived" and not issue and segment_checks.risk(check)),
+                recheck_reason=(issue or "缺少可重新校验的原件或仍在清理") if phase=="held" and not actions else None)
             if check["first_error"]:
                 previous = db.execute("""SELECT result FROM check_history WHERE job_id=? AND segment_index=?
                     AND json_type(result,'$.cleanup')='object' ORDER BY attempt DESC LIMIT 1""",
@@ -391,6 +401,9 @@ class Queries:
             if not row:
                 raise ControlError("job_not_found", "任务不存在", 404)
             data = job_object(row)
+            data["session_key"] = row["session_key"]
+            retry = db.execute("SELECT since,due,attempts FROM job_rechecks WHERE job_id=?",(key,)).fetchone()
+            data["automatic_retry"] = dict(retry,alert=self.clock()-retry["since"]>=300) if retry else None
             from . import session_ledger
             session = db.execute("SELECT * FROM recording_sessions WHERE target_id=? AND session_key=?",
                                  (row["target_id"],row["session_key"])).fetchone()

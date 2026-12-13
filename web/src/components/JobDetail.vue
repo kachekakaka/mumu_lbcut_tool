@@ -12,6 +12,7 @@ import { canControl, connection, errorText, tick } from '../poller'
 import { ops } from '../operations'
 import CopyText from './CopyText.vue'
 import SegmentTable from './SegmentTable.vue'
+import SessionPostingDialog from './SessionPostingDialog.vue'
 
 const props = defineProps<{ jobId: string }>()
 defineEmits<{ log: [jobId: string] }>()
@@ -20,6 +21,7 @@ const job = ref<JobDetail | null>(null)
 const segments = ref<Segment[]>([])
 const segTotal = ref(0)
 const segPage = ref(1)
+const posting = ref(false)
 const SEG_SIZE = 20
 const error = ref('')
 let busy = false
@@ -86,6 +88,7 @@ async function load() {
 }
 
 watch(() => props.jobId, () => {
+  posting.value = false
   controlGeneration++
   diagnostic.value = null
   controlling.value = false
@@ -115,6 +118,13 @@ watch([tick, segPage], () => void load())
           <span v-if="job.file_progress.free_bytes != null"> · 上次检查磁盘剩余 {{ (job.file_progress.free_bytes / 1073741824).toFixed(1) }} GB</span>
         </div>
       </div>
+      <div v-if="job.automatic_retry" :class="{ 'warn-text': job.automatic_retry.alert }">
+        {{ job.automatic_retry.alert ? '长时间未恢复，仍在自动重试' : '正在自动重试' }} · 下次复查 {{ fmtTime(job.automatic_retry.due) }}
+      </div>
+      <template v-if="onLocalConsole() && job.session_key">
+        <el-button link type="primary" @click="posting = true">查看本场录像与合投</el-button>
+        <SessionPostingDialog v-if="posting" v-model="posting" :target-id="job.target_id" :nickname="jobName(job)" :session-key="job.session_key" />
+      </template>
       <el-alert v-if="job.archive_problem" type="error" :title="job.archive_problem" :closable="false" show-icon>
         <el-button size="small" :disabled="!canControl || job.reconcile_requested" :loading="ops.busy(job.id, 'reconcile')"
           @click="retryArchive(job.id)">重试归档</el-button>

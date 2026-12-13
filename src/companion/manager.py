@@ -788,8 +788,7 @@ class CompanionManager:
                WHERE t.enabled=1 AND cs.enabled=1
                  AND NOT EXISTS (SELECT 1 FROM isolated_test WHERE ended IS NOT NULL)
                  AND t.trusted_status='live'
-                 AND t.room_id IS NOT NULL AND t.anchor_uid IS NOT NULL AND t.session_key IS NOT NULL
-                 AND NOT EXISTS (SELECT 1 FROM recording_blocks WHERE target_id=t.id)"""
+                 AND t.room_id IS NOT NULL AND t.anchor_uid IS NOT NULL AND t.session_key IS NOT NULL"""
         )
         active: dict[tuple[str, str], ActiveSessionTarget] = {}
         default_root = Path(self.runtime.config.output_dir).resolve()

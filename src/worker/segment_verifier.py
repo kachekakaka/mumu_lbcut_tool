@@ -1,4 +1,4 @@
-"""切片双轨/容器校验与不覆盖归档；短尾片大小不是完整性判据。"""
+"""按实际轨道核验切片。独立命令行仍要求双轨，调度录制可保留纯视频。"""
 from dataclasses import dataclass, field
 import json
 import logging
@@ -45,9 +45,14 @@ def _run_media(cmd, stage, timeout):
         record.update(exit_code=output.exit_code, exited_at=time.time())
         if output.exit_code != 0:
             # 非零退出也可能是资源不足或文件占用。仅明确的媒体错误才结束重试。
-            detail = output.stderr.strip()[-400:]
+            message = output.stderr.strip()
+            detail = message if len(message)<=400 else message[:240]+" … "+message[-155:]
             error = ValueError(f"{stage}失败（退出码 {output.exit_code}）：{detail}")
-            if not any(key in output.stderr.lower() for key in (
+            audio_damage = (stage.startswith(("音频轨","修复音频")) and
+                            ("error decoding aac frame header" in message.lower()
+                             or "error submitting packet to decoder" in message.lower()
+                             and output.exit_code in (-50531338,4244435958,-1094995529,3199971767)))
+            if not audio_damage and not any(key in output.stderr.lower() for key in (
                     "invalid data", "corrupt", "error while decoding", "matches no streams",
                     "moov atom not found", "empty output", "invalid nal", "decoding error")):
                 error = OSError(str(error))
@@ -78,10 +83,12 @@ class SegmentValidationResult:
     reject_reason: str = ""
     # 相对于容器起点的实际轨道区间，供 FFmpeg 的输入端 -ss 使用。
     track_bounds: dict[str, tuple[float, float]] = field(default_factory=dict)
-    # 只有音视频首尾均已解码的文件才带这份身份，供调度端识别同名替换。
+    # 只有实际轨道首尾均已解码的文件才带这份身份。
     decoded_file: tuple[int, int, int, int] | None = None
     failure: dict | None = None
     cleanup: dict | None = None
+    audio_action: str = ""
+    warnings: list[str] = field(default_factory=list)
 
 
 def _track_bounds(streams, container):
@@ -100,7 +107,8 @@ def _track_bounds(streams, container):
 
 def verify_segment_file(file_path: Path,
                         ffprobe_exe: Path | None = None, timeout: float = 8.0,
-                        *, require_mp4: bool = False) -> SegmentValidationResult:
+                        *, require_mp4: bool = False, allow_video_only: bool = False,
+                        fragment_end=None) -> SegmentValidationResult:
     """校验切片容器与音视频轨道元数据；元完整不代表逐帧解码保证。"""
     result = SegmentValidationResult(False, False, False)
     try:
@@ -122,9 +130,11 @@ def verify_segment_file(file_path: Path,
     cmd = [str(probe), "-v", "error"]
     if require_mp4:
         cmd += ["-f", "mp4"]
+    if fragment_end:
+        cmd += ["-end", str(fragment_end)]
     cmd += ["-show_entries",
            "stream=codec_type,codec_name,start_time,duration,nb_frames:format=start_time,duration,size",
-           "-of", "json", str(file_path)]
+           "-of", "json", ("subfile:" if fragment_end else "") + str(file_path)]
     try:
         output = _run_media(cmd, "媒体信息探测", timeout)
         data = json.loads(output.stdout)
@@ -136,8 +146,10 @@ def verify_segment_file(file_path: Path,
         result.track_bounds = _track_bounds(streams, container)
         if not result.has_video:
             result.reject_reason = "视频轨缺失"
-        elif not result.has_audio:
+        elif not result.has_audio and (not allow_video_only or not all(s.get("codec_type") for s in streams)):
             result.reject_reason = "音频轨缺失"
+        elif not result.has_audio and "video" not in result.track_bounds:
+            result.reject_reason = "纯视频轨道的起止时间无法确认"
         elif not math.isfinite(result.duration) or result.duration <= 0:
             result.reject_reason = "媒体时长无效"
         elif any(s.get("nb_frames") == "0" for s in streams if s.get("codec_type") in ("video", "audio")):
@@ -193,6 +205,8 @@ def _decode_track_edges(ffmpeg, path, result, timeout):
         if min(video[1], audio[1]) <= max(video[0], audio[0]):
             raise ValueError("音视频两轨没有共同的播放区间")
     for kind, selector, label, metric in (("video", "v", "视频", "frame"), ("audio", "a", "音频", "out_time_us")):
+        if kind == "audio" and not result.has_audio:
+            continue
         # 缺少轨道时间戳时仍须在容器首尾取得真实解码输出。
         start, end = bounds.get(kind, (0.0, result.duration))
         for offset in dict.fromkeys((start, max(start, end - 2))):
@@ -204,7 +218,9 @@ def _decode_track_edges(ffmpeg, path, result, timeout):
             values = (line.partition("=")[2].strip() for line in output.stdout.splitlines()
                       if line.startswith(metric + "="))
             if not any(v.isdecimal() and int(v) > 0 for v in values):
-                raise ValueError(f"{stage}没有有效输出")
+                error = ValueError(f"{stage}没有有效输出")
+                error.failure = problem(error, stage)
+                raise error
 
 
 def media_file_identity(path):
@@ -212,10 +228,12 @@ def media_file_identity(path):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
 
-def verify_playable_mp4(path, ffprobe_exe, *, timeout=PROBE_TIMEOUT, decode_timeout=DECODE_TIMEOUT):
-    """对已停止写入的原片只读核验。元数据通过后还须从两轨首尾解出数据。"""
+def verify_playable_mp4(path, ffprobe_exe, *, timeout=PROBE_TIMEOUT, decode_timeout=DECODE_TIMEOUT,
+                        allow_video_only=False, require_audio=False):
+    """对已停止写入的文件只读核验。已有音轨不能因转封装失败静默丢失。"""
     before = media_file_identity(path)
-    result = verify_segment_file(path, ffprobe_exe=ffprobe_exe, require_mp4=True, timeout=timeout)
+    result = verify_segment_file(path, ffprobe_exe=ffprobe_exe, require_mp4=True, timeout=timeout,
+                                 allow_video_only=allow_video_only and not require_audio)
     if not result.is_valid:
         error = ValueError(result.reject_reason)
         error.failure = result.failure
@@ -225,10 +243,20 @@ def verify_playable_mp4(path, ffprobe_exe, *, timeout=PROBE_TIMEOUT, decode_time
     if media_file_identity(path) != before:
         raise ValueError("校验期间原片已变化")
     result.decoded_file = before
+    if not result.has_audio:
+        result.warnings.append("缺音轨")
+    elif len(result.track_bounds) == 2:
+        (v0,v1),(a0,a1) = result.track_bounds["video"],result.track_bounds["audio"]
+        # 忽略正常首包和切片边界的微小偏差，只提示有起止依据的缺口。
+        for lower,upper in ((v0,min(a0,v1)),(max(v0,a1),v1)):
+            if upper-lower > .5:
+                result.warnings.append(f"疑似局部缺音 {lower:.3f}～{upper:.3f} 秒")
+    else:
+        result.warnings.append("音轨覆盖范围未知")
     return result
 
 
-def make_copy(path, tmp, probe, end, remux_timeout):
+def make_copy(path, tmp, probe, end, remux_timeout, *, audio=True):
     """调用方独占创建副本。普通 MP4 也不与历史原件共享文件身份。"""
     if end is None:
         shutil.copyfile(path, tmp)
@@ -238,28 +266,117 @@ def make_copy(path, tmp, probe, end, remux_timeout):
     ffmpeg = str(probe.with_name("ffmpeg" + probe.suffix))
     # 只开放最后一个完整 mdat 以前的字节，保留没有关键帧标记的 AAC 首包。
     _run_media([ffmpeg, "-nostdin", "-v", "error", "-xerror", "-y", "-end", str(end),
-                "-i", "subfile:" + str(path.resolve()), "-map", "0:v:0", "-map", "0:a:0",
-                "-c", "copy", "-copyinkf:a:0", "-f", "mp4", str(tmp)], "MP4 转封装", remux_timeout)
+                "-i", "subfile:" + str(path.resolve()), "-map", "0:v:0",
+                *(["-map","0:a:0","-copyinkf:a:0"] if audio else ["-an"]),
+                "-c", "copy", "-f", "mp4", str(tmp)], "MP4 转封装", remux_timeout)
+
+
+def _video_packets(probe, path, end, timeout):
+    args = ["-end",str(end)] if end else []
+    out = _run_media([str(probe),"-v","error",*args,"-select_streams","v:0","-show_packets",
+        "-show_entries","packet=pts_time,dts_time,duration_time,size,flags","-of","csv=p=0",
+        ("subfile:" if end else "") + str(path)], "修复后核对视频包", timeout)
+    if out.stderr.strip() or not out.stdout.strip():
+        raise ValueError("原视频包不完整，保留原件待核对")
+    for line in out.stdout.splitlines():
+        if line:
+            yield line.split(",")[:5]
+
+
+def _same_video(probe, source, copy, end, timeout):
+    """异常音轨修复后逐包核对，不接受被截短、关键帧或视频时间轴改变的副本。"""
+    previous = None
+    for raw, saved in zip(_video_packets(probe,source,end,timeout),
+                          _video_packets(probe,copy,None,timeout), strict=True):
+        if (len(raw) != 5 or len(saved) != 5 or raw[3:] != saved[3:]
+                or not all(math.isfinite(float(x)) and abs(float(x)-float(y)) <= .002
+                           for x,y in zip(raw[:3],saved[:3]))
+                or previous is not None and float(saved[1]) <= previous):
+            raise ValueError("修复前后的视频包、关键帧或时间戳不一致")
+        previous = float(saved[1])
+
+
+def _managed_copy(path, work, probe, end, timeout, remux_timeout, decode_timeout, resume, save):
+    ffmpeg = str(probe.with_name("ffmpeg" + probe.suffix))
+    state = dict(resume or {})
+    def remember(stage, **values):
+        state.update(values,stage=stage)
+        save(dict(state))
+    if not state:
+        original = verify_segment_file(path,probe,timeout,require_mp4=True,allow_video_only=True,fragment_end=end)
+        if not original.is_valid:
+            error = ValueError(original.reject_reason)
+            error.failure = original.failure
+            raise error
+        make_copy(path,work,probe,end,remux_timeout,audio=original.has_audio)
+        remember("copied", audio=original.has_audio, bounds=original.track_bounds, fragment_end=end)
+    if state["stage"] == "copied":
+        try:
+            return verify_playable_mp4(work,probe,timeout=timeout,decode_timeout=decode_timeout,
+                allow_video_only=True,require_audio=state["audio"])
+        except ValueError as exc:
+            failure = problem(exc)
+            if not state["audio"] or failure["kind"] != "invalid" or not failure["stage"].startswith("音频轨"):
+                raise
+            remember("repair",preserve=failure["detail"])
+    # 仅在确凿的音频解码错误后进入，先登记原件保留，再覆盖本次独占副本。
+    input_args = ["-end",str(end),"-i","subfile:"+str(path)] if end else ["-i", str(path)]
+    common = [ffmpeg,"-nostdin","-v","error","-threads","1","-y"]
+    if state["stage"] in ("repair","repaired"):
+        try:
+            if state["stage"] == "repair":
+                _run_media([*common,"-err_detect","ignore_err",*input_args,"-map","0:v:0","-map","0:a:0",
+                    "-c:v","copy","-c:a","aac","-f","mp4",str(work)],"修复音频",remux_timeout)
+                remember("repaired")
+            result = verify_playable_mp4(work,probe,timeout=timeout,decode_timeout=decode_timeout)
+            old = state["bounds"].get("audio")
+            audio = result.track_bounds.get("audio")
+            if not old or not audio or max(abs(x-y) for x,y in zip(old,audio)) > .5:
+                raise ValueError("修复后的音轨对齐或覆盖无法确认")
+            _same_video(probe,path,work,end,remux_timeout)
+        except ValueError as exc:
+            failure = problem(exc)
+            if failure["kind"] != "invalid" or failure["stage"].startswith("视频轨"):
+                raise
+            remember("remove_audio",repair_error=str(exc))
+        else:
+            result.audio_action = "已修复音轨，原件已保留"
+            return result
+    if state["stage"] == "remove_audio":
+        _run_media([*common,"-xerror",*input_args,"-map","0:v:0","-an","-c:v","copy",
+                    "-f","mp4",str(work)],"制作纯视频副本",remux_timeout)
+        remember("video_only")
+    result = verify_playable_mp4(work,probe,timeout=timeout,decode_timeout=decode_timeout,allow_video_only=True)
+    if result.has_audio:
+        raise ValueError("纯视频交付副本仍有音轨")
+    _same_video(probe,path,work,end,remux_timeout)
+    _run_media([*common,"-xerror","-i",str(work),"-map","0:v:0","-abort_on","empty_output_stream",
+                "-f","null","-"], "纯视频副本完整解码",max(remux_timeout,result.duration*2+30))
+    result.audio_action = "音轨无法修复，使用已验纯视频副本，原件已保留"
+    return result
 
 
 def prepare_recorded_mp4(path, ffprobe_exe=None, *, salvage=False, timeout=PROBE_TIMEOUT,
-                         remux_timeout=REMUX_TIMEOUT, decode_timeout=DECODE_TIMEOUT, work_path=None):
+                         remux_timeout=REMUX_TIMEOUT, decode_timeout=DECODE_TIMEOUT, work_path=None,
+                         resume=None, save=None):
     """有登记副本时只整理和核验，发布、清理均由调度台账决定。"""
     original = path.stat()
-    end = _fragment_end(path, salvage)
+    end = resume["fragment_end"] if resume else _fragment_end(path, salvage)
     probe = Path(ffprobe_exe or DependencyManager().get_media_tools().ffprobe)
     tmp = None
     try:
         check_path = path
         if work_path is not None:
             check_path = work_path
-            make_copy(path, check_path, probe, end, remux_timeout)
+            result = _managed_copy(path,check_path,probe,end,timeout,remux_timeout,decode_timeout,
+                                   resume,save or (lambda state: None))
         elif end is not None:
             with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.stem}-", suffix=".remux.tmp", delete=False) as out:
                 tmp = Path(out.name)
             make_copy(path, tmp, probe, end, remux_timeout)
             check_path = tmp
-        result = verify_playable_mp4(check_path, probe, timeout=timeout, decode_timeout=decode_timeout)
+        if work_path is None:
+            result = verify_playable_mp4(check_path, probe, timeout=timeout, decode_timeout=decode_timeout)
         after = path.stat()
         if not os.path.samestat(original, after) or (original.st_size, original.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
             raise ValueError("整理期间原片已变化")

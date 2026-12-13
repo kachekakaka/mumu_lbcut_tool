@@ -68,6 +68,26 @@ class HostLease:
         self.file.close()
 
 
+def _checking_file(proc, cmd, registrations):
+    """只有登记的同一进程、同一输入和受限输出可以排除，分装器不能借用验片身份。"""
+    for row in registrations:
+        owner = json.loads(row["process"])
+        born = proc.info.get("create_time")
+        if (born is None or not owner.get("created") or proc.info["pid"] != owner.get("pid")
+                or abs(born-owner["created"]) > .001):
+            continue
+        paths = {p for p in (row["source"],row["work"]) if p}
+        if proc.info["name"].casefold().startswith("ffprobe"):
+            return cmd[-1].removeprefix("subfile:") in paths and "-show_entries" in cmd and "-o" not in cmd
+        if cmd.count("-i") != 1 or cmd.index("-i")+1 >= len(cmd):
+            return False
+        source = cmd[cmd.index("-i")+1].removeprefix("subfile:")
+        return (source in paths and (cmd[-1] == row["work"] and source == row["source"]
+                or cmd[-3:] == ["-f","null","-"]) and "segment" not in cmd
+                and not any("mumu_capture_" in arg for arg in cmd))
+    return False
+
+
 def inspect_job_process(job: dict) -> str:
     """只核验归属，不接管或终止任何未知进程。返回 alive/absent/unknown。"""
     pid, born = job.get("pid"), job.get("process_created")
@@ -116,6 +136,8 @@ def inspect_job_process(job: dict) -> str:
                 key in Path(arg).parts or arg == f"comment=mumu_capture_{key}"
                 for arg in cmd[1:] if not arg.startswith("-")
             ):
+                if _checking_file(proc, cmd, job.get("checks", ())):
+                    continue
                 return "alive"
         except psutil.Error:
             continue
@@ -143,7 +165,8 @@ class Scheduler:
         self.ended_interval = ended_interval_sec
         self.auto_scan, self.segment_duration = auto_scan, segment_duration_sec
         self.pool = pool or InstancePool()
-        self.handle_factory, self.process_probe = handle_factory, process_probe
+        self.handle_factory = handle_factory
+        self.process_probe = self._inspect_process if process_probe is inspect_job_process else process_probe
         self._lease = HostLease(store.path.with_suffix(".host.lock"))
         self.boot_id = uuid.uuid4().hex
         self.observer = None
@@ -176,6 +199,7 @@ class Scheduler:
         self._admissions = {}
         self._title_queries = {}
         self._next_waiting_probe = 0.0
+        self._next_recheck = clock() + 5
         self._shutdown = False
         self._closed = False
         self.room_queries = None
@@ -496,9 +520,19 @@ class Scheduler:
                     logger.warning("本场标题查询失败", exc_info=True)
             title = room.title.strip() if room and isinstance(room.title, str) else ""
             with self.store.transaction() as db:
+                name = room.nickname.strip() if room and isinstance(room.nickname,str) else ""
+                if (name and room.anchor_uid and (room.nickname_owner_uid or room.anchor_uid) == room.anchor_uid
+                        and room.status in (RoomStatus.LIVE,RoomStatus.ENDED)):
+                    if db.execute("""UPDATE recording_sessions SET nickname=? WHERE target_id=? AND session_key=?
+                            AND anchor_uid=? AND trim(COALESCE(nickname,''))='' AND title_step=?
+                            AND arrangement_id IS NULL""", (name,*key,room.anchor_uid,step)).rowcount:
+                        db.execute("INSERT OR REPLACE INTO session_names VALUES(?,?,'同 UID 补查')", key)
                 if title and room.status in (RoomStatus.LIVE, RoomStatus.ENDED):
-                    db.execute("""UPDATE recording_sessions SET title=?,title_observed_at=?,title_step='done'
+                    db.execute("""UPDATE recording_sessions SET title=?,title_observed_at=?,
+                        title_step=CASE WHEN trim(COALESCE(nickname,''))='' AND title_step='opening_query'
+                            THEN 'opening_done' ELSE 'done' END
                         WHERE target_id=? AND session_key=? AND room_id=? AND anchor_uid=? AND title IS NULL
+                          AND arrangement_id IS NULL
                           AND title_step=? AND status IN ('recording','waiting_merge','checking','only_record','review')
                           AND EXISTS (SELECT 1 FROM targets WHERE id=? AND session_key=?)""",
                                (title, now, *key, room.room_id, room.anchor_uid, step, *key))
@@ -607,9 +641,11 @@ class Scheduler:
                     db.execute("UPDATE job_control_versions SET revision=(SELECT control_revision FROM targets WHERE id=?) WHERE job_id=?",
                                (t["id"], job_id))
                 else:
-                    job_id = None if active else self.store.create_pending(t["id"], self.clock())
-                self.store.complete_command(command_id, dict(target_id=t["id"], job_id=job_id,
-                    outcome="queued" if job_id else "waiting"), now=self.clock())
+                    job_id = None
+            if not active:
+                job_id = self.store.create_pending(t["id"], self.clock())
+            self.store.complete_command(command_id, dict(target_id=t["id"], job_id=job_id,
+                outcome="queued" if job_id else "waiting"), now=self.clock())
         except ControlError as exc:
             self.store.complete_command(command_id, error_code=exc.code, message=str(exc), now=self.clock())
 
@@ -871,6 +907,50 @@ class Scheduler:
             # 写 PID 失败必须进入服务的存储故障收尾，句柄仍归本主控。
             self.store.mark_launched(job_id, handle, str(journal), self.clock())
 
+    def _inspect_process(self, job):
+        checks = self.store.rows("""SELECT process,source,work FROM segment_checks
+            WHERE job_id=? AND process IS NOT NULL AND run_id=?""", (job["id"],job["worker_run_id"]))
+        status = inspect_job_process(dict(job,checks=checks))
+        if status == "absent" and job["vmindex"] is not None and job["status"] != "archive_failed":
+            launch = self.store.row("SELECT outcome FROM launch_attempts WHERE job_id=? AND ended IS NULL",
+                                    (job["id"],))
+            if launch and launch["outcome"] == "acquired":
+                try:
+                    if instance_priority.busy(job["vmindex"]):
+                        return "unknown"
+                except OSError:
+                    return "unknown"
+        return status
+
+    def _postpone_job(self, job_id, reason, journal_size=None):
+        now = self.clock()
+        with self.store.transaction() as db:
+            db.execute("""INSERT INTO job_rechecks VALUES(?,?,?,1,?,?) ON CONFLICT(job_id) DO UPDATE SET
+                attempts=attempts+1,due=?+MIN(300,10*(1<<MIN(attempts,5))),reason=excluded.reason,
+                journal_size=excluded.journal_size""", (job_id,now,now+10,reason,journal_size,now))
+
+    def _retry_jobs(self):
+        now = self.clock()
+        if now < self._next_recheck:
+            return
+        self._next_recheck = now+5
+        for job in self.store.rows("""SELECT j.id,j.event_log_path,j.error_reason,r.journal_size
+                FROM jobs j LEFT JOIN job_rechecks r ON j.id=r.job_id
+                WHERE j.status IN ('needs_reconcile','archive_failed') AND COALESCE(r.due,0)<=?
+                ORDER BY COALESCE(r.due,0),j.rowid LIMIT 4""", (now,)):
+            key = job["id"]
+            if key in self._handles or key in self._replays or key in self._media_repairs:
+                continue
+            if job["journal_size"] is not None:
+                try:
+                    size = Path(job["event_log_path"]).stat().st_size
+                except (OSError,TypeError):
+                    size = -1
+                if size == job["journal_size"]:
+                    self._postpone_job(key, "等待取锁日志补齐", size)
+                    continue
+            self.reconcile(key)
+
     def reconcile(self, selected_job: str | None = None):
         sql = "SELECT * FROM jobs WHERE status IN ('starting','running','stopping','needs_reconcile','archive_failed')"
         params = ()
@@ -885,6 +965,8 @@ class Scheduler:
                 retry = self.store.row("SELECT * FROM job_archive_retries WHERE job_id=?", (job_id,))
                 if retry and self.process_probe(job) == "absent":
                     self._finish_recording(job_id, retry["process_code"], retry["context"])
+                else:
+                    self._postpone_job(job_id, "等待原任务文件处理者退出或补齐归档依据")
                 continue
             if not job["event_log_path"] and not job["pid"] and job["status"] in ("starting", "stopping"):
                 self.store.finish_job(job_id, 0, self.clock(), True, "cancelled_before_launch")
@@ -908,6 +990,7 @@ class Scheduler:
             reason = "old_worker_did_not_exit" if status == "alive" else "unowned_process_requires_reconciliation"
             if job["error_reason"] != reason:
                 self.store.mark_waiting_exit(job_id, now, reason=reason, quarantine=True)
+            self._postpone_job(job_id, reason)
 
     def _watch_old_workers(self):
         now = self.clock()
@@ -954,7 +1037,9 @@ class Scheduler:
             context = "事件日志缺失" + (f"；{context}" if context else "")
         except OSError as exc:
             logger.warning("任务 %s 事件日志暂不可读：%s", job_id, exc)
-            self._replays[job_id] = offset
+            self.store.mark_waiting_exit(job_id, self.clock(), quarantine=True, reason="事件日志暂不可读")
+            self._postpone_job(job_id, str(exc))
+            self._forget_worker(job_id)
             return
         if job["recording_root"] and self.process_probe(job) != "absent":
             self._replays.pop(job_id, None)
@@ -966,6 +1051,12 @@ class Scheduler:
         job = self.store.row("SELECT * FROM jobs WHERE id=?", (job_id,))
         result = instance_priority.finish(self.store, job_id, self.clock(), code, bool(self.observer))
         if result:
+            if result == "unknown":
+                try:
+                    size = Path(job["event_log_path"]).stat().st_size
+                except (OSError,TypeError):
+                    size = -1
+                self._postpone_job(job_id, "等待取锁日志补齐", size)
             self._forget_worker(job_id)
             if result == "busy" and self.observer:
                 self._yield_test("共享实例取锁竞争失败")
@@ -973,7 +1064,7 @@ class Scheduler:
         try:
             if media_future is not None:
                 media_future.result()
-            elif job["recording_root"] and (
+            elif job["recording_root"] and (job["status"] == "archive_failed" or
                     context or not self.store.row("SELECT 1 FROM segment_checks WHERE job_id=?", (job_id,)) or
                     self.store.row("SELECT 1 FROM segments WHERE job_id=? AND status='started'", (job_id,))):
                 # 已确认进程退出。异常抢救只占文件工作，不再保留实例预留。
@@ -984,7 +1075,7 @@ class Scheduler:
                     if self._shutdown:
                         self._forget_worker(job_id)
                         return
-                if not self._shutdown and (not code or needs_recovery or context or
+                if not self._shutdown and (job["status"] == "archive_failed" or not code or needs_recovery or context or
                         self.store.row("SELECT 1 FROM events WHERE job_id=? AND kind='capture_session'", (job_id,))):
                     self._media_repairs[job_id] = (self._media_pool.submit(
                         self._recover_files, job_id, self.clock()), code, context)
@@ -996,6 +1087,7 @@ class Scheduler:
             logger.exception("任务 %s 归档失败", job_id)
             if self.process_probe(job) == "absent":
                 self.store.defer_archive(job_id, self.clock(), code, context, str(exc) or type(exc).__name__)
+                self._postpone_job(job_id, str(exc))
             elif job["status"] != "archive_failed":
                 self.store.mark_waiting_exit(job_id, self.clock(), quarantine=True,
                                              reason=f"归档失败，录制进程退出待核对：{exc}")
@@ -1062,6 +1154,7 @@ class Scheduler:
             self._scan()
         self._instances()
         self._watch_old_workers()
+        self._retry_jobs()
         for job_id in list(self._replays):
             if job_id not in self._handles:
                 self._finish_orphan(self.store.row("SELECT * FROM jobs WHERE id=?", (job_id,)))

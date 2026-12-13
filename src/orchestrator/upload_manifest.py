@@ -26,7 +26,13 @@ def file_snapshot(path, root):
             raise ValueError
         return {"path": str(resolved), "size": info.st_size, "mtime_ns": info.st_mtime_ns,
                 "device": info.st_dev, "file_id": info.st_ino}
-    except (OSError, ValueError, RuntimeError, TypeError):
+    except FileNotFoundError:
+        if not Path(root).is_dir() and not Path(root).parent.parent.is_dir():
+            raise BridgeError("file_busy", "原录像盘暂不可用", 503) from None
+        raise BridgeError("segment_file_unavailable", "登记的正式录像不存在或已移动") from None
+    except OSError as exc:
+        raise BridgeError("file_busy", f"读取录像暂时失败（系统错误 {exc.errno}）", 503) from exc
+    except (ValueError, RuntimeError, TypeError):
         raise BridgeError("segment_file_unavailable", "正式录像不存在、不可读或不在录像输出目录内") from None
 
 

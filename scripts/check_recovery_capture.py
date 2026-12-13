@@ -1,4 +1,4 @@
-"""只读核验一次冷却后的自动续录。命令行回放和实机短测共用同一判定。"""
+"""只读核验中断后的原任务自动续录，交接和归档分开判断。"""
 import argparse
 from contextlib import closing
 import json
@@ -9,12 +9,12 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.orchestrator import recording_archive
+from scripts._longrun_recovery import verified_normal
 from src.worker.segment_verifier import verify_segment_file
 
 
 def recovery_clips(events, job, after_generation):
     """只返回触发中断之后、通过稳定观察的同一次采集所封的常规片。"""
-    grants = []
     tokens = set()
     start = request = None
     previous_stop = 0
@@ -32,7 +32,7 @@ def recovery_clips(events, job, after_generation):
             token = e['token']
             if not token or token in tokens or e['session_key'] != job['session_key']:
                 raise ValueError('放行请求重复或场次不符')
-            if triggered and (start is not None or (len(grants) >= 2 and e['timestamp'] < grants[-2] + 300)):
+            if triggered and (start is not None or e['timestamp'] < previous_stop):
                 raise ValueError('旧采集尚未退出或提前申请续录')
             tokens.add(token)
             request = e
@@ -41,8 +41,6 @@ def recovery_clips(events, job, after_generation):
             if (start is not None or e['generation_id'] <= generation or request is None
                     or not previous_stop <= request['timestamp'] <= launch):
                 raise ValueError('新采集缺少独立放行或与旧采集重叠')
-            if generation:
-                grants.append(request['timestamp'])
             generation, start, request = e['generation_id'], e, None
             healed = failed = False
         elif kind == 'capture_session' and e['action'] == 'stopped':
@@ -60,8 +58,9 @@ def recovery_clips(events, job, after_generation):
             if (start and e['generation_id'] == generation and e['room_identity_status'] == 'verified'
                     and 0 < start['first_media_observed_at'] <= e['timestamp'] - 10):
                 healed = True
-        elif (triggered and healed and not failed and kind == 'segment_finished' and not e['is_final']
-              and e['generation_id'] == generation and e['room_identity_status'] == 'verified'):
+        elif (triggered and healed and not failed and kind == 'segment_handed_off' and not e['is_final']
+              and e.get('closed') and not e.get('interruption_reason') and not e.get('tail')
+              and e['generation_id'] == generation):
             clips.append((generation, e['segment_index'], e['file_path']))
     return clips, failures
 
@@ -74,7 +73,7 @@ def check(database, job_id, after_generation, media_bin):
         if job is None:
             raise ValueError('找不到指定任务')
         rows = db.execute("""SELECT payload FROM events WHERE job_id=? AND kind IN
-            ('worker_started','adb_admission','capture_session','recovery_attempt_failed','stall_healed','segment_finished')
+            ('worker_started','adb_admission','capture_session','recovery_attempt_failed','stall_healed','segment_handed_off')
             ORDER BY json_extract(payload,'$.event_seq')""", (job_id,))
         events = [json.loads(row[0]) for row in rows]
         clips, failures = recovery_clips(events, job, after_generation)
@@ -86,7 +85,9 @@ def check(database, job_id, after_generation, media_bin):
                     raise ValueError('采集编号与身份台账不一致')
         for generation, index, raw in clips:
             seg = db.execute('SELECT * FROM segments WHERE job_id=? AND segment_index=?', (job_id, index)).fetchone()
-            if not seg or seg['archive_state'] != 'archived':
+            if not seg:
+                raise ValueError('已交接片没有对应台账')
+            if not verified_normal(db, dict(seg, worker_run_id=job['worker_run_id'])):
                 continue
             directory = Path(starts[generation]['directory'])
             path = Path(seg['file_path'])
@@ -97,7 +98,8 @@ def check(database, job_id, after_generation, media_bin):
             expected = json.loads(seg['archive_identity'])
             break
         else:
-            return dict(passed=False, failures=failures, reason='尚无同次稳定续录的已归档常规片')
+            return dict(passed=False, waiting=True, failures=failures,
+                        reason='已交接，等待后台校验和归档' if clips else '等待同次稳定续录的常规片交接')
     if recording_archive.identity(path) != expected:
         raise ValueError('正式录像与归档身份不一致')
     info = verify_segment_file(path, ffprobe_exe=media_bin/'ffprobe.exe', require_mp4=True)
@@ -116,7 +118,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--database', type=Path, required=True)
     parser.add_argument('--job-id', required=True)
-    parser.add_argument('--after-generation', type=int, required=True, help='触发冷却时被中断的采集编号')
+    parser.add_argument('--after-generation', type=int, required=True, help='被中断的采集编号')
     parser.add_argument('--media-bin', type=Path, required=True, help='候选包自带的 FFmpeg bin 目录')
     args = parser.parse_args()
     try:

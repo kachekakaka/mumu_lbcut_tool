@@ -190,6 +190,7 @@ class Store:
         self.path = Path(path).resolve()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._blocked_until = {}
         self.db = sqlite3.connect(self.path, timeout=5, isolation_level=None, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys=ON")
@@ -281,6 +282,9 @@ class Store:
             key = target_id, current["session_key"]
             if key[1]:
                 session_ledger.invalidate_check(db, key)
+            for item in db.execute("""SELECT target_id,session_key FROM recording_sessions WHERE target_id=?
+                    AND session_key IS NOT ? AND arrangement_id IS NULL AND status IN ('review','checking','only_record')""",key):
+                session_ledger.invalidate_check(db,tuple(item))
             db.execute("""INSERT INTO posting_settings VALUES(?,?,?)
                 ON CONFLICT(target_id) DO UPDATE SET enabled=excluded.enabled,
                 binding=COALESCE(excluded.binding,posting_settings.binding)""",
@@ -400,6 +404,8 @@ class Store:
                 session = t['session_key']
                 if new_session:
                     if session and t['trusted_status'] == 'live':
+                        db.execute("INSERT OR IGNORE INTO session_changes VALUES(?,?,?,?,?,?,?)",
+                                   (target_id,session,*identity,uid,room_id,now))
                         db.execute("""UPDATE jobs SET stop_reason=COALESCE(stop_reason,'live_session_changed')
                             WHERE target_id=? AND session_key=? AND status IN
                             ('pending','starting','running','stopping','needs_reconcile','archive_failed')""",
@@ -603,19 +609,34 @@ class Store:
         return session
 
     def create_pending(self, target_id: str, now: float) -> str | None:
+        with self.read_snapshot() as snapshot:
+            expected = snapshot.execute("SELECT * FROM targets WHERE id=?", (target_id,)).fetchone()
+            if not expected or not expected["session_key"]:
+                return None
+            revision = expected["control_revision"]
+            cached = self._blocked_until.get(target_id)
+            if cached and cached[0] == revision and now < cached[1]:
+                return None
+            previous = recording_archive.continuation_rows(snapshot, expected)
+        block = recording_archive.continuation_problem(previous, expected)
         with self.transaction() as db:
             t = db.execute("SELECT * FROM targets WHERE id=?", (target_id,)).fetchone()
-            if not t or not t["session_key"]:
+            if not t or any(t[k] != expected[k] for k in ("control_revision","session_key","anchor_uid","room_id",
+                    "trusted_status","enabled","auto_record","record_session_key","suppressed_session","retry_at")):
                 return None
             old = db.execute("SELECT id FROM jobs WHERE target_id=? AND status IN ('pending','starting','running','stopping','needs_reconcile')", (target_id,)).fetchone()
             if old:
                 return old[0]
+            if recording_archive.continuation_rows(db, t) != previous:
+                return None
+            if block:
+                db.execute("""INSERT INTO recording_blocks VALUES(?,?) ON CONFLICT(target_id)
+                    DO UPDATE SET reason=excluded.reason WHERE reason<>excluded.reason""", (target_id, block))
+                self._blocked_until[target_id] = (revision, now + 15)
+                return None
+            self._blocked_until.pop(target_id, None)
             session = self._accept_recording(db, target_id, now)
             if not session:
-                return None
-            block = recording_archive.continuation_problem(db, t)
-            if block:
-                db.execute("INSERT OR REPLACE INTO recording_blocks VALUES(?,?)", (target_id, block))
                 return None
             db.execute("DELETE FROM recording_blocks WHERE target_id=?", (target_id,))
             key = uuid.uuid4().hex
@@ -785,6 +806,14 @@ class Store:
                         WHERE job_id=? AND segment_index=?""", (status, event.get("file_path"), event.get("duration_sec"),
                         event.get("file_size_mb"), int(bool(event.get("is_final"))), event.get("reason"), stamp, event.get("file_path"), job_id, idx))
                     recording_archive.terminal(db, job_id, idx, event, stamp, now)
+            if kind == "room_identity_check" and event.get("accepted") and event.get("identity_risk_number"):
+                db.execute("""UPDATE segment_checks SET due=0 WHERE job_id=? AND generation=? AND phase IN ('validated','publishing')
+                    AND detail='等待本轮身份复核'""", (job_id,event.get("generation_id")))
+            if ((kind == "room_identity_check" and event.get("accepted") and event.get("action") != "discarded"
+                    and event.get("sample_status") == "mismatch" and event.get("continuous"))
+                    or (kind == "segment_quality_warning" and event.get("flag") in
+                        ("identity_mismatch","identity_unconfirmed") and old and old["archive_state"] == "archived")):
+                self._late_identity(db,job_id,event)
             if kind in ('stall_healed','recovery_attempt_failed'):
                 recording_tail.record_resume(db, job_id, event, now)
             if kind in ('segment_measured', 'segment_aborted') and run_id:
@@ -811,6 +840,27 @@ class Store:
             logger.warning("迟到质量事件收集不完整：job_id=%s event_id=%s segment_index=%s reason=%s",
                            job_id, event.get("event_id"), idx, quality_issue)
         return True
+
+    @staticmethod
+    def _late_identity(db,job_id,event):
+        from . import segment_checks
+        session = db.execute("""SELECT s.* FROM recording_sessions s JOIN jobs j
+            ON j.target_id=s.target_id AND j.session_key=s.session_key WHERE j.id=?""",(job_id,)).fetchone()
+        if not session or session["status"] in ("recording","waiting_archive"):
+            return
+        index = event.get("segment_index")
+        if index:
+            row = segment_checks.get(db,(job_id,index))
+            if row and row["phase"] and not segment_checks.proof_error(db,row,archived=True):
+                return
+        key = session["target_id"],session["session_key"]
+        session_ledger.invalidate_check(db,key)
+        sent = db.execute("SELECT sent FROM deliveries WHERE id=?",(session["arrangement_id"],)).fetchone()
+        note = "迟到的身份冲突，请核对本场录像"
+        if sent and sent[0]:
+            note += "，仅查询原单"
+        db.execute("""UPDATE recording_sessions SET problem=?,status=CASE WHEN status='delivered'
+            THEN status ELSE 'review' END,retry_at=0 WHERE target_id=? AND session_key=?""",(note,*key))
 
     def _record_quality_warning(self, db, job_id, idx, old, event, stamp):
         """保留每条独立风险；只更新任务结果，不重跑实例释放或目标重试。"""
@@ -968,6 +1018,7 @@ class Store:
                         int(collection_complete), worker_reason or None, job_id))
             if job["status"] == "archive_failed":
                 db.execute("DELETE FROM job_archive_retries WHERE job_id=?", (job_id,))
+            db.execute("DELETE FROM job_rechecks WHERE job_id=?", (job_id,))
             if job["vmindex"] is not None:
                 slot_status = "offline" if code == 20 else "idle"
                 db.execute("UPDATE instances SET status=?,job_id=NULL,reason=?,updated_at=? WHERE vmindex=? AND job_id=?",

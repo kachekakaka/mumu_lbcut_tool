@@ -4,7 +4,7 @@ import type { QualityFlag } from '../api/types'
 import { fmtTime } from '../format'
 import { qualityFlagLabel } from '../labels'
 
-const props = defineProps<{ flags: QualityFlag[]; savedOfflineTail?: boolean }>()
+const props = defineProps<{ flags: QualityFlag[]; savedOfflineTail?: boolean; resolved?: boolean }>()
 
 interface GroupedFlag {
   flag: string | null
@@ -99,7 +99,7 @@ const groupedFlags = computed<GroupedFlag[]>(() => {
       placement="top"
     >
       <el-tag type="warning" size="small" :class="{ 'wrap-tag': g.flag === 'terminal_stall' }">
-        {{ qualityFlagLabel(g.flag, savedOfflineTail) }}{{ g.count > 1 ? ` · ${g.count} 条` : '' }} · {{ g.position }}
+        {{ resolved && g.flag === 'identity_unconfirmed' ? '身份短暂未确认，已核实' : qualityFlagLabel(g.flag, savedOfflineTail) }}{{ g.count > 1 ? ` · ${g.count} 条` : '' }} · {{ g.position }}
       </el-tag>
     </el-tooltip>
   </span>

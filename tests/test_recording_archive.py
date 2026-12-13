@@ -83,13 +83,16 @@ def test_replay_archive_intent_never_replaces_destination(tmp_path, destination)
     clip = archive.location(store, job, 1)
     assert clip["session_index"] == 1
     if destination == "collision":
-        assert clip["archive_state"] == "review_pending" and source.is_file()
+        assert clip["archive_state"] == "pending" and source.is_file()
         finish_worker(store, job, STARTED+2)
         archive.publish(store)
         clip = archive.location(store, job, 1)
-        assert clip["archive_state"] == "review_saved" and clip["file_path"] is None
-        assert Path(clip["archive_path"]).read_bytes() == b"synthetic clip" and not source.exists()
+        assert clip["archive_state"] == "pending" and clip["file_path"] is None
         assert final.read_bytes() == b"existing"
+        final.rename(final.with_suffix(".occupied"))
+        archive.publish(store)
+        assert archive.location(store, job, 1)["archive_state"] == "archived"
+        assert final.read_bytes() == b"synthetic clip" and not source.exists()
     else:
         assert clip["archive_state"] == "archived" and not source.exists()
         assert final.read_bytes() == b"synthetic clip"
@@ -247,8 +250,11 @@ def test_orphan_fragment_repair_before_publication(tmp_path, media_tools, valid_
         pending = archive.recover_unfinished(store,job,STARTED+20)
         assert list(pending) == [path]
         assert not archive.location(store,job,1)['file_path']
-        verified = archive.prepare_interrupted_files(pending)
-        archive.recover_unfinished(store,job,STARTED+20,verified)
+        from test_media_queue import step
+        archive.prepare_interrupted_files(store,job,STARTED+20,pending)
+        assert path.read_bytes() == data[:cut+12]
+        step(store,job,1,STARTED+21)
+        archive.recover_unfinished(store,job,STARTED+20)
         store.finish_worker(job,STARTED+20,30)
         for _ in range(2):
             archive.recover_unfinished(store,job,STARTED+20)
@@ -257,6 +263,7 @@ def test_orphan_fragment_repair_before_publication(tmp_path, media_tools, valid_
         if readable:
             assert row['archive_state']=='archived'
             final = Path(row['file_path'])
+            assert path.read_bytes() == data[:cut+12] and final.read_bytes() != path.read_bytes()
             assert final.name == '001-中断.mp4' and list(final.parent.glob('*.mp4'))==[final]
         else:
             assert row['archive_state']=='review_saved' and not row['file_path']
@@ -337,8 +344,8 @@ def test_review_reopen_and_release_only_after_summary_and_ledger(tmp_path, monke
             archive.publish(store)
         assert first.is_file()
         if fault == '待核对同名文件':
-            assert dest.read_bytes()==b'other file' and archive.location(store,job,1)['archive_state']=='review'
-            return
+            assert dest.read_bytes()==b'other file' and archive.location(store,job,1)['archive_state']=='review_pending'
+            dest.rename(dest.with_suffix(".occupied"))
         if fault == '说明被占用':
             assert note.read_text('utf8')=='人工说明' and first.samefile(dest)
             note.unlink()

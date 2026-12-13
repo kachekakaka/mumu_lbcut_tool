@@ -551,7 +551,9 @@ onBeforeUnmount(() => {
           <div v-for="(clip, i) in summary.segments" :key="i" class="room-clip">
             <span>{{ clip.file_name }}</span>
             <span>{{ clipLabel[clip.segment_kind] }}</span>
-            <span>{{ clip.position_unavailable_reason || fmtDuration(clip.duration_sec) }}</span>
+            <span>{{ clip.position_unavailable_reason || fmtDuration(clip.duration_sec) }}
+              <small v-if="clip.notes?.length"> · {{ clip.notes.join('，') }}</small>
+            </span>
           </div>
         </div>
       </details>
@@ -748,6 +750,7 @@ onBeforeUnmount(() => {
                 <span v-if="row.segment_ref" class="danmu-seg-pill" title="按消息接收时刻估算对应录像位置">
                   {{ fmtSegmentOffset(row.segment_ref) }}
                 </span>
+                <small v-else-if="row.position_unavailable_reason" class="muted">{{ row.position_unavailable_reason }}</small>
               </div>
             </div>
           </div>

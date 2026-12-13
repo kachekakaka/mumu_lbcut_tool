@@ -209,6 +209,8 @@ class ContinuousPipeline:
         self.capture_identity = None
         self.stop_wait_hook = None
         self.verify_restart = False
+        self.video_only = False
+        self.audio_start_error = ''
 
     def start(self, timeout_sec=25):
         if self._proc or self._mux:
@@ -230,7 +232,8 @@ class ContinuousPipeline:
             limit = ['-t', f'{max(.1, self.total_duration_sec - SEGMENT_TIME_DELTA):.3f}']
         # MuMu 的 AAC-LC 包没有关键包标记；只放行音频的初始非关键包，保留视频关键帧门禁。
         mux_cmd = [self.ffmpeg_exe,'-hide_banner','-loglevel','warning','-nostdin','-n',
-            '-f','matroska','-i','pipe:0','-map','0:v:0','-map','0:a:0','-c','copy','-copyinkf:a',*limit,
+            '-f','matroska','-i','pipe:0','-map','0:v:0',
+            *(['-an'] if self.video_only else ['-map','0:a:0','-copyinkf:a']),'-c','copy',*limit,
             '-f','segment','-segment_time',str(self.segment_duration_sec),
             '-segment_time_delta',str(SEGMENT_TIME_DELTA),'-reset_timestamps','1',
             '-segment_start_number',str(self.start_index),'-segment_format','mp4',
@@ -259,8 +262,9 @@ class ContinuousPipeline:
             self._progress_thread.start()
             cmd=[str(self.scrcpy_exe),'-s',self.serial,'--record='+self.bridge.name,
                 '--record-format=mkv','--no-playback','--no-window','--no-control',
-                '--audio-source=playback','--audio-codec=aac','--video-codec=h264',
-                '--require-audio','--display-id=0','--video-bit-rate='+self.bit_rate,
+                *(['--no-audio'] if self.video_only else
+                  ['--audio-source=playback','--audio-codec=aac','--require-audio']),
+                '--video-codec=h264','--display-id=0','--video-bit-rate='+self.bit_rate,
                 '--max-size='+str(self.max_size),'--video-codec-options=i-frame-interval=2']
             if self.max_fps:cmd.append('--max-fps='+str(self.max_fps))
             env=dict(os.environ,ADB=str(self.adb_exe))
@@ -289,6 +293,16 @@ class ContinuousPipeline:
                             '连续采集启动失败 ' + self.failure_details(), self.monitor.view(), self.media_time(),
                             time.monotonic(), self.monitor.first_video_at)
                     raise RuntimeError('连续采集启动失败: '+self.failure_details())
+                if self.video_only:
+                    first = self.monitor.first_video_at
+                    media = self.media_time()
+                    path = self.directory / f'part_{self.start_index:06d}.mp4'
+                    if first is None or not media or media <= 0 or not path.is_file() or not path.stat().st_size:
+                        time.sleep(.05)
+                        continue
+                    if not self.verify_restart or getattr(self, 'observe_after_admission', False):
+                        self.first_media_observed_at = time.time() - (time.monotonic() - first)
+                        return
                 if self.verify_restart:
                     if getattr(self, 'observe_after_admission', False):
                         first = self.monitor.first_video_at
@@ -369,7 +383,22 @@ class ContinuousPipeline:
 
     def _log_capture_line(self, line):
         self.logs.append(line)
-        if line.strip().lower().endswith('warn: device disconnected'):
+        # 只认采集端明确的音频错误，普通进程异常、设备断连和无帧均不算缺音。
+        message = line.strip().lower()
+        if any(marker in message for marker in (
+                'audio disabled', 'audio capture failed', 'failed to start audio capture',
+                'could not start audio capture', 'failed to initialize audiorecord',
+                'could not initialize audiorecord', 'audio encoder error',
+                'audio encoding error', 'audio capture not supported',
+                'could not capture audio playback', 'could not create default audio encoder',
+                'could not create audio encoder', 'audio capture error',
+                "demuxer 'audio': stream explicitly disabled by the device",
+                "demuxer 'audio': stream configuration error on the device",
+                "demuxer 'audio': stream disabled due to unsupported codec",
+                'audiorecord.startrecording() called on an uninitialized audiorecord'
+        )) or re.search(r"audio encoder '[^']+' for \w+ not found$", message):
+            self.audio_start_error = line.strip()[:240]
+        if message.endswith('warn: device disconnected'):
             self.device_disconnected = True
         # 分装器按总时长正常结束后关闭管道，scrcpy 随后写不进收尾数据并报 ERROR，属预期收尾。
         if self.total_duration_sec and self._mux and self._mux.poll()==0:

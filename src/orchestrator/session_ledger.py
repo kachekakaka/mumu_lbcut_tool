@@ -57,6 +57,24 @@ CREATE TABLE IF NOT EXISTS job_control_versions (
 CREATE TABLE IF NOT EXISTS recording_blocks (
  target_id TEXT PRIMARY KEY, reason TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS session_changes(
+ target_id TEXT,session_key TEXT,old_uid TEXT,old_room TEXT,new_uid TEXT,new_room TEXT,observed REAL,
+ PRIMARY KEY(target_id,session_key)
+);
+CREATE TABLE IF NOT EXISTS session_names(
+ target_id TEXT,session_key TEXT,source TEXT,PRIMARY KEY(target_id,session_key)
+);
+CREATE TABLE IF NOT EXISTS session_choices(
+ target_id TEXT,session_key TEXT,request_id TEXT UNIQUE,body TEXT NOT NULL,excluded TEXT NOT NULL,
+ arrangement_id TEXT,decided REAL,PRIMARY KEY(target_id,session_key)
+);
+CREATE TABLE IF NOT EXISTS session_failures(
+ target_id TEXT,session_key TEXT,first_at REAL,first_error TEXT,last_at REAL,last_error TEXT,stage TEXT,
+ attempts INTEGER,recovered REAL,PRIMARY KEY(target_id,session_key)
+);
+CREATE TABLE IF NOT EXISTS upload_media_checks(
+ job_id TEXT,segment_index INTEGER,identity TEXT NOT NULL,PRIMARY KEY(job_id,segment_index)
+);
 """
 
 
@@ -82,6 +100,10 @@ def first_segment(db, job_id, stamp, now, replay):
 
 
 def manual_reason(db, session):
+    if "target_id" in session.keys() and "session_key" in session.keys():
+        if db.execute("SELECT 1 FROM session_choices WHERE target_id=? AND session_key=? AND arrangement_id IS NULL",
+                      (session["target_id"],session["session_key"])).fetchone():
+            return "已决定仅保留录像"
     rows = list(db.execute("""SELECT session_index,reason FROM posting_decisions
         WHERE anchor_uid=? AND room_id=? ORDER BY session_index""", (session["anchor_uid"], session["room_id"])))
     if rows:
@@ -104,7 +126,28 @@ def archived(db, row, now, grace):
     close_session(db, *key, now=now, merge_grace_sec=grace)
 
 
-def gather_evidence(db, session):
+def clear_boundary(db, session):
+    change = db.execute("SELECT * FROM session_changes WHERE target_id=? AND session_key=?",
+                        (session["target_id"],session["session_key"])).fetchone()
+    if (not change or not change["old_uid"] or change["old_uid"] != session["anchor_uid"]
+            or change["old_uid"] != change["new_uid"] or change["old_room"] != session["room_id"]
+            or change["old_room"] == change["new_room"]):
+        return False
+    last = db.execute("""SELECT j.id,j.worker_run_id,c.generation FROM jobs j JOIN segments s ON j.id=s.job_id
+        LEFT JOIN segment_checks c ON c.job_id=s.job_id AND c.segment_index=s.segment_index
+        WHERE j.target_id=? AND j.session_key=? ORDER BY s.session_index DESC LIMIT 1""",
+        (session["target_id"],session["session_key"])).fetchone()
+    if not last or not last["generation"]:
+        return False
+    events = [json.loads(r[0]) for r in db.execute("""SELECT payload FROM events WHERE job_id=?
+        AND kind='capture_session' AND json_extract(payload,'$.run_id')=?
+        ORDER BY json_extract(payload,'$.event_seq')""", (last["id"],last["worker_run_id"]))]
+    return bool(events and events[-1].get("action") == "stopped"
+                and events[-1].get("generation_id") == last["generation"]
+                and 0 < (events[-1].get("capture_stopped_at") or 0) <= change["observed"])
+
+
+def gather_evidence(db, session, *, selection=False):
     """按任务首片及台账次序排列，验证完整性和 Worker 记录的身份。"""
     jobs = list(db.execute("""SELECT j.*,a.anchor_uid,a.room_id AS admitted_room
         FROM jobs j LEFT JOIN recording_admissions a ON a.job_id=j.id
@@ -113,7 +156,7 @@ def gather_evidence(db, session):
             (SELECT MIN(s.started_at) FROM segments s WHERE s.job_id=j.id) NULLS LAST, j.rowid""",
                            (session['target_id'], session['session_key'])))
     issues, clips, paths = [], [], set()
-    if not session["arrangement_id"] and (reason := manual_reason(db, session)):
+    if not selection and not session["arrangement_id"] and (reason := manual_reason(db, session)):
         issues.append(reason)
     previous = None
     for job in jobs:
@@ -142,10 +185,11 @@ def gather_evidence(db, session):
                 issues.append(f"{label} 缺少有效开录时间或顺序冲突")
             if stamp is not None:
                 previous = stamp
+            issue_start = len(issues)
             review = (clip['archive_state'] or '').startswith('review')
             if review:
                 issues.append(f"{label} 待核对（{clip['reason'] or '原片需人工回看'}）")
-            elif clip['status'] != 'finished' or not clip['file_path']:
+            elif not clip['file_path'] or clip['status'] not in ('finished','aborted'):
                 issues.append(f"{label} 未正常封口（{clip['reason'] or clip['status']}）")
             risks = json.loads(clip['risk_json'] or '[]')
             endings = proof.get((index, 'segment_finished'), [])
@@ -169,20 +213,30 @@ def gather_evidence(db, session):
                     if len(candidates) == 1:
                         endings = candidates
             states = [e.get('room_identity_status') for group in (openings, endings) for e in group or [{}]]
-            if (job['admitted_room'], job['anchor_uid']) != (session['room_id'], session['anchor_uid']) or (
+            if clip['status'] == 'aborted' and not review and not (checked and checked["phase"] == "archived"):
+                issues.append(f"{label} 未正常封口（{clip['reason'] or clip['status']}）")
+            if (job['admitted_room'], job['anchor_uid']) != (session['room_id'], session['anchor_uid']) or not (checked and checked["phase"]) and (
                 any(state != 'verified' for state in states)
                 or any(risk.get('flag') in ('identity_unconfirmed', 'identity_mismatch') for risk in risks)
             ):
                 reason = '录错房' if 'mismatch' in states or any(r.get('flag') == 'identity_mismatch' for r in risks) else '身份未核实'
                 if reason == '录错房' or error != '画面身份未确认':
                     issues.append(f"{label} {reason}")
+            blocked = "；".join(issues[issue_start:]) or None
+            if selection:
+                del issues[issue_start:]
             if clip['file_path'] and clip['file_path'] in paths:
                 issues.append(f"{label} 与其他切片共用同一个文件")
             paths.add(clip['file_path'])
             clips.append({k: clip[k] for k in ('job_id', 'segment_index', 'file_path', 'started_at', 'session_index')}
-                         | {'risks': risks})
+                         | {'archive_identity': clip['archive_identity'], 'status': clip['status'],
+                            'archive_state':clip['archive_state'], 'blocked':blocked})
     if not clips:
         issues.append('本场没有正式成片')
+    numbers = [c["session_index"] for c in clips]
+    if any(n is not None for n in numbers) and (any(type(n) is not int or n < 1 for n in numbers)
+            or numbers != list(range(numbers[0],numbers[0]+len(numbers)))):
+        issues.append("场内片号缺失、重复或次序冲突")
     return clips, '；'.join(issues) or None
 
 
@@ -220,6 +274,7 @@ def reopen(db, key, now):
     record_reopen(db, key, now)
     db.execute("DELETE FROM session_end_times WHERE target_id=? AND session_key=?", key)
     db.execute("DELETE FROM session_merge_windows WHERE target_id=? AND session_key=?", key)
+    db.execute("DELETE FROM session_changes WHERE target_id=? AND session_key=?", key)
     db.execute("""UPDATE recording_sessions SET status='recording',close_reason=NULL,
         binding=NULL,evidence=NULL,retry_at=0 WHERE target_id=? AND session_key=?""", key)
 
@@ -290,11 +345,14 @@ def close_session(db, target_id, session_key, reason=None, *, now=None, merge_gr
             WHERE j.target_id=? AND j.session_key=?""", key).fetchone()[0]
         grace_until = max(ended_at, saved or ended_at) + merge_grace_sec
     clips, problem = gather_evidence(db, session) if binding or session['recording_directory'] or switched or prior_submitted else (None, None)
-    if switched and binding:
+    if switched and binding and not clear_boundary(db,session):
         problem = '已换场，未确认旧场下播' + ('。' + problem if problem else '')
     if prior_submitted:
         note = ('同房号原场次已提交投稿' if prior_submitted['task_id'] else '同房号原单已冻结') + '，补录片请人工核对投稿'
         problem = note + ('。' + problem if problem else '')
+    if db.execute("SELECT 1 FROM session_choices WHERE target_id=? AND session_key=? AND arrangement_id IS NULL",
+                  key).fetchone():
+        binding,problem = None,None
     if not problem and binding and session['close_reason'] == 'anchor_offline' and merge_grace_sec and merge_grace_sec > 0:
         target = db.execute("SELECT trusted_status, room_id FROM targets WHERE id=?", (target_id,)).fetchone()
         newer_room_live = bool(

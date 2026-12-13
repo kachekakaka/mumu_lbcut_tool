@@ -58,10 +58,39 @@ def for_segments(db, parts):
         ORDER BY s.job_id,s.segment_index,d.id""", [v for part in parts for v in part])
 
 
-def check_session(db, key, evidence):
+def selection_evidence(db, session):
+    from . import session_ledger
+    key = session["target_id"],session["session_key"]
+    if db.execute("""SELECT 1 FROM jobs WHERE target_id=? AND session_key=? AND status IN
+            ('pending','starting','running','stopping','needs_reconcile','archive_failed')""",key).fetchone() or (
+            session_ledger.unresolved(db,key) or not session["close_reason"]):
+        raise BridgeError("segment_changed","正在录制、核对退出或等待验片，请稍后刷新")
+    clips, problem = gather_evidence(db,session,selection=True)
+    if problem:
+        raise BridgeError("segment_changed",problem)
+    if session["close_reason"] == "live_session_changed" and not session_ledger.clear_boundary(db,session):
+        clips[-1]["blocked"] = clips[-1]["blocked"] or "换场边界无法核实"
+    for clip in clips:
+        if clip["archive_state"] not in ("archived","review_saved","review") or not clip["session_index"]:
+            raise BridgeError("segment_changed","本场还有归属或归档待处理的录像")
+    return clips
+
+
+def check_session(db, key, evidence, frozen=None):
     session = db.execute("SELECT * FROM recording_sessions WHERE target_id=? AND session_key=?", key).fetchone()
     if not session or session["status"] not in ("checking", "pending") or session["stopped"]:
         raise BridgeError("posting_stopped", "本场自动投稿已停止")
+    if frozen and frozen.get("source") == "selection":
+        decision = db.execute("SELECT * FROM session_choices WHERE target_id=? AND session_key=?",key).fetchone()
+        selected = [c["session_index"] for c in frozen["clips"]]
+        if (not decision or decision["arrangement_id"] != session["arrangement_id"]
+                or json.loads(decision["body"])["selected"] != selected
+                or selection_evidence(db,session) != evidence
+                or [(c["job_id"],c["segment_index"]) for c in frozen["clips"]] != [
+                    (c["job_id"],c["segment_index"]) for c in evidence
+                    if c["session_index"] in selected and not c["blocked"]]):
+            raise BridgeError("segment_changed","人工选择与本场最新片单不一致，请核对原单")
+        return session
     clips, problem = gather_evidence(db, session)
     active = db.execute("""SELECT 1 FROM jobs WHERE target_id=? AND session_key=?
         AND status IN ('pending','starting','running','stopping','needs_reconcile','archive_failed')""", key).fetchone()
@@ -145,13 +174,51 @@ class DeliveryStore:
                 WHERE target_id=? AND session_key=?""", (record_id, status, *key))
             return record_id
 
+    @staticmethod
+    def previous_choice(db, key, body):
+        row = db.execute("""SELECT * FROM session_choices WHERE (target_id=? AND session_key=?)
+            OR request_id=?""", (*key,body["request_id"])).fetchone()
+        if not row:
+            return None
+        if (row["target_id"],row["session_key"]) != key or json.loads(row["body"]) != body:
+            raise BridgeError("decision_conflict","本场已有决定或请求编号已使用，请刷新查看原结果")
+        return dict(arrangement_id=row["arrangement_id"],excluded=json.loads(row["excluded"]))
+
+    def confirm_choice(self, key, body, checked, evidence, clips, excluded, binding, now):
+        from .session_deliveries import frozen_session
+        from .session_ledger import invalidate_check
+        with self.ledger.transaction() as db:
+            if result := self.previous_choice(db,key,body):
+                return result
+            session = db.execute("SELECT * FROM recording_sessions WHERE target_id=? AND session_key=?",key).fetchone()
+            if (not session or session["status"] not in ("only_record","review") or session["arrangement_id"]
+                    or check_version(db,key) != checked["version"] or prior_order(db,session)
+                    or selection_evidence(db,session) != evidence or session["stopped"] != checked["stopped"]
+                    or session["status"] != checked["status"]):
+                raise BridgeError("segment_changed","场次、账号或片单已变化，请刷新后重新确认")
+            record_id = None
+            if binding:
+                if any(list(for_segments(db,[(c["job_id"],c["segment_index"])])) for c in evidence):
+                    raise BridgeError("arrangement_conflict","本场已有单片或整场安排，请先查看原单")
+                frozen = frozen_session(db,session,binding,clips,evidence)
+                frozen.update(source="selection",excluded=excluded)
+                record_id = self.insert(db,binding["deployment"],str(uuid4()),frozen,session=key)
+            db.execute("INSERT INTO session_choices VALUES(?,?,?,?,?,?,?)",
+                       (*key,body["request_id"],encode(body),encode(excluded),record_id,now))
+            db.execute("""UPDATE recording_sessions SET status=?,arrangement_id=?,stopped=?,problem=?,
+                title_step='done',retry_at=0 WHERE target_id=? AND session_key=?""",
+                ("checking" if binding else "only_record", record_id,int(not binding),
+                 None if binding else "已决定仅保留录像",*key))
+            invalidate_check(db,key)
+            return dict(arrangement_id=record_id,excluded=excluded)
+
     def save_session_manifest(self, row, path, revision, request):
         with self.ledger.transaction() as db:
             current = db.execute("SELECT stopped FROM deliveries WHERE id=?", (row["id"],)).fetchone()
             if not current["stopped"]:
                 db.execute("""UPDATE deliveries SET manifest_path=?, config_version=?, request=?
                     WHERE id=? AND request IS NULL""", (path, revision, encode(request), row["id"]))
-                db.execute("""UPDATE recording_sessions SET status='pending'
+                db.execute("""UPDATE recording_sessions SET status='pending',problem=NULL,retry_at=0
                     WHERE arrangement_id=? AND status='checking' AND stopped=0""", (row["id"],))
 
     @staticmethod
@@ -195,9 +262,9 @@ class DeliveryStore:
             if row["auto_target"]:
                 if current["sent"]:
                     return False
-                session = check_session(db, (row["auto_target"], row["auto_session"]), frozen["evidence"])
-                if session["arrangement_id"] != row["id"] or not db.execute(
-                        "SELECT 1 FROM posting_settings WHERE target_id=? AND enabled=1", (row["auto_target"],)).fetchone():
+                session = check_session(db, (row["auto_target"], row["auto_session"]), frozen["evidence"],frozen)
+                if session["arrangement_id"] != row["id"] or (frozen.get("source") != "selection" and not db.execute(
+                        "SELECT 1 FROM posting_settings WHERE target_id=? AND enabled=1", (row["auto_target"],)).fetchone()):
                     return False
             else:
                 clip = frozen["clips"][0]
