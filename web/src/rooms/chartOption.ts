@@ -9,6 +9,7 @@ export interface TrendChartInput {
   segments: RoomSegmentSpan[]
   gaps: RoomGapSpan[]
   seriesSelection: TrendSeriesKey[]
+  width?: number
   selectedFromTime?: number | null
 }
 
@@ -86,6 +87,7 @@ function buildMarkAreas(
   segments: RoomSegmentSpan[],
   gaps: RoomGapSpan[],
   selectedFromTime?: number | null,
+  width = 1000,
 ): [MarkAreaPairItem, MarkAreaPairItem][] {
   if (!buckets.length) return []
   const areas: [MarkAreaPairItem, MarkAreaPairItem][] = []
@@ -93,8 +95,8 @@ function buildMarkAreas(
   const lastEnd = buckets[buckets.length - 1].bucket_start + bucketSec
 
   segments.forEach((seg, idx) => {
-    if (seg.started_at === null || seg.ended_at === null) return
-    if (seg.ended_at < firstStart || seg.started_at > lastEnd) return
+    if (seg.position_unavailable_reason || seg.started_at === null || seg.ended_at === null) return
+    if (seg.ended_at <= firstStart || seg.started_at >= lastEnd || seg.started_at >= seg.ended_at) return
     const startIdx = clampBucketIndex(seg.started_at, buckets, bucketSec)
     const endIdx = clampBucketIndex(Math.max(seg.started_at, seg.ended_at - 0.1), buckets, bucketSec)
     areas.push([
@@ -102,7 +104,8 @@ function buildMarkAreas(
         name: seg.file_name,
         xAxis: startIdx,
         itemStyle: { color: idx % 2 === 0 ? 'rgba(59, 130, 246, 0.055)' : 'rgba(16, 185, 129, 0.055)' },
-        label: { show: true, position: 'insideTop', color: '#94a3b8', fontSize: 10 },
+        label: { show: (endIdx - startIdx) * (width - 100) / buckets.length >= 92,
+          position: 'insideTop', color: '#94a3b8', fontSize: 10 },
       },
       { xAxis: endIdx },
     ])
@@ -196,7 +199,7 @@ export function buildTrendChartOption(input: TrendChartInput): TrendChartOption 
     })
   }
 
-  const areas = buildMarkAreas(buckets, bucketSec, segments, gaps, selectedFromTime)
+  const areas = buildMarkAreas(buckets, bucketSec, segments, gaps, selectedFromTime, input.width)
   if (series.length > 0 && areas.length > 0) {
     series[0].markArea = { silent: true, data: areas }
   }

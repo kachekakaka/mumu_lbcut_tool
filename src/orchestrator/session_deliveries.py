@@ -9,7 +9,7 @@ import sqlite3
 import time
 
 from src.mvp.dep_manager import DependencyManager
-from src.worker.segment_verifier import verify_segment_file
+from src.worker.segment_verifier import verify_segment_file, PROBE_TIMEOUT
 
 from . import session_ledger
 from .upload_manifest import manifest_for, save_manifest
@@ -30,6 +30,15 @@ class SessionDeliveries:
         return self.runtime.store
 
     def prepare(self, session):
+        key = session["target_id"], session["session_key"]
+        with self.ledger.read_snapshot() as db:
+            session.setdefault("check_version", session_ledger.check_version(db, key))
+            if session_ledger.unresolved(db, key) or session_ledger.manual_reason(db, session):
+                return
+            setting = db.execute("SELECT * FROM posting_settings WHERE target_id=?", (key[0],)).fetchone()
+            if (not setting or not setting["enabled"] or session["binding"] != setting["binding"]
+                    or session["check_version"] != session_ledger.check_version(db, key)):
+                return
         evidence = json.loads(session["evidence"])
         binding = json.loads(session["binding"])
         root, asset_root = session["recording_root"], session["recording_directory"]
@@ -40,11 +49,11 @@ class SessionDeliveries:
             try:
                 probe = DependencyManager().get_media_tools().ffprobe
             except (OSError, RuntimeError):
-                self.update(session, "review", problem="固定媒体工具不可用，无法校验本场切片")
+                self.update(session, "checking", problem="固定媒体工具不可用，等待重新核对", retry_at=self.clock()+60)
                 return
 
             def verify(path):
-                return verify_segment_file(path, ffprobe_exe=probe, require_mp4=True)
+                return verify_segment_file(path, ffprobe_exe=probe, require_mp4=True, timeout=PROBE_TIMEOUT)
 
         for clip in evidence:
             try:
@@ -59,12 +68,28 @@ class SessionDeliveries:
                 seen.add(path)
                 result = verify(path)
                 if not result.is_valid:
+                    if getattr(result, "failure", None) and result.failure["kind"] != "invalid":
+                        self.update(session, "checking", problem=result.reject_reason, retry_at=self.clock()+15)
+                        return
                     raise BridgeError("invalid_media", result.reject_reason)
                 if self.uploads.clip(clip["job_id"], clip["segment_index"]) != current:
                     raise BridgeError("segment_changed", "文件在校验期间发生变化")
                 clips.append(current)
+            except (TimeoutError, OSError) as exc:
+                self.update(session, "checking", problem=f"投稿前媒体核对暂不可用：{exc}", retry_at=self.clock()+15)
+                return
             except BridgeError as exc:
                 problems.append(f"任务 {clip['job_id']} 第 {clip['segment_index']} 片：{exc.message}")
+        if not problems:
+            try:
+                for clip, previous in zip(evidence, clips, strict=True):
+                    if self.uploads.clip(clip["job_id"], clip["segment_index"]) != previous:
+                        raise BridgeError("segment_changed", "冻结前录像文件已变化")
+            except BridgeError as exc:
+                problems.append(exc.message)
+            except OSError as exc:
+                self.update(session, "checking", problem=f"冻结前文件暂不可读：{exc}", retry_at=self.clock()+15)
+                return
         name = (session["nickname"] or "").strip()
         if not name:
             problems.append("开录时缺少已核实的主播昵称")
@@ -87,15 +112,20 @@ class SessionDeliveries:
             },
         }
         return self.uploads.store.freeze_session((session["target_id"], session["session_key"]),
-                                                 binding["deployment"], frozen)
+                                                 binding["deployment"], frozen, session)
 
     def update(self, session, status, **values):
         values["status"] = status
         assignment = ",".join(f"{column}=?" for column in values)
         with self.ledger.transaction() as db:
+            key = session["target_id"], session["session_key"]
+            if "check_version" in session and session["check_version"] != session_ledger.check_version(db, key):
+                return
             db.execute(f"""UPDATE recording_sessions SET {assignment}
-                WHERE target_id=? AND session_key=? AND status=? AND stopped=?""",
-                       (*values.values(), session["target_id"], session["session_key"], session["status"], session["stopped"]))
+                WHERE target_id=? AND session_key=? AND status=? AND stopped=?
+                  AND binding IS ? AND arrangement_id IS ? AND evidence IS ?""",
+                (*values.values(), *key, session["status"], session["stopped"], session["binding"],
+                 session["arrangement_id"], session["evidence"]))
 
     def write_manifest(self, row):
         frozen = json.loads(row["frozen"])
@@ -157,7 +187,8 @@ class SessionDeliveries:
             if self.ledger is not None and self.uploads.writable():
                 try:
                     await asyncio.to_thread(self.advance_merge_windows)
-                    sessions = await asyncio.to_thread(self.ledger.rows, """SELECT s.* FROM recording_sessions s
+                    sessions = await asyncio.to_thread(self.ledger.rows, """SELECT s.*,COALESCE(v.version,0) check_version
+                        FROM recording_sessions s LEFT JOIN session_checks v USING(target_id,session_key)
                         LEFT JOIN deliveries d ON d.id=s.arrangement_id
                         WHERE (s.status='pending' OR (s.status='checking' AND s.title_step='done')
                            OR (s.status='review' AND (d.task_id IS NOT NULL OR (d.sent=1 AND d.rejected=0))))

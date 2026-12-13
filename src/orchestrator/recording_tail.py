@@ -107,6 +107,19 @@ def record_resume(db, job_id, event, now):
     else:
         indices = [event['segment_index']]
     for index in indices:
+        key = job_id, index
+        handed = db.execute("""SELECT c.generation,r.resumed_index FROM segment_checks c
+            JOIN segment_recoveries r USING(job_id,segment_index)
+            WHERE c.job_id=? AND c.segment_index=? AND c.run_id=? AND c.verdict IS NULL
+            AND r.resumed_index IS NOT NULL AND r.generation_id>c.generation""",
+            (*key, event.get("run_id"))).fetchone()
+        if handed:
+            from . import segment_checks
+            if not segment_checks.proof_error(db, segment_checks.get(db,key)):
+                db.execute("UPDATE segment_recoveries SET confirmed=1 WHERE job_id=? AND segment_index=?",key)
+            db.execute("""UPDATE segment_checks SET verdict='aborted',due=CASE WHEN phase='validated' THEN 0 ELSE due END,
+                detail=original_reason WHERE job_id=? AND segment_index=?""", key)
+            continue
         row = db.execute("""SELECT r.generation_id FROM segments s JOIN segment_recoveries r USING(job_id,segment_index)
             WHERE s.job_id=? AND s.segment_index=? AND s.status='tail_pending' AND r.resumed_index IS NOT NULL""",
             (job_id, index)).fetchone()

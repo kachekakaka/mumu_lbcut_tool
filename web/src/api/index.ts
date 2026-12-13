@@ -42,10 +42,10 @@ export const api = {
     write('POST', `/api/targets/${id(targetId)}/stop`, requestId, { session_key: sessionKey }),
   stopJob: (jobId: string, requestId: string) => write('POST', `/api/jobs/${id(jobId)}/stop`, requestId, {}),
   retryArchive: (jobId: string, requestId: string) => write('POST', '/api/reconcile', requestId, { job_id: jobId }),
+  segmentOperation: (jobId: string, index: number, action: 'recheck' | 'mark-review', version: number, requestId: string) =>
+    write('POST', `/api/segments/${id(jobId)}/${index}/${action}`, requestId, { version }),
   openSegmentFolder: (jobId: string, segmentIndex: number) =>
     request<OpenFolderResponse>('POST', `/api/segments/${id(jobId)}/${segmentIndex}/open-folder`, { timeoutMs: 10000 }).then((r) => r.data),
-  openCompanionFolder: (jobId: string) =>
-    request<OpenFolderResponse>('POST', `/api/jobs/${id(jobId)}/companion/open-folder`, { body: {}, timeoutMs: 10000 }).then((r) => r.data),
   segmentPath: (jobId: string, segmentIndex: number) =>
     request<{file_path: string}>('GET', `/api/segments/${id(jobId)}/${segmentIndex}/file`).then(r => r.data.file_path),
 }

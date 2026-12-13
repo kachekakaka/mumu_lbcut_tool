@@ -157,14 +157,16 @@ def test_real_navigator_independent_profile_cycles_keep_conflicts_on_cleanup_fai
         assert nav._profile_entry_clicked_generation is None
 
 
-def test_live_missing_uid_changes_session_and_stops_old_worker(system):
+def test_live_missing_uid_stops_mismatched_worker_but_waits_for_identity(system):
     e = system
     target, job = start_one(e)
     e.network.rooms['A'] = ResolvedRoom('A', RoomStatus.LIVE, room_id='2065')
     observe_room(e.store, target, e.network.rooms['A'], e.clock())
     e.scheduler.tick()
     t = row(e, 'SELECT * FROM targets WHERE id=?', target)
-    assert t['observed_status'] == 'live' and t['session_key'] == 'room:2065'
+    assert t['observed_status'] == 'live' and t['session_key'] == job['session_key']
+    assert t['record_session_key'] == job['session_key']
+    assert e.scheduler._identity_reason(t) == 'target_identity_incomplete'
     assert t['anchor_uid'] is None
     assert row(e, 'SELECT stop_reason FROM jobs WHERE id=?', job['id'])['stop_reason'] == 'live_session_changed'
     assert len(e.children) == 1
@@ -200,9 +202,10 @@ def test_first_incomplete_live_has_no_invented_session_or_intent(system):
 @pytest.mark.parametrize('incomplete', [False, True])
 def test_pending_manual_refresh_reuses_task_for_missing_or_stale_identity(system, incomplete):
     e = system
-    target = e.store.add_target('A', auto_record=False)
+    target = e.store.add_target('A')
     observe(e, {'A': RoomStatus.LIVE})
     job_id = e.store.create_pending(target, e.clock())
+    assert job_id
     if incomplete:
         observe_room(e.store, target, ResolvedRoom('A', RoomStatus.LIVE, room_id='1065'), e.clock())
     else:

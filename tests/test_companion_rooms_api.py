@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -56,7 +57,7 @@ def _add_live_target(store: Store, raw: str, web_rid: str, anchor_uid: str, nick
 def test_rooms_list_merges_same_room_id_and_orders_live_first(tmp_path: Path):
     store, media_dir, client = _setup_app(tmp_path)
     try:
-        t1 = _add_live_target(store, "https://live.douyin.com/111", "111", "u1", "在播主播", "7001", 1765400100.0, live=True)
+        t1 = _add_live_target(store, "https://live.douyin.com/111", "111", "101", "在播主播", "7001", 1765400100.0, live=True)
         t2 = _add_live_target(store, "https://live.douyin.com/222", "222", "u2", "历史主播", "7002", 1765400000.0, live=False)
 
         # t1：正在播，暂存目录
@@ -64,7 +65,7 @@ def test_rooms_list_merges_same_room_id_and_orders_live_first(tmp_path: Path):
             recording_root=media_dir,
             room_id="7001",
             session_key="room:7001",
-            anchor_uid="u1",
+            anchor_uid="101",
             web_rid="111",
             nickname="在播主播",
             started_at=1765400100.0,
@@ -100,6 +101,7 @@ def test_rooms_list_merges_same_room_id_and_orders_live_first(tmp_path: Path):
             formal_session_dir=formal_dir,
             started_at=1765390000.0,
         )
+        w2.append_messages([_msg("chat", 1765390000.0 + i, room_id="7002") for i in range(35)])
         w2.write_meta(state="finished", ended_at=1765393600.0)
 
         with store.transaction() as db:
@@ -109,7 +111,7 @@ def test_rooms_list_merges_same_room_id_and_orders_live_first(tmp_path: Path):
                     message_count, thousand_updated_at, thousand_changes, audience34_updated_at,
                     audience34_changes, gap_count, updated_at)
                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (t1, "room:7001", "7001", "u1", "111", "collecting", str(w1.directory), 1, None, 0, None, 0, 0, 1765400120.0),
+                (t1, "room:7001", "7001", "101", "111", "collecting", str(w1.directory), 1, None, 0, None, 0, 0, 1765400120.0),
             )
             # t2 第一段
             db.execute(
@@ -181,6 +183,129 @@ def _msg(event_type: str, ts: float, *, uid: str | None = None, nick: str | None
         "content": content,
         "detail": detail or {},
     }
+
+
+def _attach_evidence(db, job, directory, uid, rid):
+    from src.orchestrator.recording_archive import identity
+    db.execute("UPDATE jobs SET worker_run_id=? WHERE id=?", (job, job))
+    db.execute("INSERT INTO recording_admissions VALUES(?,?,?,?,?,?)", (job, rid, uid, "主播", "111", 1))
+    db.execute("INSERT INTO session_room_bindings VALUES(?,?,?,?,?,?,?)",
+               (str(directory.parent.parent), uid, rid, str(directory), "room:"+rid, 1, 1))
+    for row in db.execute("SELECT * FROM segments WHERE job_id=?", (job,)).fetchall():
+        i = row["segment_index"]
+        path = Path(row["archive_path"] or row["file_path"])
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_bytes(b"clip")
+        raw = str(directory.parent.parent/"_录制中"/job/f"part_{i:06d}.mp4")
+        proof = identity(path)
+        db.execute("UPDATE segments SET started=1,raw_path=?,terminal_path=?,archive_identity=? WHERE job_id=? AND segment_index=?",
+                   (raw, raw, json.dumps(proof), job, i))
+        db.execute("INSERT INTO segment_playback VALUES(?,?,?)", (job, i, row["started_at"]))
+        for kind in ("segment_started", "segment_"+row["status"]):
+            event = dict(event=kind, run_id=job, job_id=job, segment_index=i, file_path=raw,
+                         room_identity_status="verified" if "review" not in row["archive_state"] else "unconfirmed",
+                         decoded_file=proof, duration_sec=row["duration_sec"], generation_id=1)
+            db.execute("INSERT INTO events VALUES(?,?,?,?,?)", (f"{job}:{kind}:{i}", job, kind, json.dumps(event), 1))
+
+
+def test_room_all_saved_files_and_strict_position_evidence(tmp_path):
+    store, root, client = _setup_app(tmp_path)
+    try:
+        tid = _add_live_target(store, "111", "111", "321", "主播", "7100", 100, live=False)
+        directory = root/"主播"/"场次"
+        writer = CompanionArchiveWriter(recording_root=root, room_id="7100", session_key="room:7100",
+            anchor_uid="321", web_rid="111", nickname="主播", formal_session_dir=directory)
+        writer.append_messages([_msg("chat", ts) for ts in (100, 107.99, 108, 109, 110, 118, 120)])
+        writer.write_meta(state="finished", ended_at=250)
+        with store.transaction() as db:
+            db.execute("INSERT INTO companion_sessions(target_id,session_key,room_id,anchor_uid,state,directory,updated_at) VALUES(?,?,?,?,?,?,?)",
+                       (tid, "room:7100", "7100", "321", "finished", str(writer.directory), 250))
+            db.execute("INSERT INTO jobs(id,target_id,session_key,room_id,status,recording_root,created_at) VALUES('j',?,'room:7100','7100','finished',?,100)",
+                       (tid, str(root)))
+            for i in range(1, 14):
+                is_review = 8 <= i <= 12
+                name = f"{i:03d}-中断.mp4" if i < 8 else f"{i:03d}.mp4"
+                path = directory/"待核对"/f"{i:03d}-待核对.mp4" if is_review else directory/name
+                state = ("review_saved" if i < 12 else "review_published") if is_review else "archived"
+                db.execute("""INSERT INTO segments(job_id,segment_index,session_index,status,archive_state,file_path,archive_path,
+                    duration_sec,started_at,ended_at,created_at,updated_at) VALUES('j',?,?,?,?,?,?,8,?,300,100,300)""",
+                    (i, i, "finished" if i == 13 else "aborted", state, None if is_review else str(path), str(path), 90+i*10))
+            _attach_evidence(db, "j", directory, "321", "7100")
+        base = f"/api/companion/rooms/{tid}/7100"
+        def segments():
+            return client.get(base+"/summary").json()["segments"]
+        def refs():
+            return [x["segment_ref"] for x in client.get(base+"/messages?order=asc").json()["items"]]
+        assert client.get("/api/companion/rooms").json()["items"][0]["segment_count"] == 13
+        parts = segments()
+        assert [s["segment_kind"] for s in parts] == ["aborted"]*7+["review"]*5+["normal"]
+        # 重启不复播也要按原始消息修正计数。迟到的尾片由归档通知，读取端不写文件。
+        import asyncio
+        from types import SimpleNamespace
+        from src.companion.manager import CompanionManager
+        runtime = SimpleNamespace(store=store, config=SimpleNamespace(data_dir=store.path.parent, output_dir=root))
+        manager = CompanionManager(runtime)
+        meta = writer.directory / "meta.json"
+        with (writer.directory / "messages.jsonl").open("ab") as out:
+            out.write(b'bad\n' + json.dumps(_msg("chat", 235)).encode() + b'\n{"truncated"')
+        with store.transaction() as db:
+            db.execute("UPDATE segments SET archive_state='pending' WHERE segment_index=13")
+        assert json.loads(meta.read_text(encoding="utf8"))["segments"] == []
+        asyncio.run(manager.sync_once())
+        corrected = json.loads(meta.read_text(encoding="utf8"))
+        assert corrected["message_count"] == 8 and len(corrected["segments"]) == 12
+        with store.transaction() as db:
+            db.execute("UPDATE segments SET archive_state='archived' WHERE segment_index=13")
+        asyncio.run(manager.sync_once())
+        assert json.loads(meta.read_text(encoding="utf8"))["segments"] == parts
+        assert store.row("SELECT message_count FROM companion_sessions")["message_count"] == 8
+        assert parts[7]["position_unavailable_reason"] == "画面身份未确认"
+        assert parts[12]["started_at"] == 220 and parts[12]["ended_at"] == 228
+        assert str(root) not in str(parts)
+        r = refs()
+        assert r[0]["offset_sec"] == 0 and 7 < r[1]["offset_sec"] < 8
+        assert r[2:4] == [None, None] and r[4]["session_index"] == 2 and r[5] is None
+        with store.transaction() as db:
+            db.execute("UPDATE segment_playback SET started_at=108 WHERE segment_index=2")
+            db.execute("UPDATE segment_playback SET started_at=109 WHERE segment_index=3")
+            db.execute("UPDATE segment_playback SET started_at=NULL WHERE segment_index=4")
+            db.execute("UPDATE events SET payload=json_set(payload,'$.validation_error','decode') WHERE id='j:segment_aborted:5'")
+            db.execute("""INSERT INTO events SELECT 'conflict',job_id,'segment_measured',
+                json_set(payload,'$.duration_sec',9,'$.event','segment_measured'),received_at
+                FROM events WHERE id='j:segment_aborted:6'""")
+        assert refs()[2]["session_index"] == 2 and refs()[3] is None
+        (directory/"007-中断.mp4").write_bytes(b"changed")
+        parts = segments()
+        assert [p["position_unavailable_reason"] for p in parts[3:7]] == [
+            "媒体起点缺失", "解码失败", "时长冲突", "文件已变化"]
+        assert all(p["started_at"] is None for p in parts[3:12])
+    finally:
+        store.close()
+
+
+def test_room_history_page_and_finalization(tmp_path):
+    store, root, client = _setup_app(tmp_path)
+    try:
+        tid = store.add_target("111")
+        with store.transaction() as db:
+            for i in range(101):
+                db.execute("INSERT INTO companion_sessions(target_id,session_key,room_id,state,updated_at) VALUES(?,?,?,?,?)",
+                           (tid, str(i), str(i), "closing" if i == 0 else "finished", 100+i))
+        base = "/api/companion/rooms"
+        page = client.get(base+"?limit=100&offset=100").json()
+        assert page["total"] == 101 and page["items"][0]["room_id"] == "0"
+        def finalizing():
+            return client.get(f"{base}/{tid}/0/summary").json()["room"]["finalizing"]
+        assert finalizing()
+        with store.transaction() as db:
+            db.execute("UPDATE companion_sessions SET state='finished'")
+            db.execute("INSERT INTO jobs(id,target_id,session_key,room_id,status,created_at) VALUES('tail',?,'0','0','archive_failed',1)", (tid,))
+        assert finalizing()
+        with store.transaction() as db:
+            db.execute("UPDATE jobs SET status='finished'")
+        assert not finalizing()
+    finally:
+        store.close()
 
 
 def test_room_summary_aggregates_metrics_combo_diamonds_buckets_and_segments(tmp_path: Path):
@@ -317,7 +442,8 @@ def test_room_summary_aggregates_metrics_combo_diamonds_buckets_and_segments(tmp
 
         assert len(body["segments"]) == 1
         assert body["segments"][0]["file_name"] == "001.mp4"
-        assert body["segments"][0]["duration_sec"] == 90.0
+        assert body["segments"][0]["started_at"] is None
+        assert body["segments"][0]["position_unavailable_reason"] == "文件缺失"
         assert len(body["gaps"]) == 1
         assert body["gaps"][0]["reason"] == "ws_disconnected"
         # 本场送礼榜 Top N（按标准礼物估算钻数降序：观众C 200钻 > 观众A 50钻，不含无发送者轻量礼物）
@@ -442,6 +568,7 @@ def test_room_messages_filtering_user_key_time_window_collapse_and_segment_ref(t
                 (tid, "room:7300", "7300", "u5", "555", "finished", str(writer.directory), 6, t0 + 120),
             )
 
+            _attach_evidence(db, "b"*32, formal_dir, "u5", "7300")
         # 1) 默认折叠连击 + 过滤掉 member（不传 types 默认全 7 类；显式传非进场 6 类）
         r_non_member = client.get(
             f"/api/companion/rooms/{tid}/7300/messages?types=chat,emoji_chat,gift,light_gift,social,fansclub&collapse_gifts=true&order=asc"
@@ -666,6 +793,12 @@ def test_rooms_lan_readonly_and_local_open_folder_guard(tmp_path: Path, monkeypa
         r_local_open = local_client.post(f"/api/local/companion/rooms/{tid}/7500/open-folder", headers=local_headers)
         assert r_local_open.status_code == 200
         assert r_local_open.json()["revealed"] is True
+        with store.transaction() as db:
+            db.execute("UPDATE companion_sessions SET directory=? WHERE room_id='7599'", (str(writer.directory),))
+        bad_room = local_client.post(f"/api/local/companion/rooms/{tid}/7599/open-folder", headers=local_headers)
+        assert bad_room.status_code == 403 and len(opened) == 1
+        with store.transaction() as db:
+            db.execute("UPDATE companion_sessions SET directory=? WHERE room_id='7599'", (str(outside_dir),))
         assert opened == [(writer.directory, False)]
 
         # 路径越出录像根被 path_forbidden 拒绝

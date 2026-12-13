@@ -160,6 +160,7 @@ def test_continuous_session_device_online_cwd(fake_mumu_env):
     scrcpy_exe.write_text("fake scrcpy", encoding="utf-8")
 
     controller = MagicMock()
+    controller.config.session_key = None
     session = ContinuousSession(
         controller=controller,
         serial="127.0.0.1:16384",

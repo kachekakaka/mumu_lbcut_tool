@@ -49,6 +49,8 @@ class WorkerInstanceLock:
                 fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
             stream.close()
+            if getattr(exc, "winerror", None) not in (None, 32, 33) or exc.errno not in (11, 13, 36):
+                raise
             raise LockAcquisitionError(f"模拟器 VM {self.vmindex} 已被其他 Worker 独占") from exc
         self._file = stream
         logger.info("获取实例 OS 锁: VM %s，PID %s", self.vmindex, os.getpid())

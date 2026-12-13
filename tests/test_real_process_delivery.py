@@ -37,6 +37,7 @@ p.add_argument('--job-id', default='fixture')
 p.add_argument('--target')
 p.add_argument('--expected-anchor-uid')
 p.add_argument('--media', required=True)
+p.add_argument('--vmindex', type=int)
 p.add_argument('--stress', action='store_true')
 a, _ = p.parse_known_args()
 stop = False
@@ -57,6 +58,7 @@ def emit(kind, **fields):
                           run_id=run, event_seq=seq, timestamp=time.time(),
                           room_identity_status='verified', **fields)), flush=True)
 emit('worker_started', pid=__import__('os').getpid())
+emit('instance_lock', vmindex=a.vmindex, result='acquired')
 emit('segment_started', segment_index=1, file_path=str(output))
 if a.stress:
     for n in range(320):
@@ -74,11 +76,12 @@ emit('worker_stopped', exit_code=0, reason='stop_requested')
 
 RESTART_WORKER = CAPTURE_FIXTURE + r'''
 import argparse, json, os, pathlib, shutil, signal, time
-from src.worker.events import (WorkerEventEmitter, WorkerStartedEvent, HeartbeatEvent,
+from src.worker.events import (WorkerEventEmitter, WorkerStartedEvent, HeartbeatEvent, InstanceLockEvent,
     SegmentStartedEvent, SegmentFinishedEvent, SegmentQualityWarningEvent, WorkerStoppedEvent)
 p = argparse.ArgumentParser()
 for flag in ('job-id', 'target', 'expected-anchor-uid', 'event-log', 'output-dir'):
     p.add_argument('--' + flag, required=True)
+p.add_argument('--vmindex', type=int)
 a, _ = p.parse_known_args()
 gate = pathlib.Path(os.environ['LEDGER_TEST_GATE'])
 root = pathlib.Path(a.output_dir)
@@ -93,7 +96,8 @@ if hasattr(signal, 'SIGBREAK'):
     signal.signal(signal.SIGBREAK, stopped)
 emitter = WorkerEventEmitter(fallback_path=a.event_log, on_stream_lost=lambda: (root/'pipe-lost').touch())
 emitter.set_context(job_id=a.job_id, run_id=run, room_identity_status='verified')
-emitter.emit(WorkerStartedEvent())
+emitter.emit(WorkerStartedEvent(pid=os.getpid()))
+emitter.emit(InstanceLockEvent(vmindex=a.vmindex, result='acquired'))
 emitter.emit(SegmentStartedEvent(segment_index=1, file_path=str(path)))
 original = a.target.endswith('11')
 while not (stop or original and gate.exists()):
@@ -583,6 +587,13 @@ def test_two_real_children_fifo_and_cli_stop(tmp_path, monkeypatch, valid_media)
         assert store.row('SELECT collection_complete FROM jobs WHERE id=?', (jobs[0]['id'],))['collection_complete'] == 1
     finally:
         scheduler.close()
+        # 关停后不再领取最后交接的文件。原库重启时仍必须全部归档。
+        scheduler = Scheduler(store, tmp_path / 'recordings', [], pool=pool,
+                              query_executor=ImmediateQueries(Resolver()), auto_scan=False)
+        try:
+            pump(lambda: len(store.rows("SELECT * FROM segments WHERE archive_state='archived'")) == 3)
+        finally:
+            scheduler.close()
         segments = store.rows('SELECT * FROM segments')
         assert len(segments) == 3
         assert all(segment['status'] == 'finished' and Path(segment['file_path']).exists() for segment in segments)

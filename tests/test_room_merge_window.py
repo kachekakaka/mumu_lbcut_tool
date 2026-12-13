@@ -30,6 +30,189 @@ from test_session_deliveries import (
     start_clip,
 )
 from upload_platform_fixture import Platform
+from test_scheduler_integration import system, observe, pump
+
+
+@pytest.mark.parametrize("grace,delay,freeze", [(0, 120, False), (300, 120, False), (300, 720, False),
+                                                  (300, 720, True), (600, 720, False)])
+def test_scheduler_two_recordings_and_one_platform_receipt(system, monkeypatch, grace, delay, freeze):
+    """从手动命令到两次可信下播，仅替换外部 Worker 和上传平台。"""
+    from test_scheduler_integration import Child
+    e = system
+    root = e.tmp / "recordings"
+    target = e.store.add_target("A", auto_record=False)
+    e.store.save_posting_settings(target, True, BINDING)
+    save_companion_config(e.store.path.parent, CompanionConfig(merge_grace_sec=grace))
+    binding_settings(e.store.path.parent)
+    runtime = SimpleNamespace(store=e.store, state="running", config=SimpleNamespace(data_dir=e.store.path.parent))
+    platform = Platform()
+    service = SessionDeliveries(runtime, SegmentUploads(runtime, platform.client, root),
+        verify_media=lambda path: SimpleNamespace(is_valid=True, reject_reason=""), clock=e.clock)
+
+    def launch(child):
+        child.alive = True
+        job = child.spec.job_id
+        send = child.on_event
+        def publish(event):
+            send(dict(event, timestamp=e.clock(), run_id="run_1_"+job, room_identity_status="verified"))
+        child.on_event = publish
+        child.emit("worker_started", pid=child.proc.pid)
+        child.emit("instance_lock", vmindex=child.spec.vmindex, result="acquired")
+        e.scheduler._drain_events()
+        child.file = capture(e.store, job, root, first_media=e.clock()) / "part_000001.mp4"
+        child.emit("segment_started", segment_index=1, file_path=str(child.file))
+    monkeypatch.setattr(Child, "start", launch)
+
+    def end():
+        observe(e, {"A": RoomStatus.ENDED})
+        observe(e, {"A": RoomStatus.ENDED})
+        pump(e, lambda: not e.store.active_job(target)
+             and current(e.store, target)["status"] != "waiting_archive")
+        with e.store.transaction() as db:
+            db.execute("UPDATE recording_sessions SET title_step='done' WHERE target_id=?", (target,))
+    def live():
+        e.clock.advance(2)
+        e.network.rooms["A"] = ResolvedRoom("A", RoomStatus.LIVE, "1065", "晚间", "测试主播", "900001")
+        observe_room(e.store, target, e.network.rooms["A"], e.clock())
+    live()
+    e.store.enqueue_command("record", target)
+    pump(e, lambda: len(e.children) == 1)
+    end()
+    original = current(e.store, target)
+    assert original["status"] == ("waiting_merge" if grace else "checking"), original
+    e.clock.advance(delay)
+    service.advance_merge_windows()
+    if freeze:
+        for _ in range(2):
+            asyncio.run(service.deliver(current(e.store, target)))
+        assert len(platform.tasks) == 1
+    live()
+    pump(e, lambda: len(e.children) == 2)
+    end()
+    rows = e.store.rows("SELECT session_index,file_path FROM segments ORDER BY session_index")
+    assert [(r["session_index"], Path(r["file_path"]).name) for r in rows] == [(1, "001.mp4"), (2, "002.mp4")]
+    assert len({Path(r["file_path"]).parent for r in rows}) == 1
+    assert len(e.store.rows("SELECT * FROM jobs")) == 2
+    e.clock.advance(grace)
+    service.advance_merge_windows()
+    last = current(e.store, target)
+    if freeze:
+        assert last["status"] == "review" and "补录" in last["problem"]
+    else:
+        assert last["session_key"] == original["session_key"] and last["status"] == "checking"
+        for _ in range(2):
+            asyncio.run(service.deliver(current(e.store, target)))
+    assert len(platform.tasks) == 1
+    manifest = yaml.safe_load((Path(original["recording_directory"]) / "upload.yaml").read_bytes())
+    assert [x["path"] for x in manifest["assets"]["videos"]] == (["001.mp4"] if freeze else ["001.mp4", "002.mp4"])
+
+
+@pytest.mark.parametrize("end", ["offline", "stop", "duration", "shutdown", "no_clip"])
+def test_real_scheduler_keeps_last_decision_on_same_room(system, end):
+    e = system
+    target = e.store.add_target("A", auto_record=False)
+    e.child_options = dict(record=end != "no_clip", extra_args=("--total-duration", "60"))
+    observe(e, {"A": RoomStatus.LIVE})
+    e.store.enqueue_command("record", target)
+    pump(e, lambda: len(e.children) == 1)
+    job = e.store.active_job(target)
+    if end == "stop":
+        e.store.enqueue_command("stop", job["id"])
+    if end == "duration":
+        e.store.enqueue_command("update", target, payload={"auto_record": True})
+        e.scheduler.tick()
+        e.children[0].exit(0, "total_duration_reached")
+    if end == "shutdown":
+        from test_scheduler_integration import new_scheduler
+        e.scheduler.close()
+        e.scheduler = new_scheduler(e)
+        # 重启时仍在播，本场意图应立即恢复，不必等下一次断播。
+        pump(e, lambda: len(e.children) == 2)
+        assert e.store.active_job(target)["session_key"] == job["session_key"]
+        return
+    if end in ("stop", "duration"):
+        pump(e, lambda: not e.store.active_job(target))
+    for _ in range(2):
+        observe(e, {"A": RoomStatus.ENDED})
+    pump(e, lambda: not e.store.active_job(target))
+    if end in ("stop", "duration"):
+        e.store.enqueue_command("update", target, payload={"auto_record": True})
+    observe(e, {"A": RoomStatus.LIVE})
+    for _ in range(3):
+        e.scheduler.tick()
+    if end in ("stop", "duration"):
+        assert not e.store.active_job(target)
+        e.store.enqueue_command("record", target)
+    pump(e, lambda: len(e.children) == 2)
+    assert e.store.active_job(target)["session_key"] == job["session_key"]
+    assert len(e.store.rows("SELECT * FROM jobs")) == 2
+
+
+@pytest.mark.parametrize("grace,delay,short", [(0, 299, 1), (0, 301, 0), (300, 300, 0), (600, 301, 1), (600, 601, 0)])
+def test_short_break_is_independent_of_resumption(tmp_path, grace, delay, short):
+    store, target, root, _, _, _ = _make_delivery_env(tmp_path)
+    try:
+        save_companion_config(store.path.parent, CompanionConfig(merge_grace_sec=grace))
+        _record_one_clip(store, target, root, room(), STARTED, STARTED + 10)
+        _confirm_offline(store, target, "1200", STARTED + 11, STARTED + 25)
+        assert current(store, target)["status"] == ("waiting_merge" if grace else "checking")
+        observe_room(store, target, room(), STARTED + 25 + delay)
+        assert current(store, target)["status"] == "recording"
+        assert store.row("SELECT short_break FROM session_reopens")["short_break"] == short
+        assert store.create_pending(target, STARTED + 26 + delay)
+        assert not store.rows("SELECT * FROM session_end_times")
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("delay", [299, 300, 301])
+@pytest.mark.parametrize("promote_first", [False, True])
+def test_thawed_check_never_survives_resume(tmp_path, delay, promote_first):
+    clock = [STARTED + 25 + delay]
+    store, target, root, platform, uploads, service = _make_delivery_env(tmp_path, clock_box=clock)
+    try:
+        _record_one_clip(store, target, root, room(), STARTED, STARTED + 10)
+        _confirm_offline(store, target, "1200", STARTED + 11, STARTED + 25)
+        if promote_first:
+            service.advance_merge_windows()
+        before = current(store, target)
+        observe_room(store, target, room(), clock[0])
+        service.advance_merge_windows()
+        assert current(store, target)["status"] == "recording"
+        assert current(store, target)["session_key"] == before["session_key"]
+        if before["status"] == "checking":
+            asyncio.run(service.deliver(before))
+            service.update(before, "review", problem="过期结果")
+        assert not store.rows("SELECT * FROM deliveries")
+        assert current(store, target)["status"] == "recording"
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("delay,remaining", [(80, 0), (200, 100)])
+@pytest.mark.parametrize("disable_early", [True, False])
+def test_restore_uses_original_archive_time(tmp_path, delay, remaining, disable_early):
+    store, target, root, *_ = _make_delivery_env(tmp_path)
+    job = add_job(store, target, room(), STARTED - 60)
+    path = capture(store, job, root) / "part_000001.mp4"
+    start_clip(store, job, 1, path, STARTED - 40)
+    _confirm_offline(store, target, "1200", STARTED - 20, STARTED)
+    if disable_early:
+        store.save_posting_settings(target, False)
+    finish_clip(store, job, 1, path, STARTED + delay - 1)
+    finish_worker(store, job, STARTED + delay)
+    archive.publish(store, now=STARTED + delay)
+    store.save_posting_settings(target, False)
+    _confirm_offline(store, target, "1200", STARTED + 220, STARTED + 260)
+    store.close()
+    store = Store(tmp_path / "schedule.sqlite3")
+    try:
+        store.save_posting_settings(target, True, BINDING, now=STARTED + 400)
+        assert current(store, target)["status"] == ("waiting_merge" if remaining else "checking")
+        if remaining:
+            assert store.row("SELECT grace_until FROM session_merge_windows")["grace_until"] == STARTED + 500
+    finally:
+        store.close()
 
 
 def _make_delivery_env(tmp_path, *, clock_box=None):
@@ -149,7 +332,7 @@ def test_natural_offline_waits_grace_window_and_merges_same_room_into_one_submis
         assert current(store, target)["session_key"] == waiting["session_key"]
         assert current(store, target)["status"] == "recording"
         win_after_reopen = store.row("SELECT * FROM session_merge_windows WHERE target_id=?", (target,))
-        assert win_after_reopen is not None and win_after_reopen["reopened_count"] == 1 and win_after_reopen["grace_until"] == 0
+        assert win_after_reopen is None
 
         # 再次自然下播 -> 满 300 秒后合并为一份两片投稿。
         _confirm_offline(store, target, "1200", STARTED + 175, STARTED + 190)

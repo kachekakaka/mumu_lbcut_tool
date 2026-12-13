@@ -36,6 +36,27 @@ CREATE TABLE IF NOT EXISTS session_merge_windows (
  FOREIGN KEY(target_id, session_key) REFERENCES recording_sessions(target_id, session_key)
 );
 CREATE INDEX IF NOT EXISTS session_merge_windows_room ON session_merge_windows(target_id, room_id);
+CREATE TABLE IF NOT EXISTS session_end_times (
+ target_id TEXT NOT NULL, session_key TEXT NOT NULL, ended_at REAL NOT NULL, grace_sec INTEGER NOT NULL,
+ PRIMARY KEY(target_id, session_key)
+);
+CREATE TABLE IF NOT EXISTS session_reopens (
+ target_id TEXT NOT NULL, session_key TEXT NOT NULL, reopened_at REAL NOT NULL, short_break INTEGER NOT NULL,
+ reopened_count INTEGER NOT NULL, PRIMARY KEY(target_id, session_key)
+);
+CREATE TABLE IF NOT EXISTS target_session_identity (
+ target_id TEXT PRIMARY KEY, anchor_uid TEXT NOT NULL, room_id TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS session_checks (
+ target_id TEXT NOT NULL, session_key TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1,
+ PRIMARY KEY(target_id, session_key)
+);
+CREATE TABLE IF NOT EXISTS job_control_versions (
+ job_id TEXT PRIMARY KEY, revision INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS recording_blocks (
+ target_id TEXT PRIMARY KEY, reason TEXT NOT NULL
+);
 """
 
 
@@ -44,14 +65,43 @@ def first_segment(db, job_id, stamp, now, replay):
         (target_id,session_key,first_job_id,started_at,room_id,anchor_uid,nickname,web_rid,
          title_step,title_deadline,close_reason)
         SELECT j.target_id,j.session_key,j.id,?,a.room_id,a.anchor_uid,a.nickname,a.web_rid,?,?,
-            CASE WHEN j.stop_reason IN ('manual_stop','anchor_offline') THEN j.stop_reason
+            CASE WHEN EXISTS (SELECT 1 FROM isolated_test WHERE ended IS NOT NULL) THEN 'test_yielded'
+                 WHEN t.session_key=j.session_key AND t.trusted_status='live'
+                      AND t.suppressed_session IS NOT j.session_key
+                      AND (t.record_session_key=j.session_key OR t.auto_record)
+                      AND v.revision<>t.control_revision THEN NULL
+                 WHEN j.stop_reason IN ('manual_stop','anchor_offline') THEN j.stop_reason
                  WHEN ending.reason IS NOT NULL THEN ending.reason
                  WHEN j.stop_reason='live_session_changed' THEN j.stop_reason
                  WHEN t.session_key=j.session_key AND t.trusted_status='ended' THEN 'anchor_offline' END
         FROM jobs j JOIN recording_admissions a ON a.job_id=j.id JOIN targets t ON t.id=j.target_id
         LEFT JOIN job_session_endings ending ON ending.job_id=j.id
+        LEFT JOIN job_control_versions v ON v.job_id=j.id
         WHERE j.id=?""", (stamp, 'opening_done' if replay else 'opening_wait', now + 30, job_id))
     db.execute("DELETE FROM job_session_endings WHERE job_id=?", (job_id,))
+
+
+def manual_reason(db, session):
+    rows = list(db.execute("""SELECT session_index,reason FROM posting_decisions
+        WHERE anchor_uid=? AND room_id=? ORDER BY session_index""", (session["anchor_uid"], session["room_id"])))
+    if rows:
+        return "本场投稿需人工决定，" + "、".join(f"第 {r[0]} 片{r[1]}" for r in rows)
+
+
+def unresolved(db, key):
+    return db.execute("""SELECT 1 FROM segments s JOIN jobs j ON j.id=s.job_id
+        LEFT JOIN segment_checks c ON c.job_id=s.job_id AND c.segment_index=s.segment_index
+        WHERE j.target_id=? AND j.session_key=? AND (s.archive_state IN
+        ('preparing','pending','published','review_preparing','review_pending','review_published','checking','checked')
+        OR c.phase IN ('ready','running','retry','validated','publishing','review')) LIMIT 1""", key).fetchone()
+
+
+def archived(db, row, now, grace):
+    key = row["target_id"], row["session_key"]
+    if db.execute("INSERT OR IGNORE INTO archive_times VALUES(?,?,?)",
+                  (row["job_id"], row["segment_index"], now)).rowcount:
+        invalidate_check(db, key)
+    close_session(db, *key, now=now, merge_grace_sec=grace)
 
 
 def gather_evidence(db, session):
@@ -63,6 +113,8 @@ def gather_evidence(db, session):
             (SELECT MIN(s.started_at) FROM segments s WHERE s.job_id=j.id) NULLS LAST, j.rowid""",
                            (session['target_id'], session['session_key'])))
     issues, clips, paths = [], [], set()
+    if not session["arrangement_id"] and (reason := manual_reason(db, session)):
+        issues.append(reason)
     previous = None
     for job in jobs:
         job_id = job['id']
@@ -90,12 +142,22 @@ def gather_evidence(db, session):
                 issues.append(f"{label} 缺少有效开录时间或顺序冲突")
             if stamp is not None:
                 previous = stamp
-            if (clip['archive_state'] or '').startswith('review'):
+            review = (clip['archive_state'] or '').startswith('review')
+            if review:
                 issues.append(f"{label} 待核对（{clip['reason'] or '原片需人工回看'}）")
             elif clip['status'] != 'finished' or not clip['file_path']:
                 issues.append(f"{label} 未正常封口（{clip['reason'] or clip['status']}）")
             risks = json.loads(clip['risk_json'] or '[]')
             endings = proof.get((index, 'segment_finished'), [])
+            from . import segment_checks
+            checked = segment_checks.get(db, (job_id, index))
+            error = None
+            if checked and checked["phase"]:
+                # 待核对原件已经阻止交单，无需再报缺少正式成片。保留额外的归属或身份冲突。
+                error = segment_checks.proof_error(db, checked, archived=not review)
+                if error and (not review or error != clip["reason"]):
+                    issues.append(f"{label} {error}")
+                endings = [json.loads(checked["handoff"])]
             if not endings and clip['is_final'] and clip['status'] == 'finished' and clip['archive_state'] == 'archived':
                 # 下播尾片的封口证据是原候选事件。片号相同但来源文件或采集轮次不同不能借用。
                 generation = opening.get('generation_id')
@@ -112,7 +174,8 @@ def gather_evidence(db, session):
                 or any(risk.get('flag') in ('identity_unconfirmed', 'identity_mismatch') for risk in risks)
             ):
                 reason = '录错房' if 'mismatch' in states or any(r.get('flag') == 'identity_mismatch' for r in risks) else '身份未核实'
-                issues.append(f"{label} {reason}")
+                if reason == '录错房' or error != '画面身份未确认':
+                    issues.append(f"{label} {reason}")
             if clip['file_path'] and clip['file_path'] in paths:
                 issues.append(f"{label} 与其他切片共用同一个文件")
             paths.add(clip['file_path'])
@@ -121,6 +184,44 @@ def gather_evidence(db, session):
     if not clips:
         issues.append('本场没有正式成片')
     return clips, '；'.join(issues) or None
+
+
+def invalidate_check(db, key):
+    db.execute("""INSERT INTO session_checks VALUES(?,?,1) ON CONFLICT(target_id,session_key)
+        DO UPDATE SET version=version+1""", key)
+
+
+def check_version(db, key):
+    row = db.execute("SELECT version FROM session_checks WHERE target_id=? AND session_key=?", key).fetchone()
+    return row[0] if row else 0
+
+
+def prior_order(db, session):
+    return db.execute("""SELECT s.arrangement_id,d.stopped,d.sent,d.task_id FROM recording_sessions s
+        JOIN deliveries d ON d.id=s.arrangement_id
+        WHERE s.target_id=? AND s.anchor_uid=? AND s.room_id=? LIMIT 1""",
+        (session["target_id"], session["anchor_uid"], session["room_id"])).fetchone()
+
+
+def record_reopen(db, key, now):
+    # 短断只作事实记录。等待为零时投稿立即核对，短断仍以五分钟为界。
+    db.execute("""INSERT INTO session_reopens
+        SELECT target_id,session_key,?,? < ended_at+COALESCE(NULLIF(grace_sec,0),300),1
+        FROM session_end_times WHERE target_id=? AND session_key=?
+        ON CONFLICT(target_id,session_key) DO UPDATE SET reopened_at=excluded.reopened_at,
+            short_break=excluded.short_break,reopened_count=reopened_count+1""", (now, now, *key))
+
+
+def reopen(db, key, now):
+    session = db.execute("SELECT * FROM recording_sessions WHERE target_id=? AND session_key=?", key).fetchone()
+    if not session or session["arrangement_id"] or (session["status"] == "recording" and not session["close_reason"]):
+        return
+    invalidate_check(db, key)
+    record_reopen(db, key, now)
+    db.execute("DELETE FROM session_end_times WHERE target_id=? AND session_key=?", key)
+    db.execute("DELETE FROM session_merge_windows WHERE target_id=? AND session_key=?", key)
+    db.execute("""UPDATE recording_sessions SET status='recording',close_reason=NULL,
+        binding=NULL,evidence=NULL,retry_at=0 WHERE target_id=? AND session_key=?""", key)
 
 
 def promote_merge_window(db, target_id, session_key, *, now=None):
@@ -134,10 +235,7 @@ def promote_merge_window(db, target_id, session_key, *, now=None):
         AND status IN ('pending','starting','running','stopping','needs_reconcile','archive_failed')""",
                   key).fetchone():
         return
-    if db.execute("""SELECT 1 FROM segments s JOIN jobs j ON j.id=s.job_id
-        WHERE j.target_id=? AND j.session_key=? AND s.archive_state IN
-        ('preparing','pending','published','review_preparing','review_pending','review_published') LIMIT 1""",
-                  key).fetchone():
+    if unresolved(db, key):
         return
     db.execute("DELETE FROM session_merge_windows WHERE target_id=? AND session_key=?", key)
     setting = db.execute("SELECT enabled FROM posting_settings WHERE target_id=?", (target_id,)).fetchone()
@@ -154,8 +252,10 @@ def promote_merge_window(db, target_id, session_key, *, now=None):
 def close_session(db, target_id, session_key, reason=None, *, now=None, merge_grace_sec=300):
     key = (target_id, session_key)
     if reason:
-        saved = db.execute("""UPDATE recording_sessions SET close_reason=COALESCE(close_reason,?)
-            WHERE target_id=? AND session_key=?""", (reason, *key))
+        saved = db.execute("""UPDATE recording_sessions SET
+            close_reason=CASE WHEN ?='manual_stop' THEN ? ELSE COALESCE(close_reason,?) END,
+            status=CASE WHEN ?='manual_stop' AND status='waiting_merge' THEN 'recording' ELSE status END
+            WHERE target_id=? AND session_key=? AND arrangement_id IS NULL""", (reason, reason, reason, reason, *key))
         if not saved.rowcount:
             # 首片未到且任务另有停录原因时，分别保留场次的结束依据与任务的故障原因。
             db.execute("""INSERT OR IGNORE INTO job_session_endings SELECT j.id,? FROM jobs j
@@ -166,32 +266,34 @@ def close_session(db, target_id, session_key, reason=None, *, now=None, merge_gr
     session = db.execute("SELECT * FROM recording_sessions WHERE target_id=? AND session_key=?", key).fetchone()
     if not session or session['status'] not in ('recording', 'waiting_archive') or not session['close_reason']:
         return
+    now_ts = time.time() if now is None else now
+    if session['close_reason'] == 'anchor_offline':
+        db.execute("INSERT OR IGNORE INTO session_end_times VALUES(?,?,?,?)", (*key, now_ts, merge_grace_sec))
     if db.execute("""SELECT 1 FROM jobs WHERE target_id=? AND session_key=?
         AND status IN ('pending','starting','running','stopping','needs_reconcile')""", key).fetchone():
         return
     setting = db.execute("SELECT * FROM posting_settings WHERE target_id=?", (target_id,)).fetchone()
-    binding = (session['binding'] if session['status'] == 'waiting_archive' else setting['binding']
-               if setting and setting['enabled'] else None)
-    if session['stopped']:
+    binding = setting['binding'] if setting and setting['enabled'] else None
+    if session['stopped'] or db.execute("SELECT 1 FROM isolated_test WHERE ended IS NOT NULL").fetchone():
         binding = None
-    if db.execute("""SELECT 1 FROM jobs WHERE target_id=? AND session_key=? AND status='archive_failed'
-        UNION ALL SELECT 1 FROM segments s JOIN jobs j ON j.id=s.job_id
-        WHERE j.target_id=? AND j.session_key=? AND s.archive_state IN
-        ('preparing','pending','published','review_preparing','review_pending','review_published') LIMIT 1""",
-                  (*key, *key)).fetchone():
+    if unresolved(db, key) or db.execute("""SELECT 1 FROM jobs WHERE target_id=? AND session_key=?
+        AND status='archive_failed'""", key).fetchone():
         db.execute("""UPDATE recording_sessions SET status='waiting_archive',binding=?
             WHERE target_id=? AND session_key=?""", (binding, *key))
         return
     switched = session['close_reason'] == 'live_session_changed'
-    prior_submitted = db.execute("""SELECT 1 FROM recording_sessions
-        WHERE target_id=? AND room_id=? AND session_key<>?
-          AND (arrangement_id IS NOT NULL OR status IN ('checking','pending','delivered','review'))
-        LIMIT 1""", (target_id, session['room_id'], session_key)).fetchone()
+    prior_submitted = prior_order(db, session)
+    if session['close_reason'] == 'anchor_offline':
+        ended_at, merge_grace_sec = db.execute(
+            "SELECT ended_at,grace_sec FROM session_end_times WHERE target_id=? AND session_key=?", key).fetchone()
+        saved = db.execute("""SELECT MAX(a.completed) FROM archive_times a JOIN jobs j ON j.id=a.job_id
+            WHERE j.target_id=? AND j.session_key=?""", key).fetchone()[0]
+        grace_until = max(ended_at, saved or ended_at) + merge_grace_sec
     clips, problem = gather_evidence(db, session) if binding or session['recording_directory'] or switched or prior_submitted else (None, None)
     if switched and binding:
         problem = '已换场，未确认旧场下播' + ('。' + problem if problem else '')
     if prior_submitted:
-        note = '同房号原场次已提交投稿，续录段已归入同目录待人工核对'
+        note = ('同房号原场次已提交投稿' if prior_submitted['task_id'] else '同房号原单已冻结') + '，补录片请人工核对投稿'
         problem = note + ('。' + problem if problem else '')
     if not problem and binding and session['close_reason'] == 'anchor_offline' and merge_grace_sec and merge_grace_sec > 0:
         target = db.execute("SELECT trusted_status, room_id FROM targets WHERE id=?", (target_id,)).fetchone()
@@ -199,18 +301,16 @@ def close_session(db, target_id, session_key, reason=None, *, now=None, merge_gr
             target and target['trusted_status'] == 'live'
             and target['room_id'] and target['room_id'] != session['room_id']
         )
-        if not newer_room_live:
-            now_ts = time.time() if now is None else now
-            grace_until = now_ts + merge_grace_sec
+        if not newer_room_live and grace_until > now_ts:
             db.execute("""UPDATE recording_sessions SET status='waiting_merge',binding=?,evidence=?,problem=NULL
                 WHERE target_id=? AND session_key=?""", (binding, json.dumps(clips), *key))
             db.execute("""INSERT INTO session_merge_windows(target_id,session_key,room_id,grace_until,reopened_count,updated_at)
-                VALUES(?,?,?,?,0,?)
+                VALUES(?,?,?,?,COALESCE((SELECT reopened_count FROM session_reopens WHERE target_id=? AND session_key=?),0),?)
                 ON CONFLICT(target_id,session_key) DO UPDATE SET
                     room_id=excluded.room_id,
                     grace_until=excluded.grace_until,
                     updated_at=excluded.updated_at""",
-                (target_id, session_key, session['room_id'], grace_until, now_ts))
+                (target_id, session_key, session['room_id'], grace_until, *key, now_ts))
             return
     status = 'review' if problem else 'checking' if binding else 'only_record'
     db.execute("DELETE FROM session_merge_windows WHERE target_id=? AND session_key=?", key)

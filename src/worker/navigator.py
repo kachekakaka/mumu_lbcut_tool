@@ -616,6 +616,9 @@ class WorkerNavigator:
         finally:
             self._operation_deadline = old
 
+    def observe_account_expiry(self, callback):
+        self.adb_client.on_account_expired = callback
+
     def inspect_live_surface(self, timeout_sec=3.0):
         """后台只读探针：读取窗口焦点，不等待页面空闲；不点击，不修改主导航的截止时间。"""
         deadline = time.monotonic() + timeout_sec
@@ -635,9 +638,16 @@ class WorkerNavigator:
         focus = parse_focus(read('input'))
         window = read('window',focus.window_id) if focus and LIVE_ACTIVITY in focus.activity else ''
         surface = classify_live_surface(window, focus)
+        logger.info("页面探针 代次=%s 证据年龄毫秒=%.1f 可用=%s", getattr(self,"capture_generation",0),
+                    (time.monotonic()-deadline+timeout_sec)*1000, surface.available)
         if ((surface.overlay and parse_focus(read('input')) != focus)
                 or revision != getattr(self, '_focus_revision', 0) or time.monotonic() > deadline):
             surface = classify_live_surface('', None)
+        notify = getattr(self.adb_client, "on_account_expired", None)
+        if (notify and surface.available and focus and focus.component.split("/", 1)[0] == DOUYIN_PACKAGE
+                and focus.owns_component_window and surface.activity.endswith((
+                    ".LoginExpiredActivity", ".AccountExpiredActivity", ".AccountKickedOutActivity"))):
+            notify()
         douyin_home = bool(surface.available and focus and focus.component.split('/', 1)[0] == DOUYIN_PACKAGE
                            and surface.activity == DOUYIN_PACKAGE + '.main.MainActivity')
         return {'activity': surface.activity, 'douyin_home': douyin_home, 'overlay': surface.overlay,
@@ -659,6 +669,7 @@ class WorkerNavigator:
                 raise RuntimeError('identity_probe_failed')
             return result.stdout or ''
         evidence, reason = None, 'room_evidence_unavailable'
+        parse_ms = 0.
         try:
             before = parse_focus(read('input'))
             if (before and before.component.split('/',1)[0] == DOUYIN_PACKAGE
@@ -667,7 +678,9 @@ class WorkerNavigator:
                 top = read('activity', before.component)
                 after = parse_focus(read('input'))
                 if before == after:
+                    parse_start = time.monotonic()
                     evidence = focused_room_evidence(top, before)
+                    parse_ms = (time.monotonic()-parse_start)*1000
                     reason = '' if evidence else 'room_evidence_unavailable'
                 else:
                     reason = 'page_changed'
@@ -680,6 +693,8 @@ class WorkerNavigator:
             evidence, reason = None, 'page_changed'
         if finished > deadline or stop_requested():
             evidence, reason = None, 'identity_probe_timeout'
+        logger.info("身份探针 代次=%s 解析毫秒=%.1f 证据年龄毫秒=%.1f 结果=%s",
+                    getattr(self,"capture_generation",0), parse_ms, (finished-started)*1000, reason or "有证据")
         return IdentityObservation(evidence, reason, started, finished, wall, time.time())
 
     def dismiss_live_overlay(self, deadline, stop_requested, *, require_observed_clear=False):

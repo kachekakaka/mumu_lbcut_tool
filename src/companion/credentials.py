@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 import sqlite3
 import tempfile
+from src.temp_cleanup import discard_temp
+import threading
 import time
 from typing import Any
 
@@ -44,6 +46,7 @@ class LoadedCredential:
     source_path: str | None
     verified_at: float | None
     last_error: str | None
+    version: int
 
 
 def sanitize_cookie(raw: str) -> str:
@@ -214,6 +217,12 @@ class CredentialStore:
     def __init__(self, data_dir: Path):
         self.data_dir = Path(data_dir)
         self.path = self.data_dir / CREDENTIAL_FILENAME
+        self._lock = threading.RLock()
+        self.version = 0
+
+    def _check(self, expected):
+        if expected is not None and expected != self.version:
+            raise CredentialError("credential_changed", "采集凭据已更换，请重新核验", 409)
 
     def _read_raw(self) -> dict[str, Any] | None:
         try:
@@ -248,7 +257,7 @@ class CredentialStore:
             except OSError:
                 pass
         finally:
-            tmp_path.unlink(missing_ok=True)
+            discard_temp(tmp_path)
 
     def public_status(self) -> dict[str, Any]:
         """脱敏状态摘要，绝不返回 Cookie 原文。"""
@@ -277,7 +286,10 @@ class CredentialStore:
         }
 
     def load_active(self) -> LoadedCredential | None:
-        """读取供内部伴随采集使用的凭据（含实时解析 external_yaml 只读引用）；仅未配置时返回 None。"""
+        with self._lock:
+            return self._load_active()
+
+    def _load_active(self) -> LoadedCredential | None:
         raw = self._read_raw()
         if not raw:
             return None
@@ -316,6 +328,7 @@ class CredentialStore:
             source_path=source_path,
             verified_at=raw.get("verified_at"),
             last_error=last_error,
+            version=self.version,
         )
 
     def save_verified(
@@ -326,6 +339,7 @@ class CredentialStore:
         source_path: str | None,
         account: VerifiedAccount,
         verified_at: float | None = None,
+        expected_version: int | None = None,
     ) -> dict[str, Any]:
         if mode not in ("inline", "import_yaml", "external_yaml"):
             raise CredentialError("invalid_mode", "不支持的凭据来源模式")
@@ -342,19 +356,24 @@ class CredentialStore:
         }
         if mode != "external_yaml":
             payload["cookie"] = sanitize_cookie(cookie or "")
-        self._write_raw(payload)
-        return self.public_status()
-
-    def mark_invalid(self, error_message: str) -> dict[str, Any]:
-        raw = self._read_raw()
-        if not raw:
+        with self._lock:
+            self._check(expected_version)
+            self._write_raw(payload)
+            self.version += 1
             return self.public_status()
-        updated = dict(raw)
-        updated["state"] = "invalid"
-        updated["last_error"] = error_message
-        self._write_raw(updated)
-        return self.public_status()
 
-    def clear(self) -> dict[str, Any]:
-        self.path.unlink(missing_ok=True)
-        return self.public_status()
+    def mark_invalid(self, error_message: str, *, expected_version=None) -> dict[str, Any]:
+        with self._lock:
+            self._check(expected_version)
+            raw = self._read_raw()
+            if raw and (raw.get("state") != "invalid" or raw.get("last_error") != error_message):
+                self._write_raw({**raw, "state": "invalid", "last_error": error_message})
+                self.version += 1
+            return self.public_status()
+
+    def clear(self, *, expected_version=None) -> dict[str, Any]:
+        with self._lock:
+            self._check(expected_version)
+            self.path.unlink(missing_ok=True)
+            self.version += 1
+            return self.public_status()

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
+import ssl
+import threading
 from dataclasses import dataclass
 from functools import lru_cache
 import gzip
@@ -322,13 +325,27 @@ def build_heartbeat_frame(seq_id: int) -> bytes:
     return ping.SerializeToString()
 
 
+_tls_lock = threading.Lock()
+_tls_context: ssl.SSLContext | None = None
+
+
+def _shared_context() -> ssl.SSLContext:
+    global _tls_context
+    with _tls_lock:
+        if _tls_context is None:
+            import certifi
+            _tls_context = ssl.create_default_context(cafile=certifi.where())
+        return _tls_context
+
+
 class DefaultCompanionTransport:
     """生产默认异步传输实现：HTTP 使用 httpx，WebSocket 使用 websockets。"""
 
     async def http_get(self, request: PreparedRequest, *, timeout: float = 10.0) -> HttpResponse:
         import httpx
 
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=False) as client:
+        context = _tls_context or await asyncio.to_thread(_shared_context)
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=False, verify=context) as client:
             resp = await client.get(request.url, headers=request.headers)
         return HttpResponse(status=resp.status_code, headers=dict(resp.headers), body=resp.content)
 

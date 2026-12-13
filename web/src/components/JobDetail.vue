@@ -2,6 +2,8 @@
 import { ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { api } from '../api'
+import { roomsApi } from '../api/rooms'
+import { onLocalConsole } from '../api/segmentUploads'
 import type { DiagnosticState, JobDetail, Segment } from '../api/types'
 import { fmtDuration, fmtFps, fmtTime } from '../format'
 import { endText, heartbeatAge, jobName, STALE_HEARTBEAT_SEC } from '../jobs'
@@ -30,11 +32,12 @@ function retryArchive(jobId: string) {
   ops.start('reconcile', jobId, '重试归档', (key) => api.retryArchive(jobId, key))
 }
 
-async function openCompanionFolder(jobId: string) {
-  if (connection.ok !== true || openingCompanion.value) return
+async function openCompanionFolder() {
+  const target = job.value
+  if (!onLocalConsole() || !target?.companion?.room_id || connection.ok !== true || openingCompanion.value) return
   openingCompanion.value = true
   try {
-    await api.openCompanionFolder(jobId)
+    await roomsApi.openFolder(target.target_id, target.companion.room_id)
     ElMessage.success('已发送打开伴随目录请求，请在录制机桌面确认')
   } catch (err: any) {
     ElMessage.error(err?.message || '打开伴随目录失败')
@@ -98,6 +101,20 @@ watch([tick, segPage], () => void load())
   <div class="job-detail">
     <el-alert v-if="error" type="error" :title="error" :closable="false" show-icon />
     <template v-if="job">
+      <el-alert v-if="job.account_expired" type="warning" :closable="false" show-icon
+        title="录制期间检测到模拟器账号登录失效。游客仍能观看时会继续录制。" />
+      <el-alert v-if="job.posting_decision" type="warning" :closable="false" :title="job.posting_decision" />
+      <div v-if="job.instance_wait?.seconds != null" class="muted">
+        从申请实例到首帧用时 {{ job.instance_wait.seconds.toFixed(1) }} 秒
+      </div>
+      <div v-if="job.file_progress && (job.file_progress.pending || job.file_progress.cleanup)" class="file-progress">
+        <strong>后台收尾</strong>　剩余 {{ job.file_progress.pending }} 片
+        <span v-if="job.file_progress.oldest">，最早交接于 {{ fmtTime(job.file_progress.oldest) }}</span>
+        <span v-if="job.file_progress.cleanup">，{{ job.file_progress.cleanup }} 份副本待清理</span>
+        <div class="muted">副本占用 {{ ((job.file_progress.work_bytes || 0) / 1048576).toFixed(1) }} MB
+          <span v-if="job.file_progress.free_bytes != null"> · 上次检查磁盘剩余 {{ (job.file_progress.free_bytes / 1073741824).toFixed(1) }} GB</span>
+        </div>
+      </div>
       <el-alert v-if="job.archive_problem" type="error" :title="job.archive_problem" :closable="false" show-icon>
         <el-button size="small" :disabled="!canControl || job.reconcile_requested" :loading="ops.busy(job.id, 'reconcile')"
           @click="retryArchive(job.id)">重试归档</el-button>
@@ -158,11 +175,11 @@ watch([tick, segPage], () => void load())
               <el-button size="small" type="primary" plain>查看房间数据</el-button>
             </router-link>
             <el-button
-              v-if="job.companion.directory"
+              v-if="onLocalConsole() && job.companion.directory && job.companion.room_id"
               size="small"
               :disabled="connection.ok !== true || openingCompanion"
               :loading="openingCompanion"
-              @click="openCompanionFolder(job.id)"
+              @click="openCompanionFolder"
             >
               打开目录
             </el-button>

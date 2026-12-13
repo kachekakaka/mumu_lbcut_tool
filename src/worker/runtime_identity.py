@@ -91,7 +91,9 @@ class RuntimeIdentity:
         if self.round_started is None:
             self.round_started = o.started
         self.checked_at = o.wall_finished if o.wall_finished is not None else o.wall_started+o.finished-o.started
-        candidate = compare_evidence(o.evidence, self.room_id, self.uid) if o.evidence else IdentityStatus.UNCONFIRMED
+        usable = (o.evidence and o.reason != "identity_probe_timeout" and
+                  0 <= o.finished-o.started <= OBSERVATION_BUDGET)
+        candidate = compare_evidence(o.evidence, self.room_id, self.uid) if usable else IdentityStatus.UNCONFIRMED
         self.next_at = o.finished+SAMPLE_INTERVAL
         if candidate == IdentityStatus.VERIFIED:
             self.matches += 1

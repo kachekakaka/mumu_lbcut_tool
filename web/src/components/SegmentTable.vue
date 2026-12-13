@@ -2,11 +2,12 @@
 import { ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
-import type { Segment } from '../api/types'
+import type { Segment, SegmentVerification } from '../api/types'
 import { copyText } from '../clipboard'
 import { fmtDuration, fmtSize, fmtTime, shortId } from '../format'
 import { reasonLabel, segmentStatusLabel, segmentStatusType } from '../labels'
-import { connection } from '../poller'
+import { canControl, connection } from '../poller'
+import { ops } from '../operations'
 import QualityFlags from './QualityFlags.vue'
 
 const props = withDefaults(
@@ -18,6 +19,30 @@ const rowClass = ({ row }: { row: Segment }) =>
   props.focusJob && row.job_id === props.focusJob && row.segment_index === props.focusIndex ? 'focus-row' : ''
 
 const openingKey = ref<string | null>(null)
+const subject = (row: Segment) => `${row.job_id}:${row.segment_index}`
+
+function messages(check: SegmentVerification) {
+  const shown = new Set<string>()
+  const headline = check.first?.stage + (check.first?.kind === 'timeout' ? '超时' : '')
+  for (const message of [check.detail, check.first?.detail, check.latest?.detail, check.original_reason]) {
+    if (message && message !== headline && ![...shown].some(item => item.includes(message))) shown.add(message)
+  }
+  return [...shown]
+}
+
+async function operate(row: Segment, action: 'recheck' | 'mark-review') {
+  const check = row.verification
+  if (!check?.actions.includes(action) || !canControl.value || ops.busy(subject(row))) return
+  const title = action === 'recheck' ? '重新校验' : '转为待核对'
+  if (action === 'mark-review') {
+    try {
+      await ElMessageBox.confirm('这片将停止自动复验并保留原片。本场不再自动投稿，正在进行的录制会继续。', title,
+        { confirmButtonText: title, cancelButtonText: '取消', type: 'warning' })
+    } catch { return }
+  }
+  if (!ops.busy(subject(row))) ops.start(action, subject(row), title,
+    key => api.segmentOperation(row.job_id, row.segment_index, action, check.version, key))
+}
 const playbackLabels = { pending: '待核验', failed: '校验失败', changed: '文件已变化',
   missing: '文件不可用', conflict: '校验记录不一致，待核对' }
 
@@ -80,9 +105,17 @@ async function handleOpenFolder(row: Segment) {
     <el-table-column prop="segment_index" :label="grouped ? '切片' : '序号'" :width="grouped ? 92 : 60">
       <template #default="{ row }">{{ grouped ? '切片 ' + String(row.segment_index).padStart(3, '0') : row.segment_index }}</template>
     </el-table-column>
-    <el-table-column label="状态" width="80">
+    <el-table-column label="状态" min-width="114">
       <template #default="{ row }">
-        <el-tag :type="segmentStatusType(row.status)" size="small">{{ segmentStatusLabel(row.status) }}</el-tag>
+        <el-tag :type="segmentStatusType(row.status)" size="small">{{ row.verification?.state === 'archived'
+          ? segmentStatusLabel(row.status) : row.verification?.label ?? segmentStatusLabel(row.status) }}</el-tag>
+        <div v-if="row.verification?.cleanup" class="warn-text">清理待重试</div>
+        <div v-if="row.verification?.actions.length" class="media-actions">
+          <el-button v-for="action in row.verification.actions" :key="action" link type="primary" size="small"
+            :disabled="!canControl || ops.busy(subject(row))" @click.stop="operate(row, action)">
+            {{ action === 'recheck' ? '重新校验' : '转为待核对' }}
+          </el-button>
+        </div>
       </template>
     </el-table-column>
     <el-table-column label="开始时间" min-width="130">
@@ -91,7 +124,7 @@ async function handleOpenFolder(row: Segment) {
     <el-table-column label="可播放时长" min-width="102">
       <template #default="{ row }">
         {{ clipDuration(row) }}
-        <small v-if="row.playback_error" class="playback-error">{{ row.playback_error }}</small>
+        <small v-if="row.playback_error && !row.verification" class="playback-error">{{ row.playback_error }}</small>
       </template>
     </el-table-column>
     <el-table-column label="大小" width="90">
@@ -104,14 +137,32 @@ async function handleOpenFolder(row: Segment) {
       <template #default="{ row }"><QualityFlags :flags="row.quality_flags" :saved-offline-tail="row.saved_offline_tail" /></template>
     </el-table-column>
     <el-table-column label="中止原因" min-width="140">
-      <template #default="{ row }">{{ row.interruption_reason ? reasonLabel(row.interruption_reason)
+      <template #default="{ row }">{{ row.verification && !row.interruption_reason ? '—' : row.interruption_reason ? reasonLabel(row.interruption_reason)
         : row.status === 'aborted' ? '原因未记录' : '—' }}</template>
     </el-table-column>
-    <el-table-column label="收尾说明" min-width="110">
+    <el-table-column label="收尾说明" min-width="208">
       <template #default="{ row }">
         <div v-if="row.resumed_index">短片已保存，已从 {{ String(row.resumed_index).padStart(3, '0') }} 续录</div>
         <div v-if="row.retry_failure">续录尝试中断，原任务正在重试。{{ reasonLabel(row.retry_failure) }}</div>
-        <span v-if="row.reason && (!row.retry_failure || row.reason.code !== 'unspecified')
+        <div v-if="row.verification" class="media-detail">
+          <div v-if="row.verification.first">首次失败为{{ row.verification.first.stage }}{{ row.verification.first.kind === 'timeout' ? '超时' : '' }}</div>
+          <div v-if="row.verification.cleanup">临时副本待清理{{ row.verification.cleanup.code === 32 ? '，文件仍被占用' : '' }}</div>
+          <div v-if="row.verification.next_at">下次复查 {{ fmtTime(row.verification.next_at) }}</div>
+          <details>
+            <summary>查看详情 · 已尝试 {{ row.verification.attempt }} 次</summary>
+            <div v-if="row.verification.attempted_at">最近尝试 {{ fmtTime(row.verification.attempted_at) }}</div>
+            <div v-for="message in messages(row.verification)" :key="message">{{ message }}</div>
+            <div v-if="row.verification.first?.reap">进程{{ row.verification.first.reap.exited ? '已退出' : '退出待确认' }}
+              {{ row.verification.first.reap.errors.join('，') }}</div>
+            <div v-if="row.verification.latest && row.verification.latest.at !== row.verification.first?.at">
+              最近失败阶段 {{ row.verification.latest.stage }}</div>
+            <div v-if="row.verification.cleanup">{{ row.verification.cleanup.detail }}</div>
+            <div v-else-if="row.verification.previous_cleanup">之前清理失败，现已处理。{{ row.verification.previous_cleanup.detail }}</div>
+            <div v-for="stage in row.verification.trace" :key="stage.stage">{{ stage.stage }} {{ stage.elapsed.toFixed(2) }} / {{ stage.limit }} 秒</div>
+            <div v-if="row.verification.origin === 'manual'">保留原件 {{ row.verification.source }}</div>
+          </details>
+        </div>
+        <span v-else-if="row.reason && (!row.retry_failure || row.reason.code !== 'unspecified')
           && (row.interruption_reason?.code !== row.reason.code || row.interruption_reason?.detail !== row.reason.detail)">
           {{ row.reason.code === 'unspecified' ? row.reason.detail : reasonLabel(row.reason) }}
         </span>
@@ -125,7 +176,7 @@ async function handleOpenFolder(row: Segment) {
         <div v-if="row.file_path || row.file_hint" class="segment-file-actions">
           <span v-if="row.file_hint">{{ row.file_hint }}</span>
           <span v-if="!grouped" class="file-path-text" :title="row.file_path">{{ row.file_path }}</span>
-          <div class="action-buttons">
+          <div v-if="!row.verification?.unavailable" class="action-buttons">
             <el-button link type="primary" size="small" @click.stop="copyPath(row)">{{ grouped ? '复制路径' : '复制' }}</el-button>
             <el-button
               link
@@ -146,6 +197,9 @@ async function handleOpenFolder(row: Segment) {
 </template>
 
 <style scoped>
+.media-detail { overflow-wrap: anywhere; }
+.media-detail summary { cursor: pointer; color: var(--el-color-primary); }
+.media-actions { margin-top: 4px; }
 .playback-error { display: block; overflow-wrap: anywhere; }
 .segment-file-actions {
   display: flex;

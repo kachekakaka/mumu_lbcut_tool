@@ -238,6 +238,44 @@ def close_recording(store, target, root, *, multipart=False, flag=None, identity
     return a, b
 
 
+@pytest.mark.parametrize("change",["retry","stop","account","replace","late_risk"])
+def test_probe_timeout_rechecks_whole_session_before_freeze(delivery,change):
+    store, target, root, platform, services = delivery
+    a, b = close_recording(store,target,root,multipart=True)
+    uploads, service = services(clock=lambda:STARTED+100)
+    paths = [Path(r["file_path"]) for r in store.rows("SELECT * FROM segments ORDER BY session_index")]
+    identities = [recording_archive.identity(p) for p in paths]
+    verify = service.verify_media
+    service.verify_media = lambda p: SimpleNamespace(is_valid=False, failure=dict(kind="timeout"),
+                                                     reject_reason="媒体信息探测超时")
+    stale=current(store,target)
+    assert not service.prepare(stale)
+    item=current(store,target)
+    assert item["status"]=="checking" and item["retry_at"]==STARTED+115
+    assert not store.rows("SELECT * FROM deliveries")
+    if change=="stop":
+        store.save_posting_settings(target,False)
+    if change=="account":
+        store.save_posting_settings(target,True,BINDING | {"account":BINDING["account"] | {"id":"另一个账号"}})
+    def inspect(path):
+        if path==paths[-1] and change=="replace":
+            paths[0].rename(paths[0].with_suffix(".old"))
+            paths[0].write_bytes(b"other")
+        if path==paths[-1] and change=="late_risk":
+            emit(store,a,"segment_quality_warning",STARTED+122,segment_index=1,flag="identity_mismatch")
+        return verify(path)
+    service.verify_media=inspect
+    service.clock=lambda:STARTED+116
+    if change=="retry":
+        assert service.prepare(item)
+        assert len(store.rows("SELECT * FROM deliveries"))==1
+        assert len(store.rows("SELECT * FROM delivery_segments"))==3
+        assert identities == [recording_archive.identity(p) for p in paths]
+    else:
+        assert not service.prepare(stale)
+        assert not store.rows("SELECT * FROM deliveries")
+
+
 @pytest.mark.parametrize("terminal", ["segment_aborted", "segment_finished"])
 def test_room_switch_review_preserves_clip_and_blocks_posting(delivery, terminal):
     from src.orchestrator.queries import Queries
@@ -336,7 +374,7 @@ def test_live_room_change_closes_old_session_independently(delivery, posting, mi
         other = capture(store, new, root, first_media=STARTED+11)/'part_000001.mp4'
         start_clip(store, new, 1, other, STARTED+11)
         finish_clip(store, new, 1, other, STARTED+13)
-        recording_archive.publish(store)
+        recording_archive.publish(store, now=STARTED+14)
         prior = session(old)
         assert prior['status'] == ('review' if posting or missing else 'only_record')
         if posting:
@@ -587,15 +625,43 @@ def test_disabling_posting_stops_sends_and_tracks_in_flight_order(delivery, when
             assert saved["status"] == "delivered"
             assert len(core.tasks) == 1 and any(step[0] == "GET" for step in core.trace)
         else:
-            assert saved["status"] == "only_record" and not core.tasks
+            assert saved["status"] == ("review" if when == "before_send" else "only_record") and not core.tasks
             if when == "before_creation":
                 assert saved["arrangement_id"] is None and not list(root.rglob("upload.yaml"))
-            assert (await uploads.context(a, 1))["accounts"]
+            if when == "before_send":
+                assert saved["problem"] == "原单已取消，未发出，请人工核对"
+            else:
+                assert (await uploads.context(a, 1))["accounts"]
         assert sum(step[0] == "POST" for step in core.trace) == int(when == "in_flight")
         store.save_posting_settings(target, True, BINDING)
-        assert current(store, target)["status"] == saved["status"]
+        assert current(store, target)["status"] == ("checking" if when == "before_creation" else saved["status"])
+        if when == "before_send":
+            assert uploads.store.get(saved["arrangement_id"])["stopped"]
+            assert len(core.tasks) == 0
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("replace", [True, False])
+def test_switch_during_media_check_rejects_late_result(delivery, replace):
+    store, target, root, core, services = delivery
+    close_recording(store, target, root)
+    uploads, service = services()
+    old = current(store, target)
+    preview = store.posting_preview(target)
+    other = BINDING | {"account": ACCOUNT | {"id": "B"}} if replace else BINDING
+    def change(path):
+        store.save_posting_settings(target, False)
+        store.save_posting_settings(target, True, other)
+        return SimpleNamespace(is_valid=True)
+    service.verify_media = change
+    asyncio.run(service.deliver(old))
+    assert not store.rows("SELECT * FROM deliveries")
+    assert json.loads(current(store, target)["binding"]) == other
+    observe_room(store, target, room(number="1300"), STARTED+500)
+    from src.orchestrator.storage import ControlError
+    with pytest.raises(ControlError, match="重新确认"):
+        store.save_posting_settings(target, True, other, preview=preview)
 
 
 def test_manual_confirm_after_session_freeze_links_original_task(delivery):
@@ -617,7 +683,7 @@ def test_manual_confirm_after_session_freeze_links_original_task(delivery):
 
 
 @pytest.mark.parametrize("disable", [False, True])
-def test_missing_submit_uses_frozen_request_only_if_still_enabled(delivery, disable):
+def test_missing_submit_only_queries_original_request(delivery, disable):
     store, target, root, core, services = delivery
     close_recording(store, target, root, multipart=True)
 
@@ -638,12 +704,8 @@ def test_missing_submit_uses_frozen_request_only_if_still_enabled(delivery, disa
         assert any(step[0] == "GET" for step in core.trace)
         replays = [step for step in core.trace if step[0] == "POST"]
         saved = current(store, target)
-        if disable:
-            assert len(replays) == 1 and not core.tasks
-            assert "暂未查到原任务" in saved["problem"]
-        else:
-            assert len(replays) == 2 and replays[0] == replays[1]
-            assert len(core.tasks) == 1 and saved["status"] == "delivered"
+        assert len(replays) == 1 and not core.tasks
+        assert "暂未查到原任务" in saved["problem"] and saved["status"] == "review"
 
     asyncio.run(scenario())
 

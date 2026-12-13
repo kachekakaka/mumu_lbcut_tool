@@ -11,6 +11,7 @@ interface Settings {
   saved: { deployment: string; category_id: number; account: UploadAccount } | null
   deployment: string | null
   accounts: UploadAccount[]
+  preview: { session_key: string | null; frozen: boolean; cancelled: boolean; clip_count: number }
   problem?: string
 }
 interface Session {
@@ -30,6 +31,7 @@ const settings = ref<Settings>()
 const sessions = ref<Session[]>([])
 const enabled = ref(false)
 const account = ref('')
+const selectedAccount = computed(() => settings.value?.accounts.find(item => item.id === account.value))
 const category = ref<number>()
 const loading = ref(false)
 const saving = ref(false)
@@ -114,12 +116,18 @@ async function save() {
   try {
     await request(path.value + '/settings', next ? {
       enabled: true, deployment: settings.value.deployment, account_id: account.value, category_id: category.value,
-      remote_user_id: selected?.remote_user_id,
-    } : { enabled: false })
+      remote_user_id: selected?.remote_user_id, preview: settings.value.preview,
+    } : { enabled: false, preview: settings.value.preview })
     ElMessage.success(next ? '已保存自动投稿' : '已关闭自动投稿')
     if (current === generation) await open()
   } catch (cause) {
-    if (current === generation) error.value = recoverMessage(cause)
+    if (current === generation) {
+      error.value = recoverMessage(cause)
+      if (error.value.includes('重新确认')) {
+        await refreshAccounts()
+        await loadSessions()
+      }
+    }
   } finally {
     saving.value = false
   }
@@ -168,7 +176,15 @@ onUnmounted(() => { clearInterval(timer); generation++ })
           <el-form-item v-if="enabled && settings.deployment" label="B 站分区 ID">
             <el-input-number v-model="category" :disabled="saving" :min="1" :max="65535" :precision="0" />
           </el-form-item>
-          <p class="muted">录完后按场次投稿，发布范围为仅自己可见。关闭后，本场尚未提交的自动安排会停止，录制继续。</p>
+          <p v-if="settings.preview?.frozen">
+            {{ settings.preview.cancelled ? '原单已取消，未发出，请人工核对。' : '本场原单已冻结，保留原账号与片单。' }}
+            同场补录片请人工核对，新设置从下一场生效。
+          </p>
+          <p v-else-if="enabled && selectedAccount && settings.preview?.session_key">
+            本场将使用账号 {{ selectedAccount.display_name }} 投稿，包含此前已录的片段和后续录像。
+            本场已开始录制 {{ settings.preview.clip_count }} 片，交付前还会核对完整性。
+          </p>
+          <p class="muted">发布范围为仅自己可见。关闭会取消未派发的自动安排，已发出的请求只查回原单。录制继续。</p>
           <p v-if="settings.problem" class="muted">{{ settings.problem }}</p>
           <el-button @click="accountsOpen = true">管理投稿账号</el-button>
           <el-button native-type="submit" type="primary" :loading="saving"

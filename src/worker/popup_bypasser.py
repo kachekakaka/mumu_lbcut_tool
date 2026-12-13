@@ -68,6 +68,13 @@ class PopupBypasser:
             root = ET.fromstring(xml)
             if root.tag != 'hierarchy' or not any(node.tag == 'node' for node in root.iter()):
                 return ''
+            notify = getattr(self.adb, "on_account_expired", None)
+            if notify and any(node.get("package") == "com.ss.android.ugc.aweme" and
+                    re.search(r"dialog|alert|login|account|android:id/message", node.get("resource-id",""), re.I) and
+                    re.fullmatch(r"(?:你的|您的)?(?:账号已在其他设备登录|登录(?:状态|信息)?已(?:过期|失效)|账号已退出登录)"
+                                 r"(?:[，,。 ]*请重新登录)?[。！!]?", node.get("text", "").strip())
+                    for node in root.iter("node")):
+                notify()
             return xml
         except Exception as exc:
             logger.debug('本次页面结构不可读取: %s', exc)

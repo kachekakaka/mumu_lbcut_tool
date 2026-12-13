@@ -1,9 +1,6 @@
 # 维护脚本
 
-本目录维护设备诊断、文档检查、媒体/事件分析与 Windows 便携包构建入口；历史退役脚本源码说明见[归档说明](../archive/scripts/README.md)。凡涉及联网或设备操作的录制脚本，均须显式传入 `--execute`，省略时仅作本地预览。实机选房、换版演练、冷却短测与长测验收流程统一见[测试入口 · 实机验收与专项复验](../tests/README.md#实机验收与专项复验)。
-
-> **常用实机选房扫描**：配合仓内参考名单 [tests/fixtures/sample_rooms.json](../tests/fixtures/sample_rooms.json) 刷新在播状态：
-> `py -3.11 scripts/scan_samples.py --input tests/fixtures/sample_rooms.json --execute`
+本目录维护设备诊断、文档检查、媒体与事件分析、Windows 便携包构建入口。退役脚本见[归档说明](../archive/scripts/README.md)。涉及联网或设备操作的录制脚本省略 `--execute` 时只做本地预览。选房先按[实机选房说明](../tests/README.md#实机选房参考名单)筛选本次获准查询的入口。换版演练、恢复短测和长测见[实机验收](../tests/README.md#实机验收与专项复验)。
 
 ## 制作 Windows 录播便携包
 
@@ -37,9 +34,9 @@ pwsh -NoProfile -File scripts/build_windows_portable.ps1 -Candidate $Candidate -
 | `parse_ui.py` | `--input` | 离线解析 UI XML；支持 `--filter all\|top\|controls` 与 `--top-y 300`，无设备操作 |
 | `inspect_recording.py` | `--input` | 只读检查单个 MP4 的音视频轨与时长信息；时长差不等于音画同步测量 |
 | `inspect_events.py` | `--input` | 只读统计 NDJSON 事件与生命周期序列并报告坏行；支持 UTF-8/UTF-16 BOM |
-| `scan_samples.py` | `--input` | 通过当前游客签名解析器批量查播；`--workers` 默认 2、上限 10；不操作设备 |
-| `check_recovery_capture.py` | `--database --job-id --after-generation --media-bin` | 只读回放冷却短测，核对同任务、同实例、放行回执、10 秒稳定观察及常规片双轨完整解码 |
-| `_longrun_recovery.py` | 供验收包导入 | 供实机长测脚本组装复用的同场续录与补片解码判定模块；组装流程见[实机验收](../tests/README.md#冷却短测与长测脚本复验) |
+| `scan_samples.py` | `--input` | 执行时逐项查询输入名单，脚本本身不筛除目标。[输入格式](#选房名单输入)及并发设置见下文 |
+| `check_recovery_capture.py` | `--database --job-id --after-generation --media-bin` | 只读回放使用旧冷却规则和完成事件的短测。当前录制按[续录验收](../tests/README.md#原任务恢复短测与长测脚本复验)判定 |
+| `_longrun_recovery.py` | 供验收包导入 | 跟踪同场重试、后继任务和到点停止。常规片检查的适用范围见[续录验收](../tests/README.md#原任务恢复短测与长测脚本复验) |
 | `verify_worker_e2e_live.py` | `--vmindex --target --output-dir` | 对指定目标执行受控短录制与主动停录验证，无自动选房或旧房间兜底 |
 
 所有脚本支持从任意目录以绝对路径调用（用户相对路径按调用目录解析）。以下示例省略 `--execute`，默认仅本地预览：
@@ -62,7 +59,11 @@ py -3.11 scripts/verify_worker_e2e_live.py --vmindex $Instance --target $WebRid 
 
 ## 扫描输入与退出码
 
-`scan_samples.py` 输入须为非空 JSON 数组，每项至少包含整数 `id` 与字符串 `entry`（接受 `web_rid` 或完整直播链接，拒绝短链、重复 `id` 或规范化重复入口），整份校验通过后才发起联网查询，单项失败不影响其余项，`UNKNOWN` 不视作下播。
+### 选房名单输入
+
+`scan_samples.py` 读取非空 JSON 数组，每项至少包含整数 `id` 和字符串 `entry`。入口接受 `web_rid` 或完整直播网页链接，拒绝短链、重复 `id` 或规范化重复入口。传入 `--execute` 且整份输入通过格式检查后才联网查询，不操作设备。`--workers` 默认 2、上限 10。单项失败不影响其余项，`UNKNOWN` 表示状态未知。
+
+### 脚本退出码
 
 | 退出码 | 含义 |
 | --- | --- |

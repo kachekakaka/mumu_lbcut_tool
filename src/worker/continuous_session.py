@@ -14,8 +14,8 @@ import time
 from src.worker.continuous_pipeline import ContinuousPipeline, RecoveryTimeout
 from src.worker.events import (BaseWorkerEvent, SegmentStartedEvent, SegmentFinishedEvent,
     SegmentAbortedEvent, SegmentQualityWarningEvent, HeartbeatEvent, StallDetectedEvent, StallHealedEvent,
-    TailCandidateEvent, RecoveryAttemptFailedEvent, SegmentMeasuredEvent)
-from src.worker.segment_verifier import finalize_segment
+    TailCandidateEvent, RecoveryAttemptFailedEvent, SegmentMeasuredEvent, SegmentHandedOffEvent)
+from src.worker.segment_verifier import finalize_segment, media_file_identity
 from src.worker.state_machine import WorkerState, ActionType
 from src.worker.watchdog import StallWatchdog
 from src.worker.runtime_identity import RuntimeIdentity, OBSERVATION_BUDGET, SAMPLE_INTERVAL, MAX_AGE
@@ -137,7 +137,8 @@ class ContinuousSession:
         self.pending={}
         self.latest_segment_index=0
         self.held_fragment=None
-        self.pool=ThreadPoolExecutor(max_workers=2,thread_name_prefix='segment-validation')
+        self.handoff = bool(getattr(controller.config, 'session_key', None) and getattr(controller.config, 'job_id', None))
+        self.pool = None if self.handoff else ThreadPoolExecutor(max_workers=2,thread_name_prefix='segment-validation')
         self.probes=ThreadPoolExecutor(max_workers=1,thread_name_prefix='live-surface')
         self.surface_future=None
         self.surface_gen=None
@@ -350,7 +351,7 @@ class ContinuousSession:
         if self.identity.conflict_since is not None:
             c._failure_reason='runtime_identity_conflict_unresolved';c._exit_code=18
         else:
-            c._failure_reason='runtime_identity_probe_unavailable';c._exit_code=9
+            c._failure_reason='runtime_identity_probe_unavailable';c._exit_code=18 if c.config.session_key else 9
         c._fatal_error=True;c.request_stop(c._failure_reason)
         return False
 
@@ -361,7 +362,12 @@ class ContinuousSession:
             try:observation=self.identity_future.result()
             except Exception:observation=None
             self.identity_future=None
-            if observation and request[0]==self.identity_token and request[1]==self.epoch and not c.stop_requested:
+            if observation and len(request) > 3:
+                log.info("身份采样 任务=%s 代次=%s 请求=%s 线程排队毫秒=%.1f 结果年龄毫秒=%.1f",
+                         c.config.job_id,request[1],request[0],max(0,observation.started-request[3])*1000,
+                         max(0,self.clock()-observation.started)*1000)
+            if (observation and request[0]==self.identity_token and request[1]==self.epoch
+                    and self.clock()-observation.started < MAX_AGE and not c.stop_requested):
                 self.accept_identity(observation,request[2])
             elif observation:self.emit_identity_observation(observation,'discarded',False,request)
         reason=self.identity.recovery_reason(self.clock())
@@ -372,10 +378,11 @@ class ContinuousSession:
         if stopping or c.stop_requested:return False
         if reason:
             self.recover(reason,True);return True
-        if self.identity_future is None and self.clock()>=self.identity.next_at:
+        if (self.identity_future is None and self.clock()>=self.identity.next_at
+                and (self.surface_future is None or self.identity.deadline()-self.clock()<=OBSERVATION_BUDGET)):
             self.identity_token+=1
             token=self.identity_token
-            self.identity_request=(token,self.epoch,self.identity_media_position())
+            self.identity_request=(token,self.epoch,self.identity_media_position(),self.clock())
             deadline=min(self.clock()+OBSERVATION_BUDGET,self.identity.deadline())
             self.identity_future=self.identity_probes.submit(c._navigator.inspect_live_identity,
                 deadline,lambda:c.stop_requested or token!=self.identity_token)
@@ -669,7 +676,7 @@ class ContinuousSession:
             if f.index==latest and not ending:
                 self.held_fragment=f
                 continue
-            if len(self.pending)>=4:
+            if not self.handoff and len(self.pending)>=4:
                 raise RuntimeError('segment_validation_backlog')
             row['submitted']=True
             row['final']=bool(final and f.index==latest)
@@ -682,6 +689,21 @@ class ContinuousSession:
                 if row['tail']['reason'] in ('video_frozen', 'file_progress_stalled'):
                     c.emitter.emit(SegmentQualityWarningEvent(segment_index=f.index, flag='terminal_stall',
                         suspected_start_time=row['tail']['last_media_at'] or 0))
+            if self.handoff:
+                self.apply_identity_risks([f.index], unresolved=True)
+                source, error = None, None
+                try:
+                    source = media_file_identity(f.path)
+                except OSError as exc:
+                    error = getattr(exc, 'winerror', None) or exc.errno
+                c.emitter.emit(SegmentHandedOffEvent(
+                    segment_index=f.index, file_path=str(f.path), generation_id=row['generation'],
+                    playback_started_at=row.get('playback_started_at'), start_identity=row['identity_context'],
+                    source_identity=source, source_error=error, closed=bool(f.closed), is_final=row['final'],
+                    interruption_reason=row.get('interruption_reason') or row.get('interrupted', ''),
+                    tail=row.get('tail')), context=self.identity.context(self.clock()))
+                row.update(terminal=True, handed_off=True)
+                continue
             target=f.path if (c.config.job_id or row.get('interrupted')) else c.task_output_dir/f'{c.target_room_id}_{c.run_id}_{f.index:06d}.mp4'
             self.pending[f.index]=self.pool.submit(finalize_segment,f.path,target,
                 ffprobe_exe=self.media_tools.ffprobe,timeout=8.0,
@@ -777,6 +799,8 @@ class ContinuousSession:
             return
         self.media_done+=self.pipe.media_time() or 0.0
         reason=interrupted or ('' if ok else 'capture_or_muxer_exit_failed')
+        if self.handoff and self.pipe.is_recording():
+            raise RuntimeError('采集尚未停止，禁止交接尾片')
         self.sync(ending=True,final=final and not reason,interrupted=reason)
         c.emitter.emit(CaptureSessionEvent(action='stopped',capture_pid=self.pipe._proc.pid if self.pipe._proc else 0,
             muxer_pid=self.pipe._mux.pid if self.pipe._mux else 0,
@@ -806,8 +830,7 @@ class ContinuousSession:
         check_home = self.last_readable_page == 'home' and reason in (
             'runtime_left_live_page', 'runtime_identity_unavailable')
         home_confirmed = reason == 'runtime_left_live_page' and self.surface_admitted
-        managed = bool(c.config.session_key and reason in (
-            'capture_process_exited', 'video_frozen', 'file_progress_stalled', 'device_offline'))
+        managed = bool(c.config.session_key)
         if self.identity.conflict_since is not None or self.identity.recovery_reason(self.clock()):
             relocate=True
             self.mark_identity_risk(self.identity.conflict_since is not None)
@@ -835,20 +858,19 @@ class ContinuousSession:
         c.emitter.emit(StallDetectedEvent(action=action,reason=reason))
         interrupted_epoch = self.epoch
         self.end_epoch(interrupted=reason)
-        if c.config.session_key and not managed and not c._consume_recovery_budget(self.collect):
-            raise InterruptedError("恢复等待已停止")
-        if not managed and not check_home and c._wait_reason == "恢复过于频繁，正在冷却":
-            serial = c._wait_for_admission(c._device_manager, self.adb, on_poll=self.collect)
-            if serial != self.serial:
-                c._bind_device(serial, self.adb)
-                self.serial = serial
-            relocate = True
         c.emitter.emit(RoomIdentityCheckEvent(action='capture_stopped',reason=reason,
             generation_id=c.current_generation_id,sample_started_at=decided_at,
             duration_sec=max(0,time.time()-decided_at),stop_decided_at=decided_at,
             capture_stopped_at=getattr(self.pipe,'capture_stopped_at',time.time())))
         if c.stop_requested:return False
+        remaining=self.remaining_duration()
+        if remaining is not None and remaining<1:
+            self.limit_reached=True
+            return False
         if managed:
+            if check_home:
+                self.identity_checkpoint = None
+                relocate = self._wait_for_home_reentry(home_confirmed)
             restored = self.resume_recording(relocate, interrupted_epoch)
             if restored:
                 first = getattr(self.pipe, 'first_media_observed_at', None)
@@ -860,10 +882,6 @@ class ContinuousSession:
             return restored
         if not online_checked and not self.device_online():
             self.device_lost();return False
-        remaining=self.remaining_duration()
-        if remaining is not None and remaining<1:
-            self.limit_reached=True
-            return False
         local_restart = reason in ("file_progress_stalled", "video_frozen", "static_capture_mismatch") and not relocate
         if local_restart:
             try:
@@ -877,10 +895,6 @@ class ContinuousSession:
                 relocate = True
                 action = 'relocate_target'
         if c.stop_requested:return False
-        if check_home:
-            self.identity_checkpoint = None
-            relocate = self._wait_for_home_reentry(home_confirmed)
-            action = 'relocate_target' if relocate else 'restart_capture'
         if relocate:
             self.identity_checkpoint=None
             landing=c._locate_target_room()
@@ -890,27 +904,19 @@ class ContinuousSession:
                     self.device_lost();return False
                 c._exit_code=c._landing_exit_code(landing.reason)
                 c._failure_reason=landing.reason;c._fatal_error=True;c.request_stop();return False
-        healed = None
         if not local_restart or relocate:
-            if c.config.session_key:
-                # 本轮已占用恢复额度并核对页面。采集启动失败后继续留在原任务。
-                if not self.resume_recording(relocate, interrupted_epoch, first_prepared=True):
-                    return False
-                healed = StallHealedEvent(action='capture_recovered', generation_id=c.current_generation_id,
-                    first_segment_index=self.resume_first_segment, interrupted_indices=self.interrupted_candidates(interrupted_epoch))
-            else:
-                try:
-                    if not self.start_epoch():return False
-                except InterruptedError:
-                    return False
-                except Exception as exc:
-                    log.exception('重建采集失败')
-                    if not self.device_online():
-                        self.device_lost();return False
-                    c._failure_reason='capture_restart_failed: '+str(exc);c._fatal_error=True;c.request_stop()
-                    return False
+            try:
+                if not self.start_epoch():return False
+            except InterruptedError:
+                return False
+            except Exception as exc:
+                log.exception('重建采集失败')
+                if not self.device_online():
+                    self.device_lost();return False
+                c._failure_reason='capture_restart_failed: '+str(exc);c._fatal_error=True;c.request_stop()
+                return False
         c._failure_reason=''
-        c.emitter.emit(healed or StallHealedEvent(action=action))
+        c.emitter.emit(StallHealedEvent(action=action))
         c.emitter.emit(RoomIdentityCheckEvent(action='capture_recovered',reason=reason,
             generation_id=c.current_generation_id,recovered_at=time.time()))
         return True
@@ -918,8 +924,7 @@ class ContinuousSession:
     def _wait_for_home_reentry(self, home_confirmed):
         """旧采集已退出。按原任务核对本场直播，等待期间页面可能已由用户切回。"""
         c = self.c
-        if (home_confirmed and c._wait_reason != "恢复过于频繁，正在冷却"
-                and self.clock() - self.last_surface < HOME_RECHECK_INTERVAL):
+        if home_confirmed and self.clock() - self.last_surface < HOME_RECHECK_INTERVAL:
             return True
         previous_page = None
         while not c.stop_requested:
@@ -955,15 +960,12 @@ class ContinuousSession:
 
     def _prepare_resume(self, relocate):
         c = self.c
-        if not c._wait_recovery_window(self.collect):
-            raise InterruptedError("续录冷却期间收到停止请求")
         serial = c._wait_for_admission(c._device_manager, self.adb, on_poll=self.collect)
         if serial != self.serial:
             c._bind_device(serial, self.adb)
             self.serial = serial
         if c.stop_requested:
             return False
-        c._record_recovery_attempt()
         self.identity.suspect(self.clock(), 'startup_identity_recheck')
         if relocate:
             landing = c._locate_target_room()
@@ -975,15 +977,18 @@ class ContinuousSession:
                 return False
         return not c.stop_requested
 
-    def resume_recording(self, relocate, interrupted_epoch, *, first_prepared=False):
+    def resume_recording(self, relocate, interrupted_epoch):
         """只有 Worker 主线程可以消耗本轮放行并开采集。实例锁跨等待和观察期持有。"""
         c = self.c
         self.resuming = True
         try:
             while not c.stop_requested:
-                if not first_prepared and not self._prepare_resume(relocate):
+                remaining = self.remaining_duration()
+                if remaining is not None and remaining < 1:
+                    self.limit_reached = True
+                    return False
+                if not self._prepare_resume(relocate):
                     continue
-                first_prepared = False
                 try:
                     if not self.start_epoch(local_restart=not relocate):
                         return False
@@ -1187,7 +1192,7 @@ class ContinuousSession:
             return
         fast_check = self.last_readable_page == 'home' and not self.probe_failures and not self.home_admission
         interval = HOME_RECHECK_INTERVAL if fast_check else SURFACE_INTERVAL
-        if self.surface_admitted or now-self.last_surface>=interval:
+        if self.surface_admitted or (now-self.last_surface>=interval and self.identity_future is None):
             if self.surface_admitted:
                 self.home_admission = None
             self.last_surface=now;self.surface_gen=c.current_generation_id
@@ -1280,5 +1285,6 @@ class ContinuousSession:
             self.invalidate_identity_probe()
             self.identity_probes.shutdown(wait=True,cancel_futures=True)
             self.probes.shutdown(wait=True,cancel_futures=True)
-            self.pool.shutdown(wait=True,cancel_futures=True)
+            if self.pool:
+                self.pool.shutdown(wait=True,cancel_futures=True)
             self.closed=True

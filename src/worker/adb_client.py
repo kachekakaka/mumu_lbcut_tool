@@ -151,6 +151,10 @@ class AdbDeviceClient:
             raise
         finally:
             elapsed_ms = (time.monotonic()-started)*1000.0
+            if is_probe:
+                logger.info("探针 调用方=%s 代次=%s 类别=%s 排队毫秒=%.1f 命令毫秒=%.1f 结果=%s",
+                            observer or "导航", generation, kind, waited*1000,
+                            max(0, elapsed_ms-waited*1000), status)
             try:
                 if token is not None:
                     diag.finish(token, status, elapsed_ms)

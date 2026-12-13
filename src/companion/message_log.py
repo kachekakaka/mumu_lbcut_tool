@@ -1,0 +1,74 @@
+"""伴随消息只认完整换行的有效记录。列表只缓存计数，不留历史消息正文。"""
+from functools import lru_cache
+import json
+import math
+import threading
+from pathlib import Path
+
+
+ALL_EVENT_TYPES = ("chat", "emoji_chat", "gift", "light_gift", "member", "social", "fansclub")
+
+
+def parse_line(line: bytes):
+    if not line.endswith(b"\n"):
+        return None
+    try:
+        rec = json.loads(line.decode("utf-8"))
+        if not isinstance(rec, dict) or rec.get("event_type") not in ALL_EVENT_TYPES:
+            return None
+        stamp = rec.get("received_at")
+        if type(stamp) not in (int, float) or not math.isfinite(stamp):
+            return None
+        detail = rec.get("detail")
+        if isinstance(detail, dict) and isinstance(detail.get("gift_id"), (list, dict)):
+            return None
+        return rec
+    except (ValueError, OverflowError, RecursionError):
+        return None
+
+
+class _Count:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.last = None
+        self.offset = self.count = 0
+
+    def read(self, path):
+        with self.lock:
+            try:
+                stat = path.stat()
+            except FileNotFoundError:
+                self.last = None
+                return 0
+            stamp = stat.st_ino, stat.st_size, stat.st_mtime_ns
+            if stamp == self.last:
+                return self.count
+            if not self.last or self.last[0] != stamp[0] or stamp[1] <= self.last[1]:
+                self.count = self.offset = 0
+            with path.open("rb") as stream:
+                stream.seek(self.offset)
+                while stream.tell() < stat.st_size:
+                    line = stream.readline(stat.st_size - stream.tell())
+                    if not line.endswith(b"\n"):
+                        break
+                    self.count += int(parse_line(line) is not None)
+                    self.offset = stream.tell()
+            self.last = stamp
+            return self.count
+
+
+@lru_cache(maxsize=1024)
+def _counter(path: Path):
+    return _Count()
+
+
+def count_messages(path: Path):
+    return _counter(path).read(path)
+
+
+def separate_partial_line(stream):
+    """保留损坏尾行原字节。加一个非法 JSON 字节，防止完整但未换行的残片被计入。"""
+    if stream.seek(0, 2):
+        stream.seek(-1, 2)
+        if stream.read(1) != b"\n":
+            stream.write(b"!\n")

@@ -158,6 +158,10 @@ export interface CompanionSummary {
 }
 
 export interface JobDetail extends Job {
+  account_expired?: boolean
+  instance_wait?: { requested: number; acquired: number | null; first_media: number | null; seconds: number | null }
+  posting_decision?: string | null
+  file_progress?: { pending: number; oldest: number | null; work_bytes: number | null; free_bytes: number | null; cleanup: number }
   recent_events: JobEvent[]
   diagnostics?: DiagnosticSnapshot | null
   companion?: CompanionSummary | null
@@ -179,7 +183,36 @@ export interface QualityFlag {
   suspected_start_time: number | null
 }
 
+export interface MediaProblem {
+  kind?: string
+  stage: string
+  code?: number | null
+  detail: string
+  at?: number
+  reap?: { exited: boolean; errors: string[] } | null
+}
+export interface SegmentVerification {
+  state: string
+  label: string
+  origin: string
+  source: string
+  version: number
+  actions: ('recheck' | 'mark-review')[]
+  attempt: number
+  attempted_at?: number | null
+  next_at?: number | null
+  unavailable?: string | null
+  detail?: string | null
+  original_reason?: string | null
+  first?: MediaProblem | null
+  latest?: MediaProblem | null
+  cleanup?: MediaProblem | null
+  previous_cleanup?: MediaProblem | null
+  trace: { stage: string; elapsed: number; limit: number }[]
+}
+
 export interface Segment {
+  verification?: SegmentVerification | null
   interruption_reason?: Reason | null
   playable_duration_sec?: number | null
   playback_state?: 'verified' | 'pending' | 'failed' | 'changed' | 'missing' | 'conflict' | null

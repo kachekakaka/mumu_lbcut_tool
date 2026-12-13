@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from bisect import bisect_right
 from collections import OrderedDict
 from dataclasses import dataclass, field
 import json
@@ -11,7 +10,7 @@ import threading
 import time
 from typing import Any
 
-from src.orchestrator import recording_archive
+from src.orchestrator import recording_archive, playback
 from src.orchestrator.reasons import reason_object
 from src.orchestrator.storage import ControlError
 
@@ -25,16 +24,28 @@ from .archive_writer import (
     THOUSAND_LATEST_FILE,
 )
 
+from .message_log import ALL_EVENT_TYPES, count_messages, parse_line
+
 LIVE_STATES = frozenset({"connecting", "collecting", "reconnecting", "rate_limited", "credential_invalid"})
-ALL_EVENT_TYPES = ("chat", "emoji_chat", "gift", "light_gift", "member", "social", "fansclub")
 MAX_DENSE_BUCKETS = 2000
 
 _COMPANION_ROOM_SELECT = """SELECT cs.*,
        t.nickname, t.raw AS target_raw, t.canonical AS target_canonical,
        t.anchor_uid AS target_anchor_uid, t.enabled AS target_enabled,
-       t.trusted_status AS target_trusted_status, t.room_id AS target_room_id
+       t.trusted_status AS target_trusted_status, t.room_id AS target_room_id, t.session_key AS target_session
 FROM companion_sessions cs
 LEFT JOIN targets t ON t.id = cs.target_id"""
+
+
+def _file_stamp(directory):
+    stamps = []
+    for name in (META_FILE, MESSAGES_FILE):
+        try:
+            stat = (directory / name).stat()
+            stamps.append((stat.st_ino, stat.st_mtime_ns, stat.st_size))
+        except OSError:
+            stamps.append(None)
+    return tuple(stamps)
 
 
 def _read_json_safe(path: Path) -> dict[str, Any] | None:
@@ -97,37 +108,17 @@ def canonical_user_key(user: dict[str, Any] | None) -> str | None:
     return None
 
 
-def _locate_segment(ts: float | None, segments: list[dict[str, Any]], starts: list[float]) -> dict[str, Any] | None:
-    if ts is None or not segments:
+def _locate_segment(ts, segments):
+    if ts is None:
         return None
-    idx = bisect_right(starts, ts) - 1
-    for probe in (idx, idx + 1, idx - 1):
-        if 0 <= probe < len(segments):
-            seg = segments[probe]
-            st = seg.get("started_at")
-            en = seg.get("ended_at")
-            if st is None or en is None:
-                continue
-            if st <= ts <= en:
-                return {
-                    "session_index": seg.get("session_index"),
-                    "file_name": seg.get("file_name"),
-                    "offset_sec": round(max(0.0, ts - st), 2),
-                }
-    for probe in (idx, idx + 1, idx - 1):
-        if 0 <= probe < len(segments):
-            seg = segments[probe]
-            st = seg.get("started_at")
-            en = seg.get("ended_at")
-            if st is None or en is None:
-                continue
-            if (st - 1.0) <= ts <= (en + 1.0):
-                return {
-                    "session_index": seg.get("session_index"),
-                    "file_name": seg.get("file_name"),
-                    "offset_sec": round(max(0.0, min(ts - st, en - st)), 2),
-                }
-    return None
+    matches = [s for s in segments if s["started_at"] is not None and s["started_at"] <= ts < s["ended_at"]]
+    if len(matches) != 1:
+        return None
+    seg = matches[0]
+    offset = ts - seg["started_at"]
+    if not 0 <= offset < seg["duration_sec"]:
+        return None
+    return {k: seg[k] for k in ("session_index", "file_name", "segment_kind")} | {"offset_sec": offset}
 
 
 def _matches_user_key(rec: dict[str, Any], user_key: str) -> bool:
@@ -360,6 +351,9 @@ class RoomIdentity:
     nickname: str | None
     web_rid: str | None
     is_live: bool
+    finalizing: bool
+    pending_segments: int
+    pending_reason: str | None
     state: str
     directory: Path | None
     recording_root: Path
@@ -397,6 +391,8 @@ class _ParsedRoomCache:
     lock: threading.RLock = field(default_factory=threading.RLock)
     messages_path: Path | None = None
     messages_offset: int = 0
+    messages_inode: int = 0
+    messages_size: int = 0
     messages_mtime_ns: int = 0
     corrupt_lines_skipped: int = 0
     trailing_partial_skipped: bool = False
@@ -537,14 +533,15 @@ class _ParsedRoomCache:
         resolved = path.resolve()
         if (
             self.messages_path == resolved
-            and stat.st_size == self.messages_offset
+            and stat.st_size == self.messages_size and stat.st_ino == self.messages_inode
             and stat.st_mtime_ns == self.messages_mtime_ns
-            and not self.trailing_partial_skipped
         ):
             return
 
-        if self.messages_path != resolved or stat.st_size < self.messages_offset:
+        if self.messages_path != resolved or stat.st_ino != self.messages_inode or stat.st_size <= self.messages_size:
             self._reset(directory, resolved)
+        self.messages_inode = stat.st_ino
+        self.messages_size = stat.st_size
 
         trailing_partial = False
         new_offset = self.messages_offset
@@ -564,13 +561,10 @@ class _ParsedRoomCache:
                 if not stripped:
                     new_offset = stream.tell()
                     continue
-                try:
-                    parsed = json.loads(stripped.decode("utf-8"))
-                except (UnicodeDecodeError, ValueError):
+                parsed = parse_line(raw_line)
+                if parsed is None:
                     self.corrupt_lines_skipped += 1
-                    new_offset = stream.tell()
-                    continue
-                if isinstance(parsed, dict):
+                else:
                     self._ingest_record(parsed)
                 new_offset = stream.tell()
 
@@ -756,6 +750,7 @@ class CompanionRoomReader:
         self.clock = clock
         self._lock = threading.RLock()
         self._cache: OrderedDict[tuple[str, str], _ParsedRoomCache] = OrderedDict()
+        self._history = {}
 
     def _require_store(self):
         store = getattr(self.runtime, "store", None)
@@ -798,7 +793,7 @@ class CompanionRoomReader:
         return roots
 
     def _build_room_identity(self, db, rows: list[Any]) -> RoomIdentity:
-        latest = rows[0]
+        latest = next((r for r in rows if r["session_key"] == r["target_session"]), rows[0])
         target_id = latest["target_id"]
         room_id = latest["room_id"]
         roots = self._candidate_roots(db, target_id, room_id)
@@ -850,20 +845,52 @@ class CompanionRoomReader:
             latest["target_enabled"]
             and latest["target_trusted_status"] == "live"
             and latest["target_room_id"] == room_id
-            and any(r["state"] in LIVE_STATES for r in rows)
+            and latest["session_key"] == latest["target_session"]
+            and latest["state"] in LIVE_STATES
         )
-        state = next((r["state"] for r in rows if r["state"] in LIVE_STATES), latest["state"])
-
+        state = latest["state"]
+        tail = db.execute("""SELECT j.status,j.error_reason,f.detail FROM jobs j
+            LEFT JOIN segments s ON s.job_id=j.id
+            LEFT JOIN archive_file_errors f ON f.job_id=j.id AND f.segment_index=s.segment_index
+            WHERE j.target_id=? AND j.room_id=? AND (j.status IN
+            ('pending','starting','running','stopping','needs_reconcile','archive_failed') OR
+            s.archive_state IN ('pending','preparing','published','review_pending','review_preparing','review_published'))
+            ORDER BY f.detail IS NOT NULL DESC,j.status='archive_failed' DESC LIMIT 1""", (target_id, room_id)).fetchone()
+        unfinished = db.execute("""SELECT s.session_index,s.reason,c.phase,c.detail,f.detail archive_error,
+            json_extract(c.last_error,'$.detail') media_error
+            FROM segments s JOIN jobs j ON j.id=s.job_id
+            LEFT JOIN recording_admissions a ON a.job_id=j.id
+            LEFT JOIN segment_checks c ON c.job_id=j.id AND c.segment_index=s.segment_index
+            LEFT JOIN archive_file_errors f ON f.job_id=j.id AND f.segment_index=s.segment_index
+            WHERE j.target_id=? AND j.room_id=? AND (a.anchor_uid IS NULL OR a.anchor_uid=?)
+            AND (s.archive_state IN ('pending','preparing','published','review_pending','review_preparing',
+            'review_published','checking','checked') OR c.phase IN ('ready','running','retry','validated','publishing','review'))
+            ORDER BY c.phase='retry' DESC,s.session_index""", (target_id,room_id,anchor_uid)).fetchall()
+        finalizing = not is_live and (state in LIVE_STATES or state == "closing" or bool(tail) or bool(unfinished))
+        pending_reason = None
+        if unfinished:
+            item = unfinished[0]
+            pending_reason = (item["archive_error"] or item["detail"] if item["phase"]=="retry" else
+                              item["archive_error"] or item["media_error"] or item["detail"])
+            pending_reason = pending_reason or item["reason"] or "等待录像归档"
+        else:
+            review = db.execute("""SELECT s.session_index,COALESCE(c.detail,s.reason) reason
+                FROM segments s JOIN jobs j ON j.id=s.job_id JOIN recording_admissions a ON a.job_id=j.id
+                LEFT JOIN segment_checks c ON c.job_id=j.id AND c.segment_index=s.segment_index
+                WHERE j.target_id=? AND j.room_id=? AND a.anchor_uid=? AND s.archive_state IN ('review_saved','review')
+                ORDER BY s.session_index LIMIT 1""",(target_id,room_id,anchor_uid)).fetchone()
+            if review:
+                pending_reason = f"第 {review['session_index']} 片待核对，{review['reason'] or '请检查原片'}"
+        last_error = _combine_error(latest["last_error_code"], latest["last_error_detail"])
+        if tail and (tail["detail"] or tail["status"] in ("archive_failed", "needs_reconcile")):
+            last_error = _combine_error("archive_failed", "尾片归档待重试，请在任务详情核对原片")
         seg_count_row = db.execute(
-            """SELECT count(*) AS cnt, min(s.started_at) AS min_start, max(s.ended_at) AS max_end
-               FROM segments s JOIN jobs j ON j.id=s.job_id
-               WHERE j.target_id=? AND j.room_id=? AND s.session_index IS NOT NULL
-                 AND s.status='finished' AND s.archive_state='archived'""",
-            (target_id, room_id),
+            f"""SELECT count(*) AS cnt, min(s.started_at) AS min_start, max(s.ended_at) AS max_end
+               FROM segments s JOIN jobs j ON j.id=s.job_id LEFT JOIN recording_admissions a ON a.job_id=j.id
+               WHERE j.target_id=? AND j.room_id=? AND (a.anchor_uid IS NULL OR a.anchor_uid=?) AND {playback.SAVED}""",
+            (target_id, room_id, anchor_uid),
         ).fetchone()
-        segment_count = int(seg_count_row["cnt"] or 0) if seg_count_row else 0
-        if segment_count == 0 and meta and isinstance(meta.get("segments"), list):
-            segment_count = len(meta["segments"])
+        segment_count = int(seg_count_row["cnt"])
 
         meta_started = meta.get("started_at") if meta and isinstance(meta.get("started_at"), (int, float)) else None
         meta_ended = meta.get("ended_at") if meta and isinstance(meta.get("ended_at"), (int, float)) else None
@@ -872,7 +899,7 @@ class CompanionRoomReader:
         )
         ended_at = None if is_live else (float(meta_ended) if meta_ended is not None else (float(seg_count_row["max_end"]) if seg_count_row and seg_count_row["max_end"] is not None else float(latest["updated_at"] or 0) or None))
 
-        message_count = max([int(r["message_count"] or 0) for r in rows] + ([int(meta["message_count"])] if meta and isinstance(meta.get("message_count"), int) else []))
+        message_count = count_messages(chosen_dir / MESSAGES_FILE) if chosen_dir and chosen_dir.is_dir() else int(latest["message_count"] or 0)
         thousand_changes = max([int(r["thousand_changes"] or 0) for r in rows] + ([int(meta["thousand_changes"])] if meta and isinstance(meta.get("thousand_changes"), int) else []))
         audience34_changes = max([int(r["audience34_changes"] or 0) for r in rows] + ([int(meta["audience34_changes"])] if meta and isinstance(meta.get("audience34_changes"), int) else []))
         gap_count = max([int(r["gap_count"] or 0) for r in rows] + ([len(meta["gaps"])] if meta and isinstance(meta.get("gaps"), list) else []))
@@ -885,6 +912,8 @@ class CompanionRoomReader:
             nickname=latest["nickname"] or (meta.get("nickname") if meta else None),
             web_rid=latest["web_rid"] or latest["target_canonical"] or (meta.get("web_rid") if meta else None),
             is_live=is_live,
+            finalizing=finalizing,
+            pending_segments=len(unfinished),pending_reason=pending_reason,
             state=state,
             directory=chosen_dir,
             recording_root=chosen_root,
@@ -898,7 +927,7 @@ class CompanionRoomReader:
             audience34_changes=audience34_changes,
             gap_count=gap_count,
             segment_count=segment_count,
-            last_error=_combine_error(latest["last_error_code"], latest["last_error_detail"]),
+            last_error=last_error,
         )
 
     def _query_room_rows(self, db, target_id: str, room_id: str) -> list[Any]:
@@ -915,46 +944,8 @@ class CompanionRoomReader:
         with store.read_snapshot() as db:
             rows = self._query_room_rows(db, target_id, room_id)
             ident = self._build_room_identity(db, rows)
-            seg_rows = db.execute(
-                """SELECT s.session_index, s.file_path, s.started_at, s.ended_at, s.duration_sec
-                   FROM segments s JOIN jobs j ON j.id=s.job_id
-                   WHERE j.target_id=? AND j.room_id=? AND s.session_index IS NOT NULL
-                     AND s.status='finished' AND s.archive_state='archived'
-                   ORDER BY s.session_index ASC""",
-                (target_id, room_id),
-            ).fetchall()
-
-        segments = [
-            {
-                "session_index": int(r["session_index"]),
-                "file_name": Path(r["file_path"]).name if r["file_path"] else f"{int(r['session_index']):03d}.mp4",
-                "started_at": float(r["started_at"]) if r["started_at"] is not None else None,
-                "ended_at": float(r["ended_at"]) if r["ended_at"] is not None else None,
-                "duration_sec": float(r["duration_sec"]) if r["duration_sec"] is not None else (
-                    round(float(r["ended_at"]) - float(r["started_at"]), 3)
-                    if (r["started_at"] is not None and r["ended_at"] is not None)
-                    else None
-                ),
-            }
-            for r in seg_rows
-        ]
-        if not segments and ident.directory and ident.directory.is_dir():
-            meta = _read_json_safe(ident.directory / META_FILE)
-            if meta and isinstance(meta.get("segments"), list):
-                for s in meta["segments"]:
-                    if not isinstance(s, dict):
-                        continue
-                    st = s.get("started_at")
-                    en = s.get("ended_at")
-                    segments.append(
-                        {
-                            "session_index": s.get("session_index"),
-                            "file_name": s.get("file_name") or (f"{int(s['session_index']):03d}.mp4" if s.get("session_index") is not None else "unknown.mp4"),
-                            "started_at": float(st) if isinstance(st, (int, float)) else None,
-                            "ended_at": float(en) if isinstance(en, (int, float)) else None,
-                            "duration_sec": round(float(en) - float(st), 3) if isinstance(st, (int, float)) and isinstance(en, (int, float)) else None,
-                        }
-                    )
+            uid = next((r["anchor_uid"] for r in rows if r["anchor_uid"]), rows[0]["target_anchor_uid"])
+            segments = playback.room_segments(db, target_id, room_id, uid)
         return ident, segments
 
     def _get_room_cache_slot(self, target_id: str, room_id: str, directory: Path) -> _ParsedRoomCache:
@@ -1014,8 +1005,23 @@ class CompanionRoomReader:
 
             items: list[RoomIdentity] = []
             needle = q.strip().lower() if q and q.strip() else None
-            for rows in grouped.values():
-                ident = self._build_room_identity(db, rows)
+            # 只复用已结束且磁盘与台账都没有变化的历史场次。活动场次始终重新取数。
+            changes = {(r[0], r[1]): tuple(r)[2:] for r in db.execute("""SELECT j.target_id,j.room_id,
+                count(*),max(j.rowid),max(j.ended_at),max(s.updated_at),sum(s.archive_state='archived'),
+                sum(s.archive_state IN ('review_saved','review_published')),
+                sum(j.status IN ('pending','starting','running','stopping','archive_failed','needs_reconcile')),
+                count(c.job_id),sum(c.version),sum(c.attempt),sum(c.phase IN ('held','archived'))
+                FROM jobs j LEFT JOIN segments s ON s.job_id=j.id LEFT JOIN segment_checks c
+                ON c.job_id=j.id AND c.segment_index=s.segment_index GROUP BY j.target_id,j.room_id""")}
+            for key, rows in grouped.items():
+                stamp = (tuple(map(tuple, rows)), changes.get(key))
+                cached = self._history.get(key)
+                if cached and cached[0] == stamp and cached[1] == _file_stamp(cached[2].directory):
+                    ident = cached[2]
+                else:
+                    ident = self._build_room_identity(db, rows)
+                    if not ident.is_live and not ident.finalizing and ident.directory is not None:
+                        self._history[key] = (stamp, _file_stamp(ident.directory), ident)
                 if live_only is True and not ident.is_live:
                     continue
                 if live_only is False and ident.is_live:
@@ -1049,6 +1055,8 @@ class CompanionRoomReader:
                     "nickname": it.nickname,
                     "web_rid": it.web_rid,
                     "is_live": it.is_live,
+                    "finalizing": it.finalizing,
+                    "pending_segments": it.pending_segments, "pending_reason": it.pending_reason,
                     "state": it.state,
                     "started_at": it.started_at,
                     "ended_at": it.ended_at,
@@ -1139,6 +1147,8 @@ class CompanionRoomReader:
                 "nickname": ident.nickname,
                 "web_rid": ident.web_rid,
                 "is_live": ident.is_live,
+                "finalizing": ident.finalizing,
+                "pending_segments": ident.pending_segments, "pending_reason": ident.pending_reason,
                 "state": ident.state,
                 "directory_ready": bool(ident.directory and ident.directory.is_dir()),
                 "started_at": started_at,
@@ -1209,12 +1219,6 @@ class CompanionRoomReader:
                 "generated_at": now,
             }
 
-        valid_segs = sorted(
-            [s for s in segments if s.get("started_at") is not None and s.get("ended_at") is not None],
-            key=lambda s: float(s["started_at"]),
-        )
-        seg_starts = [float(s["started_at"]) for s in valid_segs]
-
         needle = q.strip().lower() if q and q.strip() else None
         ukey = user_key.strip() if user_key and user_key.strip() else None
 
@@ -1266,8 +1270,7 @@ class CompanionRoomReader:
                     gs,
                     _locate_segment(
                         float(rec["received_at"]) if isinstance(rec.get("received_at"), (int, float)) else None,
-                        valid_segs,
-                        seg_starts,
+                        segments,
                     ),
                 )
                 for rec, gs in candidates[offset : offset + limit]
@@ -1418,4 +1421,10 @@ class CompanionRoomReader:
             raise ControlError("path_forbidden", "伴随数据目录不在录像输出目录内", 403)
         if not ident.directory.is_dir():
             raise ControlError("folder_not_found", f"伴随数据目录不存在：{ident.directory}", 404)
+        anchor = next((r["anchor_uid"] for r in rows if r["anchor_uid"]), None)
+        meta = _read_json_safe(ident.directory / META_FILE)
+        staging = ident.recording_root / "_录制中" / "_伴随" / room_id
+        if (not meta or not anchor or meta.get("anchor_uid") != anchor or meta.get("room_id") != room_id
+                or (ident.directory.name != COMPANION_SUBDIR and ident.directory != staging)):
+            raise ControlError("path_forbidden", "无法核实伴随数据目录的主播与场次", 403)
         return ident.directory

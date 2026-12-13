@@ -56,8 +56,8 @@ describe('房间数据纯逻辑：格式化与 ECharts 图表配置', () => {
     expect(eventTypeLabel('chat')).toBe('聊天')
     expect(eventTypeLabel('light_gift')).toBe('轻量礼物')
 
-    expect(fmtSegmentOffset({ session_index: 3, file_name: '003.mp4', offset_sec: 754 })).toBe('003.mp4 · ~12:34')
-    expect(fmtSegmentOffset({ session_index: 1, file_name: '001.mp4', offset_sec: 3665 })).toBe('001.mp4 · ~1:01:05')
+    expect(fmtSegmentOffset({ session_index: 3, segment_kind: 'normal', file_name: '003.mp4', offset_sec: 754.99 })).toBe('003.mp4 · 约12:34')
+    expect(fmtSegmentOffset({ session_index: 1, segment_kind: 'normal', file_name: '001.mp4', offset_sec: 3665 })).toBe('001.mp4 · 约1:01:05')
     expect(fmtSegmentOffset(null)).toBe('')
 
     const rocketText = fmtGiftSummary('火箭', {
@@ -106,7 +106,8 @@ describe('房间数据纯逻辑：格式化与 ECharts 图表配置', () => {
       { bucket_start: t0 + 120, chat_count: 28, gift_count: 5, gift_diamonds: 3200, member_count: 80, other_count: 4, peak_room_members: 180 },
     ]
     const segments: RoomSegmentSpan[] = [
-      { session_index: 1, file_name: '001.mp4', started_at: t0, ended_at: t0 + 110, duration_sec: 110 },
+      { session_index: 1, segment_kind: 'normal', position_unavailable_reason: null, file_name: '001.mp4', started_at: t0, ended_at: t0 + 110, duration_sec: 110 },
+      { session_index: 2, segment_kind: 'review', position_unavailable_reason: '解码失败', file_name: '002.mp4', started_at: t0, ended_at: t0 + 110, duration_sec: 110 },
     ]
     const gaps: RoomGapSpan[] = [
       { started_at: t0 + 65, ended_at: t0 + 95, duration_sec: 30, reason: 'ws_disconnected' },
@@ -343,7 +344,7 @@ describe('RoomsView 房间数据看板交互', () => {
     expect(wrapper.text()).toContain('测试主播')
     expect(wrapper.text()).toContain('1,215')
     expect(wrapper.text()).toContain('估算')
-    expect(wrapper.text()).toContain('001.mp4 · ~00:40')
+    expect(wrapper.text()).toContain('001.mp4 · 约00:40')
     // 2) 非本机隐藏「打开目录」按钮
     expect(wrapper.text()).not.toContain('打开目录')
 
@@ -414,6 +415,50 @@ describe('RoomsView 房间数据看板交互', () => {
         order: 'asc',
       }),
     )
+  })
+
+  it('收尾中复播会继续刷新，最后一次补齐尾片和榜单，切换页不会被轮询重置', async () => {
+    vi.useFakeTimers()
+    stubRoomResponses(true)
+    const live = await mockRoomsApi.summary()
+    const closing = { ...live, room: { ...live.room, is_live: false, finalizing: true,
+      pending_segments: 2, pending_reason: '媒体信息探测超时' } }
+    const done = { ...live, room: { ...live.room, is_live: false, finalizing: false, state: 'finished' } }
+    mockRoomsApi.summary.mockClear().mockResolvedValueOnce(live).mockResolvedValueOnce(closing)
+      .mockResolvedValueOnce(live).mockResolvedValueOnce(closing).mockResolvedValueOnce(done)
+      .mockResolvedValue({ ...done, segments: Array.from({ length: 13 }, (_, i) => ({
+        session_index: i + 1, file_name: (i + 1) + '.mp4', segment_kind: i < 7 ? 'aborted' : i < 12 ? 'review' : 'normal',
+        position_unavailable_reason: i === 8 ? '画面身份未确认' : null, duration_sec: 8,
+      })) })
+    const first = await mockRoomsApi.list()
+    mockRoomsApi.list.mockClear().mockImplementation(async ({ offset }) => ({
+      ...first, total: 101, items: offset ? [{ ...first.items[0], room_id: '7101' }] : first.items,
+    }))
+    const router = makeRouter('/rooms')
+    await router.isReady()
+    const wrapper = mount(RoomsView, { global: { plugins: [ElementPlus, router],
+      stubs: { RoomTrendChart: true, ElDrawer: { template: '<div><slot /></div>' } } } })
+    await flushPromises()
+    await wrapper.get('.drawer-room-body .btn-next').trigger('click')
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(wrapper.text()).toContain('收尾中')
+    expect(wrapper.text()).toContain('剩余 2 片 · 媒体信息探测超时')
+    expect(mockRoomsApi.list).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 100 }))
+    expect(mockRoomsApi.summary).toHaveBeenLastCalledWith('t-1', '7100', 60)
+    await vi.advanceTimersByTimeAsync(15000)
+    await flushPromises()
+    expect(wrapper.findAll('.room-clip')).toHaveLength(13)
+    expect(wrapper.text()).toContain('画面身份未确认')
+    expect(mockRoomsApi.summary).toHaveBeenCalledTimes(6)
+    expect(mockRoomsApi.ranks).toHaveBeenCalledTimes(6)
+    expect(mockRoomsApi.messages).toHaveBeenCalledTimes(6)
+    await vi.advanceTimersByTimeAsync(10000)
+    expect(mockRoomsApi.summary).toHaveBeenCalledTimes(6)
+    await wrapper.get('.drawer-room-body input').setValue('测试')
+    await flushPromises()
+    expect(mockRoomsApi.list).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 0 }))
+    wrapper.unmount()
   })
 
   it('在播场次默认 5 秒自动刷新且支持一键暂停，本机可打开目录', async () => {

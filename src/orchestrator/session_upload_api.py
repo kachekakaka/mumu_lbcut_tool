@@ -16,6 +16,7 @@ TargetId = Annotated[str, Path(pattern=r"^[0-9a-f]{32}$")]
 
 class PostingSettings(DTO):
     enabled: bool
+    preview: dict
     deployment: str | None = Field(default=None, min_length=1, max_length=128)
     account_id: str | None = Field(default=None, min_length=1, max_length=128)
     remote_user_id: str | None = Field(default=None, pattern=r"^[1-9][0-9]{0,31}$")
@@ -30,7 +31,9 @@ def install_session_uploads(router, uploads):
         row = await asyncio.to_thread(uploads.store.ledger.row,
                                       "SELECT * FROM posting_settings WHERE target_id=?", (target_id,))
         saved = json.loads(row["binding"]) if row and row["binding"] else None
-        result = {"enabled": bool(row and row["enabled"]), "saved": saved, "deployment": None, "accounts": []}
+        preview = await asyncio.to_thread(uploads.store.ledger.posting_preview, target_id)
+        result = {"enabled": bool(row and row["enabled"]), "saved": saved, "deployment": None,
+                  "accounts": [], "preview": preview}
         try:
             deployment = await uploads.core.binding(uploads.expected_deployment())
             result.update(deployment=deployment, accounts=await uploads.core.accounts(deployment))
@@ -52,7 +55,8 @@ def install_session_uploads(router, uploads):
             saved = {"deployment": body.deployment, "category_id": body.category_id, "account": account}
         uploads.require_writable()
         try:
-            await asyncio.to_thread(uploads.store.ledger.save_posting_settings, target_id, body.enabled, saved)
+            await asyncio.to_thread(uploads.store.ledger.save_posting_settings, target_id, body.enabled, saved,
+                                    preview=body.preview)
         except ControlError as exc:
             raise BridgeError(exc.code, str(exc), exc.status) from None
         return {"enabled": body.enabled}

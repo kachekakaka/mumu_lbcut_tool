@@ -2,6 +2,7 @@
 from collections import deque
 from dataclasses import asdict, dataclass
 import json
+import os
 from pathlib import Path
 import sys
 import threading
@@ -36,6 +37,14 @@ class WorkerStartedEvent(BaseWorkerEvent):
 
 
 @dataclass
+class InstanceLockEvent(BaseWorkerEvent):
+    event: str = "instance_lock"
+    vmindex: int = 0
+    result: str = ""
+    reason: str = ""
+
+
+@dataclass
 class SegmentStartedEvent(BaseWorkerEvent):
     event: str = "segment_started"
     segment_index: int = 0
@@ -43,6 +52,22 @@ class SegmentStartedEvent(BaseWorkerEvent):
     target_duration_sec: int = 1800
     playback_started_at: float | None = None
     generation_id: int | None = None
+
+
+@dataclass
+class SegmentHandedOffEvent(BaseWorkerEvent):
+    event: str = "segment_handed_off"
+    segment_index: int = 0
+    file_path: str = ""
+    generation_id: int = 0
+    source_identity: tuple[int, int, int, int] | None = None
+    source_error: int | None = None
+    playback_started_at: float | None = None
+    start_identity: dict | None = None
+    closed: bool = False
+    is_final: bool = False
+    interruption_reason: str = ""
+    tail: dict | None = None
 
 
 @dataclass
@@ -306,6 +331,7 @@ class WorkerEventEmitter:
         try:
             self._fallback.write(line)
             self._fallback.flush()
+            os.fsync(self._fallback.fileno())
         except OSError:
             try:
                 self._fallback.close()

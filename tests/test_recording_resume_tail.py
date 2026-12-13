@@ -74,8 +74,8 @@ def test_reentry_008_retries_capture_before_first_frame(monkeypatch, tmp_path, v
     monkeypatch.setattr(h.pipeline_type, 'start', start_capture)
     assert c.run() == 0
     events = h.events()
-    aborted, = (e for e in events if e['event'] == 'segment_aborted' and e['segment_index'] == 8)
-    assert aborted['reason'] == 'runtime_left_live_page' and Path(aborted['file_path']).is_file()
+    aborted, = (e for e in events if e['event'] == 'segment_handed_off' and e['segment_index'] == 8)
+    assert aborted['interruption_reason'] == 'runtime_left_live_page' and Path(aborted['file_path']).is_file()
     failure, = (e for e in events if e['event'] == 'recovery_attempt_failed')
     assert failure['reason'] == 'capture_process_exited' and failure['progress']['frame_seq'] == 0
     assert failure['progress']['mux_seconds'] is None
@@ -89,9 +89,10 @@ def test_reentry_008_retries_capture_before_first_frame(monkeypatch, tmp_path, v
     success, = healed
     assert success['action'] == 'capture_recovered' and success['room_identity_status'] == 'verified'
     assert failure['generation_id'] < success['generation_id'] and h.pipelines[2].span() > 10
-    clip, = (e for e in events if e['event'] == 'segment_finished' and e['segment_index'] == 9)
+    clip, = (e for e in events if e['event'] == 'segment_handed_off' and e['segment_index'] == 9)
     assert not clip['is_final'] and clip['generation_id'] == success['generation_id']
-    assert clip['room_identity_status'] == 'verified' and clip['decoded_file']
+    assert clip['room_identity_status'] == 'verified' and clip['source_identity'] and clip['closed']
+    assert not clip['interruption_reason']
     subprocess.run([media_tools.ffmpeg, '-v', 'error', '-xerror', '-i', clip['file_path'],
                     '-map', '0:v:0', '-map', '0:a:0', '-f', 'null', '-'], check=True, timeout=15)
 
@@ -116,7 +117,7 @@ def test_running_job_can_be_readmitted_once(system):
 
 
 @pytest.mark.parametrize("outcome", ["续录", "manual_stop", "anchor_offline"])
-def test_cooldown_keeps_old_worker_and_checks_session_again(monkeypatch,tmp_path,valid_media,outcome):
+def test_immediate_resume_keeps_worker_and_checks_session_again(monkeypatch,tmp_path,valid_media,outcome):
     import time
     h = build_worker(monkeypatch,tmp_path,valid_media,total=18,segment=30,crashes=(1,))
     c = h.controller
@@ -130,6 +131,8 @@ def test_cooldown_keeps_old_worker_and_checks_session_again(monkeypatch,tmp_path
         send(event,**fields)
         if event.event == "adb_admission":
             notices.append(event.token)
+            if len(h.pipelines) == 3 and outcome != "续录":
+                c.request_stop(outcome)
             c._admission_replies.put([c.config.job_id,c.config.session_key,event.token])
     monkeypatch.setattr(c.emitter,"emit",notice)
     opened = h.pipeline_type.start
@@ -139,21 +142,12 @@ def test_cooldown_keeps_old_worker_and_checks_session_again(monkeypatch,tmp_path
         if 2 <= pipe.epoch <= 5:
             raise RecoveryTimeout("file_progress_stalled","模拟连续封装停滞")
     monkeypatch.setattr(h.pipeline_type,"start",start)
-    waits = []
-    def cooldown(delay):
-        assert c._wait_reason == "恢复过于频繁，正在冷却"
-        assert all(pipe.stopped for pipe in h.pipelines)
-        waits.append(delay)
-        if outcome == "续录":
-            h.clock.sleep(delay)
-        else:
-            c.request_stop(outcome)
-    monkeypatch.setattr(c.stop_event,"wait",cooldown)
+    before = h.clock.monotonic()
     exit_code = c.run()
-    assert waits and sum(pipe.start_count for pipe in h.pipelines)==len(h.pipelines)
+    assert h.clock.monotonic()-before < 120 and sum(pipe.start_count for pipe in h.pipelines)==len(h.pipelines)
     assert len(set(notices))==len(notices)
     if outcome == "续录":
-        assert exit_code == 0 and sum(waits) >= 290 and len(h.pipelines)==6
+        assert exit_code == 0 and len(h.pipelines)==6 and len(notices)>=6
         assert any(e['event']=='stall_healed' for e in h.events())
     else:
         assert len(h.pipelines)==3 and not any(e['event']=='stall_healed' for e in h.events())
@@ -195,30 +189,17 @@ def test_successful_restarts_count_before_third_admission(monkeypatch, tmp_path,
         send(event, **fields)
         if event.event == 'adb_admission':
             grants.append((event.token, h.clock.monotonic()))
+            if len(grants) == 4:
+                assert len(h.pipelines) == 3 and all(p.stopped for p in h.pipelines)
+                if end != '续录':
+                    c.request_stop(end)
             c._admission_replies.put([c.config.job_id, c.config.session_key, event.token])
     monkeypatch.setattr(c.emitter, 'emit', reply)
-    boundary = []
-    def wait(delay):
-        assert c._wait_reason == '恢复过于频繁，正在冷却'
-        assert len(h.pipelines) == 3 and all(p.stopped for p in h.pipelines)
-        assert len(grants) == 3
-        elapsed = h.clock.monotonic() - c._recovery_times[0]
-        if elapsed < 299 - 1e-6:
-            h.clock.sleep(min(delay, 299-elapsed))
-        else:
-            boundary.append(elapsed)
-            if end == '续录':
-                h.clock.sleep(delay)
-            else:
-                c.request_stop(end)
-    monkeypatch.setattr(c.stop_event, 'wait', wait)
     assert c.run() == 0
-    assert boundary[0] == pytest.approx(299)
+    assert grants[3][1]-grants[0][1] < 120
     assert len(set(token for token, _ in grants)) == len(grants)
     assert len(h.pipelines) == (4 if end == '续录' else 3)
     assert sum(e['event'] == 'stall_healed' for e in h.events()) == (3 if end == '续录' else 2)
-    if end == '续录':
-        assert grants[3][1] >= grants[1][1] + 300
 
 
 @pytest.mark.parametrize(('end', 'expect'), [(60, True), (60.01, False), (65, False), (300, False)])
@@ -440,10 +421,10 @@ def test_failed_recovery_then_ten_seconds_across_cuts(monkeypatch,tmp_path,valid
         discarded, = [e for e in events if e.get('action')=='discarded' and e['event']=='capture_startup']
         assert failure['reason'] == discarded['reason'] == 'startup_left_live_page'
         assert discarded['room_identity_status'] == 'unconfirmed' and Path(discarded['directory']).is_dir()
-        assert not any(e['event']=='segment_tail_candidate' for e in events)
+        assert not any(e.get('tail') for e in events)
     else:
-        short, = [e for e in events if e['event']=='segment_tail_candidate']
-        assert short['reason'] == failure['reason'] == cause and short['recovery_attempt_failed']
+        short, = [e for e in events if e['event']=='segment_handed_off' and e.get('tail')]
+        assert short['tail']['reason'] == failure['reason'] == cause and short['tail']['recovery_attempt_failed']
         assert Path(short['file_path']).is_file() and short['room_identity_status'] == 'verified'
         assert short['segment_index'] in healed['interrupted_indices']
     assert len(h.pipelines) == 3 and healed['first_segment_index'] == h.pipelines[-1].base

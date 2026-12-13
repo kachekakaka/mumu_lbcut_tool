@@ -16,7 +16,7 @@ from src.mvp.dep_manager import DependencyManager
 from src.mvp.mumu_client import MuMuClient
 from src.worker.events import (
     WorkerEventEmitter,
-    WorkerStartedEvent,
+    WorkerStartedEvent, InstanceLockEvent,
     HeartbeatEvent, AdmissionEvent,
     LoginBlockedEvent,
     WorkerStoppedEvent, WorkerFailedEvent, RoomNavigationEvent,
@@ -41,6 +41,8 @@ EXIT_NAVIGATION_FAILED = 17
 EXIT_LOGIN_BLOCKED = 15           # 登录页或弹窗强阻断
 EXIT_ROOM_MISMATCH = 18           # 确诊错房或身份未确认阻断
 EXIT_DEVICE_UNAVAILABLE = 20      # 设备离线或未就绪
+EXIT_INSTANCE_BUSY = 21
+EXIT_LOCK_ERROR = 22
 EXIT_RECORDING_FAILED = 30        # 录制崩溃或产物校验失败无法自愈
 
 
@@ -161,7 +163,8 @@ class WorkerController:
         if diagnostics.current:
             diagnostics.current.finish_task()
         self.emitter.emit(WorkerStoppedEvent(exit_code=code,
-            reason=self._failure_reason or (self._stop_reason if self.stop_requested else "completed"),
+            reason=self._failure_reason or (f"worker_exit_{code}" if code else
+                                           self._stop_reason if self.stop_requested else "completed"),
             had_segment_errors=self._had_segment_errors))
         close = getattr(self.emitter, "close", None)
         if close:
@@ -193,18 +196,23 @@ class WorkerController:
         self.target_uid = self.config.expected_anchor_uid
 
         # 实例独占锁防并发抢占 (统一 VM 锁作用域，持有至全流程结束)
-        instance_lock = WorkerInstanceLock(
-            lock_dir=self.config.lock_dir,
-            vmindex=self.config.vmindex,
-            room_id=web_rid
-        )
         try:
+            instance_lock = WorkerInstanceLock(lock_dir=self.config.lock_dir, vmindex=self.config.vmindex,
+                                               room_id=web_rid)
             instance_lock.acquire()
-        except LockAcquisitionError as e:
+        except (LockAcquisitionError, OSError, ValueError) as e:
             logger.error(str(e))
-            return EXIT_DEVICE_UNAVAILABLE
+            busy = isinstance(e, LockAcquisitionError)
+            self._failure_reason = "instance_busy" if busy else "instance_lock_error"
+            if self.config.session_key:
+                self.emitter.emit(InstanceLockEvent(vmindex=self.config.vmindex,
+                    result="busy" if busy else "error", reason=self._failure_reason))
+                return EXIT_INSTANCE_BUSY if busy else EXIT_LOCK_ERROR
+            return EXIT_DEVICE_UNAVAILABLE  # 独立命令行沿用原退出约定，具体原因仍记入事件。
 
         try:
+            if self.config.session_key:
+                self.emitter.emit(InstanceLockEvent(vmindex=self.config.vmindex, result="acquired"))
             self.task_output_dir.mkdir(parents=True, exist_ok=False)
 
             dep_mgr = DependencyManager()
@@ -276,38 +284,31 @@ class WorkerController:
     def _bind_device(self, serial, adb_exe):
         self._cleanup_device = AdbDeviceClient(serial, adb_exe=adb_exe)
         self._navigator = WorkerNavigator(serial=serial, adb_exe=adb_exe)
+        if hasattr(self._navigator, "observe_account_expiry"):
+            self._navigator.observe_account_expiry(self._account_expired)
         self._navigator.configure_target(self.config.target_kind, self.config.web_rid)
 
+    def _account_expired(self):
+        if getattr(self, "_account_warned", False):
+            return
+        self._account_warned = True
+        self.emitter.emit(LoginBlockedEvent(event="account_expired", reason="emulator_account_expired",
+                                           vmindex=self.config.vmindex))
+
     def _consume_recovery_budget(self, on_poll=None) -> bool:
-        if self._wait_recovery_window(on_poll):
-            self._record_recovery_attempt()
-            return True
-        return False
-
-    def _record_recovery_attempt(self):
-        self._recovery_times.append(time.monotonic())
-
-    def _wait_recovery_window(self, on_poll=None) -> bool:
-        """旧采集收尾后等待滚动窗口放行；停止指令可随时唤醒等待。"""
-        while not self.stop_requested:
-            now = time.monotonic()
-            while self._recovery_times and now >= self._recovery_times[0] + 300:
-                self._recovery_times.popleft()
-            if len(self._recovery_times) < 2:
-                return True
-            if not self.config.session_key:
-                # 独立 CLI 没有调度器可复核场次，保留原来的有界退出行为。
-                self._failure_reason = "recovery_budget_exhausted"
-                self._fatal_error = True
-                self.request_stop()
-                return False
-            remaining = self._recovery_times[0] + 300 - now
-            retry = time.strftime("%H:%M:%S", time.localtime(time.time() + remaining))
-            self.wait_status("恢复过于频繁，正在冷却", f"预计 {retry} 再试")
-            if on_poll:
-                on_poll()
-            self.stop_event.wait(min(1, remaining))
-        return False
+        """仅独立 Worker 延用有限恢复，受调度任务每次重新核实条件。"""
+        if self.stop_requested or self.config.session_key:
+            return not self.stop_requested
+        now = time.monotonic()
+        while self._recovery_times and now >= self._recovery_times[0] + 300:
+            self._recovery_times.popleft()
+        if len(self._recovery_times) >= 2:
+            self._failure_reason = "recovery_budget_exhausted"
+            self._fatal_error = True
+            self.request_stop()
+            return False
+        self._recovery_times.append(now)
+        return True
 
     def wait_status(self, reason, detail=""):
         now = time.monotonic()

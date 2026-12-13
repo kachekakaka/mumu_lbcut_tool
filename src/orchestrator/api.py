@@ -26,6 +26,10 @@ class Empty(StrictModel):
     pass
 
 
+class SegmentOperation(StrictModel):
+    version: int = Field(ge=0, strict=True)
+
+
 class Add(StrictModel):
     targets: list[Annotated[str, Field(max_length=2048)]] = Field(min_length=1, max_length=100)
     manual_only: StrictBool = False
@@ -99,7 +103,7 @@ class Jobs(Timed):
 class Segments(Timed):
     target_id: str | None = Field(default=None, max_length=128)
     job_id: str | None = Field(default=None, max_length=128)
-    status: Literal["started", "finished", "aborted", "conflicted", "tail_pending"] | None = None
+    status: Literal["started", "finished", "aborted", "conflicted", "tail_pending", "handed_off"] | None = None
     has_quality_flags: bool | None = None
 
 
@@ -234,6 +238,9 @@ class CompanionSummaryResponse(StrictModel):
 
 
 class JobDetailResponse(JobResponse):
+    posting_decision: str | None = None
+    file_progress: dict | None = None
+    account_expired: bool = False
     diagnostics: dict | None = None
     companion: CompanionSummaryResponse | None = None
     recent_events: list[EventResponse]
@@ -248,6 +255,7 @@ class QualityResponse(StrictModel):
 
 
 class SegmentResponse(StrictModel):
+    verification: dict | None = None
     interruption_reason: ReasonResponse | None = None
     playback_state: str | None = None
     playback_error: str | None = None
@@ -386,6 +394,16 @@ def install_api(app: FastAPI, runtime):
         parameters(request, Empty)
         return runtime.system()
 
+    @router.get("/instance-demand")
+    def instance_demand(request: Request):
+        from .instance_priority import status
+        host = request.headers.get("host", "")
+        if (not request.client or request.client.host != "127.0.0.1" or
+                host.split(":")[0] != "127.0.0.1" or request.headers.get("origin", "http://"+host) != "http://"+host
+                or any(k.startswith("x-forwarded") or k in ("via","forwarded","x-real-ip") for k in request.headers)):
+            raise ControlError("forbidden", "仅允许本机直接查询", 403)
+        return JSONResponse(status(runtime), headers={"Cache-Control":"no-store"})
+
     @router.get("/overview")
     def overview(request: Request):
         return query().overview(**parameters(request, Pagination))
@@ -477,12 +495,27 @@ def install_api(app: FastAPI, runtime):
         parameters(request, Empty)
         return submit("reconcile", body.job_id or "", body.model_dump(), idempotency_key)
 
+    @router.post("/segments/{job_id}/{segment_index}/recheck")
+    @router.post("/segments/{job_id}/{segment_index}/mark-review")
+    def segment_operation(job_id: str, segment_index: Annotated[int, Path(ge=1)], body: SegmentOperation,
+                          request: Request, idempotency_key: str | None = Header(default=None)):
+        parameters(request, Empty)
+        return submit(request.url.path.rsplit("/",1)[1], job_id,
+                      dict(segment_index=segment_index, version=body.version), idempotency_key)
+
     def resolve_segment_path(job_id, segment_index):
         location = recording_archive.location(runtime.store, job_id, segment_index)
         if not location:
             raise ControlError("segment_not_found", "切片记录不存在", 404)
+        from . import media_queue, segment_checks
+        check = runtime.store.row(segment_checks.ROW, (job_id, segment_index))
+        if check and check["phase"] in ("ready","running","retry","validated","publishing","review"):
+            issue = media_queue.available(check)
+            if issue:
+                raise ControlError("segment_file_not_ready",issue)
+            return FilePath(check["source"])
         review = location["archive_state"] in recording_review.SAVED_STATES
-        raw = not review and (location["status"] in ("started", "tail_pending") or
+        raw = not review and (location["status"] in ("started", "tail_pending", "handed_off") or
             location["status"] == "finished" and (location["archive_state"] or "").startswith("review") or
             location["status"] == "aborted" and location["archive_state"] not in ("published", "archived"))
         file_path_raw = location["archive_path"] if review else location["file_path"]
@@ -546,35 +579,5 @@ def install_api(app: FastAPI, runtime):
             logger.warning("拉起宿主机文件管理器失败: %s", exc, exc_info=True)
             raise ControlError("desktop_open_failed", "无法启动录制机文件管理器，请查看服务日志", 500) from exc
         return OpenFolderResponse(status="succeeded", file_path=str(file_path), folder_path=str(file_path.parent), revealed=True)
-
-    @router.post("/jobs/{key}/companion/open-folder", response_model=OpenFolderResponse)
-    def open_companion_folder(key: str, request: Request, body: Empty | None = Body(default=None)):
-        parameters(request, Empty)
-        if runtime.store is None:
-            raise ControlError("service_unavailable", "服务尚未就绪", 503)
-        with runtime.store.read_snapshot() as db:
-            job_row = db.execute("SELECT target_id, session_key, recording_root FROM jobs WHERE id=?", (key,)).fetchone()
-            if not job_row:
-                raise ControlError("job_not_found", "任务不存在", 404)
-            comp = db.execute(
-                "SELECT directory FROM companion_sessions WHERE target_id=? AND session_key=?",
-                (job_row["target_id"], job_row["session_key"]),
-            ).fetchone()
-        if not comp or not comp["directory"]:
-            raise ControlError("companion_folder_not_ready", "当前场次尚无伴随数据目录", 404)
-        output_root = FilePath(job_row["recording_root"] or runtime.config.output_dir).resolve()
-        dir_path = FilePath(comp["directory"])
-        if not output_root.is_dir():
-            raise ControlError("folder_not_found", f"原录像根不可用：{output_root}", 404)
-        if not recording_archive.stable(dir_path) or not dir_path.is_relative_to(output_root):
-            raise ControlError("path_forbidden", "伴随数据目录不在录像输出目录内", 403)
-        if not dir_path.is_dir():
-            raise ControlError("folder_not_found", f"伴随数据目录不存在：{dir_path}", 404)
-        try:
-            reveal_in_file_manager(dir_path, is_file=False)
-        except Exception as exc:
-            logger.warning("拉起宿主机文件管理器失败: %s", exc, exc_info=True)
-            raise ControlError("desktop_open_failed", "无法启动录制机文件管理器，请查看服务日志", 500) from exc
-        return OpenFolderResponse(status="succeeded", file_path=str(dir_path), folder_path=str(dir_path), revealed=True)
 
     app.include_router(router)

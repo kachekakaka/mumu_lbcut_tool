@@ -3,18 +3,24 @@
 提供防挂死硬超时强杀能力。
 """
 from dataclasses import dataclass
+from contextvars import ContextVar
 import logging
 import os
 from pathlib import Path
 import signal
 import subprocess
 import time
+import sys
 
 import psutil
 from src.mvp.command import decode_output, read_windows_output, run_client
 from src.mvp.windows_job import WindowsJob, close_process_handle
 
 logger = logging.getLogger("WorkerExecutor")
+
+# 仅后台文件线程设置，避免影响共享 ADB 客户端和独立命令行。
+media_cancel = ContextVar("media_cancel", default=None)
+media_owner = ContextVar("media_owner", default=None)
 
 
 @dataclass
@@ -69,6 +75,10 @@ def run_command(
         merged_env.update(env)
 
     proc = None
+    born = None
+    cancel = media_cancel.get() if isolate_console else None
+    if cancel is not None and cancel.is_set():
+        raise InterruptedError("主控正在关停")
     owned_job = WindowsJob() if kill_tree_on_timeout and os.name == "nt" else None
     try:
         if not kill_tree_on_timeout and timeout is not None:
@@ -84,8 +94,11 @@ def run_command(
                 start_new_session=kill_tree_on_timeout and os.name != "nt")
             if owned_job:
                 owned_job.assign(proc)
+                born = psutil.Process(proc.pid).create_time()
+                if isolate_console and media_owner.get():
+                    media_owner.get()(proc.pid, born)
                 psutil.Process(proc.pid).resume()
-            out, err = read_windows_output(proc, timeout) if os.name == "nt" else proc.communicate(timeout=timeout)
+            out, err = read_windows_output(proc, timeout, cancel) if os.name == "nt" else proc.communicate(timeout=timeout)
             stdout_data, stderr_data, exit_code = decode_output(out), decode_output(err), proc.returncode
         if check and exit_code != 0:
             raise subprocess.CalledProcessError(
@@ -109,17 +122,23 @@ def run_command(
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-        raise CommandTimeoutError(
+        failure = CommandTimeoutError(
             cmd=cmd,
             timeout=timeout or 0.0,
             stdout=decode_output(exc.output),
             stderr=decode_output(exc.stderr)
-        ) from exc
+        )
+        failure.timed_out_at = time.time()
+        raise failure from exc
     finally:
+        primary = sys.exc_info()[1]
+        cleanup_errors = []
         try:
             if owned_job:
                 try:
                     owned_job.terminate_and_wait()
+                except Exception as exc:
+                    cleanup_errors.append(str(exc))
                 finally:
                     owned_job.close()
         finally:
@@ -128,7 +147,15 @@ def run_command(
                     if proc.poll() is None:
                         proc.kill()
                     proc.wait(timeout=.5)
+                except Exception as exc:
+                    cleanup_errors.append(str(exc))
                 finally:
                     proc.stdout.close()
                     proc.stderr.close()
                     close_process_handle(proc)
+        if primary is not None or cleanup_errors:
+            error = primary if primary is not None else OSError("外部命令回收异常")
+            error.reap = dict(pid=proc.pid if proc else None, created=born, at=time.time(),
+                              exited=not proc or proc.returncode is not None, errors=cleanup_errors)
+            if primary is None:
+                raise error

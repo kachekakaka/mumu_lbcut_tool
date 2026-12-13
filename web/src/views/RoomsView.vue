@@ -84,7 +84,15 @@ const rankLoading = ref(false)
 // 手机窄屏底部双 Tab（公屏 / 榜单）
 const mobileSectionTab = ref<'feed' | 'ranks'>('feed')
 
-// 在播自动刷新
+const roomPage = ref(1)
+const roomPageSize = 100
+const clipLabel = { normal: '正常片', aborted: '中断片', review: '待核对原片' }
+let listGen = 0
+let refreshGen = 0
+const refreshFailed = ref(false)
+const retryDelay = ref(5000)
+
+// 在播与收尾共用轮询，交单等待不在其中。
 const autoRefresh = ref(true)
 const refreshing = ref(false)
 const openingFolder = ref(false)
@@ -97,6 +105,8 @@ const currentRoomMeta = computed(() =>
   rooms.value.find((r) => r.target_id === selectedTargetId.value && r.room_id === selectedRoomId.value) ?? null,
 )
 const isCurrentLive = computed(() => Boolean(summary.value?.room.is_live ?? currentRoomMeta.value?.is_live))
+const isFinalizing = computed(() => Boolean(summary.value?.room.finalizing ?? currentRoomMeta.value?.finalizing))
+const needsPolling = computed(() => isCurrentLive.value || isFinalizing.value || refreshFailed.value)
 const highlights = computed(() => summary.value?.highlights ?? [])
 const topGifters = computed(() => summary.value?.top_gifters ?? [])
 
@@ -118,33 +128,47 @@ function applyPreset(preset: Exclude<FeedPreset, 'custom'>) {
   void loadMessages()
 }
 
-async function loadRoomList(selectDefault = false) {
+function switchPage(page: number) {
+  roomPage.value = page
+  void loadRoomList()
+}
+
+async function loadRoomList(selectDefault = false): Promise<boolean> {
+  const gen = ++listGen
   listLoading.value = true
   try {
     const res = await roomsApi.list({
       target_id: targetFilter.value,
       q: listQuery.value.trim() || undefined,
       live_only: liveOnly.value ? true : undefined,
-      limit: 100,
-      offset: 0,
+      limit: roomPageSize,
+      offset: (roomPage.value - 1) * roomPageSize,
     })
+    if (gen !== listGen) return true
+    const last = Math.max(1, Math.ceil(res.total / roomPageSize))
+    if (roomPage.value > last) {
+      roomPage.value = last
+      return loadRoomList(selectDefault)
+    }
     rooms.value = res.items
     roomsTotal.value = res.total
     listError.value = ''
 
     const paramTid = typeof route.params.targetId === 'string' ? route.params.targetId : null
     const paramRid = typeof route.params.roomId === 'string' ? route.params.roomId : null
-    if (paramTid && paramRid) {
+    if (selectDefault && paramTid && paramRid) {
       if (selectedTargetId.value !== paramTid || selectedRoomId.value !== paramRid) {
         selectRoom(paramTid, paramRid, false)
       }
     } else if (selectDefault && !selectedRoomId.value && res.items.length > 0) {
       selectRoom(res.items[0].target_id, res.items[0].room_id, false)
     }
+    return true
   } catch (err) {
-    listError.value = errorText(err)
+    if (gen === listGen) listError.value = errorText(err)
+    return gen !== listGen
   } finally {
-    listLoading.value = false
+    if (gen === listGen) listLoading.value = false
   }
 }
 
@@ -154,6 +178,8 @@ function selectRoom(targetId: string, roomId: string, pushRoute = true) {
   selectedRoomId.value = roomId
   drawerOpen.value = false
   if (changed) {
+    refreshFailed.value = false
+    retryDelay.value = 5000
     summary.value = null
     summaryError.value = ''
     messages.value = []
@@ -185,9 +211,11 @@ async function loadSummary() {
     if (gen !== detailGen || tid !== selectedTargetId.value || rid !== selectedRoomId.value) return
     summary.value = res
     summaryError.value = ''
+    return true
   } catch (err) {
     if (gen !== detailGen) return
     summaryError.value = errorText(err)
+    return false
   }
 }
 
@@ -219,7 +247,10 @@ async function loadMessages() {
     messages.value = res.items
     messagesTotal.value = res.total
   } catch (err) {
-    if (gen === msgGen) ElMessage.error(`加载互动公屏失败：${errorText(err)}`)
+    if (gen === msgGen) {
+      ElMessage.error(`加载互动公屏失败：${errorText(err)}`)
+      return false
+    }
   } finally {
     if (gen === msgGen) messagesLoading.value = false
   }
@@ -238,7 +269,10 @@ async function loadRanks() {
     if (gen !== rankGen || tid !== selectedTargetId.value || rid !== selectedRoomId.value || src !== rankTab.value) return
     rankData.value = res
   } catch (err) {
-    if (gen === rankGen) ElMessage.error(`加载榜单失败：${errorText(err)}`)
+    if (gen === rankGen) {
+      ElMessage.error(`加载榜单失败：${errorText(err)}`)
+      return false
+    }
   } finally {
     if (gen === rankGen) rankLoading.value = false
   }
@@ -247,15 +281,28 @@ async function loadRanks() {
 async function refreshSelectedRoom(isAuto = false) {
   if (!selectedTargetId.value || !selectedRoomId.value) return
   if (isAuto && refreshing.value) return
+  const gen = ++refreshGen
+  const wasActive = isCurrentLive.value || isFinalizing.value
   refreshing.value = true
-  try {
+  const fetchRoom = async (withList: boolean) => {
     const tasks: Promise<unknown>[] = [loadSummary(), loadMessages()]
-    if (rankTab.value !== 'gifters' && (!isAuto || selectedRankSeq.value === null)) {
-      tasks.push(loadRanks())
+    if (withList) tasks.push(loadRoomList())
+    if (rankTab.value !== 'gifters' && (!isAuto || selectedRankSeq.value === null)) tasks.push(loadRanks())
+    return !(await Promise.all(tasks)).includes(false)
+  }
+  try {
+    let ok = await fetchRoom(isAuto || wasActive || refreshFailed.value)
+    if (gen !== refreshGen) return
+    // 并发发出的明细可能比终态摘要更早到，确认收尾后再取一轮。
+    if (wasActive && !isCurrentLive.value && !isFinalizing.value && (!isAuto || autoRefresh.value)) {
+      ok = await fetchRoom(true)
     }
-    await Promise.all(tasks)
+    if (gen !== refreshGen) return
+    refreshFailed.value = !ok
+    retryDelay.value = !ok || (isFinalizing.value && summary.value?.room.last_error)
+      ? Math.min(60000, retryDelay.value * 2) : 5000
   } finally {
-    refreshing.value = false
+    if (gen === refreshGen) refreshing.value = false
   }
 }
 
@@ -342,14 +389,14 @@ function restartLivePolling() {
     clearInterval(pollTimer)
     pollTimer = null
   }
-  if (!isCurrentLive.value || !autoRefresh.value) return
-  pollTimer = setInterval(() => {
-    void loadRoomList(false)
-    void refreshSelectedRoom(true)
-  }, 5000)
+  if (!needsPolling.value || !autoRefresh.value) return
+  pollTimer = setInterval(() => void refreshSelectedRoom(true), retryDelay.value)
 }
 
-watch([listQuery, liveOnly, targetFilter], () => void loadRoomList(true))
+watch([listQuery, liveOnly, targetFilter], () => {
+  roomPage.value = 1
+  void loadRoomList(true)
+})
 watch(
   () => [route.params.targetId, route.params.roomId],
   ([tid, rid]) => {
@@ -369,12 +416,17 @@ watch(rankTab, (next) => {
   }
 })
 watch(selectedRankSeq, () => void loadRanks())
-watch([isCurrentLive, autoRefresh], () => restartLivePolling(), { immediate: true })
+watch([needsPolling, autoRefresh, retryDelay], () => restartLivePolling(), { immediate: true })
 
 onMounted(() => {
   void loadRoomList(true)
 })
 onBeforeUnmount(() => {
+  refreshGen++
+  listGen++
+  detailGen++
+  msgGen++
+  rankGen++
   if (pollTimer !== null) {
     clearInterval(pollTimer)
     pollTimer = null
@@ -404,8 +456,12 @@ onBeforeUnmount(() => {
           size="small"
           effect="light"
         >
-          {{ isCurrentLive ? '在播采集中' : companionStateLabel(summary?.room.state ?? currentRoomMeta?.state) }}
+          {{ isCurrentLive ? '在播' : isFinalizing ? '收尾中' : companionStateLabel(summary?.room.state ?? currentRoomMeta?.state) }}
         </el-tag>
+        <span v-if="summary?.room.pending_segments" class="warn-text">
+          剩余 {{ summary.room.pending_segments }} 片 · {{ summary.room.pending_reason }}
+        </span>
+        <span v-else-if="summary?.room.pending_reason" class="warn-text">{{ summary.room.pending_reason }}</span>
         <span v-if="summary?.room.duration_sec !== null && summary?.room.duration_sec !== undefined" class="muted">
           时长 {{ fmtDuration(summary.room.duration_sec) }}
         </span>
@@ -416,13 +472,13 @@ onBeforeUnmount(() => {
 
       <div class="wb-topbar-actions">
         <el-button
-          v-if="isCurrentLive"
+          v-if="needsPolling"
           size="small"
           :type="autoRefresh ? 'success' : 'info'"
           plain
           @click="autoRefresh = !autoRefresh"
         >
-          {{ autoRefresh ? '暂停刷新 (5s)' : '恢复自动刷新' }}
+          {{ autoRefresh ? `暂停刷新 (${retryDelay / 1000}s)` : '恢复自动刷新' }}
         </el-button>
         <el-button v-if="selectedRoomId" size="small" :loading="refreshing" @click="refreshSelectedRoom(false)">
           刷新
@@ -488,6 +544,17 @@ onBeforeUnmount(() => {
           <div class="kpi-sub">共 {{ fmtNumber(summary.metrics.total_messages) }} 条<span v-if="summary.metrics.gap_total_sec > 0"> · 缺 {{ Math.round(summary.metrics.gap_total_sec) }}s</span></div>
         </div>
       </section>
+
+      <details v-if="summary?.segments.length" class="room-clips">
+        <summary>已保存切片（{{ summary.segments.length }}）</summary>
+        <div class="room-clip-list">
+          <div v-for="(clip, i) in summary.segments" :key="i" class="room-clip">
+            <span>{{ clip.file_name }}</span>
+            <span>{{ clipLabel[clip.segment_kind] }}</span>
+            <span>{{ clip.position_unavailable_reason || fmtDuration(clip.duration_sec) }}</span>
+          </div>
+        </div>
+      </details>
 
       <!-- 紧凑互动趋势图 + 高能时段直达 -->
       <section v-if="summary" class="wb-trend-box">
@@ -748,7 +815,7 @@ onBeforeUnmount(() => {
                 {{ item.nickname || item.web_rid || item.target_id }}
               </span>
               <el-tag :type="item.is_live ? 'success' : companionStateType(item.state)" size="small" effect="light">
-                {{ item.is_live ? '在播' : companionStateLabel(item.state) }}
+                {{ item.is_live ? '在播' : item.finalizing ? '收尾中' : companionStateLabel(item.state) }}
               </el-tag>
             </div>
             <div class="room-item-meta muted">
@@ -763,6 +830,9 @@ onBeforeUnmount(() => {
             </div>
           </button>
         </div>
+        <el-pagination v-if="roomsTotal > roomPageSize" size="small" layout="prev, pager, next"
+          :pager-count="5" :total="roomsTotal" :current-page="roomPage" :page-size="roomPageSize"
+          @current-change="switchPage" />
       </div>
     </el-drawer>
   </div>

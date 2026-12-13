@@ -160,7 +160,13 @@ body { font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei",
 .micro-badge.gray { background: #f1f5f9; color: #64748b; }
 
 /* 抽屉内场次列表 */
+.room-clips { padding: 8px 12px; border-radius: 8px; background: var(--el-bg-color); border: 1px solid var(--el-border-color-lighter); font-size: 13px; }
+.room-clips > summary { cursor: pointer; color: var(--el-color-primary); }
+.room-clip-list { max-height: 210px; overflow-y: auto; margin-top: 6px; }
+.room-clip { display: grid; grid-template-columns: minmax(0, 1fr) 6em minmax(0, 1fr); gap: 6px; padding: 6px 0; border-top: 1px solid var(--el-border-color-lighter); overflow-wrap: anywhere; }
+.room-clip span:last-child { text-align: right; }
 .drawer-room-body { display: flex; flex-direction: column; gap: 10px; height: 100%; }
+.drawer-room-body .el-pagination { justify-content: center; flex-shrink: 0; }
 .drawer-room-filters { display: flex; flex-direction: column; gap: 6px; }
 .rooms-sidebar-filters { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .room-list { display: flex; flex-direction: column; gap: 6px; overflow-y: auto; flex: 1; }

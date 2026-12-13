@@ -1,0 +1,209 @@
+"""日常实例需求、启动尝试与隔离测试让位。只有测试侧能结束本轮测试。"""
+import json
+from pathlib import Path
+import time
+from urllib.parse import urlsplit
+
+import requests
+
+from src.worker.naming_lock import WorkerInstanceLock, LockAcquisitionError, get_shared_lock_dir
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS launch_attempts(
+ job_id TEXT, attempt INTEGER, vmindex INTEGER, journal TEXT UNIQUE, admission TEXT, started REAL,
+ pid INTEGER, created REAL, run_id TEXT, outcome TEXT, ended REAL, reason TEXT,
+ PRIMARY KEY(job_id,attempt)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_launch ON launch_attempts(job_id) WHERE ended IS NULL;
+CREATE TABLE IF NOT EXISTS launch_events(
+ job_id TEXT, attempt INTEGER, event_id TEXT, payload TEXT,
+ PRIMARY KEY(job_id,attempt,event_id)
+);
+CREATE TABLE IF NOT EXISTS instance_demand(
+ job_id TEXT, vmindex INTEGER, since REAL, PRIMARY KEY(job_id,vmindex)
+);
+CREATE TABLE IF NOT EXISTS instance_waits(
+ job_id TEXT PRIMARY KEY, requested REAL, acquired REAL, first_media REAL
+);
+CREATE TABLE IF NOT EXISTS isolated_test(
+ id INTEGER PRIMARY KEY CHECK(id=1), daily TEXT, vmindex INTEGER, directory TEXT,
+ started REAL, ended REAL, reason TEXT
+);
+"""
+
+
+def busy(vmindex):
+    lock = WorkerInstanceLock(vmindex=vmindex)
+    try:
+        lock.acquire()
+    except LockAcquisitionError:
+        return True
+    else:
+        lock.release()
+        return False
+
+
+def demand(store, job, vmindex, now):
+    with store.transaction() as db:
+        db.execute("INSERT OR IGNORE INTO instance_waits(job_id,requested) VALUES(?,?)", (job,now))
+        db.execute("INSERT OR IGNORE INTO instance_demand VALUES(?,?,?)", (job,vmindex,now))
+        db.execute("UPDATE jobs SET error_reason='instance_busy' WHERE id=? AND status='pending'", (job,))
+
+
+def status(runtime):
+    store = runtime.store
+    with store.read_snapshot() as db:
+        demands = [dict(row) for row in db.execute("""SELECT d.* FROM instance_demand d JOIN jobs j ON j.id=d.job_id
+            WHERE j.status='pending' AND j.stop_reason IS NULL""")]
+        slots = [dict(r) for r in db.execute("SELECT vmindex,job_id,status FROM instances")]
+        isolated = db.execute("SELECT * FROM isolated_test").fetchone()
+    return dict(boot_id=runtime.scheduler.boot_id, updated_at=runtime.last_tick_at, running=runtime.state=="running",
+                lock_dir=str(get_shared_lock_dir().resolve()), demands=demands, instances=slots,
+                isolated=dict(isolated) if isolated else None)
+
+
+class DailyObserver:
+    def __init__(self, url, vmindex, directory=None):
+        parsed = urlsplit(url)
+        if (parsed.scheme != "http" or parsed.hostname != "127.0.0.1" or not parsed.port
+                or parsed.username or parsed.password or parsed.path not in ("", "/") or parsed.query or parsed.fragment):
+            raise ValueError("日常控制台必须是带端口的本机 127.0.0.1 HTTP 地址")
+        self.url, self.vmindex = url.rstrip("/"), vmindex
+        self.directory = directory
+        self.client = requests.Session()
+        self.client.trust_env = False
+        self.boot_id = None
+        self.failed = 0
+        self.next_at = 0
+
+    def read(self, path):
+        return self.client.get(self.url+"/api/"+path, timeout=(.35,.65), allow_redirects=False)
+
+    def inspect(self):
+        response = self.read("instance-demand")
+        if response.status_code == 404 and self.directory:
+            # 旧版没有按实例登记的需求，锁目录须由开测人事先核实并显式指定。
+            if Path(self.directory).resolve() != get_shared_lock_dir().resolve():
+                return "实例锁目录不同"
+            system = self.read("system").json()
+            if not system["scheduler_running"] or abs(time.time()-system["last_tick_at"])>5:
+                return "日常控制台状态过期"
+            jobs = self.read("jobs?active=true&limit=100").json()
+            slots = self.read("instances?limit=100").json()
+            if (jobs["total"] != len(jobs["items"]) or
+                    any(j["status"]=="pending" or j["vmindex"] == self.vmindex for j in jobs["items"])):
+                return "旧版日常有录制需求"
+            instances = slots["items"]
+        else:
+            response.raise_for_status()
+            info = response.json()
+            if (not info["running"] or not info["boot_id"] or abs(time.time()-info["updated_at"])>5
+                    or info.get("isolated") or Path(info["lock_dir"]).resolve() != get_shared_lock_dir().resolve()):
+                return "日常控制台状态或实例锁目录无法确认"
+            self.boot_id = info["boot_id"]
+            if any(d["vmindex"] == self.vmindex for d in info["demands"]):
+                return "日常正在等待实例"
+            instances = info["instances"]
+        slot = next((i for i in instances if i["vmindex"] == self.vmindex), None)
+        if not slot or slot.get("job_id") or slot["status"] not in ("idle", "offline"):
+            return "日常实例正在使用或无法核实"
+        return ""
+
+    def poll(self, force=False):
+        if not force and time.monotonic() < self.next_at:
+            return None
+        self.next_at = time.monotonic()+1
+        try:
+            reason = self.inspect()
+        except (requests.RequestException, ValueError, OSError, KeyError, TypeError):
+            self.failed += 1
+            return "日常控制台失联" if self.failed >= 3 else None
+        self.failed = 0
+        return reason
+
+
+def record(store, job, event, now, *, replay=False, attempt=None):
+    """取锁前按尝试隔离。只有持锁成功才能登记本次开录和自首条起的有序事件。"""
+    with store.transaction() as db:
+        launch = db.execute("SELECT * FROM launch_attempts WHERE job_id=? AND ended IS NULL", (job,)).fetchone()
+        if attempt is not None and (not launch or launch["attempt"] != attempt):
+            return False
+        if not launch:
+            return store.record_event(job, event, now, replay=replay)
+        key = (job, launch["attempt"])
+        if launch["outcome"] == "acquired":
+            # 迟到的旧尝试已在入口隔离。当前日志混入其他运行号必须留给终态对账。
+            return store.record_event(job, event, now, replay=replay)
+        db.execute("INSERT OR IGNORE INTO launch_events VALUES(?,?,?,?)", (*key,event["event_id"],json.dumps(event)))
+        if event["event"] != "instance_lock" or launch["outcome"]:
+            return False
+        slot = db.execute("SELECT job_id FROM instances WHERE vmindex=?", (launch["vmindex"],)).fetchone()
+        entries = [json.loads(r[0]) for r in db.execute("""SELECT payload FROM launch_events
+            WHERE job_id=? AND attempt=? ORDER BY json_extract(payload,'$.event_seq')""", key)]
+        if (not slot or slot[0] != job or event.get("vmindex") != launch["vmindex"]
+                or not event.get("run_id") or entries[0]["event"] != "worker_started"
+                or (launch["pid"] and entries[0].get("pid") != launch["pid"])
+                or any(e.get("run_id") != event["run_id"] or e.get("event_seq") != i
+                       for i,e in enumerate(entries,1))):
+            return False
+        result = event.get("result")
+        if result not in ("acquired","busy","error"):
+            return False
+        db.execute("UPDATE launch_attempts SET outcome=?,run_id=?,reason=? WHERE job_id=? AND attempt=?",
+                   (result, event["run_id"],event.get("reason"), *key))
+        if result != "acquired":
+            return False
+        db.execute("UPDATE instance_waits SET acquired=? WHERE job_id=?", (event.get("timestamp") or now,job))
+        db.execute("INSERT INTO recording_admissions VALUES(?,?,?,?,?,?)", (job,*json.loads(launch["admission"])))
+        db.execute("UPDATE targets SET attempts=attempts+1 WHERE id=(SELECT target_id FROM jobs WHERE id=?)", (job,))
+        for item in entries:
+            store.record_event(job, item, now, replay=replay)
+        return True
+
+
+def finish(store, job, now, code, isolated):
+    """只在已确认进程退出、读取完日志后调用。未知归属禁止自动再次派发。"""
+    with store.transaction() as db:
+        launch = db.execute("SELECT * FROM launch_attempts WHERE job_id=? AND ended IS NULL", (job,)).fetchone()
+        if not launch:
+            return None
+        key = (job, launch["attempt"])
+        outcome = launch["outcome"]
+        if outcome == "acquired":
+            db.execute("UPDATE launch_attempts SET ended=? WHERE job_id=? AND attempt=?", (now,*key))
+            return None
+        entries = [json.loads(r[0]) for r in db.execute("""SELECT payload FROM launch_events WHERE job_id=?
+            AND attempt=? ORDER BY json_extract(payload,'$.event_seq')""", key)]
+        valid = (entries and entries[-1]["event"] == "worker_stopped" and
+                 [e["event"] for e in entries] == ["worker_started","instance_lock","worker_failed","worker_stopped"]
+                 and all(e.get("event_seq")==i and e.get("run_id")==launch["run_id"]
+                         for i,e in enumerate(entries,1)) and entries[-1]["exit_code"] == (21 if outcome=="busy" else 22)
+                 and entries[-2].get("exit_code") == entries[-1]["exit_code"]
+                 and entries[-1].get("reason") == entries[-2].get("reason") == launch["reason"]
+                 and launch["reason"] == ("instance_busy" if outcome=="busy" else "instance_lock_error")
+                 and code in (None,entries[-1]["exit_code"]))
+        state = db.execute("""SELECT j.*,t.enabled,t.trusted_status,t.session_key current_session FROM jobs j
+            JOIN targets t ON t.id=j.target_id WHERE j.id=?""", (job,)).fetchone()
+        if not valid or outcome not in ("busy","error"):
+            if state["stop_reason"] and not any(e["event"].startswith("segment_") for e in entries):
+                db.execute("UPDATE launch_attempts SET ended=?,reason='cancelled' WHERE job_id=? AND attempt=?", (now,*key))
+                store.finish_job(job,0,now,True,"cancelled_before_launch")
+                return "cancelled"
+            store.mark_waiting_exit(job,now,reason="instance_lock_unconfirmed",quarantine=True)
+            return "unknown"
+        db.execute("UPDATE launch_attempts SET ended=? WHERE job_id=? AND attempt=?", (now,*key))
+        if outcome == "error":
+            store.finish_job(job,22,now,True,"instance_lock_error")
+            return "error"
+        if (isolated or state["stop_reason"] or not state["enabled"] or state["trusted_status"] != "live"
+                or state["current_session"] != state["session_key"]):
+            store.finish_job(job,0,now,True,"cancelled_before_launch")
+        else:
+            db.execute("""UPDATE jobs SET status='pending',vmindex=NULL,pid=NULL,process_created=NULL,
+                command_json=NULL,event_log_path=NULL,launch_intent_at=NULL,worker_run_id=NULL,started_at=NULL,
+                error_reason='instance_busy',old_worker_deadline=NULL WHERE id=? AND event_log_path=?""",
+                (job, launch["journal"]))
+            db.execute("""UPDATE instances SET job_id=NULL,status='idle',reason='instance_busy',updated_at=?
+                WHERE vmindex=? AND job_id=?""", (now,launch["vmindex"],job))
+            demand(store, job, launch["vmindex"], now)
+        return "busy"

@@ -53,6 +53,7 @@ function renderChart() {
     return
   }
   const option = buildTrendChartOption({
+    width: chart.getWidth(),
     buckets: props.buckets,
     bucketSec: props.bucketSec,
     segments: props.segments,
@@ -87,7 +88,10 @@ onMounted(() => {
   })
   renderChart()
   if (typeof ResizeObserver !== 'undefined') {
-    resizeObserver = new ResizeObserver(() => chart?.resize())
+    resizeObserver = new ResizeObserver(() => {
+      chart?.resize()
+      renderChart()
+    })
     resizeObserver.observe(container.value)
   }
 })

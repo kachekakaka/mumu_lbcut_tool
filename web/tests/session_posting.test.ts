@@ -39,6 +39,24 @@ it('原部署离线时仍可关闭自动投稿，并显示既有任务入口', a
   expect(request).toHaveBeenCalledWith(route + '/settings', { enabled: false })
 })
 
+it('保存时带回刚看过的本场和冻结状态', async () => {
+  const preview = { session_key: 'room:1200', frozen: false, clip_count: 3 }
+  const account = { id: 'b', display_name: '乙', remote_user_id: '42' }
+  request.mockImplementation(async (path: string) => path.endsWith('/settings') ? {
+    enabled: true, saved: { deployment: 'dep', category_id: 171, account },
+    deployment: 'dep', accounts: [account], preview,
+  } : { items: [] })
+  const wrapper = mount(SessionPostingDialog, {
+    props: { modelValue: true, targetId: 't1', nickname: '主播甲' },
+    global: { plugins: [ElementPlus], stubs: { teleport: true, RouterLink: true, ElSelect: true } },
+  })
+  await flushPromises()
+  expect(wrapper.text()).toContain('本场将使用账号 乙 投稿')
+  expect(wrapper.text()).toContain('3 片')
+  await wrapper.get('form').trigger('submit')
+  expect(request).toHaveBeenCalledWith('/session-uploads/t1/settings', expect.objectContaining({ preview }))
+})
+
 it('自然下播合场静默等待期显示剩余分钟倒计时', async () => {
   const futureUntil = Math.floor(Date.now() / 1000) + 210
   request.mockImplementation(async (path: string) => {

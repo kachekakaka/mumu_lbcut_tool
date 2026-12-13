@@ -241,11 +241,14 @@ def build_worker(monkeypatch, tmp_path, valid_media, *, total=4, segment=2,
 
 def assert_paired(events):
     starts = [e for e in events if e['event'] == 'segment_started']
-    terminals = [e for e in events if e['event'] in ('segment_finished', 'segment_aborted')]
+    terminals = [e for e in events if e['event'] in ('segment_finished', 'segment_aborted', 'segment_handed_off')]
     assert len(starts) == len(terminals)
     assert len({e['segment_index'] for e in starts}) == len(starts)
     for start in starts:
         matching = [e for e in terminals if e['segment_index'] == start['segment_index']]
         assert len(matching) == 1
         assert Path(matching[0]['file_path']).exists()
+        if matching[0]['event'] == 'segment_handed_off':
+            assert start['generation_id'] == matching[0]['generation_id']
+            assert start['file_path'] == matching[0]['file_path'] and matching[0]['source_identity']
     return terminals

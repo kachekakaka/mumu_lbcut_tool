@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import stat
 import tempfile
+from src.temp_cleanup import discard_temp
 
 import yaml
 
@@ -110,6 +111,5 @@ def save_manifest(root, manifest, previous=None, *, segment=None):
                     raise BridgeError("version_conflict", "作品 YAML 在保存期间已变化")
                 temp.replace(path)
         finally:
-            handle.close()
-            temp.unlink(missing_ok=True)
+            discard_temp(temp, handle)
     return str(path), revision

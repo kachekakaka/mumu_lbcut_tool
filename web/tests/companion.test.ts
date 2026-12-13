@@ -32,6 +32,7 @@ vi.mock('../src/api/companion', async (original) => ({
 }))
 
 vi.mock('../src/api', () => ({ api: mockApi }))
+vi.mock('../src/api/rooms', () => ({ roomsApi: { openFolder: mockApi.openCompanionFolder } }))
 
 enableAutoUnmount(afterEach)
 afterEach(() => {
@@ -106,7 +107,8 @@ describe('伴随采集本机设置与状态展示', () => {
     expect(wrapper.text()).toContain('新核验号（UID 777002）')
   })
 
-  it('任务详情展示本场伴随采集摘要并支持打开目录', async () => {
+  it.each([true, false])('任务详情展示本场伴随采集摘要，按本机限制打开目录 %s', async (local) => {
+    mockLocal.value = local
     connection.ok = true
     mockApi.job.mockResolvedValue({
       id: 'job-1',
@@ -178,10 +180,14 @@ describe('伴随采集本机设置与状态展示', () => {
     expect(wrapper.text()).toContain('1 次')
 
     const openBtn = wrapper.findAll('button').find((b) => b.text().includes('打开目录'))
+    if (!local) {
+      expect(openBtn).toBeUndefined()
+      return
+    }
     expect(openBtn).toBeDefined()
     await openBtn!.trigger('click')
     await flushPromises()
-    expect(mockApi.openCompanionFolder).toHaveBeenCalledWith('job-1')
+    expect(mockApi.openCompanionFolder).toHaveBeenCalledWith('t-1', '1200')
   })
 
   it('告警与伴随状态标签映射完整', () => {

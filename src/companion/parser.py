@@ -33,7 +33,9 @@ class WireDecodeError(ValueError):
 
 
 class RankParseError(ValueError):
-    pass
+    def __init__(self, message: str, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
 
 
 @dataclass(frozen=True)
@@ -440,7 +442,8 @@ def _decode_rank_json(body: bytes) -> dict[str, Any]:
         raise RankParseError("榜单响应根节点不是对象")
     status_code = raw.get("status_code")
     if type(status_code) is not int or status_code != 0:
-        raise RankParseError(f"榜单接口返回业务错误 status_code={status_code}")
+        code = status_code if type(status_code) is int else None
+        raise RankParseError(f"榜单接口返回业务错误 status_code={code}", code)
     data = raw.get("data")
     if not isinstance(data, dict):
         raise RankParseError("榜单响应缺少 data 对象")

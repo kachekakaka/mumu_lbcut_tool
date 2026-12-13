@@ -58,6 +58,7 @@ class Child:
         self.file = self.spec.output_dir / 'segment.mp4'
         self.file.parent.mkdir(parents=True)
         self.emit('worker_started', pid=self.proc.pid)
+        self.emit('instance_lock', vmindex=self.spec.vmindex, result='acquired')
         if self.record:
             self.emit('segment_started', segment_index=1, file_path=str(self.file))
     def exit(self, code, reason='injected_exit'):
@@ -601,8 +602,7 @@ def test_online_stop_and_replay_use_same_evidence_rules(tmp_path, issue):
                               process_probe=lambda job: 'absent')
         wait_for_first_snapshot(scheduler)
         target = store.add_target('A', now=1)
-        with store.transaction() as db:
-            db.execute("UPDATE targets SET session_key='s' WHERE id=?", (target,))
+        observe_room(store, target, ResolvedRoom('A', RoomStatus.LIVE, '1065', anchor_uid='900001'), 1)
         key = store.create_pending(target, 1)
         assert store.claim(key, 1, 1)
         path = store.path.with_suffix('.ndjson')
@@ -678,11 +678,11 @@ def test_reconcile_absent_process_replays_journal_and_resumes(system):
     assert child.spec.log_path == Path(job['event_log_path']).with_suffix('.log')
     stopped_at = e.clock() - 100
     write_journal(job, [
-        dict(event='segment_started', event_id=f"{job['id']}:2", job_id=job['id'], run_id=job['id'], event_seq=2,
+        dict(event='segment_started', event_id=f"{job['id']}:3", job_id=job['id'], run_id=job['id'], event_seq=3,
              segment_index=1, file_path=str(child.file)),
-        dict(event='segment_finished', event_id='late-1', job_id=job['id'], run_id=job['id'], event_seq=3, segment_index=1, file_path=str(child.file),
+        dict(event='segment_finished', event_id='late-1', job_id=job['id'], run_id=job['id'], event_seq=4, segment_index=1, file_path=str(child.file),
              duration_sec=1, file_size_mb=.01, is_final=True),
-        dict(event='worker_stopped', event_id='late-2', job_id=job['id'], run_id=job['id'], event_seq=4, reason='event_stream_lost', exit_code=0,
+        dict(event='worker_stopped', event_id='late-2', job_id=job['id'], run_id=job['id'], event_seq=5, reason='event_stream_lost', exit_code=0,
              timestamp=stopped_at)])
     e.scheduler._handles.clear()
     e.scheduler.reconcile()

@@ -68,6 +68,8 @@ class SegmentUploads:
             raise BridgeError(exc.code, str(exc), exc.status) from None
         if row["status"] != "finished" or row["started_at"] is None:
             raise BridgeError("segment_unfinished", "只有已开录且已封口的正式切片可安排")
+        if (row.get("verification") or {}).get("unavailable"):
+            raise BridgeError("segment_changed", row["verification"]["unavailable"])
         location = recording_archive.location(self.store.ledger, job, index)
         if location["archive_state"] != "archived" or location["status"] != "finished":
             raise BridgeError("segment_unfinished", "切片尚未完成归档")
@@ -354,7 +356,7 @@ class SegmentUploads:
                 if result:
                     await self.link(row, result)
                     return await asyncio.to_thread(self.store.get, record_id)
-                if not replay:
+                if row["auto_target"] or not replay:
                     raise BridgeError("submission_not_found", "暂未查到原任务，请核对原安排")
             if not replay:
                 return row

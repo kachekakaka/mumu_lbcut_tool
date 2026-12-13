@@ -3,6 +3,11 @@ import json
 import os
 from pathlib import Path
 import tempfile
+from src.temp_cleanup import discard_temp
+import threading
+
+
+_summary_lock = threading.Lock()
 
 
 DIRECTORY = "待核对"
@@ -39,20 +44,61 @@ def _entry(row):
 
 
 def write_summary(store, job, session_dir):
-    rows = store.rows("""SELECT s.job_id,s.segment_index,s.session_index,s.reason,s.risk_json,s.duration_sec,s.archive_path,
-        p.started_at playback_origin FROM jobs j JOIN segments s ON s.job_id=j.id
+    with _summary_lock:
+        return _write_summary(store, job, session_dir)
+
+
+def _write_summary(store, job, session_dir):
+    from .recording_archive import identity, stable
+
+    key = (job["recording_root"], job["anchor_uid"], job["room_id"])
+    binding = store.row("""SELECT * FROM session_room_bindings
+        WHERE recording_root=? AND anchor_uid=? AND room_id=?""", key)
+    if (not binding or binding["directory"] != str(session_dir) or not stable(session_dir)
+            or not session_dir.is_relative_to(Path(key[0]))):
+        raise OSError("待核对说明的场次目录归属有误")
+    rows = store.rows("""SELECT s.*,p.started_at playback_origin,a.anchor_uid,a.room_id,j.recording_root
+        FROM jobs j JOIN segments s ON s.job_id=j.id
         LEFT JOIN segment_playback p USING(job_id,segment_index)
-        WHERE j.target_id=? AND j.session_key=? AND s.archive_state IN ('review_published','review_saved')
-        ORDER BY s.session_index""", (job["target_id"], job["session_key"]))
-    if not any(row["job_id"] == job["job_id"] and row["segment_index"] == job["segment_index"]
+        JOIN recording_sessions r ON r.target_id=j.target_id AND r.session_key=j.session_key
+        LEFT JOIN recording_admissions a ON a.job_id=j.id
+        WHERE r.recording_directory=? AND s.archive_state IN ('review_published','review_saved')
+        ORDER BY s.session_index""", (str(session_dir),))
+    seen = set()
+    for row in rows:
+        idx = row["session_index"]
+        path = destination(session_dir, idx)
+        if (idx in seen or (row["recording_root"], row["anchor_uid"], row["room_id"]) != key
+                or str(path) != row["archive_path"] or not stable(path)):
+            raise OSError(f"第 {idx} 片待核对原片的归属、片号或文件已变化")
+        try:
+            matches = identity(path) == json.loads(row["archive_identity"])
+        except FileNotFoundError:
+            if job.get("phase") != "archived" or row["archive_state"] != "review_saved":
+                raise
+            row["reason"] = "原文件不存在或已移动，保留原登记。" + (row["reason"] or "")
+        else:
+            if not matches:
+                raise OSError(f"第 {idx} 片待核对原片的归属、片号或文件已变化")
+        seen.add(idx)
+    if job.get("phase") != "archived" and not any(row["job_id"] == job["job_id"] and row["segment_index"] == job["segment_index"]
                and row["archive_path"] == job["archive_path"] and row["risk_json"] == job["risk_json"]
                for row in rows):
         return False
-    header = f"本场待核对原片\n场次记录　{job['session_key']}\n"
+    header = f"本场待核对原片\n场次记录　{binding['primary_session_key']}\n主播与场次　{key[1]} / {key[2]}\n"
     notice = session_dir / SUMMARY
     if notice.resolve() != notice:
         raise OSError(f"待核对说明路径已变化：{notice}")
     body = header + "\n" + "\n".join(_entry(row) for row in rows)
+    restored = store.rows("""SELECT s.session_index,c.source FROM segment_checks c
+        JOIN segments s USING(job_id,segment_index) JOIN jobs j ON j.id=s.job_id
+        JOIN recording_sessions r ON r.target_id=j.target_id AND r.session_key=j.session_key
+        WHERE r.recording_directory=? AND c.phase='archived' AND c.origin='manual'
+        ORDER BY s.session_index""", (str(session_dir),))
+    if restored:
+        if not rows:
+            body += "已无待核对片。\n"
+        body += "\n".join(f"第 {r['session_index']:03d} 片复验通过，保留原件　{r['source']}" for r in restored) + "\n"
     try:
         previous = notice.read_bytes()
     except FileNotFoundError:
@@ -72,7 +118,9 @@ def write_summary(store, job, session_dir):
         if previous is None:
             os.link(temp, notice)
         else:
+            if not stable(notice) or notice.read_bytes() != previous:
+                raise OSError("待核对说明在更新期间已被改动")
             os.replace(temp, notice)
     finally:
-        temp.unlink(missing_ok=True)
+        discard_temp(temp)
     return True

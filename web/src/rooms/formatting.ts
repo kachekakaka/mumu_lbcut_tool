@@ -63,13 +63,13 @@ export function fmtNumber(value: number | null | undefined): string {
 }
 
 export function fmtSegmentOffset(ref: SegmentRef | null | undefined): string {
-  if (!ref || !ref.file_name) return ''
-  const sec = Math.max(0, Math.floor(ref.offset_sec))
+  if (!ref?.file_name || !Number.isFinite(ref.offset_sec) || ref.offset_sec < 0) return ''
+  const sec = Math.floor(ref.offset_sec)
   const h = Math.floor(sec / 3600)
   const m = Math.floor((sec % 3600) / 60)
   const s = sec % 60
   const clock = h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`
-  return `${ref.file_name} · ~${clock}`
+  return `${ref.file_name} · 约${clock}`
 }
 
 export function fmtUserDisplay(user: RoomUserInfo | null | undefined): string {

@@ -42,12 +42,22 @@ class ServerConfig:
     open_browser: bool = False
     require_local_tools: bool = False
     retry_upload: Callable[[], str] | None = None
+    isolated_test: bool = False
+    daily_console: str | None = None
+    daily_lock_dir: Path | None = None
 
     def validate(self):
         from src.worker.room_locator import validate_navigation_timeout
         import math
         validate_navigation_timeout(self.navigation_timeout)
         data, media = self.data_dir.resolve(), self.output_dir.resolve()
+        if self.isolated_test:
+            if not self.daily_console or len(self.instances or []) != 1 or data == DEFAULT_DATA_DIR.resolve():
+                raise ValueError("隔离测试须明确独立数据目录、单个实例和日常控制台")
+            if self.daily_lock_dir and not self.daily_lock_dir.is_absolute():
+                raise ValueError("日常实例锁目录必须为绝对路径")
+        elif self.daily_console or self.daily_lock_dir:
+            raise ValueError("日常观察参数仅适用于隔离测试")
         if media.is_relative_to(data) or data.is_relative_to(media):
             raise ValueError(f"录像根与调度数据目录重叠：{media}，{data}")
         if (self.instances is not None and (not self.instances or any(i < 0 for i in self.instances))) or not 1 <= self.port <= 65535:
@@ -86,7 +96,9 @@ class Runtime:
             self.scheduler = self.scheduler_factory(self.store, self.config.output_dir, self.config.instances,
                 scan_interval_sec=self.config.scan_interval, segment_duration_sec=self.config.segment_duration,
                 navigation_timeout_sec=self.config.navigation_timeout,
-                require_local_tools=self.config.require_local_tools)
+                require_local_tools=self.config.require_local_tools,
+                **(dict(daily_console=self.config.daily_console, daily_lock_dir=self.config.daily_lock_dir)
+                   if self.config.isolated_test else {}))
             with self.lock:
                 if not self.stop.is_set():
                     self.state = "running"

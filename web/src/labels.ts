@@ -40,7 +40,7 @@ export const ACTIVE_JOB_STATUSES = ['pending', 'starting', 'running', 'stopping'
 export const HISTORY_JOB_STATUSES = ['finished', 'finished_with_warnings', 'failed', 'cancelled', 'archive_failed']
 export const STOPPABLE_JOB_STATUSES = ['pending', 'starting', 'running']
 
-export const SEGMENT_STATUS: Record<string, string> = { started: '录制中', finished: '完成', aborted: '中止', conflicted: '终态冲突', tail_pending: '待确认' }
+export const SEGMENT_STATUS: Record<string, string> = { started: '录制中', handed_off: '已交接', finished: '完成', aborted: '中止', conflicted: '终态冲突', tail_pending: '待确认' }
 const SEGMENT_TAG: Record<string, TagType> = { started: 'primary', finished: 'success', aborted: 'danger', conflicted: 'danger' }
 
 export const TRUSTED_STATUS: Record<string, string> = { live: '在播', ended: '已下播', unknown: '未知' }
@@ -49,11 +49,12 @@ const TRUSTED_TAG: Record<string, TagType> = { live: 'success', ended: 'info', u
 export const EXIT_CODE: Record<string, string> = {
   '0': '正常结束', '2': '直播流结束', '9': '目标或运行条件需处理', '10': '确认未开播', '11': '开播检测服务异常',
   '15': '登录强阻断', '16': '预检卡顿', '17': '进房导航失败', '18': '错房或身份未确认', '20': '设备不可用',
-  '30': '录制失败',
+  '21': '实例已占用', '22': '无法打开实例锁', '30': '录制失败',
 }
 
 export const STOP_REASON: Record<string, string> = {
   manual_stop: '手动停止',
+  test_yielded: '隔离测试已让位',
   target_removed: '主播已删除',
   anchor_offline: '主播下播',
   live_session_changed: '直播场次变化',
@@ -131,11 +132,14 @@ const COMMAND_TAG: Record<string, TagType> = {
 export const COMMAND_KIND: Record<string, string> = {
   add: '新增主播', update: '主播设置', remove: '删除主播', record: '立即开录',
   stop_target: '停止本场', stop: '平滑停止任务', reconcile: '对账', instance: '实例录播开关',
+  recheck: '重新校验', 'mark-review': '转为待核对',
 }
 
 export const ADD_OUTCOME: Record<string, string> = { created: '已新增', existing: '已存在（设置不变）', restored: '已恢复监控', error: '失败' }
 const ADD_TAG: Record<string, TagType> = { created: 'success', existing: 'info', restored: 'success', error: 'danger' }
-export const RECORD_OUTCOME: Record<string, string> = { queued: '已安排录制', existing: '已有任务' }
+export const RECORD_OUTCOME: Record<string, string> = {
+  queued: '已安排录制', existing: '已有任务', waiting: '已记下开录请求，正在等待开录',
+}
 export const STOP_TARGET_OUTCOME: Record<string, string> = {
   intent_cancelled: '已取消本场续录', stop_requested: '停止请求已生效', already_stopped: '本场已停止',
 }
@@ -155,6 +159,7 @@ export const ERROR_CODE: Record<string, string> = {
   service_interrupted: '服务重启，命令已中断',
   service_unavailable: '服务未就绪或正在关闭',
   idempotency_conflict: '请求编号冲突',
+  segment_changed: '切片状态已变化，请刷新后核对',
   target_not_found: '主播不存在或已删除',
   instance_not_found: '实例不存在',
   instance_busy: '实例正在占用中，请先停止对应录播任务后再停用',
@@ -261,6 +266,10 @@ export const WORKER_REASON: Record<string, string> = {
   id_mismatch: '房间身份不符',
   identity_unconfirmed: '身份未确认',
   device_offline: '设备离线',
+  instance_busy: '实例正被占用，等待释放',
+  instance_lock_error: '实例锁目录不可用，请核对权限',
+  instance_lock_unconfirmed: '取锁结果未确认，等待对账',
+  emulator_account_expired: '模拟器账号登录已失效',
   capture_restart_failed: '采集重启失败',
   capture_or_muxer_exit_failed: '采集或封装进程异常退出',
   fragment_not_closed: '分片未正常关闭',

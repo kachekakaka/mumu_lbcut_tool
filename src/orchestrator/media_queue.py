@@ -1,0 +1,409 @@
+"""后台切片核验。每次只领取空闲槽位能处理的工作，等待期间不占线程。"""
+from concurrent.futures import ThreadPoolExecutor, wait
+import json
+from pathlib import Path
+import shutil
+import tempfile
+import threading
+import time
+
+import psutil
+
+from src.worker import executor, segment_verifier as media
+from . import recording_archive as archive, recording_review, segment_checks as checks, session_ledger
+
+SLOTS = 2
+
+
+def source_path(row):
+    root, raw, source = map(Path, (row["recording_root"], row["raw_path"], row["source"]))
+    if not archive.root_available(root):
+        raise OSError("原录像盘不可用")
+    if (not root.is_absolute() or str(root) != row["session_root"] or not row["source_id"]
+            or row["worker_run_id"] != row["run_id"] or row["anchor_uid"] != row["session_uid"]
+            or row["room_id"] != row["session_room"] or raw.name != f"part_{row['segment_index']:06d}.mp4"
+            or row["terminal_path"] != str(raw) or not archive.stable(raw)
+            or not source.is_relative_to(root) or not archive.stable(source)):
+        raise ValueError("原片路径或归属不明")
+    record = archive.capture_record(row, raw.parent)
+    if (record["generation"] != row["generation"] or row["segment_index"] < record["start_index"]):
+        raise ValueError("原片与采集代次不符")
+    expected = json.loads(row["source_id"])
+    if source != raw:
+        if (row["origin"] != "manual" or not row["recording_directory"] or
+                source != recording_review.destination(Path(row["recording_directory"]), row["session_index"])):
+            raise ValueError("待核对位置与场内片号不符")
+        if raw.exists() and archive.identity(raw) != expected:
+            raise ValueError("暂存原件与待核对文件冲突")
+    elif row["origin"] == "manual" and row["recording_directory"]:
+        saved = recording_review.destination(Path(row["recording_directory"]), row["session_index"])
+        if saved.exists() and archive.identity(saved) != expected:
+            raise ValueError("暂存原件与待核对文件冲突")
+    if archive.identity(source) != expected:
+        raise ValueError("原文件已被替换")
+    return source
+
+
+def available(row):
+    try:
+        source_path(row)
+    except FileNotFoundError as exc:
+        return "原文件不存在或已移动" if exc.filename == row["source"] else "采集台账缺失"
+    except PermissionError:
+        return "原文件访问权限不足"
+    except (OSError, ValueError, KeyError, RuntimeError, TypeError) as exc:
+        return str(exc)
+    return None
+
+
+def gone(owner):
+    if not owner:
+        return True
+    info = json.loads(owner)
+    try:
+        return abs(psutil.Process(info["pid"]).create_time() - info["created"]) > .001
+    except psutil.NoSuchProcess:
+        return True
+    except (psutil.Error, OSError, TypeError, KeyError):
+        return False
+
+
+def work_identity(row):
+    path = Path(row["work"])
+    expected = json.loads(row["work_id"])
+    if (not archive.stable(path) or path.parent != Path(row["source"]).parent
+            or not path.name.startswith(".check-") or path.suffix != ".tmp"):
+        raise ValueError("副本路径已变化")
+    stat = path.stat()
+    actual = [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns]
+    if not stat.st_ino or actual[:len(expected)] != expected:
+        raise ValueError("副本已被替换")
+    return actual
+
+
+def key_of(row):
+    return row["job_id"], row["segment_index"]
+
+
+def cleanup(store, row, now):
+    """仅清除本次登记的副本。成功归档后才允许释放自动交接的原片。"""
+    key = key_of(row)
+    try:
+        if row["phase"] == "archived":
+            if row["origin"] == "automatic" and row["work"]:
+                with store.read_snapshot() as db:
+                    if checks.proof_error(db, checks.get(db,key), archived=True):
+                        raise ValueError("归档后的证据已变化，保留原件和副本")
+            if archive.identity(Path(row["archive_path"])) != json.loads(row["archive_identity"]):
+                raise ValueError("已归档文件已变化，保留来源")
+            if row["origin"] == "automatic":
+                try:
+                    source_path(row).unlink()
+                except FileNotFoundError as exc:
+                    if exc.filename != row["source"]:
+                        raise
+            elif not recording_review.write_summary(store, row, Path(row["recording_directory"])):
+                raise OSError("等待更新待核对说明")
+        if row["work"]:
+            try:
+                actual = work_identity(row)
+                if len(json.loads(row["work_id"])) == 2:
+                    # 已确认本次写入者退出。首次清理前封存失败副本的完整身份，重试不能只比文件号。
+                    with store.transaction() as db:
+                        db.execute("UPDATE segment_checks SET work_id=? WHERE job_id=? AND segment_index=?",
+                                   (json.dumps(actual), *key))
+                    row["work_id"] = json.dumps(actual)
+                work_identity(row)
+                Path(row["work"]).unlink()
+            except FileNotFoundError:
+                pass
+    except (OSError, ValueError, RuntimeError) as exc:
+        with store.transaction() as db:
+            failure = json.dumps(media.problem(exc, "清理副本"))
+            db.execute("""UPDATE segment_checks SET cleanup_error=?,due=MAX(due,?)
+                WHERE job_id=? AND segment_index=? AND attempt=?""",
+                (failure, now+15, *key, row["attempt"]))
+            db.execute("""UPDATE check_history SET result=json_set(result,'$.cleanup',json(?))
+                WHERE job_id=? AND segment_index=? AND attempt=?""", (failure, *key, row["attempt"]))
+        return False
+    with store.transaction() as db:
+        db.execute("""UPDATE segment_checks SET work=NULL,work_id=NULL,process=NULL,cleanup_at=?,
+            cleanup_error=NULL WHERE job_id=? AND segment_index=? AND attempt=?""", (now, *key, row["attempt"]))
+    return True
+
+
+def postpone(store, row, exc, trace, now):
+    key = key_of(row)
+    error = media.problem(exc)
+    reason = error["stage"] + ("超时" if error["kind"] == "timeout" else "：" + error["detail"])
+    failed = error["kind"] == "invalid"
+    delay = dict(space=60, tool=60, io=15, timeout=5).get(error["kind"], 10)
+    with store.transaction() as db:
+        current = checks.get(db, key)
+        if current["attempt"] != row["attempt"] or current["phase"] != "running":
+            return
+        process = current["process"]
+        reap = error.get("reap") or {}
+        if reap.get("exited") is False and reap.get("pid"):
+            process = json.dumps(reap)
+        db.execute("""UPDATE segment_checks SET phase=?,due=?,first_error=COALESCE(first_error,?),
+          last_error=?,trace=?,detail=?,process=?,version=version+? WHERE job_id=? AND segment_index=?""",
+          ("review" if failed else "retry", now if failed else now+min(300,delay*min(row["attempt"],8)),
+           json.dumps(error), json.dumps(error), json.dumps(trace), reason, process, int(failed), *key))
+        db.execute("INSERT OR REPLACE INTO check_history VALUES(?,?,?,?,?)",
+                   (*key, row["attempt"], json.dumps(dict(error=error, trace=trace)), now))
+        db.execute("UPDATE segments SET reason=? WHERE job_id=? AND segment_index=?",
+                   (("待核对，" if failed else "等待复验，") + reason, *key))
+
+
+def check(store, row, clock, cancel):
+    key = key_of(row)
+    trace = []
+    def owner(pid, created):
+        with store.transaction() as db:
+            if not db.execute("""UPDATE segment_checks SET process=? WHERE job_id=? AND segment_index=?
+                AND phase='running' AND attempt=?""", (json.dumps(dict(pid=pid,created=created)),
+                                                        *key, row["attempt"])).rowcount:
+                raise InterruptedError("校验已经撤销")
+    token, owner_token = media.media_trace.set(trace), executor.media_owner.set(owner)
+    try:
+        src = source_path(row)
+        free = shutil.disk_usage(src.parent).free
+        with store.transaction() as db:
+            db.execute("UPDATE segment_checks SET free_bytes=? WHERE job_id=? AND segment_index=?", (free, *key))
+        if free < json.loads(row["source_id"])[2] * 2 + 64*1024**2:
+            raise OSError(28, "剩余空间不足，暂停生成副本")
+        if cancel.is_set():
+            raise InterruptedError("主控关停")
+        with tempfile.NamedTemporaryFile(prefix=".check-", suffix=".tmp", dir=src.parent, delete=False) as out:
+            work = Path(out.name)
+        info = media.media_file_identity(work)
+        with store.transaction() as db:
+            db.execute("""UPDATE segment_checks SET work=?,work_id=?,cleanup_at=NULL
+                WHERE job_id=? AND segment_index=? AND attempt=?""", (str(work), json.dumps(info[:2]), *key, row["attempt"]))
+        if store.row("SELECT phase FROM segment_checks WHERE job_id=? AND segment_index=?", key)["phase"] != "running":
+            return
+        verified = media.prepare_recorded_mp4(src, work_path=work, salvage=not json.loads(row["handoff"]).get("closed", True))
+        source_path(row)
+        if (not verified.is_valid or not verified.decoded_file or verified.decoded_file[:2] != info[:2]
+                or media.media_file_identity(work) != verified.decoded_file):
+            raise ValueError("已解码副本身份冲突")
+        now = clock()
+        result = dict(identity=verified.decoded_file, duration=verified.duration, size=verified.size_mb)
+        with store.transaction() as db:
+            current = checks.get(db, key)
+            if (current["phase"] != "running" or current["attempt"] != row["attempt"]
+                    or current["version"] != row["version"] or current["source_id"] != row["source_id"]):
+                return
+            problem = checks.proof_error(db, current)
+            if current["verdict"] == "review":
+                problem = problem or "缺少同轮次正常封口证据"
+            db.execute("""UPDATE segment_checks SET phase=?,work_id=?,decoded=?,result_at=?,trace=?,
+                detail=COALESCE(?,original_reason,'双轨校验通过'),process=NULL,last_error=NULL,due=0,version=version+?
+                WHERE job_id=? AND segment_index=?""", ("review" if problem else "validated",
+                json.dumps(verified.decoded_file), json.dumps(result), now, json.dumps(trace), problem,
+                int(bool(problem)), *key))
+            db.execute("INSERT INTO check_history VALUES(?,?,?,?,?)",
+                       (*key, row["attempt"], json.dumps(dict(result=result, trace=trace)), now))
+    except Exception as exc:
+        postpone(store, row, exc, trace, clock())
+    finally:
+        executor.media_owner.reset(owner_token)
+        media.media_trace.reset(token)
+
+
+def hold(store, row, reason, now):
+    key = key_of(row)
+    with store.transaction() as db:
+        db.execute("""UPDATE segment_checks SET phase='held',version=version+1,detail=?,due=?
+                   WHERE job_id=? AND segment_index=?""", (reason, now, *key))
+        db.execute("""UPDATE segments SET status='aborted',is_final=0,file_path=NULL,reason=?,
+            archive_state=CASE WHEN archive_state='review_saved' THEN archive_state ELSE 'review' END
+            WHERE job_id=? AND segment_index=? AND status<>'conflicted'""", (reason, *key))
+        session_ledger.close_session(db, row["target_id"], row["session_key"], now=now,
+                                     merge_grace_sec=store.merge_grace_sec())
+
+
+def review(store, row, now):
+    key = key_of(row)
+    source_path(row)
+    reason = row["detail"] or "原片待核对"
+    if reason == "已转待核对，原片待归档":
+        reason = "人工转为待核对"
+    if row["origin"] == "manual" and row["source"] != row["raw_path"]:
+        if reason == "人工转为待核对":
+            reason = "已转待核对，原件已保留"
+        hold(store, row, reason, now)
+        return
+    with store.transaction() as db:
+        if not db.execute("""UPDATE segment_checks SET phase='reviewing',version=version+1
+                WHERE job_id=? AND segment_index=? AND phase='review'""", key).rowcount:
+            return
+        db.execute("UPDATE segments SET status='aborted',is_final=0 WHERE job_id=? AND segment_index=?", key)
+        db.execute("UPDATE jobs SET status='finished_with_warnings' WHERE id=? AND status='finished'", (key[0],))
+        archive.queue_terminal(db, *key, json.loads(row["handoff"]), expected=json.loads(row["source_id"]),
+                               review_reason=reason)
+
+
+def publish(store, row, clock):
+    """先登记已验副本和目标，重启后只核实现有目标或续办硬链接。"""
+    key = key_of(row)
+    source_path(row)
+    directory = archive.directory_for(store, row)
+    suffix = "-中断" if row["verdict"] == "aborted" else ""
+    target = directory / f"{row['session_index']:03d}{suffix}.mp4"
+    result = json.loads(row["decoded"])
+    expected = result["identity"]
+    if not archive.stable(target):
+        raise ValueError("归档路径不可信")
+    if row["phase"] == "validated":
+        if work_identity(row) != expected:
+            raise ValueError("通过解码的文件已变化")
+        with store.transaction() as db:
+            current = checks.get(db, key)
+            if current["phase"] != "validated" or current["version"] != row["version"]:
+                return
+            reason = checks.proof_error(db, current)
+            if reason:
+                db.execute("""UPDATE segment_checks SET phase='review',detail=?,version=version+1
+                    WHERE job_id=? AND segment_index=?""", (reason, *key))
+                return
+            db.execute("""UPDATE segment_checks SET phase='publishing',version=version+1,publish_path=?
+                        WHERE job_id=? AND segment_index=?""", (str(target), *key))
+    elif str(target) != row["publish_path"] or json.loads(row["work_id"]) != expected:
+        raise ValueError("归档意图与副本不符")
+    if not target.exists():
+        source_path(row)
+        if work_identity(row) != expected:
+            raise ValueError("副本已被替换")
+        try:
+            Path(row["work"]).stat()
+            target.hardlink_to(row["work"])
+        except FileExistsError:
+            pass
+    if archive.identity(target) != expected:
+        raise ValueError("正式位置已有其他文件，保留原件与已验副本")
+    source_path(row)
+    with store.transaction() as db:
+        current = checks.get(db, key)
+        if current["phase"] != "publishing" or current["attempt"] != row["attempt"]:
+            return
+        problem = checks.proof_error(db, current)
+        if problem:
+            raise ValueError(problem)
+        now = clock()
+        db.execute("""UPDATE segments SET archive_state='archived',archive_path=?,archive_identity=?,
+            file_path=?,status=?,duration_sec=?,
+            file_size_mb=?,reason=?,updated_at=? WHERE job_id=? AND segment_index=?""",
+            (str(target), json.dumps(expected), str(target), row["verdict"], result["duration"], result["size"],
+             row["detail"] if row["verdict"] == "aborted" else None, now, *key))
+        db.execute("""UPDATE segment_checks SET phase='archived',due=0,last_error=NULL,
+            detail='双轨校验通过，已归档' WHERE job_id=? AND segment_index=?""", key)
+        db.execute("DELETE FROM archive_file_errors WHERE job_id=? AND segment_index=?", key)
+        if row["origin"] == "manual" and row["verdict"] == "finished":
+            checks.decision(db, row, "历史原片手动复验通过", now)
+        if row["verdict"] == "aborted":
+            db.execute("UPDATE jobs SET status='finished_with_warnings' WHERE id=? AND status='finished'", (key[0],))
+        session_ledger.archived(db, row, now, store.merge_grace_sec())
+
+
+def process(store, key, clock, cancel):
+    token = executor.media_cancel.set(cancel)
+    try:
+        row = store.row(checks.ROW, key)
+        if not row or cancel.is_set():
+            return
+        if not gone(row["process"]):
+            with store.transaction() as db:
+                db.execute("UPDATE segment_checks SET due=? WHERE job_id=? AND segment_index=?", (clock()+3, *key))
+            return
+        if row["phase"] in ("archived", "reviewing", "held"):
+            if row["phase"] == "held" and row["publish_path"]:
+                return
+            cleanup(store, row, clock())
+            return
+        if row["phase"] in ("validated", "publishing"):
+            publish(store, row, clock)
+            return
+        if row["phase"] == "review":
+            review(store, row, clock())
+            return
+        if row["work"] and not cleanup(store, row, clock()):
+            return
+        with store.transaction() as db:
+            if not db.execute("""UPDATE segment_checks SET phase='running',attempt=attempt+1,attempted_at=?,
+                process=NULL WHERE job_id=? AND segment_index=? AND phase IN ('ready','retry') AND version=?""",
+                (clock(), *key, row["version"])).rowcount:
+                return
+            row = checks.get(db, key)
+        check(store, row, clock, cancel)
+        current = store.row(checks.ROW, key)
+        if current["phase"] == "retry" and current["work"] and gone(current["process"]):
+            cleanup(store, current, clock())
+    except (ValueError, KeyError, TypeError, RuntimeError, FileNotFoundError) as exc:
+        if isinstance(exc, FileNotFoundError) and not archive.root_available(Path(row["recording_root"])):
+            with store.transaction() as db:
+                db.execute("UPDATE segment_checks SET due=? WHERE job_id=? AND segment_index=?", (clock()+15, *key))
+        else:
+            hold(store, row, str(exc), clock())
+    except OSError as exc:
+        with store.transaction() as db:
+            error = json.dumps(media.problem(exc, "归档"))
+            db.execute("""UPDATE segment_checks SET due=?,last_error=?,first_error=COALESCE(first_error,?)
+                WHERE job_id=? AND segment_index=?""", (clock()+10, error, error, *key))
+    finally:
+        executor.media_cancel.reset(token)
+
+
+class MediaQueue:
+    def __init__(self, store, clock):
+        self.store, self.clock = store, clock
+        self.cancel = threading.Event()
+        self.active = {}
+        self.pool = ThreadPoolExecutor(max_workers=SLOTS, thread_name_prefix="segment-check")
+        self.files = ThreadPoolExecutor(max_workers=1, thread_name_prefix="segment-publish")
+        self.file_key = None
+        self.retry_first = False
+        with store.transaction() as db:
+            db.execute("UPDATE segment_checks SET phase='retry',due=0 WHERE phase='running'")
+
+    def tick(self, live_jobs):
+        for key, future in list(self.active.items()):
+            if future.done():
+                del self.active[key]
+                if self.file_key == key:
+                    self.file_key = None
+                future.result()
+        if self.cancel.is_set():
+            return
+        # 已验副本的发布不与媒体命令争槽位。旧任务未完成进程对账前不领取。
+        for files, condition in (
+                (True, """c.phase IN ('publishing','review') OR (c.phase='validated' AND verdict IS NOT NULL)
+                    OR (c.phase='archived' AND cleanup_at IS NULL)
+                    OR (c.phase IN ('reviewing','held') AND c.work IS NOT NULL AND publish_path IS NULL)"""),
+                (False, "c.phase IN ('ready','retry')")):
+            if (self.file_key is not None if files else len(self.active) - int(self.file_key is not None) >= SLOTS):
+                continue
+            rows = self.store.rows(f"""SELECT c.job_id,c.segment_index,j.status,c.phase FROM segment_checks c
+                JOIN jobs j ON j.id=c.job_id WHERE c.due<=? AND ({condition})
+                ORDER BY (phase='retry')=? ASC,c.due,c.created""", (self.clock(), not self.retry_first))
+            for row in rows:
+                key = key_of(row)
+                if key in self.active or (row["status"] in ("starting","running","stopping","needs_reconcile")
+                                          and key[0] not in live_jobs):
+                    continue
+                pool = self.files if files else self.pool
+                self.active[key] = pool.submit(process, self.store, key, self.clock, self.cancel)
+                if files:
+                    self.file_key = key
+                    break
+                self.retry_first = row["phase"] != "retry"
+                if len(self.active) - int(self.file_key is not None) == SLOTS:
+                    break
+
+    def close(self, deadline):
+        self.cancel.set()
+        self.files.shutdown(wait=False, cancel_futures=True)
+        self.pool.shutdown(wait=False, cancel_futures=True)
+        if self.active:
+            wait(tuple(self.active.values()), timeout=max(0, deadline-time.monotonic()))

@@ -266,7 +266,7 @@ def test_cancel_during_target_navigation_never_starts_media(monkeypatch, tmp_pat
     assert not h.launched
 
 
-def test_recovery_budget_cooldown_and_rolling_window(tmp_path, monkeypatch):
+def test_managed_recovery_is_immediate_and_cancellable(tmp_path, monkeypatch):
     import io
     import time
     from types import SimpleNamespace
@@ -279,13 +279,14 @@ def test_recovery_budget_cooldown_and_rolling_window(tmp_path, monkeypatch):
             WorkerEventEmitter(io.StringIO()),
         )
 
-    # 停止请求立即打断冷却等待，不标为致命错误
+    # 停止请求立即打断后续放行，不标为致命错误。
     ctrl = make_ctrl()
     assert ctrl._consume_recovery_budget()
     assert ctrl._consume_recovery_budget()
-    monkeypatch.setattr(ctrl.stop_event, 'wait', lambda _: ctrl.request_stop())
+    assert ctrl._consume_recovery_budget()
+    ctrl.request_stop()
     assert not ctrl._consume_recovery_budget()
-    assert ctrl._wait_reason == '恢复过于频繁，正在冷却' and not ctrl._fatal_error
+    assert not ctrl._wait_reason and not ctrl._fatal_error
     assert ctrl.stop_requested
 
     # 跨 5 分钟滚动窗口不设整场恢复次数上限
@@ -305,7 +306,7 @@ def test_recovery_budget_cooldown_and_rolling_window(tmp_path, monkeypatch):
     value[0] += 10
     before = value[0]
     assert ctrl2._consume_recovery_budget()
-    assert value[0] - before == 280 and not ctrl2._fatal_error and not ctrl2.stop_requested
+    assert value[0] == before and not ctrl2._fatal_error and not ctrl2.stop_requested
 
 
 @pytest.mark.parametrize('stage', ['launch', 'mapping', 'settings'])

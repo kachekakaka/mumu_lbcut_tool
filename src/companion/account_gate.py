@@ -55,7 +55,7 @@ class AccountGate:
         transport: CompanionTransport | None = None,
         *,
         min_interval_provider: Callable[[], float] = lambda: 1.5,
-        monotonic: Callable[[], float] = time.monotonic,
+        monotonic: Callable[[], float] = time.perf_counter,
         sleep: Callable[[float], object] = asyncio.sleep,
     ):
         self.credential_store = credential_store
@@ -68,14 +68,18 @@ class AccountGate:
         self._cooldown_until_mono: float = 0.0
         self._credential_invalid: bool = False
         self._last_error: str | None = None
-        self._credential_version: int = 0
+        self.changed = asyncio.Event()
         self._loop: asyncio.AbstractEventLoop | None = None
         self.credential_ready = asyncio.Event()
         self._sync_initial_credential_state()
 
     @property
     def credential_version(self) -> int:
-        return self._credential_version
+        return self.credential_store.version
+
+    def check_version(self, version):
+        if version != self.credential_version:
+            raise GateError("credential_changed", "采集凭据已切换，重新准备请求")
 
     def bind_loop(self, loop: asyncio.AbstractEventLoop | None) -> None:
         self._loop = loop
@@ -116,16 +120,28 @@ class AccountGate:
     def cooldown_remaining(self) -> float:
         return max(0.0, self._cooldown_until_mono - self.monotonic())
 
-    def mark_credential_invalid(self, detail: str = "抖音网页凭据已失效（401/403）", *, persist: bool = True) -> None:
-        self._credential_invalid = True
-        self._last_error = detail
-        self._set_ready_event(False)
-        if persist:
-            self.credential_store.mark_invalid(detail)
+    def mark_credential_invalid(self, detail: str = "抖音网页凭据已失效（401/403）", *,
+                                persist: bool = True, version=None) -> None:
+        with self.credential_store._lock:
+            if version is not None:
+                self.check_version(version)
+            if persist:
+                self.credential_store.mark_invalid(detail, expected_version=version)
+            self._credential_invalid = True
+            self._last_error = detail
+            self._set_ready_event(False)
+            self._signal_change()
+
+    def _signal_change(self):
+        event, self.changed = self.changed, asyncio.Event()
+        if self._loop is not None and not self._loop.is_closed():
+            self._loop.call_soon_threadsafe(event.set)
+        else:
+            event.set()
 
     def notify_credential_updated(self) -> None:
         """本机更新/核验有效凭据后调用，清空失效状态并唤醒所有暂停中的在录伴随采集。"""
-        self._credential_version += 1
+        self._signal_change()
         status = self.credential_store.public_status()
         if status["state"] == "valid":
             self._credential_invalid = False
@@ -156,40 +172,46 @@ class AccountGate:
                 if not task.done():
                     task.cancel()
 
-    async def http_get(self, request: PreparedRequest, *, timeout: float = 10.0) -> HttpResponse:
-        """串行发送单次受门禁保护的 HTTP 请求。"""
+    async def http_get(self, request: PreparedRequest, *, timeout: float = 10.0, version=None) -> HttpResponse:
+        """取消在途请求时由上下文释放本房占用，保留已发请求的间隔与全局冷却。"""
+        if version is None:
+            version = self.credential_version
+        self.check_version(version)
         if self._credential_invalid:
             raise GateError("credential_invalid", self._last_error or "网页采集凭据已失效，等待本机更新")
 
         async with self._lock:
+            self.check_version(version)
             if self._credential_invalid:
                 raise GateError("credential_invalid", self._last_error or "网页采集凭据已失效，等待本机更新")
 
-            now_mono = self.monotonic()
-            wait_sec = 0.0
-            if self._cooldown_until_mono > now_mono:
-                wait_sec = max(wait_sec, self._cooldown_until_mono - now_mono)
+            deadline = self._cooldown_until_mono
             min_interval = max(0.0, float(self.min_interval_provider()))
             if self._last_request_mono is not None:
-                gap = (self._last_request_mono + min_interval) - now_mono
-                if gap > wait_sec:
-                    wait_sec = gap
-            if wait_sec > 0:
-                await self._sleep(wait_sec)
+                deadline = max(deadline, self._last_request_mono + min_interval)
+            # Windows 事件循环可能提前一个时钟刻度唤醒。重新核对截止时间，
+            # 剩余不足一刻度时也让出事件循环，避免忙等。
+            while (remaining := deadline - self.monotonic()) > 0:
+                await self._sleep(max(remaining, time.get_clock_info("monotonic").resolution))
+            self.check_version(version)
 
             if self._credential_invalid:
                 raise GateError("credential_invalid", self._last_error or "网页采集凭据已失效，等待本机更新")
 
             self._last_request_mono = self.monotonic()
-            req_version = self._credential_version
             try:
                 response = await self.transport.http_get(request, timeout=timeout)
             except Exception as exc:
-                raise GateError("network_error", f"HTTP 请求失败：{type(exc).__name__}") from exc
+                self.check_version(version)
+                raise GateError("network_error", f"HTTP 请求失败：{type(exc).__name__}") from None
 
+            self.check_version(version)
             if response.status in (401, 403):
-                if req_version == self._credential_version:
-                    self.mark_credential_invalid(f"抖音接口拒绝访问（HTTP {response.status}），请在本机更新网页采集凭据")
+                self.bind_loop(asyncio.get_running_loop())
+                await asyncio.to_thread(self.mark_credential_invalid,
+                    f"抖音接口拒绝访问（HTTP {response.status}），请在本机更新网页采集凭据", version=version)
+                if not self._credential_invalid:
+                    raise GateError("credential_changed", "采集凭据已切换，重新准备请求")
                 raise GateError(
                     "credential_invalid",
                     f"抖音接口拒绝访问（HTTP {response.status}）",

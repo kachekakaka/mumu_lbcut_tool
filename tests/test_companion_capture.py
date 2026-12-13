@@ -305,6 +305,362 @@ class SyntheticTransport:
             ws._closed.set()
 
 
+def _capture_env(tmp_path):
+    store = Store(tmp_path / "orchestrator.sqlite3")
+    target = store.add_target("live-a")
+    with store.transaction() as db:
+        db.execute("INSERT INTO companion_settings VALUES(?,1,?)", (target, STARTED))
+    observe_room(store, target, room(), STARTED)
+    tx = SyntheticTransport()
+    tx.ws_frames = [_build_all_message_types_frame(1200)]
+    async def handler(req):
+        if "/im/fetch/" in req.url:
+            return HttpResponse(200, {}, _build_im_fetch_body(1200))
+        return HttpResponse(200, {}, _thousand_json() if "paygrade" in req.url else _audience34_json())
+    tx.http_handler = handler
+    runtime = SimpleNamespace(store=store, config=ServerConfig(data_dir=tmp_path, output_dir=tmp_path/"录像"))
+    manager = CompanionManager(runtime, transport=tx, sign_ws=lambda *_: "test")
+    manager.gate.min_interval_provider = lambda: 0
+    _set_account(manager, "777001")
+    return manager, target, tx
+
+
+def _set_account(manager, uid):
+    manager.credentials.save_verified(mode="inline", cookie="sessionid=test_"+uid, source_path=None,
+        account=SimpleNamespace(collector_uid=uid, nickname="测试", sec_user_id=None))
+    manager.notify_credential_updated()
+
+
+async def _until(predicate, timeout=3):
+    async with asyncio.timeout(timeout):
+        while not predicate():
+            await asyncio.sleep(.01)
+
+
+@pytest.mark.parametrize("new_key", [False, True])
+def test_resume_cancels_only_old_final_rank_and_reuses_writer(tmp_path, new_key):
+    async def run():
+        mgr, target, tx = _capture_env(tmp_path)
+        try:
+            await mgr.sync_once()
+            old = next(iter(mgr._runners.values()))
+            await _until(lambda: tx.sockets and tx.sockets[0].sent and old.writer.audience34_changes)
+            slow, cancelled = asyncio.Event(), asyncio.Event()
+            original = tx.http_handler
+            async def hold(req):
+                if "ranklist" in req.url and not slow.is_set():
+                    slow.set()
+                    try:
+                        await asyncio.sleep(30)
+                    finally:
+                        cancelled.set()
+                return await original(req)
+            tx.http_handler = hold
+            for t in (20, 35):
+                observe_room(mgr.store, target, ResolvedRoom("live-a", RoomStatus.ENDED, "1200"), STARTED+t)
+            await mgr.sync_once()
+            await asyncio.wait_for(slow.wait(), 2)
+            observe_room(mgr.store, target, room(), STARTED+36)
+            if new_key:
+                with mgr.store.transaction() as db:
+                    db.execute("UPDATE targets SET session_key='room:1200:extra'")
+                _set_account(mgr, "777002")
+            await mgr.sync_once()
+            await _until(lambda: len(tx.sockets) == 2 and tx.sockets[1].sent)
+            assert cancelled.is_set()
+            runner = next(x for x in mgr._runners.values() if x is not old)
+            assert runner.writer is old.writer
+            await _until(lambda: runner.writer.message_count == 18)
+            await mgr.sync_once()
+            assert runner in mgr._runners.values()
+            for t in (40, 55):
+                observe_room(mgr.store, target, ResolvedRoom("live-a", RoomStatus.ENDED, "1200"), STARTED+t)
+            await mgr.sync_once()
+            await asyncio.wait_for(runner.task, 3)
+            meta = json.loads((runner.writer.directory / META_FILE).read_text("utf8"))
+            assert meta["state"] == "finished" and meta["message_count"] == 18
+            assert meta["thousand_changes"] == 1 and meta["gaps"]
+        finally:
+            await mgr.shutdown()
+            mgr.store.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("new_key", [False, True])
+def test_handoff_respects_cooldown_and_leaves_other_room_queued(tmp_path, new_key):
+    async def run():
+        mgr, target, tx = _capture_env(tmp_path)
+        now, calls = [0.0], []
+        paused, release = asyncio.Event(), asyncio.Event()
+        original = tx.http_handler
+
+        async def wait(seconds):
+            paused.set()
+            await release.wait()
+            now[0] += seconds
+
+        async def handle(req):
+            if req.url.endswith("/limit"):
+                return HttpResponse(429, {"Retry-After": "12"}, b"")
+            if req.url.endswith("/other"):
+                calls.append(("other", now[0]))
+                return HttpResponse(200, {}, b"{}")
+            if "/im/fetch/" in req.url:
+                calls.append(("resume", now[0]))
+                expected = "777002" if new_key else "777001"
+                assert expected in req.headers["Cookie"]
+            return await original(req)
+
+        try:
+            mgr.gate.monotonic = lambda: now[0]
+            mgr.gate._sleep = wait
+            await mgr.sync_once()
+            old = next(iter(mgr._runners.values()))
+            await _until(lambda: tx.sockets and tx.sockets[0].sent and old.writer.audience34_changes
+                         and old.writer.thousand_changes)
+            tx.http_handler = handle
+            with pytest.raises(GateError, match="限流"):
+                await mgr.gate.http_get(PreparedRequest("https://fixture.invalid/limit", {}))
+            mgr.gate.min_interval_provider = lambda: 1.5
+            for t in (20, 35):
+                observe_room(mgr.store, target, ResolvedRoom("live-a", RoomStatus.ENDED, "1200"), STARTED+t)
+            await mgr.sync_once()
+            await asyncio.wait_for(paused.wait(), 3)
+            if new_key:
+                _set_account(mgr, "777002")
+                with mgr.store.transaction() as db:
+                    db.execute("UPDATE targets SET session_key='room:1200:extra'")
+            observe_room(mgr.store, target, room(), STARTED+36)
+            other = asyncio.create_task(mgr.gate.http_get(PreparedRequest("https://fixture.invalid/other", {})))
+            await asyncio.sleep(0)
+            await mgr.sync_once()
+            assert not calls
+            release.set()
+            assert (await asyncio.wait_for(other, 3)).status == 200
+            await _until(lambda: len(tx.sockets) == 2 and tx.sockets[1].sent)
+            assert calls == [("other", 12.0), ("resume", 13.5)]
+            assert old.writer.message_count == 18
+        finally:
+            release.set()
+            await mgr.shutdown()
+            mgr.store.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("status", [200, 401, 403])
+def test_late_and_queued_requests_never_affect_new_credential(tmp_path, status):
+    async def run():
+        mgr, _, tx = _capture_env(tmp_path)
+        gate = mgr.gate
+        start, release = asyncio.Event(), asyncio.Event()
+        async def wait(req):
+            start.set()
+            await release.wait()
+            return HttpResponse(status, {}, b"{}")
+        tx.http_handler = wait
+        version = gate.credential_version
+        req = PreparedRequest("https://example.test", {})
+        tasks = [asyncio.create_task(gate.http_get(req, version=version)) for _ in range(2)]
+        await start.wait()
+        _set_account(mgr, "777002")
+        release.set()
+        for exc in await asyncio.gather(*tasks, return_exceptions=True):
+            assert isinstance(exc, GateError) and exc.code == "credential_changed"
+        assert not gate.is_credential_invalid and len(tx.http_calls) == 1
+        assert mgr.credentials.public_status()["collector_uid"] == "777002"
+        mgr.store.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("action", ["replace", "clear", "handoff"])
+def test_rank_commit_discards_result_after_save_started(tmp_path, monkeypatch, action):
+    import threading
+    from src.companion import archive_writer
+    from src.companion.manager import _SessionRunner
+    async def run():
+        mgr, target, tx = _capture_env(tmp_path)
+        ready, release = threading.Event(), threading.Event()
+        orig = archive_writer._atomic_write_json
+        def pause(*args, **kwargs):
+            ready.set()
+            release.wait(5)
+            return orig(*args, **kwargs)
+        runner = _SessionRunner(mgr, next(iter(mgr._discover_active_targets().values())))
+        monkeypatch.setattr(archive_writer, "_atomic_write_json", pause)
+        task = asyncio.create_task(runner._fetch_rank_once("thousand", capture_phase="live", timeout=2))
+        try:
+            await _until(ready.is_set)
+            if action == "replace":
+                _set_account(mgr, "777002")
+            elif action == "clear":
+                mgr.credentials.clear()
+                mgr.notify_credential_updated()
+            else:
+                new = _SessionRunner(mgr, runner.spec, writer=runner.writer)
+                new.writer.append_messages([dict(event_type="chat", received_at=STARTED+i) for i in range(7)])
+            release.set()
+            assert not await task
+            assert not list(runner.writer.directory.glob("rank*"))
+            assert runner.writer.thousand_changes == 0
+            if action == "handoff":
+                new.state = "collecting"
+                await asyncio.to_thread(new._persist_summary)
+                meta = json.loads((new.writer.directory/META_FILE).read_text("utf8"))
+                assert meta["message_count"] == 7 and meta["ended_at"] is None
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+            mgr.store.close()
+    asyncio.run(run())
+
+
+def test_summary_retries_single_db_failure_and_coalesces_changes(tmp_path, monkeypatch):
+    from src.companion.manager import _SessionRunner, SUMMARY_INTERVAL_SEC
+    from contextlib import contextmanager
+    assert SUMMARY_INTERVAL_SEC == 15
+    async def run():
+        mgr, _, _ = _capture_env(tmp_path)
+        runner = _SessionRunner(mgr, next(iter(mgr._discover_active_targets().values())))
+        transact = mgr.store.transaction
+        writes, failures = [], []
+        @contextmanager
+        def once():
+            if not failures:
+                failures.append(True)
+                raise OSError("injected")
+            with transact() as db:
+                yield db
+        monkeypatch.setattr(mgr.store, "transaction", once)
+        real_wait = asyncio.wait_for
+        async def controlled(awaitable, timeout):
+            if timeout != 15:
+                return await real_wait(awaitable, timeout)
+            if runner.summary_needed.is_set():
+                return await awaitable
+            awaitable.close()
+            writes.append(runner.writer.saved_revision)
+            if len(writes) == 5:
+                runner.stop_event.set()
+            else:
+                for i in range(20):
+                    runner.writer.append_messages([dict(event_type="chat", received_at=STARTED+i)])
+            raise TimeoutError
+        monkeypatch.setattr(asyncio, "wait_for", controlled)
+        task = asyncio.create_task(runner._summary_loop())
+        await _until(lambda: runner._write_error is not None)
+        assert runner.writer.saved_revision < runner.writer.revision
+        await real_wait(task, 4)
+        assert len(writes) == 5 and len(set(writes)) == 5 and runner._write_error is None
+        assert mgr.store.row("SELECT message_count FROM companion_sessions")["message_count"] == 80
+        mgr.store.close()
+    asyncio.run(run())
+
+
+def test_shared_ssl_context_keeps_verification_and_isolates_clients(monkeypatch):
+    import httpx
+    import ssl
+    from src.companion import protocol
+    seen = []
+    orig = httpx.AsyncClient.__init__
+    def init(self, *args, **kw):
+        seen.append(kw["verify"])
+        orig(self, *args, **kw)
+        assert not self.cookies
+        self.cookies.set("test", "test")
+    async def get(*args, **kw):
+        raise ssl.SSLCertVerificationError("无效证书")
+    monkeypatch.setattr(httpx.AsyncClient, "__init__", init)
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    async def run():
+        transport = protocol.DefaultCompanionTransport()
+        request = PreparedRequest("https://example.test", {})
+        results = await asyncio.gather(*(transport.http_get(request) for _ in range(5)), return_exceptions=True)
+        assert all(isinstance(exc, ssl.SSLCertVerificationError) for exc in results)
+        assert len(set(seen)) == 1 and seen[0].check_hostname and seen[0].verify_mode == ssl.CERT_REQUIRED
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("block", ["meta.json", "rank_34_latest.json", "database"])
+def test_ack_does_not_wait_for_summary_rank_or_database(tmp_path, monkeypatch, block):
+    import threading
+    from src.companion import archive_writer
+    from contextlib import contextmanager
+    async def run():
+        mgr, target, tx = _capture_env(tmp_path)
+        ready, release = threading.Event(), threading.Event()
+        original = archive_writer._atomic_write_json
+        transaction = mgr.store.transaction
+        def slow(path, data, *args, **kw):
+            if path.name == block:
+                ready.set()
+                release.wait(6)
+            return original(path, data, *args, **kw)
+        @contextmanager
+        def delayed():
+            if block == "database":
+                ready.set()
+                release.wait(6)
+            with transaction() as db:
+                yield db
+        monkeypatch.setattr(archive_writer, "_atomic_write_json", slow)
+        monkeypatch.setattr(mgr.store, "transaction", delayed)
+        try:
+            tx.ws_frames *= 20
+            await mgr.sync_once()
+            await _until(ready.is_set)
+            await _until(lambda: tx.sockets and len(tx.sockets[0].sent) == 20)
+            runner = next(iter(mgr._runners.values()))
+            assert runner.writer.message_count == 161
+            assert len((runner.writer.directory/MESSAGES_FILE).read_bytes().splitlines()) == 161
+        finally:
+            release.set()
+            await mgr.shutdown()
+            mgr.store.close()
+    asyncio.run(run())
+
+
+def test_rank_10014_only_suppressed_during_final_refresh(tmp_path):
+    async def run():
+        mgr, target, tx = _capture_env(tmp_path)
+        from src.companion.manager import _SessionRunner
+        runner = _SessionRunner(mgr, next(iter(mgr._discover_active_targets().values())))
+        try:
+            assert await runner._fetch_rank_once("thousand", capture_phase="live")
+            async def missing(req):
+                return HttpResponse(200, {}, b'{"status_code":10014}')
+            tx.http_handler = missing
+            runner.last_error_code = "audience34_timeout"
+            await runner._fetch_rank_once("thousand", capture_phase="after_end")
+            assert runner.last_error_code == "audience34_timeout" and runner.writer.thousand_changes == 1
+            await runner._fetch_rank_once("thousand", capture_phase="live")
+            assert "10014" in runner.last_error_detail
+        finally:
+            mgr.store.close()
+    asyncio.run(run())
+
+
+def test_restart_reconciles_only_complete_valid_messages(tmp_path):
+    from src.companion.archive_writer import CompanionArchiveWriter
+    from src.companion.reader import _ParsedRoomCache
+    args = dict(recording_root=tmp_path, room_id="1200", session_key="room:1200",
+                anchor_uid="9001", web_rid="live-a", nickname="主播")
+    writer = CompanionArchiveWriter(**args)
+    message = {"event_type": "chat", "received_at": STARTED, "room_id": "1200"}
+    writer.append_messages([message])
+    path = writer.directory/MESSAGES_FILE
+    with path.open("ab") as stream:
+        stream.write(b"bad\n[]\n{}\n" + json.dumps(message).encode())
+    writer = CompanionArchiveWriter(**args)
+    assert writer.message_count == 1
+    writer.append_messages([message])
+    writer.write_meta()
+    cache = _ParsedRoomCache(writer.directory)
+    cache.sync_messages(writer.directory)
+    assert writer.message_count == len(cache.raw_messages) == 2
+    assert cache.has_partial_line_skipped
+
+
 def test_quickjs_signature_and_own_room_descriptor_patch():
     proto = load_webcast_proto()
     own_room = proto.OwnRoom()
@@ -354,7 +710,8 @@ def test_rank_parser_ignores_timestamp_and_avatar_noise_without_hashing(tmp_path
     assert len(latest["entries"]) == 2 and latest["entries"][0]["score"] == "1200"
 
 
-def test_account_gate_serializes_concurrent_requests_and_respects_429_and_401(tmp_path):
+@pytest.mark.parametrize("early_wakeup", [False, True])
+def test_account_gate_serializes_concurrent_requests_and_respects_429_and_401(tmp_path, early_wakeup):
     async def scenario():
         cred_store = CredentialStore(tmp_path)
         cred_store.save_verified(
@@ -376,7 +733,8 @@ def test_account_gate_serializes_concurrent_requests_and_respects_429_and_401(tm
 
         async def fake_sleep(sec: float):
             slept.append(sec)
-            now_mono[0] += sec
+            # 模拟 Windows 事件循环提前一个时钟刻度唤醒，下一次等待按时返回。
+            now_mono[0] += sec - (0.015 if early_wakeup and sec > 0.02 else 0)
 
         tx = SyntheticTransport()
 
@@ -783,12 +1141,9 @@ def test_local_companion_api_security_yaml_import_external_ref_and_401_recovery(
             assert detail["companion"]["message_count"] >= 9
             assert detail["companion"]["directory"]
 
-            # 打开伴随目录复用桌面定位逻辑（符合契约：成功 revealed=True；无目录返回 404 companion_folder_not_ready）
+            # 旧地址不再能触发桌面操作。本机与远端的新地址由房间接口集成测试覆盖。
             opened = client.post(f"/api/jobs/{job}/companion/open-folder", json={})
-            assert opened.status_code == 200
-            assert opened.json()["folder_path"] == detail["companion"]["directory"]
-            assert opened.json()["revealed"] is True
-            assert revealed[-1] == (Path(detail["companion"]["directory"]), False)
+            assert opened.status_code in (404, 405) and not revealed
 
             other_target = store.add_target("live-no-comp", auto_record=True)
             other_job = add_job(
@@ -799,7 +1154,7 @@ def test_local_companion_api_security_yaml_import_external_ref_and_401_recovery(
             )
             assert other_job
             not_ready = client.post(f"/api/jobs/{other_job}/companion/open-folder", json={})
-            assert not_ready.status_code == 404 and not_ready.json()["code"] == "companion_folder_not_ready"
+            assert not_ready.status_code in (404, 405) and not revealed
 
             # external_yaml 外部文件被删时，复核返回 422 credential_invalid（不误报 409 且不卡死事件循环）
             ext_yaml.unlink()

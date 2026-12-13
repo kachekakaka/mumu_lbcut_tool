@@ -14,7 +14,7 @@ import time
 import uuid
 
 import psutil
-from . import recording_archive
+from . import recording_archive, instance_priority, session_ledger
 from src.mvp.room_resolver import ResolvedRoom, RoomStatus
 from src.orchestrator.instance_pool import InstancePool
 from src.orchestrator.models import WorkerLaunchSpec
@@ -129,7 +129,7 @@ class Scheduler:
                  scan_interval_sec: float = 30.0,
                  ended_interval_sec: float = 10.0, auto_scan: bool = True,
                  segment_duration_sec: int = 1800, navigation_timeout_sec: float = 300.0,
-                 require_local_tools: bool = False):
+                 require_local_tools: bool = False, daily_console=None, daily_lock_dir=None):
         from src.worker.room_locator import validate_navigation_timeout
         validate_navigation_timeout(navigation_timeout_sec)
         self.navigation_timeout = navigation_timeout_sec
@@ -145,6 +145,10 @@ class Scheduler:
         self.pool = pool or InstancePool()
         self.handle_factory, self.process_probe = handle_factory, process_probe
         self._lease = HostLease(store.path.with_suffix(".host.lock"))
+        self.boot_id = uuid.uuid4().hex
+        self.observer = None
+        self.test_ended = False
+        self.test_ready = True
         pool_cap = max(8, len(self.preset or ()))
         self._queries = ThreadPoolExecutor(max_workers=2 * pool_cap + 2, thread_name_prefix="scheduler-query")
         self._stoppers = ThreadPoolExecutor(max_workers=pool_cap, thread_name_prefix="scheduler-stop")
@@ -154,6 +158,9 @@ class Scheduler:
         self._replays = {}
         self._media_repairs = {}
         self._archive_future = None
+        from .media_queue import MediaQueue
+        self._checks = MediaQueue(store, clock)
+        self._archive_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="archive")
         self._media_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="interrupted-mp4")
         self._replay_contexts = {}
         self._scan_requested = []
@@ -174,6 +181,19 @@ class Scheduler:
         self.room_queries = None
         try:
             self.store.interrupt_commands(self.clock())
+            previous = store.row("SELECT * FROM isolated_test")
+            if previous:
+                self.test_ended = previous["ended"] is not None
+                if not self.test_ended and (not daily_console or self.preset != {previous["vmindex"]}
+                                           or previous["daily"] != daily_console):
+                    raise ValueError("隔离测试目录只能按原日常控制台和实例续办")
+            if daily_console and not self.test_ended:
+                vmindex, = self.preset
+                self.observer = instance_priority.DailyObserver(daily_console, vmindex, daily_lock_dir)
+                self.test_ready = False
+                with store.transaction() as db:
+                    db.execute("INSERT OR IGNORE INTO isolated_test VALUES(1,?,?,?,?,NULL,NULL)",
+                               (daily_console,vmindex,str(daily_lock_dir or ""),clock()))
             self.room_queries = query_executor or QueryProcesses()
             self.observations = ObservationDispatcher(store, self.room_queries, clock)
             with self.store.transaction() as db:
@@ -182,7 +202,8 @@ class Scheduler:
                     WHEN title_step='fallback_query' THEN 'done' ELSE 'opening_done' END
                     WHERE title_step IN ('opening_wait','opening_query','fallback_query')""")
             self.reconcile()
-            self._start_instance_refresh()
+            if not self.test_ended:
+                self._start_instance_refresh()
         except BaseException:
             try:
                 if self.room_queries:
@@ -191,8 +212,51 @@ class Scheduler:
                 self._queries.shutdown(wait=False, cancel_futures=True)
                 self._stoppers.shutdown(wait=False, cancel_futures=True)
                 self._media_pool.shutdown(wait=False, cancel_futures=True)
+                self._checks.close(time.monotonic())
+                self._archive_pool.shutdown(wait=False, cancel_futures=True)
                 self._lease.close()
             raise
+
+    def _yield_test(self, reason):
+        if not self.observer or self.test_ended:
+            return
+        now = self.clock()
+        with self.store.transaction() as db:
+            db.execute("UPDATE isolated_test SET ended=?,reason=? WHERE ended IS NULL", (now, reason))
+            # 结束的是本轮隔离录制。保留长期自动设置，同时撤销本场意图和伴随采集。
+            db.execute("""UPDATE targets SET suppressed_session=session_key,record_session_key=NULL,
+                control_revision=control_revision+1,updated_at=? WHERE session_key IS NOT NULL""", (now,))
+            jobs = list(db.execute("SELECT id FROM jobs WHERE status IN ('pending','starting','running','stopping')"))
+            for job, in jobs:
+                self.store.request_stop(job, "test_yielded")
+            # 即使没有活跃 Worker，也可能在等旧片复验或下一次派发。
+            sessions = list(db.execute("""SELECT target_id,session_key FROM recording_sessions
+                WHERE status IN ('recording','waiting_archive') AND arrangement_id IS NULL"""))
+            for target, session in sessions:
+                session_ledger.close_session(db, target, session, "test_yielded", now=now)
+        self.test_ended = True
+        self.test_ready = False
+        self._boot_stop.set()
+        self._verifying.clear()
+        self._admissions.clear()
+        self._login_checks.clear()
+        for job, in jobs:
+            if job in self._handles:
+                self._stop_job(job, "test_yielded")
+        logger.info("隔离测试结束，继续文件收尾：%s", reason)
+
+    def _daily_ready(self, force=False):
+        if self.test_ended:
+            return False
+        if self.observer:
+            reason = self.observer.poll(force)
+            if reason:
+                self._yield_test(reason)
+            elif reason == "":
+                self.test_ready = True
+            elif self.observer.failed:
+                self.test_ready = False
+        return self.test_ready
 
     def _drain_events(self):
         for _ in range(2000):
@@ -201,7 +265,7 @@ class Scheduler:
                     self._event_pending = self._events.get_nowait()
                 except queue.Empty:
                     break
-            job_id, event = self._event_pending
+            job_id, event, *attempt = self._event_pending
             if isinstance(event, str):
                 if event:
                     self._replays[job_id] = 0
@@ -224,9 +288,12 @@ class Scheduler:
                 logger.warning("任务 %s 收到无效 Worker 事件：%s", job_id, exc)
                 self._event_pending = None
                 continue
-            if not self.store.record_event(job_id, event, self.clock()):
+            if not instance_priority.record(self.store, job_id, event, self.clock(),
+                                            attempt=attempt[0] if attempt else None):
                 self._event_pending = None
                 continue
+            if event["event"] == "instance_lock" and self.observer:
+                self._daily_ready(force=True)
             if event["event"] in ("worker_failed", "worker_stopped") and event.get("reason") == "recording_write_failed":
                 self._admissions.pop(job_id, None)
                 self.store.request_stop(job_id, "recording_write_failed")
@@ -330,6 +397,8 @@ class Scheduler:
                 with self.store.transaction() as db:
                     db.execute("UPDATE commands SET status='running',started_at=? WHERE id=?", (self.clock(), command["id"]))
                     if kind == "record":
+                        if self.test_ended:
+                            raise ControlError("test_ended", "本轮隔离测试已让位，只续办文件")
                         self.store.validate_subject(kind, subject)
                         result = self.store.existing_record(subject)
                         if result is None or self._pending_needs_refresh(subject):
@@ -345,6 +414,10 @@ class Scheduler:
 
     def _query_results(self):
         for source, meta, subject, result in self.observations.collect():
+            if self.test_ended:
+                if source == "manual":
+                    self.store.complete_command(subject, error_code="test_ended", message="隔离测试已让位")
+                continue
             if source == "verify" and isinstance(subject, tuple):
                 self._admission_result(meta, *subject, result)
                 continue
@@ -373,6 +446,8 @@ class Scheduler:
                 self._launch(job, target, result.room, meta["observed_at"])
 
     def _check_admissions(self):
+        if self.test_ended or not self.test_ready:
+            return
         for job_id, (token, due) in list(self._admissions.items()):
             if self.clock() < due:
                 continue
@@ -386,7 +461,7 @@ class Scheduler:
 
     def _admission_result(self, meta, job_id, token, result):
         waiting = self._admissions.get(job_id)
-        if not waiting or token != waiting[0] or self._shutdown:
+        if not waiting or token != waiting[0] or self._shutdown or not self._daily_ready(force=True):
             return
         self._admissions[job_id] = (token, self.clock() + max(1, self.ended_interval))
         handle = self._handles.get(job_id)
@@ -526,8 +601,15 @@ class Scheduler:
                                  else '身份信息已过期，等待重新查询后开录'), now=self.clock())
                     return
                 db.execute("UPDATE targets SET record_session_key=session_key,suppressed_session=NULL,note=CASE WHEN note LIKE ? THEN NULL ELSE note END,attempts=0,retry_at=0,updated_at=?,control_revision=control_revision+1 WHERE id=?", (NEEDS_FIX + "%", self.clock(), t["id"]))
-                job_id = self.store.create_pending(t["id"], self.clock())
-                self.store.complete_command(command_id, dict(target_id=t["id"], job_id=job_id, outcome="queued"), now=self.clock())
+                self.store._accept_recording(db, t["id"], self.clock())
+                if active and active["status"] == "pending":
+                    job_id = active["id"]
+                    db.execute("UPDATE job_control_versions SET revision=(SELECT control_revision FROM targets WHERE id=?) WHERE job_id=?",
+                               (t["id"], job_id))
+                else:
+                    job_id = None if active else self.store.create_pending(t["id"], self.clock())
+                self.store.complete_command(command_id, dict(target_id=t["id"], job_id=job_id,
+                    outcome="queued" if job_id else "waiting"), now=self.clock())
         except ControlError as exc:
             self.store.complete_command(command_id, error_code=exc.code, message=str(exc), now=self.clock())
 
@@ -587,7 +669,7 @@ class Scheduler:
                 self.discovered_instance_count = len(slots)
             self._refresh_future = None
         self._collect_instance_futures(self._boots, self.store.finish_boot, "自动开机")
-        if self._shutdown or self._refresh_future is not None:
+        if self._shutdown or self.test_ended or self._refresh_future is not None:
             return
         due = self.clock() >= self._next_refresh
         if self.discovered_instance_count is not None:
@@ -605,7 +687,7 @@ class Scheduler:
                       AND t.enabled=0
             )
             SELECT t.*,j.id AS active_id,j.status AS active_status,
-            j.session_key AS active_session,j.stop_reason AS active_stop
+            j.session_key AS active_session,j.room_id AS active_room,j.stop_reason AS active_stop
             FROM candidates c JOIN targets t ON t.id=c.id
             LEFT JOIN jobs j ON j.target_id=t.id
                 AND j.status IN ('pending','starting','running','stopping','needs_reconcile')
@@ -621,10 +703,11 @@ class Scheduler:
                     self._stop_job(active, "target_removed")
                 elif target["trusted_status"] == "ended":
                     self._stop_job(active, "anchor_offline")
-                elif target["session_key"] != target["active_session"]:
+                elif (target["session_key"] != target["active_session"] or
+                      (target["room_id"] and target["active_room"] and target["room_id"] != target["active_room"])):
                     self._stop_job(active, "live_session_changed")
                 continue
-            if self._shutdown or not target["enabled"]:
+            if self._shutdown or self.test_ended or not target["enabled"]:
                 continue
             ready = (target["trusted_status"] == "live" and target["observed_status"] == "live"
                      and self._identity_reason(target) is None
@@ -640,7 +723,7 @@ class Scheduler:
             if job["id"] not in self._handles and job["id"] not in self._waiting_exit and job["id"] not in self._replays:
                 self._verifying.pop(job["id"], None)
                 self.store.finish_job(job["id"], 0, now, True, "cancelled_before_launch")
-        if self._shutdown or self.discovered_instance_count is None:
+        if self._shutdown or self.test_ended or not self.test_ready or self.discovered_instance_count is None:
             return
         # 被新观测淘汰的启动复核留在 starting，下轮重新获取有界查询槽位。
         for job in self.store.rows("SELECT * FROM jobs WHERE status='starting' AND pid IS NULL AND event_log_path IS NULL ORDER BY created_at,rowid"):
@@ -652,6 +735,7 @@ class Scheduler:
                     continue
                 if self.observations.dispatch("verify", target, job["id"]):
                     self._verifying[job["id"]] = True
+        unavailable = set()
         for job in self.store.rows("SELECT * FROM jobs WHERE status='pending' ORDER BY created_at,rowid"):
             target = self.store.row("SELECT * FROM targets WHERE id=?", (job["target_id"],))
             reason = self._identity_reason(target)
@@ -661,19 +745,60 @@ class Scheduler:
                 continue
             if now < target["retry_at"]:
                 continue
-            slot = self.store.row("SELECT * FROM instances WHERE enabled=1 AND status='idle' AND job_id IS NULL ORDER BY vmindex")
-            if not slot:
+            slots = self.store.rows("SELECT * FROM instances WHERE enabled=1 AND status='idle' AND job_id IS NULL ORDER BY vmindex")
+            for slot in slots:
+                vm = slot["vmindex"]
+                if self.observer and vm != self.observer.vmindex:
+                    continue
+                try:
+                    occupied = instance_priority.busy(vm)
+                except (OSError, ValueError):
+                    if self.observer:
+                        self._yield_test("无法核对共享实例锁")
+                        return
+                    occupied = False  # 由实际 Worker 明确上报目录权限错误。
+                if not occupied:
+                    break
+                if self.observer:
+                    self._yield_test("共享实例已被其他进程占用")
+                    return
+                unavailable.add(vm)
+                instance_priority.demand(self.store, job["id"], vm, now)
+            else:
                 break
             if self.store.claim(job["id"], slot["vmindex"], now):
                 if self.observations.dispatch("verify", target, job["id"]):
                     self._verifying[job["id"]] = True
         if not self._boots:
-            vmindex = self.store.claim_boot(now, max(60, self.scan_interval * 2))
+            pending = self.store.row("""SELECT j.id FROM jobs j JOIN targets t ON t.id=j.target_id
+                WHERE j.status='pending' AND t.retry_at<=? AND t.enabled=1 AND t.session_key=j.session_key
+                ORDER BY j.created_at,j.rowid LIMIT 1""", (now,))
+            if not pending:
+                return
+            for slot in self.store.rows("""SELECT vmindex FROM instances WHERE enabled=1 AND status='offline'
+                    AND job_id IS NULL AND reason IN ('android_not_started','launch_failed') AND boot_retry_at<=?""",
+                    (now,)):
+                vm = slot["vmindex"]
+                try:
+                    if not instance_priority.busy(vm):
+                        continue
+                except (OSError, ValueError):
+                    unavailable.add(vm)
+                    continue
+                if self.observer:
+                    self._yield_test("共享实例已被其他进程占用")
+                    return
+                unavailable.add(vm)
+                instance_priority.demand(self.store, pending["id"], vm, now)
+            vmindex = self.store.claim_boot(now, max(60, self.scan_interval * 2), unavailable=unavailable)
             if vmindex is not None:
+                if self.observer and (vmindex != self.observer.vmindex or not self._daily_ready(force=True)):
+                    self.store.finish_boot(vmindex, False, now, cancelled=True)
+                    return
                 self._boots[vmindex] = self._queries.submit(self.pool.boot_instance, vmindex, self._boot_stop)
 
     def _launch(self, job: dict, target: dict, room: ResolvedRoom, observed_at=None):
-        if self._shutdown:
+        if self._shutdown or not self._daily_ready(force=True):
             return
         job_id = job["id"]
         reason = self._identity_reason(target)
@@ -682,12 +807,19 @@ class Scheduler:
         if reason:
             self.store.defer_start(job_id, self.clock(), reason)
             return
-        journal = self.store.path.parent / "events" / f"{job_id}.ndjson"
+        attempt = self.store.row("SELECT COALESCE(MAX(attempt),0)+1 n FROM launch_attempts WHERE job_id=?",
+                                 (job_id,))["n"]
+        journal = self.store.path.parent / "events" / f"{job_id}-{attempt:04d}.ndjson"
         key = (job["target_id"], job["session_key"])
         saved = self.store.row("""SELECT COALESCE(
             (SELECT recording_root FROM recording_sessions WHERE target_id=? AND session_key=?),
             (SELECT recording_root FROM jobs WHERE target_id=? AND session_key=? AND recording_root IS NOT NULL
              ORDER BY created_at,rowid LIMIT 1)) AS root""", (*key, *key))["root"]
+        if not saved:
+            bound = self.store.row("""SELECT recording_root FROM recording_sessions
+                WHERE target_id=? AND room_id=? AND anchor_uid=? AND recording_root IS NOT NULL
+                ORDER BY started_at LIMIT 1""", (job["target_id"], room.room_id, room.anchor_uid))
+            saved = bound and bound["recording_root"]
         root = Path(saved) if saved else self.output_dir
         staging = root / "_录制中"
         try:
@@ -715,10 +847,11 @@ class Scheduler:
                                (room.room_id, str(journal), self.clock(), str(root), job_id))
             if not saved.rowcount:
                 return
-            db.execute("INSERT INTO recording_admissions VALUES(?,?,?,?,?,?)",
-                       (job_id, room.room_id, room.anchor_uid, room.nickname, room.web_rid,
-                        self.clock() if observed_at is None else observed_at))
-        handle = self.handle_factory(spec=spec, on_event=lambda event, key=job_id: self._events.put_nowait((key, event)))
+            admission = [room.room_id, room.anchor_uid, room.nickname, room.web_rid,
+                         self.clock() if observed_at is None else observed_at]
+            db.execute("""INSERT INTO launch_attempts(job_id,attempt,vmindex,journal,admission,started)
+                       VALUES(?,?,?,?,?,?)""", (job_id,attempt,job["vmindex"],str(journal),json.dumps(admission),self.clock()))
+        handle = self.handle_factory(spec=spec, on_event=lambda event: self._events.put_nowait((job_id, event, attempt)))
         self._handles[job_id] = handle
         try:
             handle.start()
@@ -730,6 +863,8 @@ class Scheduler:
                 self._handles.pop(job_id, None)
                 # 启动失败计入失败次数，使退避间隔逐次加长。
                 with self.store.transaction() as db:
+                    db.execute("UPDATE launch_attempts SET ended=?,reason=? WHERE job_id=? AND attempt=?",
+                               (self.clock(), str(exc), job_id, attempt))
                     db.execute("UPDATE targets SET attempts=attempts+1 WHERE id=?", (target["id"],))
                 self.store.finish_job(job_id, 30, self.clock(), True, f"launch_failed: {exc}")
         else:
@@ -810,7 +945,7 @@ class Scheduler:
                     except ValueError as exc:
                         logger.warning("任务 %s 日志字节 %s 无效：%s", job_id, offset, exc)
                     else:
-                        self.store.record_event(job_id, event, self.clock(), replay=True)
+                        instance_priority.record(self.store, job_id, event, self.clock(), replay=True)
                     self._replays[job_id] = offset = stream.tell()
                 else:
                     return
@@ -829,13 +964,31 @@ class Scheduler:
 
     def _finish_recording(self, job_id, code, context, media_future=None):
         job = self.store.row("SELECT * FROM jobs WHERE id=?", (job_id,))
+        result = instance_priority.finish(self.store, job_id, self.clock(), code, bool(self.observer))
+        if result:
+            self._forget_worker(job_id)
+            if result == "busy" and self.observer:
+                self._yield_test("共享实例取锁竞争失败")
+            return
         try:
             if media_future is not None:
                 media_future.result()
-            elif job["recording_root"]:
-                self._media_repairs[job_id] = (self._media_pool.submit(
-                    recording_archive.recover_recording, self.store, job_id, self.clock()), code, context)
-                return
+            elif job["recording_root"] and (
+                    context or not self.store.row("SELECT 1 FROM segment_checks WHERE job_id=?", (job_id,)) or
+                    self.store.row("SELECT 1 FROM segments WHERE job_id=? AND status='started'", (job_id,))):
+                # 已确认进程退出。异常抢救只占文件工作，不再保留实例预留。
+                needs_recovery = self.store.row("SELECT 1 FROM segments WHERE job_id=? AND status='started'", (job_id,))
+                if (job["status"] != "archive_failed" and self.process_probe(job) == "absent"
+                        and (needs_recovery or context)):
+                    self.store.defer_archive(job_id, self.clock(), code, context, "等待遗留原片对账")
+                    if self._shutdown:
+                        self._forget_worker(job_id)
+                        return
+                if not self._shutdown and (not code or needs_recovery or context or
+                        self.store.row("SELECT 1 FROM events WHERE job_id=? AND kind='capture_session'", (job_id,))):
+                    self._media_repairs[job_id] = (self._media_pool.submit(
+                        self._recover_files, job_id, self.clock()), code, context)
+                    return
             self.store.finish_worker(job_id, self.clock(), code, context)
         except sqlite3.Error:
             raise  # 存储故障仍由主控保护事务和事件日志。
@@ -849,6 +1002,14 @@ class Scheduler:
         self._media_repairs.pop(job_id, None)
         self._forget_worker(job_id)
 
+    def _recover_files(self, job_id, now):
+        from src.worker.executor import media_cancel
+        token = media_cancel.set(self._checks.cancel)
+        try:
+            recording_archive.recover_recording(self.store, job_id, now)
+        finally:
+            media_cancel.reset(token)
+
     def diagnostic_control(self, job_id, **options):
         handle = self._handles.get(job_id)
         if handle and not self._shutdown and job_id not in self._closing:
@@ -856,6 +1017,9 @@ class Scheduler:
         return None
 
     def _archive_tick(self):
+        if self._shutdown:
+            return
+        self._checks.tick(self._handles.keys() - self._replays.keys())
         if self._archive_future is not None:
             if not self._archive_future.done():
                 return
@@ -870,13 +1034,17 @@ class Scheduler:
             WHERE s.archive_state IN ('preparing','pending','published','review_preparing','review_pending','review_published')
             AND (f.retry_at IS NULL OR f.retry_at<=?)
             AND (s.archive_state IN ('preparing','review_preparing') OR
+                 EXISTS (SELECT 1 FROM segment_checks c WHERE c.job_id=s.job_id
+                     AND c.segment_index=s.segment_index AND c.phase='reviewing') OR
                  (s.status<>'aborted' AND s.archive_state IN ('pending','published')) OR j.status IN
             ('finished','finished_with_warnings','failed','cancelled')) LIMIT 1""", (time.time(),)):
-            self._archive_future = self._media_pool.submit(
-                recording_archive.publish, self.store, scheduled=True, now=self.clock()
+            self._archive_future = self._archive_pool.submit(
+                recording_archive.publish, self.store, scheduled=True, clock=self.clock
             )
 
     def tick(self):
+        if not self._shutdown:
+            self._daily_ready()
         self._collect()
         self._archive_tick()
         if self._shutdown:
@@ -884,12 +1052,14 @@ class Scheduler:
         self._commands()
         self._query_results()
         self._check_admissions()
-        self._check_login_status()
+        if not self.test_ended:
+            self._check_login_status()
         for job in self.store.rows("SELECT id FROM jobs WHERE reconcile_requested=1"):
             self.reconcile(job["id"])
             with self.store.transaction() as db:
                 db.execute("UPDATE jobs SET reconcile_requested=0 WHERE id=?", (job["id"],))
-        self._scan()
+        if not self.test_ended:
+            self._scan()
         self._instances()
         self._watch_old_workers()
         for job_id in list(self._replays):
@@ -898,13 +1068,16 @@ class Scheduler:
         self._reconcile_targets()
         self._dispatch()
         self._collect()
-        self._session_titles()
+        if not self.test_ended:
+            self._session_titles()
 
     def close(self, timeout_sec: float = 70.0, *, preserve_ledger=False):
         """即使存储故障也先收尾本主控的子进程，不碰其他任务。"""
         if self._closed:
             return
         self._shutdown = True
+        deadline = time.monotonic() + timeout_sec
+        self._checks.cancel.set()
         self._boot_stop.set()
         shutdown_errors = []
         query_cleanup = ThreadPoolExecutor(max_workers=1, thread_name_prefix="query-cleanup")
@@ -936,7 +1109,6 @@ class Scheduler:
                 shutdown_errors.append(str(exc))
                 if job_id not in self._closing:
                     self._closing[job_id] = self._stoppers.submit(self._handles[job_id].stop, 60.0)
-        deadline = time.monotonic() + timeout_sec
         try:
             while (self._closing or (self._media_repairs and not preserve_ledger)) and time.monotonic() < deadline:
                 if not preserve_ledger:
@@ -970,13 +1142,12 @@ class Scheduler:
             if not preserve_ledger:
                 try:
                     if self._archive_future is not None:
-                        self._archive_future.result()
-                    recording_archive.publish(self.store, now=self.clock())
+                        self._archive_future.result(timeout=max(0, deadline-time.monotonic()))
                 except Exception as exc:
                     shutdown_errors.append(str(exc))
         finally:
             try:
-                query_closed.result(timeout=6)
+                query_closed.result(timeout=max(0, min(6, deadline-time.monotonic())))
             except Exception as exc:
                 shutdown_errors.append(str(exc))
             query_cleanup.shutdown(wait=False)
@@ -984,7 +1155,7 @@ class Scheduler:
             for vmindex, future in list(self._boots.items()):
                 future.cancel()
                 try:
-                    ok = False if future.cancelled() else bool(future.result())
+                    ok = False if future.cancelled() else bool(future.result(timeout=max(0, deadline-time.monotonic())))
                 except Exception:
                     logger.exception("停服收取实例 %s 开机结果失败", vmindex)
                     ok = False
@@ -995,9 +1166,13 @@ class Scheduler:
                         shutdown_errors.append(str(exc))
                 self._boots.pop(vmindex)
             self._queries.shutdown(wait=False, cancel_futures=True)
-            self._media_pool.shutdown(wait=True, cancel_futures=True)
+            self._checks.close(deadline)
+            self._archive_pool.shutdown(wait=False, cancel_futures=True)
+            self._media_pool.shutdown(wait=False, cancel_futures=True)
             self._stoppers.shutdown(wait=False, cancel_futures=True)
             self._lease.close()
             self._closed = True
+            if self.observer:
+                self.observer.client.close()
         if shutdown_errors:
             raise RuntimeError("调度收尾存在异常，日志与状态保留: " + "; ".join(dict.fromkeys(shutdown_errors)))

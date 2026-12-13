@@ -133,6 +133,7 @@ def install_companion_api(app, config, manager):
 
     @router.post("/credential")
     async def set_credential(body: CredentialUpdatePayload):
+        version = manager.credentials.version
         source_path: str | None = None
         if body.mode == "inline":
             cookie = sanitize_cookie(body.cookie or "")
@@ -145,6 +146,7 @@ def install_companion_api(app, config, manager):
         account = await verify_cookie_live(cookie, manager.transport)
         saved = await asyncio.to_thread(
             manager.credentials.save_verified,
+            expected_version=version,
             mode=body.mode,
             cookie=None if body.mode == "external_yaml" else cookie,
             source_path=source_path,
@@ -155,7 +157,7 @@ def install_companion_api(app, config, manager):
 
     @router.delete("/credential")
     async def delete_credential():
-        cleared = await asyncio.to_thread(manager.credentials.clear)
+        cleared = await asyncio.to_thread(manager.credentials.clear, expected_version=manager.credentials.version)
         manager.notify_credential_updated()
         return {"credential": cleared}
 
@@ -166,17 +168,19 @@ def install_companion_api(app, config, manager):
             raise CredentialError("credential_unconfigured", "尚未配置本机网页采集凭据", status=409)
         if not loaded.cookie:
             detail = loaded.last_error or "当前网页采集凭据不可读或已失效，请重新配置"
-            manager.gate.mark_credential_invalid(detail, persist=False)
+            if loaded.version == manager.credentials.version:
+                manager.gate.mark_credential_invalid(detail, persist=False, version=loaded.version)
             raise CredentialError("credential_invalid", detail, status=422)
         try:
             account = await verify_cookie_live(loaded.cookie, manager.transport)
         except CredentialError as exc:
             if exc.code == "credential_invalid":
-                await asyncio.to_thread(manager.credentials.mark_invalid, str(exc))
-                manager.gate.mark_credential_invalid(str(exc), persist=False)
+                await asyncio.to_thread(manager.credentials.mark_invalid, str(exc), expected_version=loaded.version)
+                manager.notify_credential_updated()
             raise
         saved = await asyncio.to_thread(
             manager.credentials.save_verified,
+            expected_version=loaded.version,
             mode=loaded.mode,
             cookie=None if loaded.mode == "external_yaml" else loaded.cookie,
             source_path=loaded.source_path,

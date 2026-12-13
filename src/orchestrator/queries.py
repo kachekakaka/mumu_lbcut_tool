@@ -9,6 +9,7 @@ from src.companion.credentials import CredentialStore
 from src.orchestrator.storage import ACTIVE, NEEDS_FIX, ControlError
 from src.orchestrator.reasons import reason_object
 from src.orchestrator import recording_archive, recording_review
+from .playback import finite_time, interrupted_playback
 
 ACTIVE_SQL = "('pending','starting','running','stopping','needs_reconcile')"
 TARGET_SQL = f"""SELECT t.*, COALESCE(cs.enabled,0) companion_enabled, j.id active_job_id,j.status active_job_status,
@@ -19,7 +20,9 @@ TARGET_SQL = f"""SELECT t.*, COALESCE(cs.enabled,0) companion_enabled, j.id acti
  (SELECT COALESCE(ended_at,created_at) FROM jobs f WHERE f.target_id=t.id AND f.exit_code=9 ORDER BY ended_at DESC,id DESC LIMIT 1) fix_at,
  (t.record_session_key IS NOT NULL AND t.record_session_key=t.session_key) recording_intent,
  (t.suppressed_session IS NOT NULL AND t.suppressed_session=t.session_key) suppressed,
- CASE WHEN t.note LIKE 'needs_fix: %' THEN substr(t.note,12) ELSE NULL END needs_fix_reason
+ CASE WHEN t.note LIKE 'needs_fix: %' THEN substr(t.note,12)
+      WHEN t.trusted_status='live' AND t.suppressed_session IS NOT t.session_key
+      THEN (SELECT reason FROM recording_blocks WHERE target_id=t.id) END needs_fix_reason
  FROM targets t LEFT JOIN companion_settings cs ON cs.target_id=t.id LEFT JOIN jobs j ON j.target_id=t.id AND j.status IN {ACTIVE_SQL}"""
 TARGET_VIEW = f"""WITH base AS ({TARGET_SQL}), targets_view AS (SELECT *,
  (recording_intent AND attempts>0 AND failure_at IS NOT NULL AND NOT suppressed AND needs_fix_reason IS NULL
@@ -68,7 +71,7 @@ SEGMENT_SQL = """SELECT s.*,j.target_id,j.recording_root,t.nickname,t.raw target
    AND json_extract(e.payload,'$.file_path')=s.raw_path ORDER BY e.rowid LIMIT 1)
  LEFT JOIN events terminal ON terminal.rowid=(
    SELECT e.rowid FROM events e WHERE s.status IN ('aborted','tail_pending')
-   AND e.job_id=s.job_id AND e.kind IN ('segment_aborted','segment_tail_candidate')
+   AND e.job_id=s.job_id AND e.kind IN ('segment_aborted','segment_tail_candidate','segment_handed_off')
    AND json_extract(e.payload,'$.segment_index')=s.segment_index
    AND json_extract(e.payload,'$.run_id') IS j.worker_run_id
    AND json_extract(e.payload,'$.file_path')=s.terminal_path
@@ -149,11 +152,6 @@ def job_object(row):
     return data
 
 
-def finite_time(value):
-    """未知时间投影为空；不能让单条异常风险拖垮整个响应。"""
-    return value if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else None
-
-
 def quality_flags(risks, origin=None, duration=None, approximate=False):
     result = []
     for risk in risks:
@@ -187,39 +185,7 @@ def quality_flags(risks, origin=None, duration=None, approximate=False):
     return result
 
 
-def interrupted_playback(row, terminal, measured):
-    """只展示已封口的同一份文件的双轨证据。查询不启动媒体工具。"""
-    media = measured if measured is not None else terminal
-    if row['measurement_conflict']:
-        return 'conflict', None
-    if media.get('validation_error') or str(terminal.get('reason', '')).startswith('validation_'):
-        return 'failed', None
-    identity = media.get('decoded_file')
-    duration = finite_time(media.get('duration_sec'))
-    if not (isinstance(identity, list) and len(identity) == 4 and all(type(i) is int for i in identity)
-            and duration and duration > 0 and row['recording_root']):
-        return 'pending', None
-    if row['archive_state'] in recording_review.SAVED_STATES:
-        file = row['archive_path']
-    else:
-        file = row['file_path'] if row['archive_state'] == 'archived' else row['terminal_path']
-    if not file:
-        return 'missing', None
-    path = Path(file)
-    root = Path(row['recording_root'])
-    if not path.is_relative_to(root) or not root.is_absolute():
-        return 'changed', None
-    try:
-        if recording_archive.identity(path) != identity:
-            return 'changed', None
-    except FileNotFoundError:
-        return 'missing', None
-    except (OSError, ValueError, RuntimeError):
-        return 'changed', None
-    return 'verified', duration
-
-
-def segment_object(row):
+def segment_object(row, db=None):
     data = fields(row, "job_id,target_id,nickname,target_raw,segment_index,status,file_path,duration_sec,file_size_mb,is_final,reason,created_at,started_at,ended_at,updated_at")
     data["is_final"] = bool(data["is_final"])
     data["saved_offline_tail"] = bool(row["saved_offline_tail"])
@@ -261,6 +227,58 @@ def segment_object(row):
     if (row['resumed_index'] and row['status'] == 'aborted' and not review
             and not any(r['flag'] in ('identity_unconfirmed','identity_mismatch') for r in data['quality_flags'])):
         data['resumed_index'] = row['resumed_index']
+    if db is not None:
+        from . import segment_checks, media_queue
+        check = segment_checks.get(db, (row["job_id"], row["segment_index"]))
+        history = segment_checks.history(db, check)
+        phase = check["phase"]
+        if history or phase:
+            actions = []
+            issue = None
+            if history:
+                check = segment_checks.historical_source(check, history)
+                issue = media_queue.available(check)
+                if not issue:
+                    actions.append("recheck")
+            if phase in ("ready","running","retry","validated"):
+                actions.append("mark-review")
+                if check["origin"] == "automatic":
+                    data["file_path"] = check["source"]
+            if phase == "archived":
+                issue = segment_checks.proof_error(db, check, archived=True)
+                if row["status"] == "aborted":
+                    terminal = json.loads(check["handoff"])
+                    result = json.loads(check["decoded"])
+                    state, duration = interrupted_playback(row, {},
+                        dict(decoded_file=result["identity"],duration_sec=result["duration"]))
+                    data.update(playback_state=state, playable_duration_sec=duration,
+                                interruption_reason=reason_object(terminal.get("interruption_reason")))
+            elif phase and data.get("playback_state") == "failed":
+                data.update(playback_error=None,playback_state="pending")
+            if phase in ("ready","running","retry","validated","publishing","review"):
+                issue = media_queue.available(check)
+            if phase == "held" and check["origin"] == "manual":
+                issue = media_queue.available(check)
+                if not issue:
+                    data["file_path"] = check["source"]
+            label = {"ready":"等待校验","running":"正在校验","retry":"等待复验",
+                     "validated":"归档失败" if check["last_error"] else "等待归档" if check["verdict"] else "等待尾片判定",
+                     "publishing":"归档失败" if check["last_error"] else "正在归档",
+                     "review":"待核对","reviewing":"待核对","held":"待核对","archived":"已归档"}.get(phase,"待核对")
+            data["verification"] = dict(state=phase or "historical", label=label, actions=actions,
+                version=check["version"] or 0, attempt=check["attempt"] or 0, attempted_at=check["attempted_at"],
+                origin=check["origin"], next_at=check["due"] or None, source=check["source"], unavailable=issue,
+                first=json.loads(check["first_error"] or "null"), latest=json.loads(check["last_error"] or "null"),
+                cleanup=json.loads(check["cleanup_error"] or "null"), trace=json.loads(check["trace"] or "[]"),
+                detail=check["detail"] or row["reason"], original_reason=check["original_reason"])
+            if check["first_error"]:
+                previous = db.execute("""SELECT result FROM check_history WHERE job_id=? AND segment_index=?
+                    AND json_type(result,'$.cleanup')='object' ORDER BY attempt DESC LIMIT 1""",
+                    (row["job_id"], row["segment_index"])).fetchone()
+                if previous:
+                    data["verification"]["previous_cleanup"] = json.loads(previous[0])["cleanup"]
+            if issue:
+                data.update(file_hint=issue, file_path=None)
     return data
 
 
@@ -292,7 +310,7 @@ def segment_group_page(db, where, values, limit, offset, now):
         sql = SEGMENT_SQL + where + (" AND " if where else " WHERE ")
         sql += f"s.job_id IN ({placeholders}) ORDER BY s.job_id,s.segment_index"
         for row in db.execute(sql, (*values, *groups)):
-            groups[row["job_id"]]["segments"].append(segment_object(row))
+            groups[row["job_id"]]["segments"].append(segment_object(row, db))
     return result
 
 
@@ -334,7 +352,7 @@ class Queries:
                 if filters.get(key) is not None:
                     condition("j." + key + "=?", filters[key])
         else:
-            sql, order, convert = SEGMENT_SQL, "sort_time DESC,s.job_id DESC,s.segment_index DESC", segment_object
+            sql, order, convert = SEGMENT_SQL, "sort_time DESC,s.job_id DESC,s.segment_index DESC", lambda r: segment_object(r, db)
             for key in ("target_id", "job_id", "status"):
                 if filters.get(key) is not None:
                     if key == "status" and filters[key] in ("finished", "aborted"):
@@ -365,7 +383,7 @@ class Queries:
             row = db.execute(SEGMENT_SQL + " WHERE s.job_id=? AND s.segment_index=?", (job_id, segment_index)).fetchone()
             if not row:
                 raise ControlError("segment_not_found", "切片记录不存在", 404)
-            return segment_object(row)
+            return segment_object(row, db)
 
     def job(self, key):
         with self.store.read_snapshot() as db:
@@ -373,6 +391,22 @@ class Queries:
             if not row:
                 raise ControlError("job_not_found", "任务不存在", 404)
             data = job_object(row)
+            from . import session_ledger
+            session = db.execute("SELECT * FROM recording_sessions WHERE target_id=? AND session_key=?",
+                                 (row["target_id"],row["session_key"])).fetchone()
+            data["posting_decision"] = session_ledger.manual_reason(db, session) if session else None
+            data["account_expired"] = bool(db.execute(
+                "SELECT 1 FROM events WHERE job_id=? AND kind='account_expired'", (key,)).fetchone())
+            timing = db.execute("SELECT * FROM instance_waits WHERE job_id=?", (key,)).fetchone()
+            if timing:
+                data["instance_wait"] = dict(timing, seconds=(timing["first_media"]-timing["requested"]
+                                             if timing["first_media"] is not None else None))
+            data["file_progress"] = dict(db.execute("""SELECT
+                count(*) FILTER (WHERE phase NOT IN ('archived','held')) AS pending,
+                min(created) FILTER (WHERE phase NOT IN ('archived','held')) AS oldest,
+                sum(COALESCE(json_extract(work_id,'$[2]'),0)) AS work_bytes,
+                min(free_bytes) AS free_bytes, count(cleanup_error) AS cleanup
+                FROM segment_checks WHERE job_id=?""", (key,)).fetchone())
             data["diagnostics"] = json.loads(row["heartbeat_json"] or "{}").get("diagnostics")
             comp_setting = db.execute("SELECT enabled FROM companion_settings WHERE target_id=?", (row["target_id"],)).fetchone()
             comp_session = db.execute(
@@ -423,7 +457,10 @@ class Queries:
     def log(self, key, lines=200):
         self.job(key)
         root = (self.store.path.parent / "events").resolve()
-        path = (root / (key + ".log")).resolve()
+        latest = self.store.row("SELECT MAX(attempt) AS n FROM launch_attempts WHERE job_id=?", (key,))["n"]
+        # 历史任务只有任务号。按登记的尝试号构造文件名，绝不从请求或库中读取任意路径。
+        name = f"{key}-{latest:04d}.log" if latest is not None else f"{key}.log"
+        path = (root / name).resolve()
         if not path.is_relative_to(root):
             raise ControlError("invalid_log_path", "日志路径越界", 400)
         base = dict(job_id=key, available=False, text="", returned_lines=0, truncated=False, reason=None)

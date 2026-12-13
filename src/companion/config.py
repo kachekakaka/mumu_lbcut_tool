@@ -6,6 +6,7 @@ import math
 import os
 from pathlib import Path
 import tempfile
+from src.temp_cleanup import discard_temp
 
 CONFIG_FILENAME = "companion_config.json"
 
@@ -86,5 +87,5 @@ def save_companion_config(data_dir: Path, config: CompanionConfig) -> CompanionC
             os.fsync(stream.fileno())
         os.replace(tmp_path, target)
     finally:
-        tmp_path.unlink(missing_ok=True)
+        discard_temp(tmp_path)
     return validated

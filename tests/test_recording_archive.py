@@ -265,6 +265,29 @@ def test_orphan_fragment_repair_before_publication(tmp_path, media_tools, valid_
         store.close()
 
 
+def test_review_files_share_notice_across_frozen_session_keys(tmp_path):
+    from src.orchestrator import recording_review
+    store = Store(tmp_path/'work.db')
+    try:
+        target = store.add_target('live-a')
+        for i in range(2):
+            job = add_job(store, target, room(), STARTED + i * 30)
+            review_clip(store, job, capture(store, job, tmp_path/'recordings'), 1)
+            finish_worker(store, job, STARTED + i * 30 + 10)
+            archive.publish(store)
+            # 补录使用另一内部键，目录仍由录像根、UID 和房号确定。
+            with store.transaction() as db:
+                db.execute("UPDATE targets SET session_key='room:1200:next' WHERE id=?", (target,))
+        archive.publish(store)
+        notes = list(tmp_path.rglob(recording_review.SUMMARY))
+        assert len(notes) == 1
+        text = notes[0].read_text('utf8')
+        assert text.count('第 001 片') == text.count('第 002 片') == 1
+        assert {r['archive_state'] for r in store.rows('SELECT * FROM segments')} == {'review_saved'}
+    finally:
+        store.close()
+
+
 def review_clip(store, job, directory, index):
     from test_session_deliveries import emit
     raw = directory / f'part_{index:06d}.mp4'

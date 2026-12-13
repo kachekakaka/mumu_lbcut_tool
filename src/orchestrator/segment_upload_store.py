@@ -3,7 +3,7 @@
 import json
 from uuid import uuid4
 
-from .session_ledger import gather_evidence
+from .session_ledger import gather_evidence, check_version, prior_order
 from .upload_platform import BridgeError
 
 
@@ -65,7 +65,9 @@ def check_session(db, key, evidence):
     clips, problem = gather_evidence(db, session)
     active = db.execute("""SELECT 1 FROM jobs WHERE target_id=? AND session_key=?
         AND status IN ('pending','starting','running','stopping','needs_reconcile','archive_failed')""", key).fetchone()
-    if active or problem or clips != evidence:
+    unfinished = db.execute("""SELECT 1 FROM segments s JOIN jobs j ON j.id=s.job_id
+        WHERE j.target_id=? AND j.session_key=? AND s.archive_state IS NOT 'archived'""", key).fetchone()
+    if active or unfinished or problem or clips != evidence:
         raise BridgeError("segment_changed", problem or "本场切片台账发生变化")
     return session
 
@@ -108,10 +110,19 @@ class DeliveryStore:
         ])
         return record_id
 
-    def freeze_session(self, key, deployment, frozen):
+    def freeze_session(self, key, deployment, frozen, checked):
+        from . import session_ledger
         parts = [(clip["job_id"], clip["segment_index"]) for clip in frozen["clips"]]
         with self.ledger.transaction() as db:
+            setting = db.execute("SELECT * FROM posting_settings WHERE target_id=?", (key[0],)).fetchone()
+            if (not setting or not setting["enabled"] or setting["binding"] != checked["binding"]
+                    or check_version(db, key) != checked["check_version"] or session_ledger.unresolved(db, key)):
+                raise BridgeError("posting_stopped", "本次核对已失效")
             session = check_session(db, key, frozen["evidence"])
+            if session["binding"] != checked["binding"] or session["evidence"] != checked["evidence"]:
+                raise BridgeError("posting_stopped", "本次核对已失效")
+            if not session["arrangement_id"] and prior_order(db, session):
+                raise BridgeError("arrangement_conflict", "本场已有冻结清单，补录片请人工核对")
             if session["arrangement_id"]:
                 return session["arrangement_id"]
             # 每次查询只绑定少量参数，长场次的分片数不受 SQLite 参数上限影响。
@@ -182,7 +193,12 @@ class DeliveryStore:
             if current["stopped"] or current["rejected"] or current["task_id"]:
                 return False
             if row["auto_target"]:
-                check_session(db, (row["auto_target"], row["auto_session"]), frozen["evidence"])
+                if current["sent"]:
+                    return False
+                session = check_session(db, (row["auto_target"], row["auto_session"]), frozen["evidence"])
+                if session["arrangement_id"] != row["id"] or not db.execute(
+                        "SELECT 1 FROM posting_settings WHERE target_id=? AND enabled=1", (row["auto_target"],)).fetchone():
+                    return False
             else:
                 clip = frozen["clips"][0]
                 if current_clip(clip["job_id"], clip["segment_index"]) != clip:

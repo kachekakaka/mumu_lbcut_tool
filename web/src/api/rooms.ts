@@ -10,6 +10,9 @@ export interface RoomListItem {
   nickname: string | null
   web_rid: string | null
   is_live: boolean
+  finalizing: boolean
+  pending_segments?: number
+  pending_reason?: string | null
   state: string
   started_at: number | null
   ended_at: number | null
@@ -36,6 +39,8 @@ export interface RoomBucket {
 }
 
 export interface RoomSegmentSpan {
+  segment_kind: 'normal' | 'aborted' | 'review'
+  position_unavailable_reason: string | null
   session_index: number | null
   file_name: string
   started_at: number | null
@@ -75,6 +80,9 @@ export interface RoomSummaryResponse {
     nickname: string | null
     web_rid: string | null
     is_live: boolean
+    finalizing: boolean
+    pending_segments?: number
+    pending_reason?: string | null
     state: string
     directory_ready: boolean
     started_at: number | null
@@ -136,6 +144,7 @@ export interface GiftSummary {
 }
 
 export interface SegmentRef {
+  segment_kind: RoomSegmentSpan['segment_kind']
   session_index: number | null
   file_name: string
   offset_sec: number

@@ -291,6 +291,9 @@ def test_console_rechecks_home_before_reentering(monkeypatch, tmp_path, valid_me
             requests.append(token)
             if h.pipelines:
                 assert len(routes) == 1
+                if windows == 'OO':
+                    assert h.pipelines[0].stopped and token != requests[0]
+                    return [c.config.job_id, c.config.session_key, token]
                 if len(requests) <= 4:
                     assert len(h.pipelines) == 1 and h.pipelines[0].alive
                 if len(requests) == 2:
@@ -333,14 +336,17 @@ def test_console_rechecks_home_before_reentering(monkeypatch, tmp_path, valid_me
     assert {e['job_id'] for e in events} == {c.config.job_id}
     assert not any(e['event'] == 'overlay_recovery' for e in events)
     terminals = assert_paired(events)
-    assert terminals[-1]['event'] == 'segment_finished' and terminals[-1]['is_final']
+    assert terminals[-1]['event'] == 'segment_handed_off' and terminals[-1]['is_final']
+    assert terminals[-1]['closed'] and not terminals[-1]['interruption_reason']
     if stop_reason:
         assert events[-1]['reason'] == stop_reason and len(h.pipelines) == 1
     else:
         assert len(h.pipelines) == (2 if after_admission == 'HL' else expected_routes)
-        assert [e for e in events if e['event'] == 'segment_finished'][-1]['room_identity_status'] == 'verified'
+        assert terminals[-1]['room_identity_status'] == 'verified'
     if after_admission or stop_reason:
         assert requests[0] != requests[1] == requests[2] == requests[3]
+    elif windows == 'OO':
+        assert len(set(requests)) == 2
     else:
         assert len(requests) == 1
 

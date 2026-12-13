@@ -283,7 +283,14 @@ def test_task_archive_error_rolls_back_and_retries_without_claiming_slot(tmp_pat
             assert store.row("SELECT status FROM jobs WHERE id=?", (job,))['status'] == 'archive_failed'
             assert '第 1 片归档失败' in Queries(store).job(job)['archive_problem']
             assert store.row("SELECT status FROM instances")['status'] == 'idle'
+            # 已退出但原录像根不可达时保留意图，不能向新位置排队。
+            away = tmp_path/'未挂载'
+            source.parents[4].rename(away)
             assert store.create_pending(target, STARTED+50) is None
+            away.rename(tmp_path/'录像')
+            from console_helpers import observe_room
+            for ts in (STARTED+51, STARTED+55):
+                observe_room(store, target, ResolvedRoom("live-a", RoomStatus.ENDED, "1200"), ts)
             assert source.is_file()
         other = add_job(store, store.add_target('live-b'), room(number='1300'), STARTED+50)
         with store.transaction() as db:
@@ -318,6 +325,28 @@ def test_task_archive_error_rolls_back_and_retries_without_claiming_slot(tmp_pat
     finally:
         scheduler.close()
         store.close()
+
+
+def test_archive_retry_allows_safe_continuation(tmp_path, valid_media):
+    with closing(Store(tmp_path/'state.db')) as store:
+        target, old, source = prepare(store, tmp_path/'录像', valid_media)
+        store.defer_archive(old, STARTED+43, 0, '', '结算失败')
+        from console_helpers import observe_room
+        observe_room(store, target, room(), STARTED+45)
+        ids = {store.create_pending(target, STARTED+50) for _ in range(3)}
+        assert None not in ids and len(ids) == 1
+        new = ids.pop()
+        assert store.claim(new, 1, STARTED+51)
+        with store.transaction() as db:
+            db.execute("INSERT INTO recording_admissions SELECT ?,room_id,anchor_uid,nickname,web_rid,observed_at FROM recording_admissions WHERE job_id=?", (new, old))
+        path = capture(store, new, tmp_path/'录像')/'part_000001.mp4'
+        path.write_bytes(b"002")
+        emit(store, new, 'segment_started', STARTED+52, segment_index=1, file_path=str(path), room_identity_status='verified')
+        store.finish_worker(old, STARTED+55, 0)
+        recording_archive.publish(store)
+        assert store.row("SELECT job_id FROM instances")['job_id'] == new
+        assert [s['session_index'] for s in store.rows("SELECT * FROM segments ORDER BY rowid")] == [1, 2]
+        assert store.row("SELECT status FROM recording_sessions")['status'] == 'recording'
 
 
 def test_storage_failure_and_unconfirmed_old_process(tmp_path, valid_media, monkeypatch):

@@ -232,6 +232,10 @@ export function describeOperation(op: Operation): Description {
 function describeSuccess(kind: string, result: Record<string, any> | null): Description {
   const notes: string[] = []
   switch (kind) {
+    case 'recheck':
+      return { level: 'info', text: '已登记复验，结果请看切片状态', notes }
+    case 'mark-review':
+      return { level: 'info', text: '已登记待核对，原片保存进度请看切片状态', notes }
     case 'add': {
       const items: { outcome?: string }[] = Array.isArray(result?.items) ? result!.items : []
       const count = (o: string) => items.filter((i) => i.outcome === o).length
@@ -239,9 +243,12 @@ function describeSuccess(kind: string, result: Record<string, any> | null): Desc
       const parts = [`新增 ${count('created')}`, `已存在 ${count('existing')}`, `已恢复 ${count('restored')}`, `失败 ${failed}`]
       return { level: failed ? 'warning' : 'success', text: failed ? `部分失败：${parts.join('，')}` : parts.join('，'), notes }
     }
-    case 'record':
+    case 'record': {
+      const waiting = result?.outcome === 'waiting'
+      if (waiting) notes.push('请在主播页查看当前任务和提示，条件满足后会自动开录')
       if (result?.outcome === 'queued') notes.push('实际开录请看任务状态')
-      return { level: 'success', text: outcomeText(RECORD_OUTCOME, result?.outcome), notes }
+      return { level: waiting ? 'warning' : 'success', text: outcomeText(RECORD_OUTCOME, result?.outcome), notes }
+    }
     case 'stop_target': {
       const reconcile: string[] = Array.isArray(result?.reconcile_job_ids) ? result!.reconcile_job_ids : []
       if (reconcile.length) notes.push(`后续重试已取消，遗留进程仍需对账（${reconcile.length} 个任务）`)

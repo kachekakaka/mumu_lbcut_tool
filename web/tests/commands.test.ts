@@ -60,6 +60,19 @@ describe('命令追踪', () => {
     expect(describeOperation(op).level).toBe('success')
   })
 
+  it('开录决定已保存但还不能排队时提示等待，避免误以为已开录', async () => {
+    const { ops } = setup([
+      command('succeeded', { result: { target_id: 't1', job_id: null, outcome: 'waiting' } }),
+    ])
+    const op = ops.start('record', 't1', '立即开录', async () => ({ command_id: 'cmd-1', status: 'succeeded' }))
+    await settle()
+    expect(describeOperation(op)).toEqual({
+      level: 'warning',
+      text: '已记下开录请求，正在等待开录',
+      notes: ['请在主播页查看当前任务和提示，条件满足后会自动开录'],
+    })
+  })
+
   it('网络结果不明时保留请求编号，重试使用同一编号', async () => {
     const done = command('succeeded', { result: { job_id: 'j1', outcome: 'stop_requested' }, kind: 'stop' })
     const { ops } = setup([done, done])

@@ -71,6 +71,54 @@ def reserve_directory(parent, name, reserved):
         suffix += 1
 
 
+def continuation_problem(db, target):
+    """已退出任务的文件可独立重试，但不能借用未核实的编号或目录。"""
+    rows = db.execute("""SELECT j.id,j.recording_root,j.status,a.anchor_uid,a.room_id,r.recording_directory,
+        s.session_index,s.raw_path,b.directory,q.job_id AS retry_job FROM jobs j
+        LEFT JOIN recording_admissions a ON a.job_id=j.id
+        LEFT JOIN recording_sessions r ON r.target_id=j.target_id AND r.session_key=j.session_key
+        LEFT JOIN segments s ON s.job_id=j.id
+        LEFT JOIN job_archive_retries q ON q.job_id=j.id
+        LEFT JOIN session_room_bindings b ON b.recording_root=j.recording_root AND b.anchor_uid=a.anchor_uid AND b.room_id=a.room_id
+        WHERE j.target_id=? AND j.room_id=? AND (a.anchor_uid=? OR a.anchor_uid IS NULL)
+            AND (s.session_index IS NOT NULL OR j.status='archive_failed')""",
+        (target["id"], target["room_id"], target["anchor_uid"])).fetchall()
+    seen, directories, roots = set(), set(), set()
+    try:
+        for row in rows:
+            if row["status"] == "archive_failed" and (not row["retry_job"] or not row["recording_root"]
+                    or not row["anchor_uid"] or row["room_id"] != target["room_id"] or not row["raw_path"]):
+                return "旧任务的退出或原片归属尚未核实"
+            if not row["recording_root"]:
+                continue
+            root = Path(row["recording_root"])
+            roots.add(root)
+            if not stable(root) or not root.is_dir() or len(roots) != 1:
+                return f"原录像根不可用或不一致：{root}"
+            for path in (row["recording_directory"], row["directory"]):
+                if path:
+                    directory = Path(path)
+                    directories.add(directory)
+                    if not stable(directory) or not directory.is_relative_to(root) or len(directories) != 1:
+                        return "本场录像目录绑定冲突"
+            idx = row["session_index"]
+            if not idx or idx in seen:
+                return "旧片片号缺失或重复，请核对归档"
+            seen.add(idx)
+            if row["status"] == "archive_failed":
+                source = Path(row["raw_path"])
+                if not stable(source) or not source.is_relative_to(task_directory(row)) or not source.is_file():
+                    return "旧片路径或归属无法核实"
+        if directories:
+            directory = next(iter(directories))
+            nxt = max(seen) + 1
+            if (directory / f"{nxt:03d}.mp4").exists() or recording_review.destination(directory, nxt).exists():
+                return f"场内第 {nxt} 片位置已被占用"
+    except (OSError, RuntimeError) as exc:
+        return f"无法核实旧片路径：{exc}"
+    return None
+
+
 def number(db, job_id, index):
     job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
     if not job or not job["recording_root"]:
@@ -87,9 +135,8 @@ def number(db, job_id, index):
         current = db.execute("""SELECT COALESCE(MAX(s.session_index),0)+1
             FROM segments s JOIN jobs j ON j.id=s.job_id
             LEFT JOIN recording_sessions rs ON rs.target_id=j.target_id AND rs.session_key=j.session_key
-            WHERE j.target_id=? AND j.recording_root=?
-              AND (j.session_key=? OR COALESCE(rs.room_id,j.room_id)=?)""",
-            (job["target_id"], job["recording_root"], job["session_key"], session["room_id"])).fetchone()[0]
+            WHERE j.recording_root=? AND rs.anchor_uid=? AND rs.room_id=?""",
+            (job["recording_root"], session["anchor_uid"], session["room_id"])).fetchone()[0]
         db.execute("""UPDATE segments SET session_index=?,archive_state=COALESCE(archive_state,'preparing')
             WHERE job_id=? AND segment_index=?""", (current, job_id, index))
     return current
@@ -274,6 +321,8 @@ def identity(path):
 
 
 def hold(db, job_id, index, reason, state="review"):
+    db.execute("""UPDATE segment_checks SET phase='held',detail=?,version=version+1
+        WHERE job_id=? AND segment_index=? AND phase='reviewing'""", (reason, job_id, index))
     db.execute("""UPDATE segments SET archive_state=?,file_path=NULL,reason=?
         WHERE job_id=? AND segment_index=?""", (state, reason, job_id, index))
     db.execute("DELETE FROM archive_preparations WHERE job_id=? AND segment_index=?", (job_id, index))
@@ -331,15 +380,20 @@ def first_media(directory):
 
 
 def prepare_interrupted_files(items):
+    from src.worker.executor import media_cancel
     from src.worker.segment_verifier import prepare_recorded_mp4
     results = {}
     for path, expected in items.items():
+        if media_cancel.get() is not None and media_cancel.get().is_set():
+            raise InterruptedError("主控关停，保留未交接原片")
         try:
             if identity(path) != expected:
                 raise ValueError("原片已变化")
             media = prepare_recorded_mp4(path, salvage=True)
             results[path] = (identity(path), media.duration, media.size_mb, "")
         except Exception as exc:
+            if media_cancel.get() is not None and media_cancel.get().is_set():
+                raise InterruptedError("主控关停，保留未交接原片") from exc
             results[path] = (None, None, None, f"中断片整理失败：{exc}")
     return results
 
@@ -376,6 +430,12 @@ def recover_unfinished(store, job_id, now, prepared=None):
             while True:
                 source = directory / f"part_{index:06d}.mp4"
                 clip = store.row("SELECT * FROM segments WHERE job_id=? AND segment_index=?", (job_id, index))
+                if store.row("""SELECT 1 FROM events WHERE job_id=? AND kind='segment_handed_off'
+                        AND json_extract(payload,'$.segment_index')=? UNION ALL
+                        SELECT 1 FROM segment_checks WHERE job_id=? AND segment_index=?""",
+                        (job_id,index,job_id,index)):
+                    index += 1
+                    continue
                 if clip and (clip["terminal_path"] == str(source) or clip["raw_path"] == str(source)):
                     if clip["status"] != "started":
                         index += 1
@@ -425,7 +485,9 @@ def recover_unfinished(store, job_id, now, prepared=None):
             raise OSError(f"原录像根不可用：{root}")
         with store.transaction() as db:
             db.execute("""UPDATE segments SET reason='缺少终态，原片缺失或归属待核对',archive_state='review'
-                       WHERE job_id=? AND status='started'""", (job_id,))
+                       WHERE job_id=? AND status='started' AND NOT EXISTS (
+                        SELECT 1 FROM events WHERE events.job_id=segments.job_id AND kind='segment_handed_off'
+                        AND json_extract(payload,'$.segment_index')=segments.segment_index)""", (job_id,))
             db.execute("""DELETE FROM archive_file_errors WHERE job_id=? AND segment_index IN
                 (SELECT segment_index FROM segments WHERE job_id=? AND archive_state='review')""", (job_id, job_id))
 
@@ -433,6 +495,11 @@ def recover_unfinished(store, job_id, now, prepared=None):
 def recover_recording(store, job_id, now):
     pending = recover_unfinished(store, job_id, now)
     if pending:
+        for path in list(pending):
+            if store.row("""SELECT 1 FROM segment_checks WHERE job_id=? AND source=? UNION ALL
+                SELECT 1 FROM events WHERE job_id=? AND kind='segment_handed_off'
+                AND json_extract(payload,'$.file_path')=?""", (job_id,str(path),job_id,str(path))):
+                del pending[path]
         prepared = prepare_interrupted_files(pending)
         recover_unfinished(store, job_id, now, prepared)
 
@@ -571,7 +638,7 @@ def prepare(store, *, scheduled=False, now=None):
     return missing
 
 
-def publish(store, *, scheduled=False, now=None):
+def publish(store, *, scheduled=False, now=None, clock=None):
     """用已提交的意图发布目标。发布记账后才释放原始名字。"""
     missing = prepare(store, scheduled=scheduled, now=now)
     rows = store.rows("""SELECT s.*,j.id,j.target_id,j.session_key,j.recording_root,j.worker_run_id,j.room_id,a.anchor_uid,
@@ -582,6 +649,8 @@ def publish(store, *, scheduled=False, now=None):
         WHERE s.archive_state IN ('pending','published','review_pending','review_published')
         AND (?=0 OR f.retry_at IS NULL OR f.retry_at<=?)
         AND ((s.status<>'aborted' AND s.archive_state IN ('pending','published'))
+             OR EXISTS (SELECT 1 FROM segment_checks c WHERE c.job_id=s.job_id
+                        AND c.segment_index=s.segment_index AND phase='reviewing')
              OR j.status IN ('finished','finished_with_warnings','failed','cancelled'))
         ORDER BY s.updated_at,s.segment_index LIMIT ?""", (scheduled, time.time(), 32 if scheduled else -1))
     for row in rows:
@@ -671,7 +740,12 @@ def publish(store, *, scheduled=False, now=None):
                                                      review, row["risk_json"])).rowcount
                 if updated:
                     db.execute("DELETE FROM archive_file_errors WHERE job_id=? AND segment_index=?", key)
+                    completed = clock() if clock else time.time() if now is None else now
+                    session_ledger.archived(db, row, completed, store.merge_grace_sec())
                     if review:
+                        db.execute("""UPDATE segment_checks SET phase='held',detail=CASE WHEN verdict='review'
+                            AND detail='已转待核对，原片待归档' THEN '已转待核对，原件已归档' ELSE detail END
+                            WHERE job_id=? AND segment_index=? AND phase='reviewing'""", key)
                         db.execute("DELETE FROM archive_preparations WHERE job_id=? AND segment_index=?", key)
         except (ValueError, KeyError, TypeError, FileNotFoundError, RuntimeError) as exc:
             if isinstance(exc, FileNotFoundError):
@@ -700,7 +774,7 @@ def publish(store, *, scheduled=False, now=None):
             current = store.row("SELECT archive_state FROM segments WHERE job_id=? AND segment_index=?", key)
             if current and current["archive_state"] in (pending_state, published_state):
                 retry_file(store, key, current["archive_state"], exc)
-    now_ts = time.time() if now is None else now
+    now_ts = clock() if clock else time.time() if now is None else now
     grace_sec = store.merge_grace_sec()
     with store.transaction() as db:
         for session in list(db.execute("""SELECT target_id,session_key FROM recording_sessions

@@ -14,6 +14,7 @@ enableAutoUnmount(afterEach)
 vi.mock('../src/api', () => ({
   api: {
     openSegmentFolder: vi.fn(),
+    segmentOperation: vi.fn(),
   },
 }))
 
@@ -70,6 +71,41 @@ describe('SegmentTable 桌面定位交互', () => {
     vi.unstubAllGlobals()
     connection.ok = null
     connection.system = null
+  })
+
+  it('超时、回收和清理分别可查，错误详情仅展开一份', async () => {
+    const failure = { stage: '媒体信息探测', kind: 'timeout', at: 1000, detail: '探测时限 15 秒',
+      reap: { exited: false, errors: ['回收超时'] } }
+    const row = sampleSegment({ verification: {
+      state: 'retry', label: '等待复验', origin: 'automatic', source: '原片', version: 3,
+      actions: ['mark-review'], attempt: 1, first: failure, latest: failure, trace: [],
+      cleanup: { stage: '清理副本', code: 32, detail: '系统错误 32' }, detail: '媒体信息探测超时',
+    } })
+    const wrapper = await renderTable([row])
+    for (const label of ['等待复验', '首次失败为媒体信息探测超时', '退出待确认', '回收超时', '文件仍被占用', '转为待核对'])
+      expect(wrapper.text()).toContain(label)
+    expect(wrapper.text().match(/探测时限 15 秒/g)).toHaveLength(1)
+    expect(wrapper.text().match(/媒体信息探测超时/g)).toHaveLength(1)
+  })
+
+  it('历史片双击只提交一次原片号和版本，原件缺失后不再提供文件操作', async () => {
+    connection.system = { service_state: 'running', scheduler_running: true } as any
+    vi.mocked(api.segmentOperation).mockReturnValue(new Promise(() => {}))
+    const row = sampleSegment({ segment_index: 2, status: 'aborted', verification: {
+      state: 'historical', label: '待核对', origin: 'manual', source: '待核对/002.mp4', version: 0,
+      actions: ['recheck'], attempt: 0, trace: [],
+    } })
+    const wrapper = await renderTable([row])
+    const button = wrapper.get('.media-actions button')
+    await Promise.all([button.trigger('click'), button.trigger('click')])
+    expect(api.segmentOperation).toHaveBeenCalledTimes(1)
+    expect(api.segmentOperation).toHaveBeenCalledWith('job-1', 2, 'recheck', 0, expect.any(String))
+    expect(wrapper.text()).not.toContain('校验通过')
+    await wrapper.setProps({ items: [{ ...row, file_hint: '原文件不存在或已移动', file_path: null,
+      verification: { ...row.verification!, actions: [], unavailable: '原文件不存在或已移动' } }] })
+    expect(wrapper.text()).toContain('原文件不存在或已移动')
+    expect(wrapper.find('.media-actions').exists()).toBe(false)
+    expect(wrapper.find('.action-buttons').exists()).toBe(false)
   })
 
   it('尾片归档并确认下播后只替换末段卡顿文案，保留定位和其他质量提示', async () => {

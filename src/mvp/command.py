@@ -5,7 +5,7 @@ import time
 from src.mvp.windows_job import close_process_handle
 
 
-def read_windows_output(proc, timeout):
+def read_windows_output(proc, timeout, cancel=None):
     """单读者轮询匿名管道，继承管道的其他进程不会卡住本次读取。"""
     import ctypes
     from ctypes import wintypes as w
@@ -32,6 +32,8 @@ def read_windows_output(proc, timeout):
                 progress = True
         if not progress and exited:
             return bytes(outputs[0]), bytes(outputs[1])
+        if cancel is not None and cancel.is_set():
+            raise InterruptedError("主控关停，停止本次媒体命令")
         if deadline is not None and time.monotonic() >= deadline:
             raise subprocess.TimeoutExpired(proc.args, timeout, bytes(outputs[0]), bytes(outputs[1]))
         if not progress:

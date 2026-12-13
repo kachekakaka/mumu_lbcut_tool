@@ -5,8 +5,8 @@
 | 文档链接 | 仓库根目录 | `py -3.11 scripts/check_docs.py`，只需 Python 3.11 标准库和 Git。[覆盖范围](../docs/README.md#文档维护与检查) |
 | Python 测试 | 仓库根目录 | 使用已安装 `requirements-test.txt` 的 Python 3.11，按下节命令配合仓外 `--basetemp` 运行 pytest |
 | 前端测试 | `web/` | 首次或依赖变化后 `npm ci`，再用 `npm test`（已用 Node 24 / npm 11 验证） |
-| 前端类型检查与构建 | `web/` | `npm run typecheck` 单独核对类型，`npm run build` 在类型通过后生成生产包 |
-| 制包 ZIP 小样本 | 仓库根目录 | 使用新仓外临时目录单独运行 `tests/test_portable_build.py` |
+| 前端类型检查与构建 | `web/` | 只查类型用 `npm run typecheck`。需要生产包用 `npm run build`，已包含类型检查 |
+| 制包 ZIP 小样本 | 仓库根目录 | 定向运行 `tests/test_portable_build.py`。后端全量测试已包含此文件 |
 
 三个 GitHub 工作流用于拉取请求或推送到 `main`：[文档工作流](../.github/workflows/docs-check.yml) · [前端工作流](../.github/workflows/web-check.yml) · [制包工作流](../.github/workflows/portable-zip-check.yml)。
 
@@ -25,48 +25,66 @@ New-Item -ItemType Directory -Path $TestRoot | Out-Null
 py -3.11 -m pytest tests -q -p no:cacheprovider --basetemp "$TestRoot/work" --junitxml "$TestRoot/results.xml"
 ```
 
-定向回归时将 `tests` 替换为具体文件（例如 `tests/test_recording_resume_tail.py`）。全部 58 个后端测试文件按领域索引如下：
+定向回归时将命令中的 `tests` 替换为相关文件，例如 `tests/test_recording_resume_tail.py`。按改动涉及的场景选取用例，专项方案有明确验收要求时按方案执行。
 
 | 领域 | 测试文件 | 验证边界 |
 | --- | --- | --- |
 | 文档与制包 | `test_doc_links.py`、`test_portable_build.py`、`test_portable_settings.py` | 仓内 Markdown 链接与锚点；整合 ZIP 逐文件核对、伴随依赖锁定与白名单；便携包工作目录指针、录像盘与硬链接校验 |
 | 调度与控制台核心 | `test_console_api.py`、`test_console_controls.py`、`test_scheduler_integration.py`、`test_quality_delivery.py` | FastAPI 参数与响应契约、分页筛选、北京时间统计、告警、桌面定位、日志尾部、静态托管；真实 SQLite 本场意图、失败退避、命令原子性与幂等、跨来源迟到观测、强制 `event_id` 去重与迟到质量回标 |
 | 控制台进程与查询隔离 | `test_console_browser.py`、`test_console_lifecycle.py`、`test_console_query_process.py`、`test_real_process_delivery.py` | 浏览器就绪打开与关闭守卫；Windows 宿主端口/锁冲突、信号回收与 11 槽查询进程 Job Object 隔离；分阶段阻塞、IPC 截断与超时回收；真实 Worker 句柄、事件回放与 SQLite 故障恢复 |
-| 切片归档与上传交接 | `test_recording_archive.py`、`test_archive_retry.py`、`test_segment_uploads.py`、`test_session_deliveries.py`、`test_room_merge_window.py` | 跨午夜与 `<YYYY-MM-DD_HHMM>_<room_id>` 场次目录归口、同房号顺延片号、自然下播合场静默等待期与超期复播转待核对、中断片与待核对原片保存、原盘缺失重试归档；与录制台账共用 SQLite 的本机上传保护、真实 YAML 与录像引用、部署绑定与幂等查回；开录标题冻结、跨任务分 P 顺序、关闭开关与手动入口竞争 |
-| 场次伴随采集 | `test_companion_capture.py`、`test_companion_rooms_api.py` | 协议签名（QuickJS 沙箱）与 `OwnRoom.room_ids` 解码、7 类互动消息与点赞过滤、无哈希榜单精确结构变更判定与下播空榜保护、单账号串行门禁与 429/401 恢复、跨重试续采、无视频场次归口、主控重启缺口续写与本机 `local_only` 凭据安全边界；单场房间数据归口列表、无哈希增量缓存、残缺尾行容错、连击折叠估算、分钟趋势桶、切片偏移映射、榜单历史升降 diff 及本机打开目录守卫 |
-| Worker 生命周期与恢复 | `test_worker_cli.py`、`test_worker_controller.py`、`test_worker_state_machine.py`、`test_worker_lifecycle_state.py`、`test_worker_events.py`、`test_worker_cleanup.py`、`test_worker_startup_gate.py`、`test_recording_resume_tail.py`、`test_t26_recovery.py`、`test_task_diagnostics.py` | CLI 参数与合法身份校验；状态机单向迁移、有界告警队列与退出顺序；stdout 断管切日志补账；收尾强制关闭抖音边界；开录三轮窗口门禁；同任务断线续录、滚动冷却、60 秒下播尾片与回房首帧失败重试；诊断日志按分钟汇总与实时开关 |
+| 切片归档与上传交接 | `test_recording_archive.py`、`test_archive_retry.py`、`test_segment_uploads.py`、`test_session_deliveries.py`、`test_room_merge_window.py` | 真实调度开停和复播、跨午夜归口、独立归档重试、连续片号与待核对说明。覆盖 0、300、600 秒、迟到核对、冻结前后合投和补录、换账号、派发与查回、分 P 顺序及原单保护 |
+| 场次伴随采集 | `test_companion_capture.py`、`test_companion_rooms_api.py` | 协议签名和解码、7 类互动、榜单差异与下播保护、凭据版本、冷却、同键及换键交接、慢写回执、摘要失败重试与重启计数。覆盖 13 片证据、半开区间与重叠、尾片补写、分页及本机目录边界 |
+| 录制交接、后台复验与实例让位 | [test_recording_handoff.py](test_recording_handoff.py)、[test_media_queue.py](test_media_queue.py)、[test_instance_priority.py](test_instance_priority.py) | 慢片不挡后片、真实双轨素材、文件持有与进程回收、重启续办、跨进程抢锁与日常优先。实机步骤见[交接与让位回归](#录制交接后台复验与实例让位) |
+| Worker 生命周期与恢复 | `test_worker_cli.py`、`test_worker_controller.py`、`test_worker_state_machine.py`、`test_worker_lifecycle_state.py`、`test_worker_events.py`、`test_worker_cleanup.py`、`test_worker_startup_gate.py`、`test_recording_resume_tail.py`、`test_t26_recovery.py`、`test_task_diagnostics.py` | CLI 参数与合法身份校验；状态机单向迁移、有界告警队列与退出顺序；stdout 断管切日志补账；收尾强制关闭抖音边界；开录三轮窗口门禁；受调度时原任务断线续录、回房首帧失败重试、独立 Worker 恢复次数上限、60 秒下播尾片；诊断日志按分钟汇总与实时开关 |
 | 导航、身份与画面监测 | `test_room_locator.py`、`test_worker_navigator.py`、`test_navigation_budget.py`、`test_identity_stability.py`、`test_runtime_identity.py`、`test_preflight_gate_popup.py`、`test_live_surface_probe.py`、`test_worker_watchdog.py`、`test_stream_monitor.py`、`test_continuous_and_overlay.py` | 目标定位与资料页回退、共享总预算、双标识稳定复核与冲突宽限；运行期 10 秒周期只读身份核验与风险区间回标；弹窗白名单安全消解；窗口焦点/首页 1.5 秒复查与面板遮挡关闭；看门狗分级动作与录像流冻结/静止/低帧率判定 |
 | 真实媒体与传输 | `test_pinned_media_tools.py`、`test_segment_integrity.py`、`test_aac_without_keyflag.py`、`test_continuous_real_transport.py`、`test_stream_monitor_media.py` | 固定 FFmpeg/ffprobe 校验；fMP4 无重编码整理与双轨首尾解码；无关键帧标记 AAC-LC 逐包与 DTS 校验；真实 Windows 命名管道传输、总时长封口与分析进程重建 |
 | 设备工具与辅助脚本 | `test_config.py`、`test_dep_manager.py`、`test_mumu_client.py`、`test_adb_target_matcher.py`、`test_ui_dump_runtime.py`、`test_scrcpy_probe.py`、`test_worker_executor.py`、`test_cwd_isolation.py`、`test_instance_lock_multiprocess.py`、`test_room_resolver.py`、`test_worker_resolver.py`、`test_script_safety.py`、`test_script_worker_process.py`、`test_recovery_capture_check.py`、`test_longrun_recovery.py` | 路径发现与隔离、scrcpy 安装锁、MuMu 实例映射与开机重试、32 位 UIAutomator、进程树回收、子进程工作目录隔离、跨进程实例 OS 锁、游客签名状态解析、维护脚本预览安全边界与验收回放脚本判定 |
 
-说明：人工桌面验收浏览器启动时，可通过夹具 `tests/fixtures/console_host.py` 显式传入 `--open-browser --browser real --static-root <已构建前端目录>`（设备仍为空闲替身）。
+人工桌面验收浏览器启动时，可通过夹具 `tests/fixtures/console_host.py` 显式传入 `--open-browser --browser real --static-root <已构建前端目录>`（设备仍为空闲替身）。
+
+### 重试与性能回归
+
+改动重试或高频检查时，先用已有日志和用例定位重复工作。在相同输入和负载下比较有疑问的环节。模拟调用次数能说明重复范围，实际耗时和资源占用要靠实测。以下按改动选择，缺少对应断言时就近补入已有测试。
+
+| 改动 | 重点核对 |
+| --- | --- |
+| [整场交单](test_session_deliveries.py) | 让末片探测超时后恢复，统计前面未变片的重复探测。条件不变时只交一单。等待期间替换文件、换账号或收到迟到身份风险时，旧结果不能放行原清单 |
+| [归档重试](test_archive_retry.py) | 同一故障持续多轮时，核对重复查盘、写入和任务数。解除故障后确认保留原片号、只补办一次，且安全续录不受阻 |
+| [后台复验](test_media_queue.py) | 卡住一片时检查后片能否按时交接、归档，停录后实例能否释放。只剩清理失败时核对已验成片没有重验 |
 
 ## 前端测试
 
-Node.js 环境、依赖安装与开发构建方法见[运行说明](../docs/运行说明.md#控制台网页)。在 `web/` 目录下执行：
+在 `web/` 目录按[控制台网页说明](../docs/运行说明.md#控制台网页)准备依赖，再按[测试入口](#测试入口)选择测试、类型检查或构建。定向运行时可指定文件，例如 `npm test -- tests/rooms.test.ts`。
 
-```powershell
-cd web
-npm run typecheck   # Vue TypeScript 类型检查
-npm test            # Vitest 单元与组件测试
-npm run build       # 生产构建（输出至 web/dist/）
-```
-
-前端 14 个测试文件覆盖：`client.test.ts`（HTTP 客户端与错误封装）、`commands.test.ts`（命令轮询与去重状态）、`companion.test.ts`（本机/局域网伴随配置隔离、脱敏凭据提交流程与任务详情伴随卡片及房间数据直达链接）、`format.test.ts`（时长/时间/数值格式化）、`instances.test.ts`（实例状态与筛选）、`jobs.test.ts`（任务展示与恢复原因）、`job_identity.test.ts`（运行期身份、风险保留与完整性失败展示）、`labels.test.ts`（状态/原因映射防原型污染与前缀回退）、`quality_flags.test.ts`（质量标记分组汇总与未知时间展示）、`rooms.test.ts`（房间数据纯逻辑格式化、ECharts 双轴与切片/缺口配置、时间定位、观众筛选、在播 5 秒自动刷新暂停、榜单历史切换与非本机隐藏桌面按钮）、`segments.test.ts`（切片筛选、分组与桌面定位交互）、`session_posting.test.ts`（主播整场自动投稿设置、状态与等待合场倒计时展示）、`upload.test.ts`（本机切片上传列与操作状态）、`upload_panel.test.ts`（内嵌上传平台面板切换与延迟响应保护）。
+| 改动 | `web/tests/` 下的用例 | 重点核对 |
+| --- | --- | --- |
+| 接口与命令 | `client.test.ts`、`commands.test.ts`、`labels.test.ts`、`format.test.ts` | HTTP 错误、命令轮询与去重、未知原因和格式化 |
+| 实例、任务与切片 | `instances.test.ts`、`jobs.test.ts`、`job_identity.test.ts`、`quality_flags.test.ts`、`segments.test.ts` | 实例筛选、恢复原因、身份风险和完整性、质量提示、切片定位与复验 |
+| 伴随采集与房间数据 | `companion.test.ts`、`rooms.test.ts` | 凭据隔离、图表与空档、定位、观众筛选、暂停、收尾中复播、最后一次刷新和第 101 场 |
+| 投稿与上传平台 | `session_posting.test.ts`、`upload.test.ts`、`upload_panel.test.ts` | 账号、片单和合场倒计时、单片上传、本机权限、面板切换与迟到响应 |
 
 组件测试使用 jsdom 与接口替身，不替代录制机真实桌面操作、跨设备网络连通或真实手机布局验收。
 
 ## 实机验收与专项复验
 
-自动化测试不启动真实 MuMu，也不读取旧运行库。实机验证须提前核实允许使用的目标、实例编号与共享锁，使用独立数据和录像目录，命令完成后必须进一步核对任务状态、切片终态与配套 ffprobe/ffmpeg 实际解码结果。未验证事项以[待办](../docs/待办.md)为准。
+自动化测试不启动真实 MuMu，也不读取旧运行库。实机前核实目标授权、实例编号和共享锁，使用独立数据和录像目录。交付测试包按[出包和同包验收约定](../AGENTS.md#实施与验证)执行。
+
+- **正常录制。** 事先写清本轮通过条件。按原条件核对任务、实际换片、文件归档及 ffprobe 探测和 ffmpeg 解码结果。
+- **故障恢复。** 先写清预期影响。保留故障前后的原片与事件证据，追到同场恢复后真正出片。涉及交单时再查原单的受理结果。用[异常处理表](../docs/需求说明.md#异常对录制单片和整场交付的影响)核对现行行为，改动后的预期以已确认的验收标准为准。
+- **结果记录。** 原始断言失败、故障专项结果、让位中断和未遇到的条件分开记录。补充核验保留原判定，不将不同轮次拼成一次完整长测。仍需跟踪的缺项记入[待办](../docs/待办.md)。
 
 ### 实机选房参考名单
 
-实机测试选取在播目标时，可使用仓内固定的参考名单 [tests/fixtures/sample_rooms.json](fixtures/sample_rooms.json) 并先执行只读扫描刷新当前在播状态（历史房间号不可直接复用，名单仅作候选入口，不代表当前获准录制）：
+[样本名单](fixtures/sample_rooms.json)仅提供候选入口。联网前先按本次授权在本地筛选，剔除明确排除的房间、同一被排除主播的其他入口和无法确认是否获准的条目。把可查询的条目按[脚本输入格式](../scripts/README.md#选房名单输入)另存为仓外本批次目录中的 `allowed-rooms.json`。没有可用条目时跳过选房，继续离线验证。
+
+在仓库根目录运行，`$TestRoot` 指向本批次目录。命令先检查输入格式，再联网查询名单中的每个入口。只需本地预览时省略 `--execute`。
 
 ```powershell
-py -3.11 scripts/scan_samples.py --input tests/fixtures/sample_rooms.json --execute
+$Rooms = Join-Path $TestRoot 'allowed-rooms.json'
+py -3.11 scripts/scan_samples.py --input $Rooms --execute
 ```
+
+核对返回的主播 UID 和本次场次号，只在获准录制的目标上开录。
 
 ### 上传平台换版验收
 
@@ -78,9 +96,19 @@ py -3.11 scripts/scan_samples.py --input tests/fixtures/sample_rooms.json --exec
 
 ### 录制收尾与投稿故障复验
 
-复验前先记录失败版本、触发条件与实际现象；再用相同条件验证候选版，全程追踪到录像归档与上传端受理，核对文件顺序、任务数量与原键查回的任务号，并明确区分受控替身、实际便携包或实机环境。例如验证尾片暂存文件被占用时，先后核对占用期间不重复建单、解除占用后直接补办及重启同库补办，最终核验包含尾片的投稿清单与唯一受理任务（对应源码回归：`test_session_deliveries.py::test_closing_waits_for_last_archive_before_automatic_submission`）。
+复用失败版本的记录，按相同触发条件验证候选版。以尾片暂存文件被占用为例，占用期间确认没有重复建单，解除占用后分别检查直接补办和重启同库补办，核对清单包含尾片、文件顺序正确，按原请求键查回唯一受理任务。对应[收尾等待归档用例](test_session_deliveries.py)。
 
-### 冷却短测与长测脚本复验
+报告中注明受测包与环境，分开记录模拟接收、隔离上传平台实际受理和 B 站站内结果。仅凭未开启自动投稿的实录没有交单，无法验证拦截逻辑。
 
-- **冷却短测准备**：仅中断已核实归当前任务持有的采集进程并用其 Windows 句柄确认退出；若采集已自行中断，核对同一采集编号的停止事件后继续等待原任务重试。收到失败或新启动事件时持续等待直至正式成片归档，再以只读回放脚本 `scripts/check_recovery_capture.py` 核对同一任务、实例、放行回执、10 秒稳定观察与常规片双轨完整解码。
-- **长测脚本组装与判定**：组装实机长测脚本时，将 [scripts/_longrun_recovery.py](../scripts/_longrun_recovery.py) 随批次入口 `longrun.py` 打包。原任务异常退出且主控安排本场重试时继续等待主控接录；仅当同一主播、房间与场次下，片号晚于待核对片、身份已核实的常规片正式归档并通过双轨完整解码才判继续出片；原任务与后继任务各自保留退出结果，到点按场次撤销录制意图（退避期同样可停）。工具脚本参数与副作用说明见[维护脚本说明](../scripts/README.md)。
+### 录制交接、后台复验与实例让位
+
+1. 按[后端测试](#后端测试)选择交接、媒体队列和实例优先级用例。涉及页面时在桌面和窄屏核对命令与媒体进度分开显示、旧页面无法覆盖新决定、房间收尾最后一次刷新可见。
+2. 用两套独立进程、数据库和同一测试锁目录验证日常优先，再按[隔离测试与日常共用实例](../docs/运行说明.md#隔离测试与日常共用实例)做实机短测。慢片用隔离素材或仅本次进程的延迟注入。记录需求、接收、退出、锁释放、日常首帧及文件最终归档。
+3. 同包长测跨多次实际 30 分钟切片和榜单轮询。投稿验证只用虚构账号与合成媒体，核对隔离平台实际受理和原键查回，不启动投稿执行进程。
+
+### 原任务恢复短测与长测脚本复验
+
+- **恢复短测准备。** 仅中断已核实归当前任务持有的采集进程并用其 Windows 句柄确认退出。若采集已自行中断，核对同一采集编号的停止事件后继续等待原任务重试。核对同一任务、实例、逐次放行回执、10 秒稳定观察与常规片双轨完整解码。受调度的原任务没有按次数冷却的等待阶段。
+- **同场接录。** 组装长测脚本时，可用 [`_longrun_recovery.py`](../scripts/_longrun_recovery.py) 跟踪本场重试、后继任务和到点停止。主控已安排重试时继续等待，原任务与后继任务各自保留退出结果。到点按场次撤销录制意图，退避期同样可停。
+- **继续出片。** 核对同一主播、房间和场次。待核对片之后要有场内片号更大的常规片。若由后继任务接录，常规片的采集起点不得早于原任务退出。按[交接与校验流程](../docs/设计说明.md#采集封装fmp4-整理与代际)核对该片开片、交接、身份、后台校验及实际归档文件，常规片通过双轨完整解码才算恢复。
+- **脚本适用范围。** [短测回放](../scripts/check_recovery_capture.py)和长测模块的 `verified_normal` 仍读取旧事件 `segment_finished`，短测回放还检查旧的次数冷却。当前调度录制使用 `segment_handed_off`，按上一条核对真实出片。脚本缺口见[待办 T58](../docs/待办.md#独立排查)。

@@ -48,6 +48,9 @@ def build_parser():
     run.add_argument("--open-browser", action="store_true",
                      help="服务就绪后在运行服务的计算机上打开默认浏览器")
     run.add_argument("--instances", default=None, help="可选初始启用的实例，例如 2,3；不传则保留数据库配置")
+    run.add_argument("--isolated-test", action="store_true", help="共用单个实例，遇到日常需求自动结束本轮")
+    run.add_argument("--daily-console", help="本机日常控制台地址，含端口")
+    run.add_argument("--daily-lock-dir", type=Path, help="旧版日常控制台已核实的绝对锁目录")
     run.add_argument("--output-dir", type=Path, required=True)
     run.add_argument("--require-local-tools", action="store_true", help="Worker 仅使用已部署的采集工具")
     run.add_argument("--navigation-timeout", type=float, default=300.0,
@@ -69,6 +72,7 @@ def main(argv=None, *, retry_upload=None) -> int:
             from src.orchestrator.server import ServerConfig, run_server
             instances = ([int(v) for v in args.instances.split(",")] if args.instances.strip() else []) if args.instances is not None else None
             config = ServerConfig(args.data_dir.resolve(), args.output_dir.resolve(), instances,
+                isolated_test=args.isolated_test, daily_console=args.daily_console, daily_lock_dir=args.daily_lock_dir,
                 host=args.host, port=args.port, scan_interval=args.scan_interval, segment_duration=args.segment_duration,
                 navigation_timeout=args.navigation_timeout, max_runtime=args.max_runtime,
                 open_browser=args.open_browser, require_local_tools=args.require_local_tools, retry_upload=retry_upload)
