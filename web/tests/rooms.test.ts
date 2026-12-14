@@ -193,7 +193,7 @@ function stubRoomResponses(isLive = true) {
         started_at: t0,
         ended_at: isLive ? null : t0 + 3600,
         updated_at: t0 + 120,
-        message_count: 150,
+        message_count: 174,
         thousand_updated_at: t0 + 100,
         thousand_changes: 2,
         audience34_updated_at: t0 + 110,
@@ -246,7 +246,8 @@ function stubRoomResponses(isLive = true) {
       audience34_count: 10,
       gap_count: 1,
       gap_total_sec: 12,
-      total_messages: 150,
+      total_messages: 174,
+      effective_messages: 164,
     },
     type_counts: { chat: 40, emoji_chat: 5, gift: 10, light_gift: 3, member: 100, social: 4, fansclub: 2 },
     bucket_sec: 60,
@@ -267,7 +268,7 @@ function stubRoomResponses(isLive = true) {
   mockRoomsApi.messages.mockResolvedValue({
     items: [
       {
-        seq: 2,
+        seq: 12,
         event_type: 'gift',
         message_id: 'm2',
         received_at: t0 + 40,
@@ -373,6 +374,10 @@ describe('RoomsView 房间数据看板交互', () => {
     expect(wrapper.text()).toContain('1,215')
     expect(wrapper.text()).toContain('估算')
     expect(wrapper.text()).toContain('001.mp4 · 约00:40')
+    expect(wrapper.get('.message-counts').text()).toContain('已采集 174 条')
+    expect(wrapper.get('.message-counts').text()).toContain('有效互动 164 条')
+    expect(wrapper.findAll('.danmu-row')).toHaveLength(2)
+    expect(wrapper.text()).toContain('大家晚上好')
     // 2) 非本机隐藏「打开目录」按钮
     expect(wrapper.text()).not.toContain('打开目录')
 
@@ -443,6 +448,23 @@ describe('RoomsView 房间数据看板交互', () => {
         order: 'asc',
       }),
     )
+  })
+
+  it('只有台账时保留列表和详情的已采集数，不把缺失的有效互动数显示为零', async () => {
+    stubRoomResponses(false)
+    const summary = await mockRoomsApi.summary()
+    mockRoomsApi.summary.mockResolvedValue({
+      ...summary, metrics: { ...summary.metrics, effective_messages: null },
+    })
+    const router = makeRouter('/rooms')
+    await router.isReady()
+    const wrapper = mount(RoomsView, { global: { plugins: [ElementPlus, router],
+      stubs: { RoomTrendChart: true, ElDrawer: { template: '<div><slot /></div>' } } } })
+    await flushPromises()
+    expect(wrapper.get('.room-item-counts').text()).toContain('已采集 174 条')
+    expect(wrapper.get('.message-counts').text()).toContain('已采集 174 条')
+    expect(wrapper.get('.message-counts').text()).toContain('有效互动 暂不可用')
+    wrapper.unmount()
   })
 
   it('收尾中复播会继续刷新，最后一次补齐尾片和榜单，切换页不会被轮询重置', async () => {

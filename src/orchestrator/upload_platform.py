@@ -8,6 +8,8 @@ from uuid import UUID
 import httpx
 from pydantic import BaseModel, ConfigDict
 
+from src.companion.http_context import shared_context
+
 
 ORIGIN = "http://127.0.0.1:8765"
 API = "/api/v1"
@@ -68,8 +70,11 @@ class UploadPlatform:
         try:
             async with (
                 asyncio.timeout(8),
-                httpx.AsyncClient(transport=self.transport, trust_env=False, follow_redirects=False,
-                                  timeout=httpx.Timeout(8, connect=2)) as client,
+                httpx.AsyncClient(
+                    transport=self.transport, trust_env=False, follow_redirects=False,
+                    verify=True if self.transport is not None else await shared_context(),
+                    timeout=httpx.Timeout(8, connect=2),
+                ) as client,
                 client.stream("GET" if body is None else "POST", ORIGIN + path,
                               json=body, headers=headers) as response,
             ):
@@ -96,7 +101,7 @@ class UploadPlatform:
                     code = code.lower() if isinstance(code, str) and re.fullmatch(r"[a-zA-Z0-9_]{1,64}", code) else "platform_error"
                     raise BridgeError(code, MESSAGES.get(code, "上传平台未完成本次请求"), response.status_code)
                 return data
-        except (httpx.HTTPError, TimeoutError):
+        except (httpx.HTTPError, OSError):
             raise BridgeError("platform_offline", "无法连接录制机上的上传平台", 503) from None
         except (ValueError, RecursionError):
             raise protocol() from None

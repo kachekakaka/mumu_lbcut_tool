@@ -115,6 +115,7 @@ export interface RoomSummaryResponse {
     gap_count: number
     gap_total_sec: number
     total_messages: number
+    effective_messages: number | null
   }
   type_counts: Record<CompanionEventType, number>
   bucket_sec: 60 | 300

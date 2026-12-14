@@ -541,7 +541,11 @@ onBeforeUnmount(() => {
         <div class="kpi-cell accent-slate">
           <div class="kpi-label">切片与采集缺口</div>
           <div class="kpi-value">{{ summary.segments.length }}片 <span class="kpi-slash">·</span> {{ summary.metrics.gap_count }}缺口</div>
-          <div class="kpi-sub">共 {{ fmtNumber(summary.metrics.total_messages) }} 条<span v-if="summary.metrics.gap_total_sec > 0"> · 缺 {{ Math.round(summary.metrics.gap_total_sec) }}s</span></div>
+          <div class="kpi-sub message-counts">
+            <span>已采集 {{ fmtNumber(summary.metrics.total_messages) }} 条</span>
+            <span title="按消息编号去重，礼物连击折叠前的条数">有效互动 {{ summary.metrics.effective_messages === null ? '暂不可用' : fmtNumber(summary.metrics.effective_messages) + ' 条' }}</span>
+            <span v-if="summary.metrics.gap_total_sec > 0">缺 {{ Math.round(summary.metrics.gap_total_sec) }}s</span>
+          </div>
         </div>
       </section>
 
@@ -826,7 +830,7 @@ onBeforeUnmount(() => {
               <span>房号 {{ item.room_id }}</span>
             </div>
             <div class="room-item-counts muted">
-              <span>互动 {{ fmtNumber(item.message_count) }}</span>
+              <span>已采集 {{ fmtNumber(item.message_count) }} 条</span>
               <span>千钻 {{ item.thousand_changes }}变</span>
               <span>34榜 {{ item.audience34_changes }}变</span>
               <span v-if="item.segment_count">{{ item.segment_count }} 片</span>

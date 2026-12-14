@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import ssl
 import sqlite3
 import subprocess
 import threading
@@ -16,10 +17,11 @@ import httpx
 import pytest
 import yaml
 
+from src.companion import http_context
 from src.orchestrator.server import ServerConfig, create_app
 from src.orchestrator.storage import Store
 from src.orchestrator.upload_manifest import manifest_path, version
-from src.orchestrator.upload_platform import BridgeError
+from src.orchestrator.upload_platform import BridgeError, UploadPlatform
 from src.orchestrator import recording_archive
 from test_session_deliveries import FIELDS, STARTED, add_job, binding_settings, capture, finish_clip, room, start_clip
 from upload_platform_fixture import DEPLOYMENT, Platform
@@ -217,6 +219,121 @@ def test_loopback_gate_and_offline_panel(host):
         assert browser.post(f"{BASE}/preview/{job}/1", data={"category": "171"}).status_code == 415
         platform.available = False
         assert browser.get(UPLOADS + "/panel?page=accounts").json()["code"] == "platform_offline"
+
+
+def test_upload_injected_transport_never_loads_certificates(monkeypatch):
+    monkeypatch.setattr(http_context, "_context", None)
+    monkeypatch.setattr(http_context, "_load_context", lambda: pytest.fail("替身不应加载证书"))
+    core = UploadPlatform(transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, text="ok", headers={"content-type": "text/html"})
+    ))
+    asyncio.run(core.panel("accounts"))
+
+
+def test_upload_cold_start_shares_worker_and_survives_cancel(monkeypatch):
+    from src.companion.protocol import DefaultCompanionTransport, PreparedRequest
+
+    monkeypatch.setattr(http_context, "_context", None)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    release = threading.Event()
+    clients, loads = [], []
+    initialize = httpx.AsyncClient.__init__
+
+    def new_client(client, *args, **kwargs):
+        assert kwargs["verify"] is context
+        assert not kwargs["trust_env"] and not kwargs["follow_redirects"]
+        clients.append(client)
+        initialize(client, *args, **kwargs)
+        assert not client.cookies
+        client.cookies.set("isolated", "1")
+
+    async def reply(client, request, **kwargs):
+        if request.url.host == "127.0.0.1":
+            assert request.extensions["timeout"]["connect"] == 2
+        return httpx.Response(200, request=request, text="ready", headers={"content-type": "text/html"})
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        submit = loop.run_in_executor
+        submissions = []
+
+        def track(executor, fn, *args):
+            submissions.append(fn)
+            return submit(executor, fn, *args)
+
+        def create(**kwargs):
+            loads.append(threading.get_ident())
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(5)
+            return context
+
+        monkeypatch.setattr(loop, "run_in_executor", track)
+        monkeypatch.setattr(ssl, "create_default_context", create)
+        monkeypatch.setattr(httpx.AsyncClient, "__init__", new_client)
+        monkeypatch.setattr(httpx.AsyncClient, "send", reply)
+        core = UploadPlatform()
+        first = asyncio.create_task(core.panel("overview"))
+        try:
+            await asyncio.wait_for(started.wait(), 3)
+            other = asyncio.create_task(core.panel("accounts"))
+            companion = asyncio.create_task(DefaultCompanionTransport().http_get(
+                PreparedRequest("https://example.test/", {})))
+            await asyncio.sleep(0)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            assert submissions == [http_context._load_context]
+            assert not clients and loads[0] != threading.get_ident()
+        finally:
+            release.set()
+        await asyncio.gather(other, companion)
+        await core.panel("overview")
+        assert len(loads) == 1 and len(clients) == 3
+        assert all(client.is_closed for client in clients)
+        assert not http_context._loading
+
+    asyncio.run(run())
+
+
+def test_upload_init_timeout_sends_nothing_and_failure_can_retry(monkeypatch):
+    monkeypatch.setattr(http_context, "_context", None)
+    original_timeout = asyncio.timeout
+    limits, sent = [], []
+    release = threading.Event()
+
+    def shortened_timeout(delay):
+        limits.append(delay)
+        return original_timeout(.1 if len(limits) == 1 else delay)
+
+    def load(**kwargs):
+        assert release.wait(4)
+        raise ssl.SSLError("读取证书失败")
+
+    async def reply(client, request, **kwargs):
+        sent.append(request.url.path)
+        return httpx.Response(200, request=request, json={"ok": True})
+
+    async def run():
+        core = UploadPlatform()
+        monkeypatch.setattr(ssl, "create_default_context", load)
+        monkeypatch.setattr(httpx.AsyncClient, "send", reply)
+        monkeypatch.setattr(asyncio, "timeout", shortened_timeout)
+        try:
+            with pytest.raises(BridgeError) as exc:
+                await core.request("/api/v1/submissions", body={"test": True})
+            assert exc.value.code == "platform_offline" and not sent
+        finally:
+            release.set()
+        with pytest.raises(BridgeError) as exc:
+            await core.panel("overview")
+        assert exc.value.code == "platform_offline"
+        assert not sent and not http_context._loading
+        monkeypatch.setattr(ssl, "create_default_context", lambda **kw: ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
+        assert await core.request("/api/v1/system/health") == {"ok": True}
+        assert limits == [8, 8, 8] and sent == ["/api/v1/system/health"]
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("change,code", [

@@ -490,6 +490,7 @@ class RoomIdentity:
     ended_at: float | None
     updated_at: float
     message_count: int
+    message_read_error: bool
     thousand_updated_at: float | None
     thousand_changes: int
     audience34_updated_at: float | None
@@ -528,6 +529,9 @@ class _ParsedRoomCache:
     audience_count: tuple[tuple[int, int, int], int] | None = None
     corrupt_lines_skipped: int = 0
     trailing_partial_skipped: bool = False
+    collected_count: int = 0
+    seen_ids: dict[str, set[str]] = field(default_factory=lambda: {k: set() for k in ALL_EVENT_TYPES})
+    # 仅保留首次收到的互动，尚未折叠连击。原始有效行序号可能不连续。
     raw_messages: list[dict[str, Any]] = field(default_factory=list)
     combo_groups: dict[tuple[Any, ...], _ComboState] = field(default_factory=dict)
     type_counts: dict[str, int] = field(default_factory=lambda: {k: 0 for k in ALL_EVENT_TYPES})
@@ -549,6 +553,9 @@ class _ParsedRoomCache:
         self.messages_mtime_ns = 0
         self.corrupt_lines_skipped = 0
         self.trailing_partial_skipped = False
+        self.collected_count = 0
+        for ids in self.seen_ids.values():
+            ids.clear()
         self.raw_messages.clear()
         self.combo_groups.clear()
         self.type_counts = {k: 0 for k in ALL_EVENT_TYPES}
@@ -560,10 +567,17 @@ class _ParsedRoomCache:
         self.last_msg_ts = None
 
     def _ingest_record(self, rec: dict[str, Any]) -> None:
-        seq = len(self.raw_messages)
-        event_type = str(rec.get("event_type") or "")
-        if event_type in self.type_counts:
-            self.type_counts[event_type] += 1
+        seq = self.collected_count
+        self.collected_count += 1
+        event_type = rec["event_type"]
+        mid = rec.get("message_id")
+        # 只认采集端写出的正整数字符串。缺编号时保留每一条，不按内容猜测。
+        if isinstance(mid, str) and mid.isascii() and mid.isdigit() and not mid.startswith("0"):
+            ids = self.seen_ids[event_type]
+            if mid in ids:
+                return
+            ids.add(mid)
+        self.type_counts[event_type] += 1
 
         ts_raw = rec.get("received_at")
         ts = float(ts_raw) if isinstance(ts_raw, (int, float)) else None
@@ -1041,7 +1055,16 @@ class CompanionRoomReader:
         )
         ended_at = None if is_live else (float(meta_ended) if meta_ended is not None else (float(seg_count_row["max_end"]) if seg_count_row and seg_count_row["max_end"] is not None else float(latest["updated_at"] or 0) or None))
 
-        message_count = count_messages(chosen_dir / MESSAGES_FILE) if chosen_dir and chosen_dir.is_dir() else int(latest["message_count"] or 0)
+        message_count = int(latest["message_count"] or 0)
+        message_read_error = False
+        if chosen_dir:
+            path = chosen_dir / MESSAGES_FILE
+            try:
+                if path.is_file():
+                    message_count = count_messages(path)
+            except OSError:
+                # 暂时读不到档案时沿用台账，不能将其解释为零条互动。
+                message_read_error = True
         thousand_changes = max([int(r["thousand_changes"] or 0) for r in rows] + ([int(meta["thousand_changes"])] if meta and isinstance(meta.get("thousand_changes"), int) else []))
         audience34_changes = max([int(r["audience34_changes"] or 0) for r in rows] + ([int(meta["audience34_changes"])] if meta and isinstance(meta.get("audience34_changes"), int) else []))
         gap_count = max([int(r["gap_count"] or 0) for r in rows] + ([len(meta["gaps"])] if meta and isinstance(meta.get("gaps"), list) else []))
@@ -1063,6 +1086,7 @@ class CompanionRoomReader:
             ended_at=ended_at,
             updated_at=float(latest["updated_at"] or 0),
             message_count=message_count,
+            message_read_error=message_read_error,
             thousand_updated_at=thousand_updated_at,
             thousand_changes=thousand_changes,
             audience34_updated_at=audience34_updated_at,
@@ -1109,14 +1133,16 @@ class CompanionRoomReader:
             if ident.directory is None:
                 return ident, segments, None
             entry = self._get_room_cache_slot(target_id, room_id, ident.directory)
-            try:
-                with entry.lock:
+            with entry.lock:
+                try:
                     entry.sync_messages(ident.directory)
-                return ident, segments, entry
-            except FileNotFoundError:
-                if attempt == 0:
-                    continue
-                return ident, segments, None
+                except OSError as exc:
+                    # 可能在一批记录中途读失败，下次从完整档案重建。
+                    entry._reset(ident.directory, None)
+                    if attempt == 0 and isinstance(exc, FileNotFoundError):
+                        continue
+                    return ident, segments, None
+            return ident, segments, entry
         ident, segments = self._resolve_room(target_id, room_id)
         return ident, segments, None
 
@@ -1162,7 +1188,7 @@ class CompanionRoomReader:
                     ident = cached[2]
                 else:
                     ident = self._build_room_identity(db, rows)
-                    if not ident.is_live and not ident.finalizing and ident.directory is not None:
+                    if not ident.is_live and not ident.finalizing and not ident.message_read_error and ident.directory is not None:
                         self._history[key] = (stamp, _file_stamp(ident.directory), ident)
                 if live_only is True and not ident.is_live:
                     continue
@@ -1260,7 +1286,8 @@ class CompanionRoomReader:
                 light_cnt = parsed.light_gift_count
                 gift_senders = len(parsed.gift_sender_keys)
                 unique_members = len(parsed.member_user_keys)
-                total_msgs = len(parsed.raw_messages)
+                total_msgs = parsed.collected_count if parsed.messages_path else ident.message_count
+                effective_msgs = len(parsed.raw_messages) if parsed.messages_path else None
                 buckets = parsed.build_buckets(bucket_sec)
                 top_gifters = parsed.build_top_gifters()
                 highlights = parsed.build_highlights(buckets, bucket_sec)
@@ -1271,6 +1298,7 @@ class CompanionRoomReader:
             type_counts = {k: 0 for k in ALL_EVENT_TYPES}
             std_diamonds = light_diamonds = std_groups = light_cnt = gift_senders = unique_members = 0
             total_msgs = ident.message_count
+            effective_msgs = None
             buckets = []
             top_gifters = []
             highlights = []
@@ -1322,6 +1350,7 @@ class CompanionRoomReader:
                 "gap_count": max(ident.gap_count, len(gaps)),
                 "gap_total_sec": round(gap_total_sec, 2),
                 "total_messages": total_msgs,
+                "effective_messages": effective_msgs,
             },
             "type_counts": type_counts,
             "bucket_sec": bucket_sec,

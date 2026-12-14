@@ -460,7 +460,7 @@ def test_room_summary_aggregates_metrics_combo_diamonds_buckets_and_segments(tmp
         store.close()
 
 
-def test_room_summary_incremental_append_partial_line_and_staging_promotion(tmp_path: Path):
+def test_room_summary_incremental_append_partial_line_and_staging_promotion(tmp_path: Path, monkeypatch):
     store, media_dir, client = _setup_app(tmp_path)
     try:
         t0 = 1765401000.0
@@ -491,6 +491,19 @@ def test_room_summary_incremental_append_partial_line_and_staging_promotion(tmp_
         # 追加第 2 条完整消息 + 1 行未 flush 完的残缺 JSON
         writer.append_messages([_msg("chat", t0 + 5, uid="2", nick="乙", content="第二条", room_id="7200")])
         msg_file = writer.directory / "messages.jsonl"
+        original_open = Path.open
+
+        def busy(path, *args, **kwargs):
+            if path == msg_file:
+                raise PermissionError("档案被临时占用")
+            return original_open(path, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "open", busy)
+            unavailable = client.get(f"/api/companion/rooms/{tid}/7200/summary").json()["metrics"]
+            assert unavailable["total_messages"] == 1 and unavailable["effective_messages"] is None
+        restored = client.get(f"/api/companion/rooms/{tid}/7200/summary").json()["metrics"]
+        assert restored["total_messages"] == restored["effective_messages"] == 2
         third_raw = '{"schema_version":1,"event_type":"chat","method":"WebcastChatMessage","message_id":"3","room_id":"7200","received_at":1765401010.0,"sender":{"uid":"3","nickname":"丙"},"content":"第三条","detail":{}}\n'
         split_at = 40
         with msg_file.open("ab") as fh:
@@ -508,7 +521,16 @@ def test_room_summary_incremental_append_partial_line_and_staging_promotion(tmp_
         assert r3["metrics"]["chat_count"] == 3
         assert r3["room"]["has_partial_line_skipped"] is False
 
-        # 暂存目录迁移至正式场次目录，再追加第 4 条
+        # 断线重送的一行分两次到达，完整后只增加采集数。
+        with msg_file.open("ab") as fh:
+            fh.write(third_raw[:split_at].encode())
+        assert client.get(f"/api/companion/rooms/{tid}/7200/summary").json()["metrics"]["total_messages"] == 3
+        with msg_file.open("ab") as fh:
+            fh.write(third_raw[split_at:].encode())
+        metrics = client.get(f"/api/companion/rooms/{tid}/7200/summary").json()["metrics"]
+        assert (metrics["total_messages"], metrics["effective_messages"]) == (4, 3)
+
+        # 暂存目录迁移至正式场次目录，再追加第 4 条独立互动。
         formal_dir = media_dir / "增量主播" / "2026-12-11_2010_7200"
         writer.promote_to_formal(formal_dir)
         writer.append_messages([_msg("chat", t0 + 15, uid="4", nick="丁", content="第四条", room_id="7200")])
@@ -520,6 +542,12 @@ def test_room_summary_incremental_append_partial_line_and_staging_promotion(tmp_
 
         r4 = client.get(f"/api/companion/rooms/{tid}/7200/summary").json()
         assert r4["metrics"]["chat_count"] == 4
+        listed = client.get("/api/companion/rooms").json()["items"][0]
+        assert r4["metrics"]["total_messages"] == listed["message_count"] == 5
+        assert r4["metrics"]["effective_messages"] == 4
+        reader = client.app.state.companion_reader
+        reader._cache.clear()
+        assert reader.get_summary(tid, "7200")["metrics"] == r4["metrics"]
         assert r4["room"]["directory_ready"] is True
     finally:
         store.close()
@@ -639,6 +667,85 @@ def rank_room(tmp_path):
         yield create
     finally:
         store.close()
+
+
+def test_replayed_messages_keep_first_time_and_original_sequence(rank_room):
+    writer, get = rank_room()
+    chat = _msg("chat", 1001, uid="42", content="再来一首")
+    member = _msg("member", 1001, uid="42", detail={"member_count": 7})
+    assert chat["message_id"] == member["message_id"]
+    writer.append_messages([chat, member])
+    before = get("summary")
+    writer.append_messages([dict(chat, received_at=1090), dict(member, received_at=1091, detail={"member_count": 20}),
+                            dict(chat, received_at=1120), dict(chat, received_at=1121)])
+    after = get("summary")
+    assert after["buckets"] == before["buckets"] and after["highlights"] == before["highlights"]
+    assert after["metrics"] == dict(before["metrics"], total_messages=6)
+    assert after["metrics"]["member_events"] == after["metrics"]["unique_member_users"] == 1
+    assert get("messages", from_time=1080)["total"] == 0
+    writer.append_messages([dict(chat, received_at=1180, message_id="9007199254740993")])
+    assert [item["seq"] for item in get("messages", order="asc")["items"]] == [0, 1, 6]
+    assert [item["seq"] for item in get("messages", order="desc", limit=2)["items"]] == [6, 1]
+    assert get("messages", user_key="uid:42", limit=1, offset=2)["items"][0]["received_at"] == 1001
+    other, get_other = rank_room("7200")
+    other.append_messages([dict(chat, room_id="7200")])
+    assert get_other("summary")["metrics"]["effective_messages"] == 1
+
+
+def test_replay_cannot_extend_first_or_last_timestamp(tmp_path):
+    from src.companion.reader import _ParsedRoomCache
+
+    cache = _ParsedRoomCache(tmp_path)
+    msg = _msg("member", 1050, uid="42")
+    for received_at in (1050, 1000, 1300):
+        cache._ingest_record(dict(msg, received_at=received_at))
+    assert cache.collected_count == 3
+    assert cache.first_msg_ts == cache.last_msg_ts == 1050
+
+
+def test_replayed_gifts_are_removed_before_combo_and_light_gift_sum(rank_room):
+    writer, get = rank_room()
+    detail = {"gift_id": 7, "group_id": 19, "diamond_count": 10, "repeat_count": 2, "repeat_end": 0}
+    first = _msg("gift", 1001, uid="42", detail=detail)
+    end = _msg("gift", 1002, uid="42", detail=dict(detail, repeat_count=5, repeat_end=1))
+    single = _msg("gift", 1003, uid="42", detail={"gift_id": 8, "diamond_count": 4})
+    light = _msg("light_gift", 1004, detail={"gift_id": 9, "diamond_count": 2, "count": 3})
+    batch = [first, end, single, light]
+    writer.append_messages(batch)
+    before = get("summary")
+    writer.append_messages([dict(row, received_at=1200) for row in reversed(batch)])
+    snapshot = (writer.directory / "messages.jsonl").read_bytes()
+    after = get("summary")
+    for key in ("buckets", "highlights", "top_gifters", "type_counts"):
+        assert before[key] == after[key]
+    assert after["metrics"] == dict(before["metrics"], total_messages=8)
+    assert sum(after["type_counts"].values()) == after["metrics"]["effective_messages"] == 4
+    assert after["metrics"]["estimated_total_diamonds"] == 60
+    unfolded = get("messages", collapse_gifts="false", order="asc")
+    assert [r["seq"] for r in unfolded["items"]] == [0, 1, 2, 3]
+    combo, one = get("messages", types="gift", order="asc")["items"]
+    assert combo["seq"] == 1 and combo["gift_summary"]["frame_count"] == 2
+    assert combo["gift_summary"]["effective_count"] == 5 and combo["gift_summary"]["combo_finalized"]
+    assert one["gift_summary"]["estimated_diamonds"] == 4
+    assert (writer.directory / "messages.jsonl").read_bytes() == snapshot
+
+
+def test_missing_or_invalid_message_ids_and_archive_reset(rank_room):
+    writer, get = rank_room()
+    assert get("summary")["metrics"]["effective_messages"] is None
+    path = writer.directory / "messages.jsonl"
+    path.touch()
+    assert get("summary")["metrics"]["effective_messages"] == 0
+    chat = _msg("chat", 1001, uid="42")
+    bad = [dict(chat, message_id=v) for v in (None, "", "0", "-1", "01", "x", True, [], {})]
+    unknown = chat.copy()
+    del unknown["message_id"]
+    batch = [unknown, *bad]
+    writer.append_messages([chat, chat, *batch, *batch])
+    assert get("summary")["metrics"]["effective_messages"] == 1 + len(batch) * 2
+    path.write_text(json.dumps(chat) + "\n", encoding="utf-8")
+    assert get("messages")["items"][0]["seq"] == 0
+    assert get("summary")["metrics"]["total_messages"] == 1
 
 
 def _rank_row(wuid, rank, score, **fields):
