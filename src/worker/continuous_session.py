@@ -291,10 +291,12 @@ class ContinuousSession:
 
     def emit_identity_observation(self, observation, action, accepted=True, request=None):
         evidence=observation.evidence
-        risks = self.identity_risks.get(self.epoch)
+        # 停采后、下一代启动前的准入复核没有媒体归属。采集中刚闭合的风险仍要发 recovered。
+        generation = 0 if self.epoch_ended else self.c.current_generation_id
+        risks = None if self.epoch_ended else self.identity_risks.get(self.epoch)
         risk = risks[-1] if risks and accepted and action in ('suspect','sample','recovered') else None
         self.c.emitter.emit(RoomIdentityCheckEvent(action=action,reason=observation.reason or self.identity.reason,
-            generation_id=request[1] if request else self.c.current_generation_id,
+            generation_id=request[1] if request else generation,
             probe_id=request[0] if request else self.identity_token,
             identity_risk_number=risk.number if risk else None,
             expected_room_id=self.identity.room_id, expected_anchor_uid=self.identity.uid,
@@ -881,7 +883,7 @@ class ContinuousSession:
         return dict(reason=reason, detected_at=now, last_media_mono=last,
                     last_media_at=now-age if age is not None and age >= 0 else None)
 
-    def recover(self,reason,relocate):
+    def recover(self,reason,relocate,*,stall=None,stall_details=None):
         c=self.c
         if c.stop_requested:return False
         check_home = self.last_readable_page == 'home' and reason in (
@@ -905,6 +907,9 @@ class ContinuousSession:
             return False
         decided_at=time.time()
         c.state_machine.transition_to(WorkerState.RECOVERING)
+        if stall_details:
+            log.warning('采集停滞 generation=%s level=%s trigger=%s recheck=%s probe=%s',
+                        c.current_generation_id, stall["action_level"], *stall_details)
         action='relocate_target' if relocate else 'restart_capture'
         if managed:
             self.freeze_detected_at = None
@@ -912,7 +917,8 @@ class ContinuousSession:
             if reason in ('file_progress_stalled', 'video_frozen'):
                 self.tail_evidence = evidence
             last = evidence['last_media_at']
-        c.emitter.emit(StallDetectedEvent(action=action,reason=reason))
+        c.emitter.emit(StallDetectedEvent(action=action, reason=reason,
+            generation_id=c.current_generation_id, **(stall or {})))
         interrupted_epoch = self.epoch
         self.end_epoch(interrupted=reason)
         c.emitter.emit(RoomIdentityCheckEvent(action='capture_stopped',reason=reason,
@@ -1277,6 +1283,31 @@ class ContinuousSession:
             return 30
         return 0
 
+    def handle_media_action(self, action):
+        c = self.c
+        dog = c._watchdog
+        if not dog or dog.pipeline is not self.pipe or action.generation_id != c.current_generation_id:
+            return False
+        details = getattr(self.pipe, 'progress_details', None)
+        probe = details() if details else None
+        sample = dog.recheck(action, self.clock())
+        if sample is None:
+            observing = action.reason == 'file_progress_stalled' and action.action_type == ActionType.IN_PLACE_HEAL
+            log.info('采集%s generation=%s level=%s trigger=%s probe=%s',
+                     '观察' if observing else '撤销过期告警', action.generation_id, action.action_type.value,
+                     action.progress, probe)
+            return False
+        byte, media = sample.byte_stall_sec, sample.media_stall_sec
+        if action.reason == 'video_frozen':
+            duration = sample.frozen_sec
+        else:
+            duration = min(byte, media) if min(byte, media) >= dog.segment_recycle_threshold_sec else max(byte, media)
+        stall = dict(stall_duration_sec=duration, action_level=action.action_type.value,
+                     byte_stall_sec=byte, media_stall_sec=media)
+        self.recover(action.reason, self.identity.status != IdentityStatus.VERIFIED or not self.on_live_page,
+                     stall=stall, stall_details=(action.progress, sample, probe))
+        return True
+
     def record_loop(self):
         c = self.c
         while not c.stop_requested and not self.limit_reached:
@@ -1297,9 +1328,8 @@ class ContinuousSession:
             for action in c.action_dispatcher.drain_actions():
                 if c.stop_requested:break
                 if action.reason in ('file_progress_stalled','video_frozen'):
-                    diag = getattr(self.pipe, 'progress_details', None)
-                    if diag:log.warning('采集停滞：%s', diag())
-                    self.recover(action.reason, self.identity.status != IdentityStatus.VERIFIED or not self.on_live_page)
+                    if not self.handle_media_action(action):
+                        continue
                 elif action.action_type==ActionType.FATAL_STOP:
                     # 遮挡/登录提示先尝试定位恢复，恢复预算耗尽才停止。
                     self.recover(action.reason,True)

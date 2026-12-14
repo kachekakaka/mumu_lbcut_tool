@@ -97,7 +97,8 @@ def test_identity_sequence(tmp_path,valid_media,delay,variant,allowed):
                 assert reason=="确认录错房"
 
 
-def test_crossing_handoff_waits_only_for_identity_and_posts_once(delivery,valid_media):
+@pytest.mark.parametrize("preparation", [(), ("sample",), ("recovered",), ("sample","recovered")])
+def test_crossing_handoff_waits_only_for_identity_and_posts_once(delivery,valid_media,preparation):
     store,target,root,platform,services = delivery
     job = add_job(store,target,room(),STARTED)
     directory = capture(store,job,root)
@@ -113,6 +114,13 @@ def test_crossing_handoff_waits_only_for_identity_and_posts_once(delivery,valid_
     observe(store,job,"recovered",6.277,3)
     handoff(store,job,second,opening="unconfirmed")
     handoff(store,job,start(store,job,directory,valid_media,3))
+    if preparation:
+        emit(store,job,"capture_session",STARTED+10,action="stopped",generation_id=1,capture_stopped_at=STARTED+10)
+        for n,action in enumerate(preparation):
+            emit(store,job,"room_identity_check",STARTED+11+n,action=action,accepted=True,continuous=False,
+                 generation_id=1,identity_risk_number=1,probe_id=4+n,sample_started_at=STARTED+10.5+n,
+                 reason="startup_identity_recheck" if action=="sample" else "",
+                 expected_room_id="1200",expected_anchor_uid="9001",sample_status="verified")
     finish(store,target,job)
     for index in (1,2,3):
         result = archive(store,job,index)

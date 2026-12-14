@@ -99,6 +99,10 @@ class StallDetectedEvent(BaseWorkerEvent):
     stall_duration_sec: float = 0.0
     action: str = "intent_refresh"
     reason: str = ""
+    generation_id: int = 0
+    action_level: str | None = None
+    byte_stall_sec: float | None = None
+    media_stall_sec: float | None = None
 
 
 @dataclass

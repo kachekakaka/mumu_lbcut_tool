@@ -42,6 +42,22 @@ const segment: Segment = {
 }
 
 const conflicted: Segment = { ...segment, segment_index: 2, status: 'conflicted', file_path: null }
+
+it('只有单片预览延长等待时间', async () => {
+  const { segmentUploads, CONSOLE_ORIGIN } = await vi.importActual<typeof import('../src/api/segmentUploads')>('../src/api/segmentUploads')
+  vi.stubGlobal('location', { origin: CONSOLE_ORIGIN })
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({}) })))
+  const wait = vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => new AbortController().signal)
+  await segmentUploads.list([segment])
+  await segmentUploads.context(segment)
+  await segmentUploads.preview(segment, 'deployment', { id: '1', display_name: '甲', remote_user_id: '42' },
+    { title: '预览', description: '', tags: [], copyright: 1, source: '', publish_mode: 'self_only' })
+  await segmentUploads.confirm('ticket', true)
+  await segmentUploads.detail('id')
+  await segmentUploads.resume('id')
+  expect(wait.mock.calls.map(([ms]) => ms)).toEqual([45000, 45000, 180000, 45000, 45000, 45000])
+})
+
 const saved: Arrangement = {
   id: 'old', job_id: conflicted.job_id, segment_index: conflicted.segment_index,
   work_id: 'work-old', task_id: 'platform-old', observed: 'SUCCEEDED', automatic: true,

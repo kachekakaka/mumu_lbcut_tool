@@ -1,11 +1,14 @@
 """录像流画面采样与队列动作验证：后台不直接操作导航或管线，录制期不截图。"""
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import Mock
 from itertools import count
 
 import pytest
 
 from src.worker.watchdog import StallWatchdog
+from src.worker.continuous_session import ContinuousSession
+from src.worker.identity_verifier import IdentityStatus
 from src.worker.state_machine import ActionType
 from worker_harness import FakeStreamMonitor
 
@@ -87,6 +90,7 @@ def test_login_page_posts_fatal_without_direct_clicks():
     dog, pipe, nav, actions = build_dog()
     nav.get_current_focus_activity.return_value = 'com.ss.android.ugc.aweme.DYLoginActivity'
     for tick in (0., 1.):
+        dog.check_focus_once()
         pipe.get_current_file_size_mb.return_value = 1 + tick
         dog.check_once(tick)
     assert [a.action_type for a in actions] == [ActionType.IN_PLACE_HEAL, ActionType.FATAL_STOP]
@@ -217,3 +221,135 @@ def test_white_gallery_loading_is_not_a_confirmed_login():
         dog.check_once(tick)
     assert dog.snapshot().login_blocked is False
     assert not any(a.reason in ('login_prompt_detected', 'login_blocked') for a in actions)
+
+
+def media_session(**thresholds):
+    _, pipe, nav, actions = build_dog()
+    pipe.media_time.side_effect = None
+    pipe.media_time.return_value = 101.
+    dog = StallWatchdog(pipe, nav, '1', generation_provider=lambda: 1,
+                        on_post_action=actions.append, **thresholds)
+    session = ContinuousSession.__new__(ContinuousSession)
+    session.c = SimpleNamespace(_watchdog=dog, current_generation_id=1)
+    session.pipe = pipe
+    session.identity = SimpleNamespace(status=IdentityStatus.VERIFIED)
+    session.on_live_page = True
+    session.recover = Mock()
+    session.clock = lambda: session.now
+    dog.check_once(0.)
+    return session, dog, pipe, actions
+
+
+@pytest.mark.parametrize("stall,cutoff", [(10,20),(13,26)])
+def test_cancelled_restart_rearms_at_bounded_deadline(stall,cutoff):
+    session,dog,pipe,actions = media_session(stall_threshold_sec=stall)
+    dog.check_once(stall)
+    session.now = stall
+    assert not session.handle_media_action(actions.pop())
+    dog.check_once(cutoff)
+    trigger = actions.pop()
+    assert trigger.action_type == ActionType.RESTART_SEGMENT
+    pipe.get_current_file_size_mb.return_value += 1
+    session.now = cutoff
+    assert not session.handle_media_action(trigger)
+    for sec in (cutoff+2, cutoff+3.99, cutoff+4):
+        assert not actions
+        pipe.get_current_file_size_mb.return_value += .1
+        dog.check_once(sec)
+    session.now = cutoff+4
+    assert session.handle_media_action(actions.pop())
+    session.recover.assert_called_once()
+    assert session.recover.call_args.kwargs["stall"] == dict(action_level="RESTART_SEGMENT",
+        byte_stall_sec=0,media_stall_sec=cutoff+4,stall_duration_sec=cutoff+4)
+
+
+@pytest.mark.parametrize("catch_up", [True,False])
+def test_stale_action_does_not_split_and_next_outage_can_restart(catch_up,caplog):
+    caplog.set_level('INFO',logger='src.worker.watchdog')
+    session,dog,pipe,actions = media_session()
+    dog.check_once(10.)
+    dog.check_once(20.)
+    trigger = actions.pop()
+    actions.clear()
+    session.now = 20.2
+    pipe.get_current_file_size_mb.return_value = 35.523
+    if not catch_up:
+        pipe.media_time.return_value = 106.748
+    assert not session.handle_media_action(trigger)
+    assert dog.snapshot().confirming_progress
+    for sec in (22.,24.,26.):
+        pipe.get_current_file_size_mb.return_value += 1
+        pipe.media_time.return_value += 1
+        dog.check_once(sec)
+    assert not actions and not session.recover.called
+    assert not dog.snapshot().confirming_progress and caplog.text.count('采集进度恢复稳定')==1
+    dog.check_once(36.)
+    dog.check_once(46.)
+    session.now = 46.
+    assert session.handle_media_action(actions.pop())
+    assert session.recover.call_args.kwargs["stall"]["stall_duration_sec"] == 20.
+
+
+def test_pre_post_recheck_and_stall_recurrence_during_confirmation():
+    session,dog,pipe,actions = media_session()
+    # 第一次采样到投递之间就恢复，不能投出旧重启。仅推进一次就再停也必须重新报警。
+    pipe.get_current_file_size_mb.side_effect = [10., 11.]
+    pipe.media_time.side_effect = [101., 102.]
+    dog.check_once(20.)
+    assert not actions
+    pipe.get_current_file_size_mb.side_effect = pipe.media_time.side_effect = None
+    pipe.get_current_file_size_mb.return_value = 11.
+    pipe.media_time.return_value = 102.
+    dog.check_once(30.)
+    dog.check_once(40.)
+    assert [a.action_type for a in actions] == [ActionType.IN_PLACE_HEAL, ActionType.RESTART_SEGMENT]
+
+
+@pytest.mark.parametrize("moving", ["bytes","media"])
+def test_one_permanently_stalled_channel_restarts_at_twenty(moving):
+    session,dog,pipe,actions = media_session()
+    for sec in range(2,21,2):
+        if moving == "bytes":
+            pipe.get_current_file_size_mb.return_value += .01
+        else:
+            pipe.media_time.return_value += 1
+        dog.check_once(sec)
+    session.now = 20.
+    assert len(actions) == 2 and session.handle_media_action(actions[-1])
+    assert session.recover.call_args.kwargs["stall"]["stall_duration_sec"] == 20.
+
+
+def test_slow_adb_never_holds_progress_lock_or_posts_retired_login():
+    session,dog,pipe,actions = media_session()
+    started,release = Event(),Event()
+    def query():
+        started.set()
+        assert release.wait(4)
+        return 'DYLoginActivity'
+    dog.navigator.get_current_focus_activity.side_effect = query
+    from threading import Thread
+    thread = Thread(target=dog.check_focus_once)
+    thread.start()
+    try:
+        assert started.wait(2)
+        dog.check_once(10.)
+        dog.check_once(20.)
+        assert thread.is_alive() and len(actions)==2
+        dog.stop()
+    finally:
+        release.set()
+        thread.join(2)
+    assert all(a.reason == 'file_progress_stalled' for a in actions)
+
+
+def test_cancel_confirmed_freeze_if_frames_resumed():
+    session,dog,pipe,actions = media_session()
+    pipe.monitor.frozen_since = 0.
+    pipe.monitor.new_frames = False
+    pipe.media_time.return_value += 1
+    pipe.get_current_file_size_mb.return_value += 1
+    dog.check_once(16.)
+    pipe.monitor.frozen_since = None
+    pipe.monitor.new_frames = True
+    session.now = 16.1
+    assert not session.handle_media_action(actions.pop()) and not session.recover.called

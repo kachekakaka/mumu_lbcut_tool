@@ -119,12 +119,22 @@ def identity_error(db, row, start, end, complete=None):
             type(r.get("identity_risk_number")) is not int for r in risks):
         return missing
     groups = {r["identity_risk_number"]: [] for r in risks}
-    for record in db.execute("""SELECT payload FROM events WHERE job_id=? AND kind='room_identity_check'
+    stopped_at = None
+    for record in db.execute("""SELECT payload, kind FROM events WHERE job_id=? AND kind IN ('room_identity_check','capture_session')
             AND json_extract(payload,'$.run_id')=? AND json_extract(payload,'$.generation_id')=?
             ORDER BY json_extract(payload,'$.event_seq')""", (row["job_id"], row["run_id"], row["generation"])):
         e = json.loads(record[0])
+        if record[1] == "capture_session":
+            if e.get("action") == "stopped":
+                stopped_at = e.get("capture_stopped_at")
+            continue
         number = e.get("identity_risk_number")
         if not e.get("accepted") or number not in groups or e.get("action") == "discarded":
+            continue
+        # 只排除有停采边界且此后才发起的准入观察。跨片或迟到的运行期证据仍归原风险。
+        started = e.get("sample_started_at")
+        if (e.get("continuous") is False and type(stopped_at) in (int, float)
+                and type(started) in (int, float) and 0 < stopped_at <= started < math.inf):
             continue
         if (e.get("expected_room_id"), e.get("expected_anchor_uid")) != (row["room_id"], row["anchor_uid"]):
             return "身份观察与准入目标冲突"

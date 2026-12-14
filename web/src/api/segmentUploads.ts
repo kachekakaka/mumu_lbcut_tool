@@ -86,7 +86,7 @@ export const segmentUploads = {
   preview(row: Segment, deployment: string, account: UploadAccount, parameters: Parameters, revise?: string) {
     return request<Preview>(base + '/preview' + partPath(row), {
       deployment, account_id: account.id, remote_user_id: account.remote_user_id, parameters, revise,
-    })
+    }, 180000)
   },
   confirm(ticket: string, quality: boolean) {
     return request<Arrangement>(base + '/confirm/' + encodeURIComponent(ticket), { quality_confirmed: quality })

@@ -23,6 +23,7 @@ from src.orchestrator.storage import Store
 from src.orchestrator.upload_manifest import manifest_path, version
 from src.orchestrator.upload_platform import BridgeError, UploadPlatform
 from src.orchestrator import recording_archive
+from src.orchestrator import upload_platform as api
 from test_session_deliveries import FIELDS, STARTED, add_job, binding_settings, capture, finish_clip, room, start_clip
 from upload_platform_fixture import DEPLOYMENT, Platform
 
@@ -30,6 +31,10 @@ from upload_platform_fixture import DEPLOYMENT, Platform
 ORIGIN = "http://127.0.0.1:8000"
 UPLOADS = "/api/uploads"
 BASE = UPLOADS + "/segment-uploads"
+STREAM_HEADERS = {"Content-Type":"application/x-ndjson", api.DEPLOYMENT_HEADER:DEPLOYMENT}
+RESULT = {"preview_id":str(uuid4()), "work_id":str(uuid4()), "config_version":"a"*64,
+          "expires_at":"2026-12-14T12:00:00Z", "manifest":{}, "warnings":["示例"]}
+END = (json.dumps({"type":"result","data":RESULT}, ensure_ascii=False)+"\n").encode()
 
 
 @pytest.fixture
@@ -230,6 +235,233 @@ def test_upload_injected_transport_never_loads_certificates(monkeypatch):
     asyncio.run(core.panel("accounts"))
 
 
+def test_only_preview_extends_total_and_read_timeout(monkeypatch):
+    limits, requests = [], []
+    original_timeout = asyncio.timeout
+
+    def deadline(seconds):
+        limits.append(seconds)
+        return original_timeout(seconds)
+
+    async def reply(request):
+        requests.append((request.url.path, request.extensions["timeout"]))
+        if request.url.path.endswith("/health"):
+            return httpx.Response(200, json={"api": "ready", "database": "ready", "deployment_id": DEPLOYMENT})
+        if request.url.path.endswith("/preview"):
+            assert request.url.query == b"progress=1"
+            return httpx.Response(200, headers=STREAM_HEADERS, content=END)
+        return httpx.Response(200, json={"ok": True})
+
+    async def run():
+        core = UploadPlatform(transport=httpx.MockTransport(reply))
+        assert await core.preview(DEPLOYMENT, {}) == RESULT
+        await core.submit({"deployment": DEPLOYMENT, "request_key": str(uuid4()), "request": "{}"})
+
+    monkeypatch.setattr(asyncio, "timeout", deadline)
+    asyncio.run(run())
+    normal = {"connect": 2, "read": 8, "write": 8, "pool": 8}
+    health = ("/api/v1/system/health", normal)
+    assert limits == [8, 20, 8, 8, 8, 8]
+    assert requests == [
+        health, ("/api/v1/submissions/preview", normal | {"read": 20}), health,
+        health, ("/api/v1/submissions", normal), health,
+    ]
+
+
+def test_preview_read_timeout_allows_retry_without_submission(host):
+    client, platform, store, job, _ = host
+
+    async def slow_preview(request):
+        response = await platform.handle(request)
+        if request.url.path.endswith("/preview"):
+            raise httpx.ReadTimeout("等待预览回执超时", request=request)
+        return response
+
+    with client() as browser:
+        old = preview(browser, platform, job).raise_for_status().json()
+        platform.client.transport = httpx.MockTransport(slow_preview)
+        failed = preview(browser, platform, job)
+        assert failed.status_code == 504
+        assert failed.json() == {"code": "preview_timeout", "message": "等待预览超时，本次未提交上传。请稍后重新预览。"}
+        assert confirm(browser, old).json()["code"] == "version_conflict"
+        assert not platform.tasks and not store.rows("SELECT * FROM deliveries")
+        platform.client.transport = httpx.MockTransport(platform.handle)
+        fresh = preview(browser, platform, job).raise_for_status().json()
+        assert fresh["work"]["id"] == old["work"]["id"] and fresh["ticket"] != old["ticket"]
+        assert [event for event, *_ in platform.trace] == ["PREVIEW"] * 3
+
+
+@pytest.mark.parametrize("switch,expected", [("online", ("preview_timeout", 504)), ("switch", ("binding", 409)),
+                                              ("offline", ("platform_offline", 503))])
+def test_preview_deadline_during_body_read_and_deployment_recheck(monkeypatch, switch, expected):
+    monkeypatch.setattr(api, "PREVIEW_TIMEOUT", .1)
+    platform = Platform()
+    checks = []
+
+    class SlowBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"ok":'
+            await asyncio.Event().wait()
+
+    async def reply(request):
+        if request.url.path.endswith("/health"):
+            checks.append(platform.deployment)
+            return await platform.handle(request)
+        if switch == "switch":
+            platform.deployment = str(uuid4())
+        platform.available = switch != "offline"
+        return httpx.Response(200, headers=STREAM_HEADERS, stream=SlowBody())
+
+    core = UploadPlatform(transport=httpx.MockTransport(reply))
+    with pytest.raises(BridgeError) as exc:
+        asyncio.run(core.preview(DEPLOYMENT, {}))
+    assert (exc.value.code, exc.value.status) == expected
+    assert checks == [DEPLOYMENT, platform.deployment]
+
+
+class PreviewChunks(httpx.AsyncByteStream):
+    def __init__(self, chunks):
+        self.chunks = chunks
+        self.closed = False
+        self.elapsed = 0
+
+    async def __aiter__(self):
+        for chunk in self.chunks:
+            if isinstance(chunk, Exception):
+                raise chunk
+            if isinstance(chunk, int):
+                # 只推进本次事件循环的时钟。让到期的取消回调有机会运行。
+                self.elapsed += chunk
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+            else:
+                yield chunk
+
+    async def aclose(self):
+        self.closed = True
+
+
+def streamed(chunks, headers=STREAM_HEADERS):
+    platform = Platform()
+    body = PreviewChunks(chunks)
+    paths = []
+
+    async def handle(request):
+        paths.append(request.url.path.rsplit("/",1)[1])
+        if request.url.path.endswith("/health"):
+            return await platform.handle(request)
+        assert request.method == "POST" and request.url.query == b"progress=1"
+        assert request.headers[api.DEPLOYMENT_HEADER] == DEPLOYMENT
+        assert "idempotency-key" not in request.headers
+        return httpx.Response(200, headers=headers, stream=body)
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        before = loop.time
+        loop.time = lambda: before() + body.elapsed
+        try:
+            return await UploadPlatform(transport=httpx.MockTransport(handle)).preview(DEPLOYMENT, {})
+        finally:
+            loop.time = before
+
+    try:
+        return asyncio.run(run())
+    finally:
+        assert body.closed and paths == ["health","preview","health"]
+
+
+PROGRESS = b'{"type":"progress","phase":"files","done":1,"total":2}\n'
+
+
+def test_progress_renews_only_complete_lines_across_chunks():
+    split = END.index("示".encode()) + 1
+    assert streamed([15, PROGRESS[:8], PROGRESS[8:], 18, PROGRESS.replace(b":1",b":2"),
+                     17, PROGRESS+END[:split], END[split:]]) == RESULT
+    assert streamed([END]) == RESULT
+
+
+@pytest.mark.parametrize("chunks", [[15, PROGRESS[:-1], 8, b"\n", END],
+                                    [15, PROGRESS]*9 + [END], [PROGRESS, 21, END]])
+def test_no_partial_line_keepalive_or_unbounded_total(chunks):
+    with pytest.raises(BridgeError) as error:
+        streamed(chunks)
+    assert (error.value.code,error.value.status) == ("preview_timeout",504)
+
+
+def test_http_200_can_be_a_platform_error():
+    error = {"type":"error","status":422,"error":{"code":"invalid_path","message":"private",
+             "request_id":"id","details":{}}}
+    with pytest.raises(BridgeError) as exc:
+        streamed([PROGRESS, (json.dumps(error)+"\n").encode()])
+    assert (exc.value.code,exc.value.status) == ("invalid_path",422)
+    assert "private" not in exc.value.message
+
+
+@pytest.mark.parametrize("headers,expected", [
+    ({"content-type":"application/x-ndjson"},"protocol"),
+    (list(STREAM_HEADERS.items())+[(api.DEPLOYMENT_HEADER,DEPLOYMENT)],"binding"),
+    (STREAM_HEADERS | {api.DEPLOYMENT_HEADER:str(uuid4())},"binding"),
+    (STREAM_HEADERS | {"Content-Type":"application/json"},"protocol"),
+])
+def test_stream_requires_matching_unique_deployment_and_mime(headers,expected):
+    with pytest.raises(BridgeError) as error:
+        streamed([END],headers)
+    assert error.value.code == expected
+
+
+@pytest.mark.parametrize("chunks", [
+    [], [PROGRESS], [END[:-1]], [END,END], [END+PROGRESS], [b"\xff\n"], [b"{\n"],
+    [PROGRESS.replace(b":1",b":true")+END], [PROGRESS.replace(b":1",b":-1")+END],
+    [PROGRESS.replace(b"files",b"bad")+END], [b'{"type":"result","data":{}}\n'],
+    [b'{"type":"error","status":200}\n'], [PROGRESS, httpx.RemoteProtocolError("EOF")],
+    [b"x"*api.MAX_RESPONSE_BYTES,b"x"],
+])
+def test_invalid_or_truncated_stream_never_issues_preview(chunks):
+    with pytest.raises(BridgeError) as error:
+        streamed(chunks)
+    assert (error.value.code,error.value.status) == ("protocol",502)
+
+
+def test_cancelled_preview_propagates_and_submit_timeout_keeps_original_code():
+    platform = Platform()
+    started = asyncio.Event()
+
+    async def reply(request):
+        if request.url.path.endswith("/health"):
+            return await platform.handle(request)
+        if request.url.path.endswith("/preview"):
+            started.set()
+            await asyncio.Event().wait()
+        raise httpx.ReadTimeout("等待受理回执超时", request=request)
+
+    async def run():
+        core = UploadPlatform(transport=httpx.MockTransport(reply))
+        pending = asyncio.create_task(core.preview(DEPLOYMENT, {}))
+        await asyncio.wait_for(started.wait(), 2)
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        with pytest.raises(BridgeError) as exc:
+            await core.submit({"deployment": DEPLOYMENT, "request_key": str(uuid4()), "request": "{}"})
+        assert (exc.value.code, exc.value.status) == ("platform_offline", 503)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("error", [httpx.ConnectError, httpx.ConnectTimeout, TimeoutError])
+def test_preview_connection_and_unrelated_timeouts_stay_offline(error):
+    platform = Platform()
+
+    async def reply(request):
+        if request.url.path.endswith("/health"):
+            return await platform.handle(request)
+        raise error("模拟连接或系统错误")
+
+    with pytest.raises(BridgeError) as exc:
+        asyncio.run(UploadPlatform(transport=httpx.MockTransport(reply)).preview(DEPLOYMENT, {}))
+    assert (exc.value.code, exc.value.status) == ("platform_offline", 503)
+
+
 def test_upload_cold_start_shares_worker_and_survives_cancel(monkeypatch):
     from src.companion.protocol import DefaultCompanionTransport, PreparedRequest
 
@@ -296,7 +528,8 @@ def test_upload_cold_start_shares_worker_and_survives_cancel(monkeypatch):
     asyncio.run(run())
 
 
-def test_upload_init_timeout_sends_nothing_and_failure_can_retry(monkeypatch):
+@pytest.mark.parametrize("is_preview,first_limit", [(False, 8), (True, 20)])
+def test_upload_init_timeout_sends_nothing_and_failure_can_retry(monkeypatch, is_preview, first_limit):
     monkeypatch.setattr(http_context, "_context", None)
     original_timeout = asyncio.timeout
     limits, sent = [], []
@@ -321,8 +554,12 @@ def test_upload_init_timeout_sends_nothing_and_failure_can_retry(monkeypatch):
         monkeypatch.setattr(asyncio, "timeout", shortened_timeout)
         try:
             with pytest.raises(BridgeError) as exc:
-                await core.request("/api/v1/submissions", body={"test": True})
-            assert exc.value.code == "platform_offline" and not sent
+                if is_preview:
+                    # 单独触发预览的冷启动，避免前置健康检查先加载证书。
+                    await core.request("/api/v1/submissions/preview", body={}, preview=True)
+                else:
+                    await core.request("/api/v1/submissions", body={"test": True})
+            assert (exc.value.code, exc.value.status) == ("platform_offline", 503) and not sent
         finally:
             release.set()
         with pytest.raises(BridgeError) as exc:
@@ -331,7 +568,7 @@ def test_upload_init_timeout_sends_nothing_and_failure_can_retry(monkeypatch):
         assert not sent and not http_context._loading
         monkeypatch.setattr(ssl, "create_default_context", lambda **kw: ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
         assert await core.request("/api/v1/system/health") == {"ok": True}
-        assert limits == [8, 8, 8] and sent == ["/api/v1/system/health"]
+        assert limits == [first_limit, 8, 8] and sent == ["/api/v1/system/health"]
 
     asyncio.run(run())
 

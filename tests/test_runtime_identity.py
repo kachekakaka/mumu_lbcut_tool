@@ -402,6 +402,31 @@ def test_reset_or_missing_pts_backmarks_entire_epoch_even_after_finished(tmp_pat
         s.identity_probes.shutdown();s.probes.shutdown();s.pool.shutdown()
 
 
+def test_startup_gate_does_not_reopen_closed_risk():
+    from src.worker.continuous_session import ContinuousSession, IdentityRisk
+    sent = []
+    s = ContinuousSession.__new__(ContinuousSession)
+    s.c = SimpleNamespace(current_generation_id=7, emitter=SimpleNamespace(emit=sent.append))
+    s.epoch = 7
+    s.identity = SimpleNamespace(room_id="100", uid="200", reason="",
+        sample_status=SimpleNamespace(value="verified"))
+    s.identity_invalid_timeline = set()
+    s.identity_risks = {7:[IdentityRisk(lower=2.,wall=1.,number=2,upper=5.)]}
+    s.identity_token = 42
+    obs = SimpleNamespace(evidence=None,reason="",started=4.,finished=5.,wall_started=8.,wall_finished=9.)
+    s.epoch_accepted, s.epoch_ended = True, False
+    s.emit_identity_observation(obs,"recovered")
+    assert sent[-1].identity_risk_number==2 and sent[-1].media_upper==5. and sent[-1].continuous
+    s.epoch_accepted, s.epoch_ended = False, True
+    for action in ("sample","recovered"):
+        s.emit_identity_observation(obs,action)
+        assert sent[-1].generation_id==0 and sent[-1].identity_risk_number is None
+        assert sent[-1].media_lower is sent[-1].media_upper is sent[-1].prior_confirmed_at is None
+    s.epoch_ended = False
+    s.emit_identity_observation(obs,"suspect")
+    assert sent[-1].generation_id==7 and sent[-1].identity_risk_number==2
+
+
 def test_wall_clock_jump_invalidates_previous_positions_only_once(monkeypatch):
     from src.worker import continuous_session as module
     clock = [1000., 20.]

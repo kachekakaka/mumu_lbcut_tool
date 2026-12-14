@@ -24,6 +24,17 @@ class ActionType(str, Enum):
     FATAL_STOP = "FATAL_STOP"
 
 
+@dataclass(frozen=True)
+class MediaProgress:
+    sampled_at: float
+    size_mb: float
+    media_sec: float | None
+    frame_seq: int | None
+    byte_stall_sec: float
+    media_stall_sec: float
+    frozen_sec: float
+
+
 @dataclass
 class PipelineAction:
     """管线控制动作意图，必须携带快照代际 ID。"""
@@ -31,6 +42,7 @@ class PipelineAction:
     generation_id: int
     reason: str
     created_at: float = 0.0
+    progress: MediaProgress | None = None
 
     def __post_init__(self):
         if not self.created_at:

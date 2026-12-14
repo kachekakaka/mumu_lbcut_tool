@@ -64,6 +64,10 @@ def test_realtime_segments_preserve_every_encoded_packet(monkeypatch,tmp_path,va
         for a,b in zip(fragments,fragments[1:]):
             assert a.start_pts < a.end_pts <= b.start_pts < b.end_pts
         assert p.bridge.bytes_forwarded==reference.stat().st_size
+        details=p.progress_details()
+        assert details['last_read'] <= details['write_started'] <= details['write_finished'] <= details['sampled_at']
+        assert details['bridge_stage']=='closed' and details['mux_advance'] is not None
+        assert (details['frame_advance'] is not None)==(analyzer=='real')
         assert (p.monitor.frame_seq>0)==(analyzer=='real')
         assert spawned and all(a.proc.poll() is not None for a in spawned)
     finally:

@@ -70,6 +70,7 @@ class Platform:
             return httpx.Response(200, json=self.tasks[key][1]) if key in self.tasks else self.error("submission_not_found", 404)
         body = json.loads(request.content)
         if path.endswith("/preview"):
+            assert request.url.query == b"progress=1"
             self.trace.append(("PREVIEW", None, body))
             expected = None
         else:
@@ -103,8 +104,11 @@ class Platform:
         if path.endswith("/preview"):
             preview_id = str(uuid4())
             self.previews[preview_id] = (body, revision)
-            return httpx.Response(200, json={"preview_id": preview_id, "work_id": work_id, "config_version": revision,
-                                            "expires_at": "2026-11-20T14:00:00Z", "warnings": [], "manifest": manifest})
+            data = {"preview_id": preview_id, "work_id": work_id, "config_version": revision,
+                    "expires_at": "2026-11-20T14:00:00Z", "warnings": [], "manifest": manifest}
+            return httpx.Response(200, headers={"Content-Type": "application/x-ndjson",
+                "X-Upload-Platform-Deployment": self.deployment},
+                content=json.dumps({"type":"result","data":data})+"\n")
         receipt = {"work_id": work_id, "task_ids": [str(uuid4())], "status": "accepted", "config_version": revision}
         self.tasks[key] = body, receipt
         if self.after_accept:

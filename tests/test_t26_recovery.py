@@ -182,14 +182,22 @@ def test_stall_recovery_keeps_task(monkeypatch, tmp_path, valid_media, outcome):
     def inject(session):
         sync(session)
         if session.epoch == 1 and session.clock()-session.started > 1:
-            from src.worker.state_machine import ActionType, PipelineAction
+            from src.worker.state_machine import ActionType, PipelineAction, MediaProgress
             session.on_live_page = outcome != "已离房"
+            # 这里验证已复核的真停写，一级观察不再参与续录。
+            dog = controller._watchdog
+            dog.pipeline = session.pipe
+            dog.segment_recycle_threshold_sec = 20
+            dog.recheck = lambda action, now: MediaProgress(now, 1., 1., 1, 20., 20., 20.)
             for _ in range(2):
                 controller.action_dispatcher.post_action(PipelineAction(
-                    ActionType.IN_PLACE_HEAL, controller.current_generation_id, "file_progress_stalled"))
+                    ActionType.RESTART_SEGMENT, controller.current_generation_id, "file_progress_stalled"))
     monkeypatch.setattr(ContinuousSession, "check_stream_quality", inject)
     code=controller.run()
     events=h.events()
+    first_stall = next(e for e in events if e["event"]=="stall_detected")
+    assert first_stall["action_level"]=="RESTART_SEGMENT"
+    assert first_stall["stall_duration_sec"]==first_stall["byte_stall_sec"]==first_stall["media_stall_sec"]==20.
     waits = [e["wait_sec"] for e in events if e.get("wait_reason") == "正在等待旧采集退出"]
     assert waits[:3] == [0, 1, 2]
     assert releases == [controller.config.vmindex]

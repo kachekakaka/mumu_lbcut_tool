@@ -67,6 +67,8 @@ class NamedPipeBridge:
         self.name = r'\\.\pipe\mumu_capture_' + prefix + uuid.uuid4().hex
         self.bytes_forwarded = 0
         self.last_read_at = None
+        self.write_started_at = self.write_finished_at = None
+        self.stage = 'connect'
         self.error = None
         self.done = threading.Event()
         self.cancel = threading.Event()
@@ -93,6 +95,7 @@ class NamedPipeBridge:
             buf, count = ctypes.create_string_buffer(65536), W.DWORD()
             try:
                 while not self.cancel.is_set():
+                    self.stage = 'read'
                     self.k.ConnectNamedPipe(self.handle, None)
                     if self.k.ReadFile(self.handle, buf, len(buf), ctypes.byref(count), None):
                         if not count.value:
@@ -100,14 +103,19 @@ class NamedPipeBridge:
                             continue
                         data = memoryview(buf.raw)[:count.value]
                         self.last_read_at = time.monotonic()
+                        self.stage = 'tap'
                         if tap:
                             tap(data)
                         while data:
+                            self.write_started_at = time.monotonic()
+                            self.stage = 'write'
                             wrote = sink.write(data)
                             if wrote is None or wrote <= 0:
                                 raise BrokenPipeError('分装进程拒绝输入')
+                            self.write_finished_at = time.monotonic()
                             data = data[wrote:]
                             self.bytes_forwarded += wrote
+                        self.stage = 'flush'
                         sink.flush()
                     else:
                         error = ctypes.get_last_error()
@@ -120,12 +128,14 @@ class NamedPipeBridge:
             except Exception as exc:
                 self.error = str(exc)
             finally:
+                self.stage = 'close'
                 try:
                     sink.close()
                 except OSError:
                     pass
                 self.k.CloseHandle(self.handle)
                 self.handle = None
+                self.stage = 'closed'
                 self.done.set()
         self._thread = threading.Thread(target=pump, name='continuous-mkv-bridge', daemon=True)
         self._thread.start()
@@ -516,15 +526,13 @@ class ContinuousPipeline:
         return self.limit_reached
 
     def progress_details(self):
-        path = self.current_file_path
-        try:
-            size = Path(path).stat().st_size if path else None
-        except OSError:
-            size = None
         view = self.monitor.view() if self.monitor else None
-        return dict(capture_exit=self._proc.poll(), last_read=self.bridge.last_read_at,
+        return dict(sampled_at=time.monotonic(), capture_exit=self._proc.poll(), last_read=self.bridge.last_read_at,
+                    bridge_stage=self.bridge.stage, write_started=self.bridge.write_started_at,
+                    write_finished=self.bridge.write_finished_at, mux_advance=self.last_mux_advance,
+                    frame_advance=view.frame_at if view else None,
                     forwarded=self.bridge.bytes_forwarded, mux_exit=self._mux.poll(),
-                    frame_seq=view.frame_seq if view else None, media_sec=self.media_time(), file_bytes=size)
+                    frame_seq=view.frame_seq if view else None, media_sec=self.media_time())
 
     def mux_error_tail(self):
         try:
