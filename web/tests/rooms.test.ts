@@ -10,9 +10,11 @@ import {
   fmtRankDiff,
   fmtSegmentOffset,
   fmtShortMinute,
+  fmtUserDisplay,
 } from '../src/rooms/formatting'
 import type { RoomBucket, RoomGapSpan, RoomSegmentSpan } from '../src/api/rooms'
 import RoomsView from '../src/views/RoomsView.vue'
+import RoomRankPanel from '../src/components/RoomRankPanel.vue'
 import TargetsView from '../src/views/TargetsView.vue'
 
 const mockLocal = vi.hoisted(() => ({ value: true }))
@@ -50,6 +52,32 @@ afterEach(() => {
 })
 
 describe('房间数据纯逻辑：格式化与 ECharts 图表配置', () => {
+  it('普通观众没有昵称时跳过占位账号，神秘人优先保护身份', () => {
+    const user = { uid: '111111', sec_uid: null, webcast_uid: 'abc', nickname: null, desensitized_nickname: null, mystery_man: 1 }
+    expect(fmtUserDisplay(user)).toBe('未知观众')
+    expect(fmtUserDisplay({ ...user, uid: '123' })).toBe('UID:123')
+    expect(fmtUserDisplay({ ...user, nickname: '真实昵称', mystery_man: 2 })).toBe('神秘人')
+  })
+
+  it('34 榜仅对隐藏观众显示徽标，筛选标签与榜单使用相同的安全名称', async () => {
+    stubRoomResponses(false)
+    const data = await mockRoomsApi.ranks('t-1', '7100', 'audience34')
+    const entry = data.snapshot.entries[0]
+    data.snapshot.entries = [
+      { ...entry, mystery_man: 1, user_key: 'wuid:a' },
+      { ...entry, rank: '2', hidden: true, mystery_man: 2, nickname: '真实昵称', user_key: 'wuid:b' },
+      { ...entry, rank: '3', hidden: true, nickname: '另一真名', user_key: null },
+    ]
+    const wrapper = mount(RoomRankPanel, {
+      props: { tab: 'audience34', data, loading: false, topGifters: [], selectedSeq: null },
+      global: { plugins: [ElementPlus] },
+    })
+    expect(wrapper.findAll('.rank-user-name').map(row => row.text())).toEqual(['大哥甲', '神秘人', '神秘人'])
+    expect(wrapper.findAll('.micro-badge.gray').map(b => b.text())).toEqual(['隐藏', '隐藏'])
+    await wrapper.findAll('button.rank-user-name')[1].trigger('click')
+    expect(wrapper.emitted('select-user')).toEqual([[{ userKey: 'wuid:b', label: '神秘人' }]])
+  })
+
   it('默认筛选排除进场，切片偏移和礼物连击文案准确', () => {
     expect(DEFAULT_MESSAGE_TYPES).not.toContain('member')
     expect(DEFAULT_MESSAGE_TYPES).toEqual(['chat', 'emoji_chat', 'gift', 'light_gift', 'social', 'fansclub'])

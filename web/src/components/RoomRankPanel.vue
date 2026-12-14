@@ -71,15 +71,24 @@ function medalClass(rank: string | number | null): string {
   return 'rank-badge-plain'
 }
 
+function isHidden(row: RankEntry) {
+  return row.hidden === true || row.mystery_man === 2
+}
+
+function rankUserLabel(row: RankEntry) {
+  return isHidden(row) ? '神秘人' : row.nickname || row.uid || '未知观众'
+}
+
 function clickRankUser(row: RankEntry) {
   if (!row.user_key) return
   emit('select-user', {
     userKey: row.user_key,
-    label: row.nickname || (row.hidden ? '神秘人' : row.uid || '观众'),
+    label: rankUserLabel(row),
   })
 }
 
 function clickGifter(g: TopGifter) {
+  if (!g.user_key) return
   emit('select-user', { userKey: g.user_key, label: g.nickname })
 }
 </script>
@@ -125,15 +134,16 @@ function clickGifter(g: TopGifter) {
         <div v-else class="rank-feed">
           <div
             v-for="g in topGifters"
-            :key="g.user_key"
+            :key="g.rank"
             class="rank-feed-row"
-            :class="{ selected: selectedUserKey === g.user_key }"
+            :class="{ selected: Boolean(g.user_key && selectedUserKey === g.user_key) }"
           >
             <span class="rank-badge" :class="medalClass(g.rank)">{{ g.rank }}</span>
             <div class="rank-user-col">
-              <button type="button" class="user-filter-link rank-user-name" @click="clickGifter(g)">
+              <button v-if="g.user_key" type="button" class="user-filter-link rank-user-name" @click="clickGifter(g)">
                 {{ g.nickname }}
               </button>
+              <span v-else class="rank-user-name">{{ g.nickname }}</span>
               <span class="muted rank-sub-meta">主力：{{ g.top_gift_name }} · {{ g.gift_count }} 笔</span>
             </div>
             <div class="rank-score-col">
@@ -217,7 +227,7 @@ function clickGifter(g: TopGifter) {
         <div v-else class="rank-feed">
           <div
             v-for="(row, idx) in displayedEntries"
-            :key="`${row.user_key ?? idx}-${row.rank}`"
+            :key="`${idx}-${row.user_key ?? ''}-${row.rank}`"
             class="rank-feed-row"
             :class="[rankDiffRowClass(row.diff_status), { selected: Boolean(row.user_key && selectedUserKey === row.user_key) }]"
           >
@@ -232,13 +242,13 @@ function clickGifter(g: TopGifter) {
                   :title="row.online ? '在线' : '离线'"
                 />
                 <button v-if="row.user_key" type="button" class="user-filter-link rank-user-name" @click="clickRankUser(row)">
-                  {{ row.nickname || (row.hidden ? '神秘人' : row.uid || '未知') }}
+                  {{ rankUserLabel(row) }}
                 </button>
-                <span v-else class="rank-user-name">{{ row.nickname || (row.hidden ? '神秘人' : '未知') }}</span>
+                <span v-else class="rank-user-name">{{ rankUserLabel(row) }}</span>
                 <span v-if="row.online_changed" class="micro-badge" :class="row.online ? 'green' : 'gray'">
                   {{ row.online ? '上线' : '离线' }}
                 </span>
-                <span v-if="row.hidden" class="micro-badge gray">隐藏</span>
+                <span v-if="isHidden(row)" class="micro-badge gray">隐藏</span>
               </div>
               <span v-if="row.gap_description" class="muted rank-sub-meta">{{ row.gap_description }}</span>
             </div>

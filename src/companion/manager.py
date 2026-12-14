@@ -495,7 +495,7 @@ class _SessionRunner:
                     async with self.manager.transport.ws_connect(ws_req, timeout=15.0) as ws:
                         self.manager.gate.check_version(cred.version)
                         if gap_started is not None:
-                            self.writer.record_gap(gap_started, self.manager.clock(), gap_reason or "ws_reconnected")
+                            await _disk(self.writer.record_gap, gap_started, self.manager.clock(), gap_reason or "ws_reconnected")
                             self.summary_needed.set()
                             gap_started = None
                             gap_reason = None
@@ -576,7 +576,7 @@ class _SessionRunner:
                 backoff = min(30.0, backoff * 2)
         finally:
             if gap_started is not None:
-                self.writer.record_gap(gap_started, self.manager.clock(), gap_reason or "session_ended_during_gap")
+                await _disk(self.writer.record_gap, gap_started, self.manager.clock(), gap_reason or "session_ended_during_gap")
 
     async def _supervise(self, name, work, *args):
         delay = 1
@@ -587,7 +587,7 @@ class _SessionRunner:
                     return
                 raise RuntimeError("伴随子任务意外结束")
             except Exception as exc:
-                self.writer.record_gap(self.manager.clock(), None, name)
+                await _disk(self.writer.record_gap, self.manager.clock(), None, name)
                 await self._set_state_async("reconnecting", name, type(exc).__name__)
                 await self._report_error(name, type(exc).__name__)
                 if not await self._sleep_or_stop(delay):
@@ -818,6 +818,14 @@ class CompanionManager:
         async with self._sync_lock:
             await self._sync()
 
+    def _record_open_failure(self, spec, detail):
+        with self.store.transaction() as db:
+            db.execute("""INSERT INTO companion_sessions(target_id,session_key,room_id,state,
+                last_error_code,last_error_detail,updated_at) VALUES(?,?,?,'reconnecting','companion_failed',?,?)
+                ON CONFLICT(target_id,session_key) DO UPDATE SET state='reconnecting',
+                last_error_code='companion_failed',last_error_detail=excluded.last_error_detail""",
+                (spec.target_id, spec.session_key, spec.room_id, detail, self.clock()))
+
     async def _sync(self):
         if self.store is None:
             return
@@ -841,9 +849,10 @@ class CompanionManager:
         # 停止不再活跃的会话
         for key, runner in list(self._runners.items()):
             if key not in desired:
-                setting = self.store.row("SELECT enabled FROM companion_settings WHERE target_id=?", (key[0],))
-                if (not setting or not setting["enabled"]
-                        or self.store.row("SELECT 1 FROM isolated_test WHERE ended IS NOT NULL")):
+                enabled = await asyncio.to_thread(self.store.row, """SELECT 1 FROM companion_settings
+                    WHERE target_id=? AND enabled=1
+                    AND NOT EXISTS (SELECT 1 FROM isolated_test WHERE ended IS NOT NULL)""", (key[0],))
+                if not enabled:
                     runner.manual_disabled = True
                 runner.stop_event.set()
 
@@ -852,7 +861,7 @@ class CompanionManager:
             existing = self._runners.get(key)
             if (existing is not None and existing.spec.identity == spec.identity
                     and not existing.stop_event.is_set() and existing.state != "closing"):
-                if spec.formal_session_dir is not None and not existing.writer.is_formal:
+                if spec.formal_session_dir is not None and not await asyncio.to_thread(lambda: existing.writer.is_formal):
                     try:
                         await _disk(existing.update_formal_dir_if_available, spec.formal_session_dir)
                         existing.summary_needed.set()
@@ -862,7 +871,7 @@ class CompanionManager:
             if self.monotonic() < self._retry_after.get(key, 0):
                 continue
             prior = next((r for r in self._runners.values() if r.spec.identity == spec.identity), None)
-            prev_row = self.store.row(
+            prev_row = await asyncio.to_thread(self.store.row,
                 """SELECT state,directory,last_error_code,updated_at FROM companion_sessions
                    WHERE target_id=? AND anchor_uid=? AND room_id=? ORDER BY updated_at DESC,rowid DESC LIMIT 1""",
                 (spec.target_id, spec.anchor_uid, spec.room_id),
@@ -885,22 +894,18 @@ class CompanionManager:
                     if prev_path.name == "伴随数据" and prev_path.parent.is_relative_to(spec.recording_root):
                         spec = ActiveSessionTarget(**{**spec.__dict__, "formal_session_dir": prev_path.parent})
             if prior is not None:
-                prior.supersede()
+                # 接管与消息追加共用写入锁。先完成所有权移交，再取消旧任务的下播补拉。
                 resumed_gap = (prev_row["updated_at"] if prev_row else self.clock(), "session_reopened")
+                runner = await _disk(_SessionRunner, self, spec, resumed_gap=resumed_gap, writer=prior.writer)
+                prior.supersede()
                 self._runners.pop((prior.spec.target_id, prior.spec.session_key), None)
                 self._retired.add(prior.task)
-                runner = _SessionRunner(self, spec, resumed_gap=resumed_gap, writer=prior.writer)
             else:
                 try:
                     runner = await _disk(_SessionRunner, self, spec, resumed_gap=resumed_gap)
                 except Exception as exc:
                     self._retry_after[key] = self.monotonic() + 2
-                    with self.store.transaction() as db:
-                        db.execute("""INSERT INTO companion_sessions(target_id,session_key,room_id,state,
-                            last_error_code,last_error_detail,updated_at) VALUES(?,?,?,'reconnecting','companion_failed',?,?)
-                            ON CONFLICT(target_id,session_key) DO UPDATE SET state='reconnecting',
-                            last_error_code='companion_failed',last_error_detail=excluded.last_error_detail""",
-                            (*key, spec.room_id, type(exc).__name__, self.clock()))
+                    await _disk(self._record_open_failure, spec, type(exc).__name__)
                     continue
             self._retry_after.pop(key, None)
             runner.task = asyncio.create_task(runner.run())

@@ -206,6 +206,15 @@ class SessionDeliveries:
         }
         self.uploads.store.save_session_manifest(row, path, revision, request)
 
+    def _record_receipt(self, session, record_id):
+        # 开关可能在请求发出后关闭，此时仍关联无法撤回的原任务。
+        with self.ledger.transaction() as db:
+            db.execute("UPDATE session_failures SET recovered=? WHERE target_id=? AND session_key=? AND recovered IS NULL",
+                       (self.clock(), session["target_id"], session["session_key"]))
+            db.execute("""UPDATE recording_sessions SET status='delivered',
+                problem=CASE WHEN problem LIKE '迟到的身份冲突%' THEN problem ELSE NULL END
+                WHERE arrangement_id=? AND status IN ('pending','review')""", (record_id,))
+
     async def deliver(self, session):
         uploads = self.uploads
         stage = "核对投稿账号"
@@ -217,7 +226,7 @@ class SessionDeliveries:
                     settings = await asyncio.to_thread(self.ledger.row,
                         "SELECT enabled,binding FROM posting_settings WHERE target_id=?", (session["target_id"],))
                     if settings and settings["enabled"] and settings["binding"] == session["binding"]:
-                        uploads.expected_deployment(binding["deployment"])
+                        await asyncio.to_thread(uploads.expected_deployment, binding["deployment"])
                         await uploads.core.check_account(binding["deployment"], binding["account"])
                 stage = "冻结片单"
                 record_id = record_id or await asyncio.to_thread(self.prepare, session)
@@ -234,13 +243,7 @@ class SessionDeliveries:
             replay = bool(row["auto_target"] and not session["stopped"] and session["status"] == "pending")
             row = await uploads.drive(record_id, replay=replay)
             if row["task_id"]:
-                # 开关可能在请求发出后关闭，此时仍关联无法撤回的原任务。
-                with self.ledger.transaction() as db:
-                    db.execute("UPDATE session_failures SET recovered=? WHERE target_id=? AND session_key=? AND recovered IS NULL",
-                               (self.clock(),session["target_id"],session["session_key"]))
-                    db.execute("""UPDATE recording_sessions SET status='delivered',
-                        problem=CASE WHEN problem LIKE '迟到的身份冲突%' THEN problem ELSE NULL END
-                        WHERE arrangement_id=? AND status IN ('pending','review')""", (record_id,))
+                await asyncio.to_thread(self._record_receipt, session, record_id)
             else:
                 if not row["sent"] and not row["rejected"] and row["problem_code"] in (
                         "platform_offline","file_busy","platform_error","service_unavailable","upload_paused","protocol"):
@@ -266,12 +269,15 @@ class SessionDeliveries:
         if self.ledger is None:
             return
         now = self.clock()
+        due = """FROM session_merge_windows w
+            JOIN recording_sessions s ON s.target_id=w.target_id AND s.session_key=w.session_key
+            WHERE s.status='waiting_merge' AND w.grace_until<=?"""
+        if not self.ledger.row("SELECT 1 " + due + " LIMIT 1", (now,)):
+            return
+        # 只读快检后可能发生复播，在写事务内重新核实状态和截止时间。
         with self.ledger.transaction() as db:
-            expired = list(db.execute("""SELECT w.target_id, w.session_key
-                FROM session_merge_windows w
-                JOIN recording_sessions s ON s.target_id=w.target_id AND s.session_key=w.session_key
-                WHERE s.status='waiting_merge' AND w.grace_until<=?
-                ORDER BY w.grace_until, s.started_at""", (now,)))
+            expired = list(db.execute("SELECT w.target_id, w.session_key " + due +
+                                      " ORDER BY w.grace_until, s.started_at", (now,)))
             for row in expired:
                 session_ledger.promote_merge_window(db, row["target_id"], row["session_key"], now=now)
 

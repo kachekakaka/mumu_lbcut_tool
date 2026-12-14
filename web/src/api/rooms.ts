@@ -67,7 +67,7 @@ export interface RoomHighlight {
 
 export interface TopGifter {
   rank: number
-  user_key: string
+  user_key: string | null
   nickname: string
   estimated_diamonds: number
   gift_count: number
@@ -199,6 +199,7 @@ export interface RankEntry {
   webcast_uid: string | null
   nickname: string | null
   hidden: boolean
+  mystery_man?: number | null
   score: string | null
   exactly_score: string | null
   score_description: string | null

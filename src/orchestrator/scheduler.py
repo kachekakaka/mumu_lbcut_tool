@@ -539,13 +539,18 @@ class Scheduler:
                 db.execute("""UPDATE recording_sessions SET title_step=? WHERE target_id=? AND session_key=?
                     AND title_step=?""", ("opening_done" if step == "opening_query" else "done", *key, step))
 
-        with self.store.transaction() as db:
-            db.execute("""UPDATE recording_sessions SET title_step='opening_done'
-                WHERE title_step='opening_wait' AND title_deadline<=?""", (now,))
-            db.execute("""UPDATE recording_sessions SET title_step='fallback_wait',title_deadline=?
-                WHERE status IN ('checking','only_record','review') AND title_step='opening_done'""", (now + 30,))
-            db.execute("""UPDATE recording_sessions SET title_step='done'
-                WHERE title_step='fallback_wait' AND title_deadline<=?""", (now,))
+        # 调度每 0.1 秒检查一次。只有等待超时或需要转入补查时才争用写锁。
+        if self.store.row("""SELECT 1 FROM recording_sessions
+                WHERE (title_step IN ('opening_wait','fallback_wait') AND title_deadline<=?)
+                   OR (status IN ('checking','only_record','review') AND title_step='opening_done')
+                LIMIT 1""", (now,)):
+            with self.store.transaction() as db:
+                db.execute("""UPDATE recording_sessions SET title_step='opening_done'
+                    WHERE title_step='opening_wait' AND title_deadline<=?""", (now,))
+                db.execute("""UPDATE recording_sessions SET title_step='fallback_wait',title_deadline=?
+                    WHERE status IN ('checking','only_record','review') AND title_step='opening_done'""", (now + 30,))
+                db.execute("""UPDATE recording_sessions SET title_step='done'
+                    WHERE title_step='fallback_wait' AND title_deadline<=?""", (now,))
         for row in self.store.rows("""SELECT target_id,session_key,web_rid,title_step,title_deadline FROM recording_sessions
             WHERE title_step IN ('opening_wait','fallback_wait') ORDER BY title_step DESC,started_at LIMIT 20"""):
             if not self.room_queries.available("title"):

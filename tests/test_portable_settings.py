@@ -7,8 +7,54 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import pytest
+import psutil
 
 from scripts.portable import launcher
+
+
+def test_restore_only_lower_priorities_and_report_actual_result(monkeypatch, capsys):
+    process = Mock()
+    process.nice.side_effect = [psutil.BELOW_NORMAL_PRIORITY_CLASS, None, psutil.NORMAL_PRIORITY_CLASS]
+    process.ionice.side_effect = [psutil.IOPRIO_LOW, psutil.AccessDenied(), psutil.IOPRIO_LOW]
+    memory = Mock(side_effect=[2, None, 5])
+    monkeypatch.setattr(psutil, "Process", lambda: process)
+    monkeypatch.setattr(launcher, "_page_priority", memory)
+    launcher.restore_console_priority()
+    process.nice.assert_any_call(psutil.NORMAL_PRIORITY_CLASS)
+    process.ionice.assert_any_call(psutil.IOPRIO_NORMAL)
+    memory.assert_any_call(5)
+    output = capsys.readouterr()
+    assert "CPU=32" in output.out and "I/O=1" in output.out and "内存页=5" in output.out
+    assert "I/O" in output.err
+
+
+def test_already_normal_or_higher_priority_is_never_changed(monkeypatch):
+    process = Mock()
+    process.nice.return_value = psutil.ABOVE_NORMAL_PRIORITY_CLASS
+    process.ionice.return_value = psutil.IOPRIO_NORMAL
+    memory = Mock(return_value=5)
+    monkeypatch.setattr(psutil, "Process", lambda: process)
+    monkeypatch.setattr(launcher, "_page_priority", memory)
+    launcher.restore_console_priority()
+    for operation in (process.nice, process.ionice, memory):
+        assert operation.called and all(not call.args for call in operation.call_args_list)
+
+
+def test_combined_restores_priority_before_launching_new_children(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from src.orchestrator import cli
+
+    steps = []
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    monkeypatch.setenv("MUMU_LBCUT_INSTANCE_LOCK_DIR", str(tmp_path / "locks"))
+    monkeypatch.setattr(launcher.sys, "argv", ["launcher.py", "start", "--combined"])
+    monkeypatch.setattr(launcher, "check_tools", lambda: None)
+    monkeypatch.setattr(launcher, "workspace_for", lambda *args: (tmp_path, tmp_path, tmp_path))
+    monkeypatch.setattr(launcher, "restore_console_priority", lambda: steps.append("priority"))
+    monkeypatch.setattr(launcher, "upload_session", lambda *args: nullcontext(steps.append("upload")))
+    monkeypatch.setattr(cli, "main", lambda *args, **kw: steps.append("console") or 0)
+    assert launcher.main() == 0
+    assert steps == ["priority", "upload", "console"]
 
 
 def test_cancel_then_reopen_from_another_bundle(tmp_path):

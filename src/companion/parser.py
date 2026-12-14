@@ -352,11 +352,23 @@ def _scalar_str(value: object) -> str | None:
     return None
 
 
+def _clean_id(value: object) -> str | None:
+    text = _scalar_str(value)
+    return None if text in ("0", "-1", "111111") else text
+
+
+def _mystery_man(user: dict[str, Any]) -> int | None:
+    value = user.get("mystery_man")
+    return value if type(value) is int else None
+
+
 def _is_hidden(row: dict[str, Any], user: dict[str, Any]) -> bool:
+    # 平台枚举 1 是普通观众。Python 中 True == 1，必须分开判断。
     return bool(
         row.get("is_hidden") is True
         or user.get("is_anonymous") is True
-        or user.get("mystery_man") in (True, 1, 2)
+        or user.get("mystery_man") is True
+        or _mystery_man(user) == 2
     )
 
 
@@ -365,23 +377,21 @@ def _rank_entry(row: dict[str, Any], *, source: str, online: bool | None) -> dic
     user = row.get(user_key)
     user = user if isinstance(user, dict) else {}
     if source == "thousand":
-        uid = _scalar_str(user.get("user_id"))
-        sec_uid = _scalar_str(user.get("sec_id"))
+        uid = _clean_id(user.get("user_id"))
+        sec_uid = _clean_id(user.get("sec_id"))
         nickname = _scalar_str(user.get("nick_name"))
     else:
-        uid = _scalar_str(user.get("id_str") if "id_str" in user else user.get("id"))
-        sec_uid = _scalar_str(user.get("sec_uid"))
+        uid = _clean_id(user.get("id_str") if "id_str" in user else user.get("id"))
+        sec_uid = _clean_id(user.get("sec_uid"))
         nickname = _scalar_str(user.get("nickname"))
-    webcast_uid = _scalar_str(user.get("webcast_uid"))
-    hidden = _is_hidden(row, user)
-    placeholder = uid in ("0", "111111", "-1")
     entry: dict[str, Any] = {
         "rank": _scalar_str(row.get("rank")),
-        "uid": None if placeholder else uid,
+        "uid": uid,
         "sec_uid": sec_uid,
-        "webcast_uid": webcast_uid,
+        "webcast_uid": _clean_id(user.get("webcast_uid")),
         "nickname": nickname,
-        "hidden": hidden,
+        "hidden": _is_hidden(row, user),
+        "mystery_man": _mystery_man(user),
         "score": _scalar_str(row.get("score")),
         "exactly_score": _scalar_str(row.get("exactly_score")),
         "score_description": _scalar_str(row.get("score_description")),
@@ -417,6 +427,7 @@ def canonical_rank_entries(entries: list[dict[str, Any]]) -> list[tuple[Any, ...
                 item.get("webcast_uid"),
                 item.get("nickname"),
                 bool(item.get("hidden", False)),
+                item.get("mystery_man"),
                 item.get("score"),
                 item.get("exactly_score"),
                 item.get("score_description"),

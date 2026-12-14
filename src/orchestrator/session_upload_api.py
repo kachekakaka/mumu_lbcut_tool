@@ -140,7 +140,8 @@ def install_session_uploads(router, uploads):
         result = {"enabled": bool(row and row["enabled"]), "saved": saved, "deployment": None,
                   "accounts": [], "preview": preview}
         try:
-            deployment = await uploads.core.binding(uploads.expected_deployment())
+            expected = await asyncio.to_thread(uploads.expected_deployment)
+            deployment = await uploads.core.binding(expected)
             result.update(deployment=deployment, accounts=await uploads.core.accounts(deployment))
         except BridgeError as exc:
             result["problem"] = exc.message
@@ -153,7 +154,7 @@ def install_session_uploads(router, uploads):
         if body.enabled:
             if not (body.deployment and body.account_id and body.remote_user_id and body.category_id):
                 raise BridgeError("invalid_request", "开启自动投稿需选择部署、账号和分区", 422)
-            uploads.expected_deployment(body.deployment)
+            await asyncio.to_thread(uploads.expected_deployment, body.deployment)
             account = await uploads.core.check_account(body.deployment, {
                 "id": body.account_id, "remote_user_id": body.remote_user_id,
             })
@@ -183,28 +184,30 @@ def install_session_uploads(router, uploads):
                 raise BridgeError("segment_changed","原录像缺失或身份已变化，不能打开")
         return FileResponse(path,media_type="video/mp4")
 
+    def previous_choice(key, data):
+        with uploads.store.ledger.read_snapshot() as db:
+            return uploads.store.previous_choice(db, key, data)
+
     @router.post(base + "/choice")
     async def choice(target_id: TargetId, body: Choice):
         uploads.require_writable()
         key = target_id,body.session_key
         data = body.model_dump()
-        with uploads.store.ledger.read_snapshot() as db:
-            prior = uploads.store.previous_choice(db,key,data)
+        prior = await asyncio.to_thread(previous_choice, key, data)
         if prior:
             return prior
         binding = None
         if body.action == "submit":
             if not all((body.deployment,body.account_id,body.remote_user_id,body.category_id,body.selected)):
                 raise BridgeError("invalid_selection","本次合投需要录像、账号和分区",422)
-            uploads.expected_deployment(body.deployment)
+            await asyncio.to_thread(uploads.expected_deployment, body.deployment)
             account = await uploads.core.check_account(body.deployment,dict(id=body.account_id,
                                                                             remote_user_id=body.remote_user_id))
             binding = dict(deployment=body.deployment,account=account,category_id=body.category_id)
         try:
             return await asyncio.to_thread(confirm_selection,uploads,key,data,binding)
         except BridgeError:
-            with uploads.store.ledger.read_snapshot() as db:
-                prior = uploads.store.previous_choice(db,key,data)
+            prior = await asyncio.to_thread(previous_choice, key, data)
             if prior:
                 return prior
             raise

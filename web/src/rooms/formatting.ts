@@ -74,10 +74,11 @@ export function fmtSegmentOffset(ref: SegmentRef | null | undefined): string {
 
 export function fmtUserDisplay(user: RoomUserInfo | null | undefined): string {
   if (!user) return '未知观众'
+  if (user.mystery_man === 2) return '神秘人'
   if (user.nickname) return user.nickname
   if (user.desensitized_nickname) return user.desensitized_nickname
-  if (user.mystery_man) return '神秘人'
-  if (user.uid) return `UID:${user.uid}`
+  const uid = user.uid?.trim()
+  if (uid && !['0', '-1', '111111'].includes(uid)) return `UID:${uid}`
   return '未知观众'
 }
 

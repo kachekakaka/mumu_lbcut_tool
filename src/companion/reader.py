@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
@@ -25,6 +25,7 @@ from .archive_writer import (
 )
 
 from .message_log import ALL_EVENT_TYPES, count_messages, parse_line
+from .parser import _clean_id
 
 LIVE_STATES = frozenset({"connecting", "collecting", "reconnecting", "rate_limited", "credential_invalid"})
 MAX_DENSE_BUCKETS = 2000
@@ -90,16 +91,16 @@ def _nonneg_int(val: Any) -> int | None:
 
 
 def canonical_user_key(user: dict[str, Any] | None) -> str | None:
-    """为互动发送者或榜单用户生成稳定身份键，用于去重与按观众筛选。"""
+    """消息统计和连击保留账号优先的顺序，避免部分帧缺失单场标识时重复计数。"""
     if not isinstance(user, dict):
         return None
-    uid = str(user.get("uid") or "").strip()
-    if uid and uid not in ("0", "-1", "111111"):
+    uid = _clean_id(user.get("uid"))
+    if uid:
         return f"uid:{uid}"
-    sec_uid = str(user.get("sec_uid") or "").strip()
+    sec_uid = _clean_id(user.get("sec_uid"))
     if sec_uid:
         return f"sec:{sec_uid}"
-    webcast_uid = str(user.get("webcast_uid") or "").strip()
+    webcast_uid = _clean_id(user.get("webcast_uid"))
     if webcast_uid:
         return f"wuid:{webcast_uid}"
     nick = str(user.get("nickname") or "").strip()
@@ -129,24 +130,38 @@ def _locate_segment(ts, segments):
     return {k: seg[k] for k in ("session_index", "file_name", "segment_kind")} | {"offset_sec": offset}, None
 
 
-def _matches_user_key(rec: dict[str, Any], user_key: str) -> bool:
+def _public_user(user):
+    if not isinstance(user, dict) or user.get("mystery_man") != 2:
+        return user
+    return dict(user, uid=None, sec_uid=None, nickname="神秘人", desensitized_nickname=None)
+
+
+def _public_key(user, key, combo=None):
+    if not isinstance(user, dict) or user.get("mystery_man") != 2:
+        return key
+    wuid = combo.webcast_uid if combo else _clean_id(user.get("webcast_uid"))
+    return f"wuid:{wuid}" if wuid else None
+
+
+def _matches_user_key(rec: dict[str, Any], user_key: str, combo: _ComboState | None = None) -> bool:
     sender = rec.get("sender")
     if not isinstance(sender, dict):
         return False
-    if rec.get("_user_key") == user_key:
-        return True
-    if user_key.startswith("uid:"):
-        return str(sender.get("uid") or "").strip() == user_key[4:]
-    if user_key.startswith("sec:"):
-        return str(sender.get("sec_uid") or "").strip() == user_key[4:]
     if user_key.startswith("wuid:"):
-        return str(sender.get("webcast_uid") or "").strip() == user_key[5:]
+        wuid = combo.webcast_uid if combo else _clean_id(sender.get("webcast_uid"))
+        return wuid == user_key[5:]
+    if sender.get("mystery_man") == 2:
+        return False
+    if user_key.startswith("uid:"):
+        return _clean_id(sender.get("uid")) == user_key[4:]
+    if user_key.startswith("sec:"):
+        return _clean_id(sender.get("sec_uid")) == user_key[4:]
     if user_key.startswith("nick:"):
         return str(sender.get("nickname") or "").strip() == user_key[5:]
     return user_key in (
-        str(sender.get("uid") or "").strip(),
-        str(sender.get("sec_uid") or "").strip(),
-        str(sender.get("webcast_uid") or "").strip(),
+        _clean_id(sender.get("uid")),
+        _clean_id(sender.get("sec_uid")),
+        _clean_id(sender.get("webcast_uid")),
         str(sender.get("nickname") or "").strip(),
     )
 
@@ -155,7 +170,7 @@ def _matches_query(rec: dict[str, Any], needle: str) -> bool:
     parts: list[str] = []
     if rec.get("content"):
         parts.append(str(rec["content"]))
-    sender = rec.get("sender")
+    sender = _public_user(rec.get("sender"))
     if isinstance(sender, dict):
         for k in ("nickname", "desensitized_nickname", "uid"):
             if sender.get(k):
@@ -176,9 +191,9 @@ def _public_message(rec, gift_summary, location) -> dict[str, Any]:
         "received_at_bj": rec.get("received_at_bj"),
         "platform_time": rec.get("platform_time"),
         "platform_time_unit": rec.get("platform_time_unit"),
-        "sender": rec.get("sender"),
-        "user_key": rec.get("_user_key"),
-        "recipient": rec.get("recipient"),
+        "sender": _public_user(rec.get("sender")),
+        "user_key": _public_key(rec.get("sender"), rec.get("_user_key")),
+        "recipient": _public_user(rec.get("recipient")),
         "content": rec.get("content"),
         "detail": rec.get("detail") or {},
         "gift_summary": gift_summary,
@@ -237,6 +252,115 @@ def _read_rank_history(path: Path) -> list[dict[str, Any]]:
     return snapshots
 
 
+@dataclass
+class _RankIdentity:
+    """只在本场、本榜单的本次读取中使用。冲突一旦出现，后面的快照不能把它冲掉。"""
+
+    uid: str | None = None
+    sec_uid: str | None = None
+    conflict: bool = False
+    hidden: bool = False
+
+    def include(self, row):
+        uid, sec = _clean_id(row.get("uid")), _clean_id(row.get("sec_uid"))
+        if (uid and self.uid and uid != self.uid) or (sec and self.sec_uid and sec != self.sec_uid):
+            self.conflict = True
+        self.uid = self.uid or uid
+        self.sec_uid = self.sec_uid or sec
+        self.hidden |= row.get("hidden") is True or row.get("mystery_man") == 2
+
+
+def _rank_identities(snapshots):
+    identities: dict[str, _RankIdentity] = {}
+    for snap in snapshots:
+        for row in snap["entries"]:
+            if isinstance(row, dict) and (wuid := _clean_id(row.get("webcast_uid"))):
+                identities.setdefault(wuid, _RankIdentity()).include(row)
+    return identities
+
+
+def _rank_user_key(row, identity):
+    if identity and identity.conflict:
+        # 单场号已指向多个账号，不能再用它筛出混在一起的消息。
+        if row["hidden"]:
+            return None
+        return canonical_user_key({"uid": row["uid"], "sec_uid": row["sec_uid"]})
+    if row["webcast_uid"]:
+        return "wuid:" + row["webcast_uid"]
+    return None if row["hidden"] else canonical_user_key(row)
+
+
+def _rank_order(row):
+    score = _parse_score_num(row)
+    rank = _parse_rank_num(row.get("rank"))
+    return (score if score is not None else float("-inf"), -rank if rank is not None else float("-inf"))
+
+
+def _rank_entries(entries, identities, source):
+    """34 榜选择高分、名次靠前、先出现的原条目，保留它的位置，不改原档案。"""
+    winners = {}
+    if source == "audience34":
+        for index, row in enumerate(entries):
+            if not isinstance(row, dict):
+                continue
+            wuid = _clean_id(row.get("webcast_uid"))
+            if not wuid or identities[wuid].conflict:
+                continue
+            if wuid not in winners or _rank_order(row) > _rank_order(entries[winners[wuid]]):
+                winners[wuid] = index
+
+    result = []
+    for index, row in enumerate(entries):
+        if not isinstance(row, dict):
+            continue
+        wuid = _clean_id(row.get("webcast_uid"))
+        if wuid in winners and winners[wuid] != index:
+            continue
+        identity = identities.get(wuid)
+        item = dict(row, webcast_uid=wuid, uid=_clean_id(row.get("uid")), sec_uid=_clean_id(row.get("sec_uid")))
+        if wuid in winners:
+            item.update(uid=identity.uid, sec_uid=identity.sec_uid)
+        # 局域网可直接读取 JSON。副条目和历史快照的明文身份也不能随响应返回。
+        if ((identity and not identity.conflict and identity.hidden)
+                or row.get("hidden") is True or row.get("mystery_man") == 2):
+            item.update(hidden=True, uid=None, sec_uid=None, nickname="神秘人")
+        else:
+            item["hidden"] = False
+        item["user_key"] = _rank_user_key(item, identity)
+        result.append(item)
+    return result
+
+
+def _audience_count(directory, latest, parsed):
+    """仅在榜单版本变化时核实跨快照的身份冲突，五秒摘要轮询复用本场人数。"""
+    if not directory:
+        return 0
+    path = directory / AUDIENCE34_HISTORY_FILE
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        stat = None
+    seq = int((latest or {}).get("change_seq") or 0)
+    version = (seq, stat.st_size, stat.st_mtime_ns) if stat else None
+    if version and parsed:
+        cached = parsed.audience_count
+        if cached and cached[0] == version:
+            return cached[1]
+    try:
+        history = _read_rank_history(path) if stat else []
+    except FileNotFoundError:
+        history = []
+    if latest and isinstance(latest.get("entries"), list):
+        history.append(latest)
+    if not history:
+        return 0
+    current = max(enumerate(history), key=lambda pair: int(pair[1].get("change_seq") or pair[0] + 1))[1]
+    count = len(_rank_entries(current["entries"], _rank_identities(history), "audience34"))
+    if version and parsed:
+        parsed.audience_count = (version, count)
+    return count
+
+
 def _compute_rank_diff(
     prev_entries: list[dict[str, Any]] | None,
     curr_entries: list[dict[str, Any]],
@@ -244,26 +368,21 @@ def _compute_rank_diff(
     source: str,
 ) -> tuple[list[dict[str, Any]], int, int]:
     """计算当前榜单相对上一版的升降变化，返回 (增强条目列表, 新上榜数, 名次变动数)。"""
-    prev_map: dict[str, tuple[int, dict[str, Any]]] = {}
-    if prev_entries is not None:
-        for idx, row in enumerate(prev_entries):
-            if not isinstance(row, dict):
-                continue
-            key = canonical_user_key(row) or f"hidden:{idx}"
-            if key not in prev_map:
-                prev_map[key] = (idx, row)
+    # 昵称和列表位置不能证明是同一个人。两版均只有一条的有效标识才参与升降比对。
+    prev_counts = Counter(row["user_key"] for row in prev_entries or [])
+    curr_counts = Counter(row["user_key"] for row in curr_entries)
+    prev_map = {
+        key: (idx, row) for idx, row in enumerate(prev_entries or [])
+        if (key := row["user_key"]) and not key.startswith("nick:")
+        and prev_counts[key] == curr_counts[key] == 1
+    }
 
     enriched: list[dict[str, Any]] = []
     added_count = 0
     moved_count = 0
 
     for idx, row in enumerate(curr_entries):
-        if not isinstance(row, dict):
-            continue
-        ukey = canonical_user_key(row)
-        match_key = ukey or f"hidden:{idx}"
         item = dict(row)
-        item["user_key"] = ukey
 
         if prev_entries is None:
             item.update(
@@ -278,7 +397,7 @@ def _compute_rank_diff(
             enriched.append(item)
             continue
 
-        prev_pair = prev_map.get(match_key)
+        prev_pair = prev_map.get(item["user_key"])
         if prev_pair is None:
             added_count += 1
             item.update(
@@ -391,6 +510,8 @@ class _ComboState:
     estimated_diamonds: int | None
     combo_finalized: bool
     frame_count: int
+    webcast_uid: str | None
+    webcast_conflict: bool = False
 
 
 @dataclass
@@ -404,6 +525,7 @@ class _ParsedRoomCache:
     messages_inode: int = 0
     messages_size: int = 0
     messages_mtime_ns: int = 0
+    audience_count: tuple[tuple[int, int, int], int] | None = None
     corrupt_lines_skipped: int = 0
     trailing_partial_skipped: bool = False
     raw_messages: list[dict[str, Any]] = field(default_factory=list)
@@ -471,6 +593,7 @@ class _ParsedRoomCache:
             unit = _nonneg_int(detail.get("diamond_count"))
             cnt = _standard_gift_count(detail)
             is_end = _nonneg_int(detail.get("repeat_end")) == 1
+            webcast_uid = _clean_id(sender.get("webcast_uid")) if sender else None
             enriched["_gift_summary"] = {
                 "effective_count": cnt,
                 "diamond_unit": unit,
@@ -491,8 +614,16 @@ class _ParsedRoomCache:
                     estimated_diamonds=(unit * cnt) if unit is not None else None,
                     combo_finalized=is_end if gid is not None else True,
                     frame_count=1,
+                    webcast_uid=webcast_uid,
                 )
             else:
+                # 最后一帧可能没有单场标识。仅将组内唯一的有效值用于榜单筛选。
+                if webcast_uid and not existing.webcast_conflict:
+                    if existing.webcast_uid and existing.webcast_uid != webcast_uid:
+                        existing.webcast_conflict = True
+                        existing.webcast_uid = None
+                    else:
+                        existing.webcast_uid = webcast_uid
                 existing.frame_count += 1
                 next_unit = unit if unit is not None else existing.diamond_unit
                 existing.diamond_unit = next_unit
@@ -593,9 +724,8 @@ class _ParsedRoomCache:
             ukey = combo.record.get("_user_key") or canonical_user_key(sender)
             if not ukey:
                 continue
-            nick = None
-            if isinstance(sender, dict):
-                nick = sender.get("nickname") or sender.get("desensitized_nickname") or sender.get("uid")
+            user = _public_user(sender) or {}
+            nick = user.get("nickname") or user.get("desensitized_nickname") or _clean_id(user.get("uid"))
             diamonds = combo.estimated_diamonds or 0
             detail = combo.record.get("detail") if isinstance(combo.record.get("detail"), dict) else {}
             gift_name = combo.record.get("content") or detail.get("gift_name") or "礼物"
@@ -603,7 +733,7 @@ class _ParsedRoomCache:
             slot = agg.get(ukey)
             if slot is None:
                 slot = {
-                    "user_key": ukey,
+                    "user_key": _public_key(sender, ukey, combo),
                     "nickname": str(nick) if nick else "未知观众",
                     "estimated_diamonds": 0,
                     "gift_count": 0,
@@ -611,6 +741,8 @@ class _ParsedRoomCache:
                     "_top_gift_val": -1,
                 }
                 agg[ukey] = slot
+            elif user.get("mystery_man") == 2:
+                slot.update(nickname="神秘人", user_key=_public_key(sender, ukey, combo))
             slot["estimated_diamonds"] += diamonds
             slot["gift_count"] += 1
             if diamonds > slot["_top_gift_val"]:
@@ -1116,7 +1248,7 @@ class CompanionRoomReader:
             )
 
         t_entries = t_latest.get("entries") if (t_latest and isinstance(t_latest.get("entries"), list)) else []
-        a_entries = a_latest.get("entries") if (a_latest and isinstance(a_latest.get("entries"), list)) else []
+        audience_count = _audience_count(ident.directory, a_latest, parsed)
         thousand_online = sum(1 for item in t_entries if isinstance(item, dict) and item.get("online") is True)
 
         if parsed is not None:
@@ -1186,7 +1318,7 @@ class CompanionRoomReader:
                 "fansclub_count": type_counts["fansclub"],
                 "thousand_count": len(t_entries),
                 "thousand_online_count": thousand_online,
-                "audience34_count": len(a_entries),
+                "audience34_count": audience_count,
                 "gap_count": max(ident.gap_count, len(gaps)),
                 "gap_total_sec": round(gap_total_sec, 2),
                 "total_messages": total_msgs,
@@ -1233,17 +1365,7 @@ class CompanionRoomReader:
         ukey = user_key.strip() if user_key and user_key.strip() else None
 
         with parsed.lock:
-            combo_by_seq: dict[int, dict[str, Any]] = {}
-            if collapse_gifts:
-                for c in parsed.combo_groups.values():
-                    combo_by_seq[c.seq] = {
-                        "effective_count": c.effective_count,
-                        "diamond_unit": c.diamond_unit,
-                        "estimated_diamonds": c.estimated_diamonds,
-                        "combo_finalized": c.combo_finalized,
-                        "frame_count": c.frame_count,
-                        "is_light_gift": False,
-                    }
+            combo_by_seq = {c.seq: c for c in parsed.combo_groups.values()} if collapse_gifts else {}
 
             candidates: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
             source_iter = reversed(parsed.raw_messages) if order == "desc" else iter(parsed.raw_messages)
@@ -1252,11 +1374,20 @@ class CompanionRoomReader:
                 if types is not None and etype not in types:
                     continue
                 gift_summary: dict[str, Any] | None = None
+                combo = None
                 if etype == "gift":
                     if collapse_gifts:
-                        gift_summary = combo_by_seq.get(rec["_seq"])
-                        if gift_summary is None:
+                        combo = combo_by_seq.get(rec["_seq"])
+                        if combo is None:
                             continue
+                        gift_summary = {
+                            "effective_count": combo.effective_count,
+                            "diamond_unit": combo.diamond_unit,
+                            "estimated_diamonds": combo.estimated_diamonds,
+                            "combo_finalized": combo.combo_finalized,
+                            "frame_count": combo.frame_count,
+                            "is_light_gift": False,
+                        }
                     else:
                         gift_summary = rec.get("_gift_summary")
                 elif etype == "light_gift":
@@ -1267,7 +1398,7 @@ class CompanionRoomReader:
                     continue
                 if to_time is not None and (not isinstance(ts, (int, float)) or ts >= to_time):
                     continue
-                if ukey is not None and not _matches_user_key(rec, ukey):
+                if ukey is not None and not _matches_user_key(rec, ukey, combo):
                     continue
                 if needle is not None and not _matches_query(rec, needle):
                     continue
@@ -1364,10 +1495,11 @@ class CompanionRoomReader:
         enriched_snapshots: list[dict[str, Any]] = []
         prev_entries: list[dict[str, Any]] | None = None
 
+        identities = _rank_identities(snapshots)
         for idx, snap in enumerate(snapshots):
             seq_val = int(snap.get("change_seq") or (idx + 1))
-            raw_entries = snap.get("entries") if isinstance(snap.get("entries"), list) else []
-            diff_entries, added_cnt, moved_cnt = _compute_rank_diff(prev_entries, raw_entries, source=source)
+            entries = _rank_entries(snap["entries"], identities, source)
+            diff_entries, added_cnt, moved_cnt = _compute_rank_diff(prev_entries, entries, source=source)
             timeline.append(
                 {
                     "change_seq": seq_val,
@@ -1392,7 +1524,7 @@ class CompanionRoomReader:
                 built["platform_total"] = snap.get("platform_total")
                 built["has_more"] = snap.get("has_more")
             enriched_snapshots.append(built)
-            prev_entries = raw_entries
+            prev_entries = entries
 
         if change_seq is None:
             selected = enriched_snapshots[-1]

@@ -99,7 +99,7 @@ def install_uploads(app, config, runtime, platform=None):
         if compact and page != "accounts":
             raise BridgeError("invalid_request", "单页模式仅用于管理投稿账号", 422)
         route = page if compact else "app/" + page
-        deployment = service.expected_deployment()
+        deployment = await asyncio.to_thread(service.expected_deployment)
         await service.core.binding(deployment)
         if task_id:
             if page != "tasks":
@@ -109,7 +109,7 @@ def install_uploads(app, config, runtime, platform=None):
                                          "SELECT deployment FROM deliveries WHERE task_id=?", (task,))
             if not row:
                 raise BridgeError("task_not_found", "找不到这个本机交付任务", 404)
-            service.expected_deployment(row["deployment"])
+            await asyncio.to_thread(service.expected_deployment, row["deployment"])
             route += "/" + task
         if work_id:
             if page != "works":

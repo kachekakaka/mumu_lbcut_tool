@@ -80,6 +80,7 @@ class Runtime:
         self.ready = threading.Event()
         self.thread = None
         self.on_exit = lambda: None
+        self._frontend_status = (0.0, False)
 
     def start(self):
         self.config.validate()
@@ -152,13 +153,21 @@ class Runtime:
                 raise ControlError("service_unavailable", "服务未就绪或正在关闭", 503)
             return self.store.enqueue_command(kind, subject, payload=payload, request_id=request_id)
 
+    def frontend_available(self):
+        now = time.monotonic()
+        expires, available = self._frontend_status
+        if now >= expires:
+            available = (self.config.static_root / "index.html").is_file()
+            self._frontend_status = (now + 5, available)
+        return available
+
     def system(self):
         return dict(scheduler_running=self.state == "running" and bool(self.thread and self.thread.is_alive()),
                     discovered_instance_count=self.scheduler.discovered_instance_count if self.scheduler else None,
                     service_state=self.state, last_tick_at=self.last_tick_at, server_time=time.time(),
                     upload_retry_available=self.config.retry_upload is not None,
                     service_version=SERVICE_VERSION, api_version=1,
-                    statistics_timezone="Asia/Shanghai", frontend_available=(self.config.static_root / "index.html").is_file())
+                    statistics_timezone="Asia/Shanghai", frontend_available=self.frontend_available())
 
 
 def create_app(config, runtime=None, *, platform=None, companion_transport=None):
@@ -247,7 +256,7 @@ class ConsoleServer(uvicorn.Server):
             return
         config = self.runtime.config
         url = browser_url(config)
-        if not (config.static_root / "index.html").is_file():
+        if not await asyncio.to_thread(self.runtime.frontend_available):
             logger.warning("服务已就绪，但前端尚未构建；构建后可访问 %s", url)
             return
         logger.info("控制台已就绪：%s", url)

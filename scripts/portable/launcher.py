@@ -22,6 +22,45 @@ WEB = BUNDLE / "app" / "web" / "dist"
 DB_NAME = "orchestrator.sqlite3"
 
 
+def _page_priority(value=None):
+    # ProcessMemoryPriority 作用于当前进程的内存页，普通优先级为 5。
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    process = ctypes.c_void_p(-1)
+    priority = wintypes.DWORD(value or 0)
+    operation = kernel.GetProcessInformation if value is None else kernel.SetProcessInformation
+    if not operation(process, 0, ctypes.byref(priority), ctypes.sizeof(priority)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return priority.value
+
+
+def restore_console_priority():
+    """计划任务可能让控制台数秒得不到调度。仅尝试恢复本进程的低优先级，失败仍可录制。"""
+    import psutil
+
+    process = psutil.Process()
+    actual = []
+    for name, operation, low, normal in (
+        ("CPU", process.nice, (psutil.IDLE_PRIORITY_CLASS, psutil.BELOW_NORMAL_PRIORITY_CLASS),
+         psutil.NORMAL_PRIORITY_CLASS),
+        ("I/O", process.ionice, (psutil.IOPRIO_VERYLOW, psutil.IOPRIO_LOW), psutil.IOPRIO_NORMAL),
+        ("内存页", _page_priority, (1, 2, 3, 4), 5),
+    ):
+        try:
+            value = operation()
+            if value in low:
+                try:
+                    operation(normal)
+                except (OSError, psutil.Error) as exc:
+                    print(f"{name} 优先级调整失败：{exc}", file=sys.stderr)
+                value = operation()
+                if value in low:
+                    print(f"{name} 仍为低优先级，请检查计划任务设置。", file=sys.stderr)
+            actual.append(f"{name}={int(value)}")
+        except (OSError, AttributeError, psutil.Error) as exc:
+            print(f"无法核实 {name} 优先级：{exc}", file=sys.stderr)
+    print("控制台实际优先级 " + "，".join(actual), flush=True)
+
+
 def choose_directory(title):
     """用 Windows 自带的文件夹选择器，返回用户选定的已有目录。"""
     class BrowseInfo(ctypes.Structure):
@@ -354,6 +393,8 @@ def main():
                 print("已取消选择工作目录。")
                 return 0
             data, upload, output = workspace
+            # 新子进程会继承计划任务的降权，须在首次启动上传后台前恢复自身。
+            restore_console_priority()
             session = upload_session(bundle / "上传", upload, data / "settings.json") if args.combined else nullcontext()
             with session as retry_upload:
                 os.environ["MUMU_LBCUT_INSTANCE_LOCK_DIR"] = str(home / "instance-locks")

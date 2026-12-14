@@ -612,6 +612,185 @@ def test_room_messages_filtering_user_key_time_window_collapse_and_segment_ref(t
         store.close()
 
 
+@pytest.fixture
+def rank_room(tmp_path):
+    store, media, client = _setup_app(tmp_path)
+    try:
+        def create(rid="7100"):
+            tid = _add_live_target(store, rid, rid, "u6", "榜单主播", rid, 1000, live=False)
+            writer = CompanionArchiveWriter(
+                recording_root=media, room_id=rid, session_key=f"room:{rid}", anchor_uid="u6",
+                web_rid=rid, nickname="榜单主播", formal_session_dir=media / "榜单主播" / rid, started_at=1000,
+            )
+            writer.write_meta(state="finished", ended_at=2000)
+            with store.transaction() as db:
+                db.execute("""INSERT INTO companion_sessions
+                    (target_id,session_key,room_id,anchor_uid,web_rid,state,directory,updated_at)
+                    VALUES(?,?,?,?,?,'finished',?,?)""",
+                    (tid, f"room:{rid}", rid, "u6", rid, str(writer.directory), 2000))
+
+            def get(path, **params):
+                response = client.get(f"/api/companion/rooms/{tid}/{rid}/{path}", params=params)
+                assert response.status_code == 200, response.text
+                return response.json()
+
+            return writer, get
+
+        yield create
+    finally:
+        store.close()
+
+
+def _rank_row(wuid, rank, score, **fields):
+    return dict(webcast_uid=wuid, rank=str(rank), score=str(score), nickname="同名", hidden=False,
+                uid=None, sec_uid=None, mystery_man=1) | fields
+
+
+def _rank_snapshot(writer, rows, offset=1, source="audience34"):
+    writer.record_rank(ParsedRank(source, 1000 + offset, "2026-12-13T20:00:00+08:00", "live", rows))
+
+
+def test_rank_deduplicates_before_diff_keeps_winner_and_raw_files(rank_room):
+    writer, get = rank_room()
+    _rank_snapshot(writer, [_rank_row("a", 5, 1), _rank_row("a", 12, 0, uid="81", sec_uid="sec81")])
+    _rank_snapshot(writer, [
+        _rank_row("a", 9, 3), _rank_row("b", 2, 8), _rank_row("a", 1, 5, nickname="前排"),
+        _rank_row("a", 3, 5), _rank_row("a", 1, 5, nickname="后到"),
+    ], 2)
+    original = {p: p.read_bytes() for p in writer.directory.glob("rank_34*")}
+    data = get("ranks/audience34")
+    assert [(r["entry_count"], r["added_count"], r["moved_count"]) for r in data["timeline"]] == [
+        (1, 0, 0), (2, 1, 1)]
+    b, a = data["snapshot"]["entries"]
+    assert b["user_key"] == "wuid:b"
+    assert (a["rank"], a["score"], a["nickname"], a["rank_delta"], a["score_delta"]) == ("1", "5", "前排", 4, 4)
+    assert (a["uid"], a["sec_uid"], a["user_key"]) == ("81", "sec81", "wuid:a")
+    first, = get("ranks/audience34", change_seq=1)["snapshot"]["entries"]
+    assert (first["uid"], first["rank"], first["score"]) == ("81", "5", "1")
+    assert get("summary")["metrics"]["audience34_count"] == 2
+    other, read_other = rank_room("7200")
+    _rank_snapshot(other, [_rank_row("a", 1, 2)])
+    assert read_other("ranks/audience34")["snapshot"]["entries"][0]["uid"] is None
+    assert len(json.loads((writer.directory / "rank_34_latest.json").read_bytes())["entries"]) == 5
+    assert len(original) == 2 and all(p.read_bytes() == before for p, before in original.items())
+
+
+def test_conflicting_rank_ids_and_placeholders_never_merge_or_match_by_position(rank_room):
+    writer, get = rank_room()
+    _rank_snapshot(writer, [_rank_row("conflict", 1, 7), _rank_row(None, 2, 0), _rank_row("changed", 3, 0, uid="7")])
+    rows = [_rank_row("conflict", 1, 8, uid="1"), _rank_row("conflict", 2, 9, uid="2"),
+            _rank_row("changed", 3, 0, uid="8")]
+    for placeholder in ("0", "-1", "111111", None, " "):
+        rows.extend([_rank_row(placeholder, 4, 3, sec_uid="111111"), _rank_row(placeholder, 5, 0)])
+    _rank_snapshot(writer, rows, 2)
+    data = get("ranks/audience34")
+    entries = data["snapshot"]["entries"]
+    assert len(entries) == len(rows) == get("summary")["metrics"]["audience34_count"]
+    assert [e["user_key"] for e in entries[:3]] == ["uid:1", "uid:2", "uid:8"]
+    assert all(e["diff_status"] == "new" for e in entries)
+    first = get("ranks/audience34", change_seq=1)["snapshot"]["entries"][0]
+    assert not first.get("uid") and not first["user_key"]
+    assert not any((e["user_key"] or "").startswith(("sec:", "wuid:")) for e in entries[3:])
+
+
+def test_hidden_rank_does_not_hide_another_account_with_conflicting_webcast_id(rank_room):
+    writer, get = rank_room()
+    _rank_snapshot(writer, [_rank_row("conflict", 1, 7, uid="51", hidden=True, nickname="私密"),
+                            _rank_row("conflict", 2, 6, uid="52", nickname="普通")])
+    private, public = get("ranks/audience34")["snapshot"]["entries"]
+    assert private["hidden"] and not private["user_key"] and not private["uid"]
+    assert not public["hidden"] and (public["user_key"], public["nickname"]) == ("uid:52", "普通")
+
+
+def test_hidden_secondary_never_exposes_identity_on_lan_or_history(rank_room):
+    writer, get = rank_room()
+    _rank_snapshot(writer, [_rank_row("secret", 1, 10, nickname="真实昵称", uid="private-id", sec_uid="private-sec")])
+    _rank_snapshot(writer, [_rank_row("secret", 1, 11, nickname="真实昵称", uid="private-id"),
+                            _rank_row("secret", 10, 0, mystery_man=2, hidden=True),
+                            _rank_row(None, 11, 0, nickname="真实昵称", hidden=True, uid="private-id")], 2)
+    for seq in (1, 2):
+        data = get("ranks/audience34", change_seq=seq)
+        text = json.dumps(data, ensure_ascii=False)
+        assert not any(s in text for s in ("真实昵称", "private-id", "private-sec"))
+        rows = data["snapshot"]["entries"]
+        assert rows[0]["hidden"] and rows[0]["user_key"] == "wuid:secret"
+        if seq == 2:
+            assert len(rows) == 2 and rows[1]["user_key"] is None
+
+
+def test_rank_filters_collapsed_gift_without_changing_message_statistics(rank_room):
+    writer, get = rank_room()
+    for source in ("audience34", "thousand"):
+        _rank_snapshot(writer, [_rank_row("a", 2, 10, sec_uid="111111")], source=source)
+        _rank_snapshot(writer, [_rank_row("a", 1, 11, uid="101")], 2, source)
+
+    def event(kind, ts, uid, wuid, count=None):
+        detail = dict(gift_id=9, group_id=1, diamond_count=10, repeat_count=count, repeat_end=int(count != 1))
+        row = _msg(kind, ts, uid=uid, nick="同名", detail=detail if count else {})
+        row["sender"].update(webcast_uid=wuid, sec_uid="111111")
+        return row
+
+    writer.append_messages([
+        event("chat", 1001, "111111", "a"), event("chat", 1002, "111111", "b"),
+        event("member", 1003, "101", "a"), event("member", 1004, "101", None),
+        event("member", 1005, "102", "b"), event("gift", 1006, "101", "a", 1),
+        event("gift", 1007, "101", None, 5), event("gift", 1008, "102", "b", 3),
+    ])
+    for source in ("audience34", "thousand"):
+        item, = get(f"ranks/{source}")["snapshot"]["entries"]
+        assert item["user_key"] == "wuid:a" and item["rank_delta"] == 1
+        hits = get("messages", user_key=item["user_key"], order="asc")["items"]
+        assert [r["received_at"] for r in hits] == [1001, 1003, 1007]
+        assert hits[-1]["gift_summary"]["estimated_diamonds"] == 50
+        raw = get("messages", user_key="wuid:a", order="asc", collapse_gifts="false")["items"]
+        assert [r["received_at"] for r in raw] == [1001, 1003, 1006]
+    assert get("messages", user_key="sec:111111")["total"] == 0
+    assert get("messages", user_key="uid:111111")["total"] == 0
+    summary = get("summary")
+    metrics = summary["metrics"]
+    assert (metrics["standard_gift_groups"], metrics["estimated_total_diamonds"],
+            metrics["gift_sender_count"], metrics["unique_member_users"]) == (2, 80, 2, 2)
+    assert [(r["user_key"], r["estimated_diamonds"]) for r in summary["top_gifters"]] == [("uid:101", 50), ("uid:102", 30)]
+
+
+def test_mystery_message_and_gifter_never_send_private_name_or_account(rank_room):
+    writer, get = rank_room()
+    gift = _msg("gift", 1010, nick="保密名字", uid="private-id", detail={"gift_id": 3, "diamond_count": 20})
+    gift["sender"].update(sec_uid="private-sec", webcast_uid="abc", mystery_man=2)
+    writer.append_messages([gift])
+    message, = get("messages", user_key="wuid:abc")["items"]
+    gifter, = get("summary")["top_gifters"]
+    assert message["user_key"] == gifter["user_key"] == "wuid:abc"
+    assert gifter["nickname"] == message["sender"]["nickname"] == "神秘人"
+    assert get("messages", user_key="uid:private-id")["total"] == get("messages", q="保密名字")["total"] == 0
+    assert not any(s in json.dumps([message, gifter], ensure_ascii=False) for s in ("保密名字", "private-"))
+
+
+def test_later_conflict_stops_enrichment_and_refreshes_cached_rank_count(rank_room):
+    writer, get = rank_room()
+    _rank_snapshot(writer, [_rank_row("a", 1, 9), _rank_row("a", 3, 0, uid="51")])
+    assert get("summary")["metrics"]["audience34_count"] == 1
+    _rank_snapshot(writer, [_rank_row("a", 1, 10), _rank_row("a", 4, 0, uid="52")], 2)
+    data = get("ranks/audience34")
+    assert [t["entry_count"] for t in data["timeline"]] == [2, 2]
+    assert get("summary")["metrics"]["audience34_count"] == len(data["snapshot"]["entries"]) == 2
+    assert get("ranks/audience34", change_seq=1)["snapshot"]["entries"][0]["uid"] is None
+
+
+def test_conflicting_combo_webcast_ids_do_not_attribute_whole_gift_to_last_frame(rank_room):
+    writer, get = rank_room()
+    frames = []
+    for i, wuid in enumerate(("a", "b", "a"), 1):
+        gift = _msg("gift", 1000 + i, uid="123", nick="甲",
+                    detail=dict(group_id=7, gift_id=9, diamond_count=5, repeat_count=i, repeat_end=int(i == 3)))
+        gift["sender"]["webcast_uid"] = wuid
+        frames.append(gift)
+    writer.append_messages(frames)
+    assert get("messages", user_key="wuid:a")["total"] == get("messages", user_key="wuid:b")["total"] == 0
+    assert get("messages", user_key="wuid:a", collapse_gifts="false")["total"] == 2
+    assert get("messages", user_key="uid:123")["items"][0]["gift_summary"]["estimated_diamonds"] == 15
+
+
 def test_room_ranks_thousand_and_audience34_history_diff(tmp_path: Path):
     store, media_dir, client = _setup_app(tmp_path)
     try:

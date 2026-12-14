@@ -1,6 +1,7 @@
 """浏览器打开边界：地址、HTTP 启动顺序、一次派发与失败隔离。"""
 import asyncio
 import threading
+from types import SimpleNamespace
 
 import pytest
 import uvicorn
@@ -55,7 +56,8 @@ def immediate_threads(monkeypatch, pending=None, fail=False):
                 self.target(*self.args)
             else:
                 pending.append(lambda: self.target(*self.args))
-    monkeypatch.setattr(server.threading, 'Thread', Thread)
+    # 只接管服务派发浏览器的线程，保留 asyncio 读盘和关闭线程池所用的真实线程。
+    monkeypatch.setattr(server, 'threading', SimpleNamespace(Thread=Thread))
 
 
 def test_open_after_startup_only_once(console, monkeypatch):

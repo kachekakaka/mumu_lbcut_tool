@@ -126,7 +126,7 @@ class SegmentUploads:
     async def context(self, job, index, revise=None):
         self.require_writable()
         row, clip = await asyncio.to_thread(self.current_clip, job, index)
-        deployment = self.expected_deployment()
+        deployment = await asyncio.to_thread(self.expected_deployment)
         records = await asyncio.to_thread(self.store.for_segments, [(job, index)])
         original = self.original(records, deployment, revise)
         await self.core.binding(deployment)
@@ -248,14 +248,20 @@ class SegmentUploads:
         if not self.ticket(key)["current"]:
             raise BridgeError("version_conflict", "该切片已有更新的预览，请使用最近一次预览")
 
+    def _check_preview(self, part, deployment, revise, account_id, work_id, revision):
+        with self.store.ledger.read_snapshot() as db:
+            self.original(list(for_segments(db, [part])), deployment, revise)
+            self.store.check_draft(db, part, deployment, account_id, work_id, revision)
+
     async def preview(self, job, index, deployment, account, params, revise=None):
         self.require_writable()
-        self.expected_deployment(deployment)
         if not params["title"] or any(not tag or "," in tag for tag in params["tags"]):
             raise BridgeError("invalid_metadata", "请填写标题和有效标签", 422)
         if (params["copyright"] == 2) != bool(params["source"]):
             raise BridgeError("invalid_metadata", "转载需填写来源，自制请留空", 422)
         ticket = self.begin_preview((job, index), deployment)
+        await asyncio.to_thread(self.expected_deployment, deployment)
+        self.require_current(ticket)
         account = await self.core.check_account(deployment, account)
         clip = await asyncio.to_thread(self.clip, job, index)
         frozen = {k: clip[k] for k in ("recording_root", "asset_root")} | {
@@ -268,9 +274,8 @@ class SegmentUploads:
             raise BridgeError("manifest_write", "无法保存作品 YAML", 503) from None
         data = await self.core.preview(deployment, {"manifest_path": path, "asset_root": frozen["asset_root"]})
         self.require_current(ticket)
-        with self.store.ledger.read_snapshot() as db:
-            self.original(list(for_segments(db, [(job, index)])), deployment, revise)
-            self.store.check_draft(db, (job, index), deployment, account["id"], work_id, revision)
+        await asyncio.to_thread(self._check_preview, (job, index), deployment, revise, account["id"], work_id, revision)
+        self.require_current(ticket)
         platform_preview = identifier(data.get("preview_id"))
         warnings = data.get("warnings")
         if (data.get("work_id") != work_id or data.get("config_version") != revision
@@ -327,7 +332,7 @@ class SegmentUploads:
         if record := preview.get("record"):
             return public(await asyncio.to_thread(self.store.get, record))
         frozen = preview["frozen"]
-        self.expected_deployment(preview["deployment"])
+        await asyncio.to_thread(self.expected_deployment, preview["deployment"])
         if frozen["clips"][0]["quality_flags"] and not quality_confirmed:
             raise BridgeError("quality_confirmation", "请先核对切片质量提示")
         original = await asyncio.to_thread(self.store.for_segments, [preview["part"]])
@@ -395,7 +400,7 @@ class SegmentUploads:
             if not replay:
                 return row
             self.require_writable()
-            self.expected_deployment(row["deployment"])
+            await asyncio.to_thread(self.expected_deployment, row["deployment"])
             await self.core.check_account(row["deployment"], json.loads(row["frozen"])["account"])
             await asyncio.to_thread(self.preflight, row)
             self.require_writable()

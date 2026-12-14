@@ -49,6 +49,28 @@ LOCAL_HEADERS = {
 }
 
 
+@pytest.mark.parametrize("value,hidden,raw", [
+    (1, False, 1), (2, True, 2), (True, True, None), (False, False, None),
+    (None, False, None), (3, False, 3), ("2", False, None), (2.0, False, None),
+])
+def test_rank_mystery_enum_and_explicit_privacy(value, hidden, raw):
+    user = {"mystery_man": value, "id_str": " 111111 ", "sec_uid": "0", "webcast_uid": "-1"}
+    rows = [{"user": user}, {"user": user, "is_hidden": True}, {"user": dict(user, is_anonymous=True)}]
+    body = json.dumps({"status_code": 0, "data": {"ranks": rows}}).encode()
+    entries = parse_audience34_rank(body, observed_at=1).entries
+    assert [e["hidden"] for e in entries] == [hidden, True, True]
+    assert all(e["mystery_man"] == raw for e in entries)
+    assert all(e[field] is None for e in entries for field in ("uid", "sec_uid", "webcast_uid"))
+    assert rank_entries_changed(entries, [dict(entries[0], mystery_man=4), *entries[1:]])
+
+
+def test_thousand_ignores_placeholder_accounts():
+    seats = [{"user_info": {"user_id": "0", "sec_id": "111111", "webcast_uid": " w1 "}}]
+    body = json.dumps({"status_code": 0, "data": {"stalls": [{"seats": seats}]}}).encode()
+    entry, = parse_thousand_rank(body, observed_at=1).entries
+    assert (entry["uid"], entry["sec_uid"], entry["webcast_uid"]) == (None, None, "w1")
+
+
 def _make_user(proto, uid: int, sec_uid: str, nickname: str):
     u = proto.User()
     u.id = str(uid)

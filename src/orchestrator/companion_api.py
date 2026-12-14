@@ -141,7 +141,7 @@ def install_companion_api(app, config, manager):
             raw_path = (body.path or "").strip()
             cookie, resolved_yaml = await asyncio.to_thread(extract_cookie_from_yaml, raw_path)
             # external_yaml 保留用户指定的目录或 YAML 路径（便于目录自动跟踪最新凭据）；import_yaml 记录实际导入的文件。
-            source_path = str(Path(raw_path).resolve()) if body.mode == "external_yaml" else str(resolved_yaml)
+            source_path = str(await asyncio.to_thread(Path(raw_path).resolve)) if body.mode == "external_yaml" else str(resolved_yaml)
 
         account = await verify_cookie_live(cookie, manager.transport)
         saved = await asyncio.to_thread(

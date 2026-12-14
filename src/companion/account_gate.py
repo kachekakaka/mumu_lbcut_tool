@@ -186,7 +186,7 @@ class AccountGate:
                 raise GateError("credential_invalid", self._last_error or "网页采集凭据已失效，等待本机更新")
 
             deadline = self._cooldown_until_mono
-            min_interval = max(0.0, float(self.min_interval_provider()))
+            min_interval = max(0.0, float(await asyncio.to_thread(self.min_interval_provider)))
             if self._last_request_mono is not None:
                 deadline = max(deadline, self._last_request_mono + min_interval)
             # Windows 事件循环可能提前一个时钟刻度唤醒。重新核对截止时间，
