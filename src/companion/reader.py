@@ -2,7 +2,14 @@
 
 from __future__ import annotations
 
+from array import array
+from bisect import bisect_left
 from collections import Counter, OrderedDict
+from contextlib import closing, contextmanager, ExitStack
+from functools import wraps
+import heapq
+import sys
+import sqlite3
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
@@ -24,7 +31,9 @@ from .archive_writer import (
     THOUSAND_LATEST_FILE,
 )
 
-from .message_log import ALL_EVENT_TYPES, count_messages, parse_line
+from .message_log import ALL_EVENT_TYPES, TYPE_CODE, count_messages, message_key, parse_line
+from .visitors import (MILESTONES, VISITORS, account, as_profile, book_path, connect, profile_for,
+                       public_user, restore)
 from .parser import _clean_id
 
 LIVE_STATES = frozenset({"connecting", "collecting", "reconnecting", "rate_limited", "credential_invalid"})
@@ -55,10 +64,6 @@ def _read_json_safe(path: Path) -> dict[str, Any] | None:
         return raw if isinstance(raw, dict) else None
     except (OSError, ValueError):
         return None
-
-
-def _is_formal_companion_dir(path: Path) -> bool:
-    return path.name == COMPANION_SUBDIR
 
 
 def _combine_error(code: str | None, detail: str | None) -> dict[str, Any] | None:
@@ -130,19 +135,6 @@ def _locate_segment(ts, segments):
     return {k: seg[k] for k in ("session_index", "file_name", "segment_kind")} | {"offset_sec": offset}, None
 
 
-def _public_user(user):
-    if not isinstance(user, dict) or user.get("mystery_man") != 2:
-        return user
-    return dict(user, uid=None, sec_uid=None, nickname="神秘人", desensitized_nickname=None)
-
-
-def _public_key(user, key, combo=None):
-    if not isinstance(user, dict) or user.get("mystery_man") != 2:
-        return key
-    wuid = combo.webcast_uid if combo else _clean_id(user.get("webcast_uid"))
-    return f"wuid:{wuid}" if wuid else None
-
-
 def _matches_user_key(rec: dict[str, Any], user_key: str, combo: _ComboState | None = None) -> bool:
     sender = rec.get("sender")
     if not isinstance(sender, dict):
@@ -150,8 +142,6 @@ def _matches_user_key(rec: dict[str, Any], user_key: str, combo: _ComboState | N
     if user_key.startswith("wuid:"):
         wuid = combo.webcast_uid if combo else _clean_id(sender.get("webcast_uid"))
         return wuid == user_key[5:]
-    if sender.get("mystery_man") == 2:
-        return False
     if user_key.startswith("uid:"):
         return _clean_id(sender.get("uid")) == user_key[4:]
     if user_key.startswith("sec:"):
@@ -170,9 +160,9 @@ def _matches_query(rec: dict[str, Any], needle: str) -> bool:
     parts: list[str] = []
     if rec.get("content"):
         parts.append(str(rec["content"]))
-    sender = _public_user(rec.get("sender"))
+    sender = public_user(rec.get("sender"))
     if isinstance(sender, dict):
-        for k in ("nickname", "desensitized_nickname", "uid"):
+        for k in ("display_name", "nickname", "desensitized_nickname", "uid", "sec_uid", "webcast_uid"):
             if sender.get(k):
                 parts.append(str(sender[k]))
     detail = rec.get("detail")
@@ -191,9 +181,9 @@ def _public_message(rec, gift_summary, location) -> dict[str, Any]:
         "received_at_bj": rec.get("received_at_bj"),
         "platform_time": rec.get("platform_time"),
         "platform_time_unit": rec.get("platform_time_unit"),
-        "sender": _public_user(rec.get("sender")),
-        "user_key": _public_key(rec.get("sender"), rec.get("_user_key")),
-        "recipient": _public_user(rec.get("recipient")),
+        "sender": public_user(rec.get("sender")),
+        "user_key": rec.get("_user_key"),
+        "recipient": public_user(rec.get("recipient")),
         "content": rec.get("content"),
         "detail": rec.get("detail") or {},
         "gift_summary": gift_summary,
@@ -236,22 +226,6 @@ def _rank_score_text(entry: dict[str, Any]) -> str | None:
     return None
 
 
-def _read_rank_history(path: Path) -> list[dict[str, Any]]:
-    snapshots: list[dict[str, Any]] = []
-    with path.open("rb") as stream:
-        for raw_line in stream:
-            stripped = raw_line.strip()
-            if not stripped:
-                continue
-            try:
-                item = json.loads(stripped.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError):
-                continue
-            if isinstance(item, dict) and isinstance(item.get("entries"), list):
-                snapshots.append(item)
-    return snapshots
-
-
 @dataclass
 class _RankIdentity:
     """只在本场、本榜单的本次读取中使用。冲突一旦出现，后面的快照不能把它冲掉。"""
@@ -270,24 +244,13 @@ class _RankIdentity:
         self.hidden |= row.get("hidden") is True or row.get("mystery_man") == 2
 
 
-def _rank_identities(snapshots):
-    identities: dict[str, _RankIdentity] = {}
-    for snap in snapshots:
-        for row in snap["entries"]:
-            if isinstance(row, dict) and (wuid := _clean_id(row.get("webcast_uid"))):
-                identities.setdefault(wuid, _RankIdentity()).include(row)
-    return identities
-
-
 def _rank_user_key(row, identity):
     if identity and identity.conflict:
         # 单场号已指向多个账号，不能再用它筛出混在一起的消息。
-        if row["hidden"]:
-            return None
-        return canonical_user_key({"uid": row["uid"], "sec_uid": row["sec_uid"]})
-    if row["webcast_uid"]:
+        return canonical_user_key({"uid": row.get("uid"), "sec_uid": row.get("sec_uid")})
+    if row.get("webcast_uid"):
         return "wuid:" + row["webcast_uid"]
-    return None if row["hidden"] else canonical_user_key(row)
+    return canonical_user_key(row)
 
 
 def _rank_order(row):
@@ -320,45 +283,11 @@ def _rank_entries(entries, identities, source):
         item = dict(row, webcast_uid=wuid, uid=_clean_id(row.get("uid")), sec_uid=_clean_id(row.get("sec_uid")))
         if wuid in winners:
             item.update(uid=identity.uid, sec_uid=identity.sec_uid)
-        # 局域网可直接读取 JSON。副条目和历史快照的明文身份也不能随响应返回。
-        if ((identity and not identity.conflict and identity.hidden)
-                or row.get("hidden") is True or row.get("mystery_man") == 2):
-            item.update(hidden=True, uid=None, sec_uid=None, nickname="神秘人")
-        else:
-            item["hidden"] = False
+        item["hidden"] = bool(row.get("hidden"))
         item["user_key"] = _rank_user_key(item, identity)
+        item = public_user(item)
         result.append(item)
     return result
-
-
-def _audience_count(directory, latest, parsed):
-    """仅在榜单版本变化时核实跨快照的身份冲突，五秒摘要轮询复用本场人数。"""
-    if not directory:
-        return 0
-    path = directory / AUDIENCE34_HISTORY_FILE
-    try:
-        stat = path.stat()
-    except FileNotFoundError:
-        stat = None
-    seq = int((latest or {}).get("change_seq") or 0)
-    version = (seq, stat.st_size, stat.st_mtime_ns) if stat else None
-    if version and parsed:
-        cached = parsed.audience_count
-        if cached and cached[0] == version:
-            return cached[1]
-    try:
-        history = _read_rank_history(path) if stat else []
-    except FileNotFoundError:
-        history = []
-    if latest and isinstance(latest.get("entries"), list):
-        history.append(latest)
-    if not history:
-        return 0
-    current = max(enumerate(history), key=lambda pair: int(pair[1].get("change_seq") or pair[0] + 1))[1]
-    count = len(_rank_entries(current["entries"], _rank_identities(history), "audience34"))
-    if version and parsed:
-        parsed.audience_count = (version, count)
-    return count
 
 
 def _compute_rank_diff(
@@ -498,287 +427,360 @@ class RoomIdentity:
     gap_count: int
     segment_count: int
     last_error: dict[str, Any] | None
+    archive_meta: dict[str, Any] | None = field(default=None, repr=False)
 
 
-@dataclass
+@dataclass(slots=True)
 class _ComboState:
-    seq: int
-    record: dict[str, Any]
-    latest_ts: float | None
+    index: int
     effective_count: int
-    end_frame_count: int | None
     diamond_unit: int | None
-    estimated_diamonds: int | None
-    combo_finalized: bool
-    frame_count: int
     webcast_uid: str | None
+    gift: str
+    end_count: int = 0
+    frames: int = 1
     webcast_conflict: bool = False
 
+    @property
+    def diamonds(self):
+        return (self.diamond_unit or 0) * self.effective_count
 
-@dataclass
+    def summary(self):
+        return dict(effective_count=self.effective_count, diamond_unit=self.diamond_unit,
+                    estimated_diamonds=None if self.diamond_unit is None else self.diamonds,
+                    combo_finalized=bool(self.end_count), frame_count=self.frames, is_light_gift=False)
+
+
+def _single_gift(rec):
+    d = rec.get("detail") or {}
+    light = rec["event_type"] == "light_gift"
+    unit = _nonneg_int(d.get("diamond_count"))
+    count = _light_gift_count(d) if light else _standard_gift_count(d)
+    return dict(effective_count=count, diamond_unit=unit,
+                estimated_diamonds=None if unit is None else unit * count,
+                combo_finalized=light or _nonneg_int(d.get("repeat_end")) == 1,
+                frame_count=1, is_light_gift=light)
+
+
+def _empty_bucket(start):
+    return dict(bucket_start=float(start), chat_count=0, gift_count=0, gift_diamonds=0,
+                member_count=0, other_count=0, peak_room_members=None)
+
+
+def _numeric_key(key):
+    if key and key.startswith("uid:"):
+        num = key[4:]
+        if len(num) <= 20 and num.isascii() and num.isdecimal() and not num.startswith("0"):
+            return int(num)
+    return key
+
+
+class _Full(Exception):
+    pass
+
+
+BLOCK = 512
+MAX_LINE = 512 * 1024
+READ_SCRATCH = 10 * 1024 * 1024  # 两个读批共享 20 MiB 临时空间
+
+
 class _ParsedRoomCache:
-    """单场伴随消息的进程内无哈希缓存：带单场锁，按完整换行字节偏移支持追加增量解析。"""
+    """只保留偏移、精确键和增量统计。单场写锁只在只读请求间共享。"""
 
-    directory: Path
-    lock: threading.RLock = field(default_factory=threading.RLock)
-    messages_path: Path | None = None
-    messages_offset: int = 0
-    messages_inode: int = 0
-    messages_size: int = 0
-    messages_mtime_ns: int = 0
-    audience_count: tuple[tuple[int, int, int], int] | None = None
-    corrupt_lines_skipped: int = 0
-    trailing_partial_skipped: bool = False
-    collected_count: int = 0
-    seen_ids: dict[str, set[str]] = field(default_factory=lambda: {k: set() for k in ALL_EVENT_TYPES})
-    # 仅保留首次收到的互动，尚未折叠连击。原始有效行序号可能不连续。
-    raw_messages: list[dict[str, Any]] = field(default_factory=list)
-    combo_groups: dict[tuple[Any, ...], _ComboState] = field(default_factory=dict)
-    type_counts: dict[str, int] = field(default_factory=lambda: {k: 0 for k in ALL_EVENT_TYPES})
-    member_user_keys: set[str] = field(default_factory=set)
-    gift_sender_keys: set[str] = field(default_factory=set)
-    light_gift_diamonds: int = 0
-    light_gift_count: int = 0
-    first_msg_ts: float | None = None
-    last_msg_ts: float | None = None
+    def __init__(self, directory, reserve=None):
+        self.lock = threading.RLock()
+        self.directory = directory
+        self.reserve = reserve
+        self.reserved = 0
+        self.last_use = 0
+        self.busy = 0
+        self.live = False
+        self.ranks = {}
+        self.rank_bytes = {}
+        self.profile_version = self.visitor_page = None
+        self.retired = set()
+        self.profiles = {}
+        self.enriched = {}
+        self.profile_bytes = self.visitor_bytes = self.projecting = 0
+        self._reset(directory, None)
+
+    def _reset(self, directory, path):
+        self.directory, self.messages_path = directory, path
+        self.messages_inode = self.messages_size = self.messages_mtime_ns = self.messages_offset = 0
+        self.collected_count = self.corrupt_lines_skipped = 0
+        self.trailing_partial_skipped = self.incomplete = False
+        self.offsets, self.types = array("Q"), array("B")
+        self.sequences, self.times = array("I"), array("d")
+        self.blocks = []
+        self.type_counts = dict.fromkeys(ALL_EVENT_TYPES, 0)
+        self.seen_ids, self.member_user_keys, self.gift_sender_keys = set(), set(), set()
+        self.combo_groups, self.representatives = {}, {}
+        self.givers, self.top = {}, None
+        self.light_gift_count = self.light_gift_diamonds = self.std_diamonds = 0
+        self.first_msg_ts = self.last_msg_ts = None
+        self.trend = {60: {}, 300: {}}
+        self.cached_trend = {}
+        self.search_key = self.page = None
+        self.search_dirty = set()
+        self.hits = array("I")
+        self.searched = self.key_bytes = self.other_bytes = self.page_bytes = 0
+        self.allowance = 0
 
     @property
-    def has_partial_line_skipped(self) -> bool:
+    def has_partial_line_skipped(self):
         return self.trailing_partial_skipped or self.corrupt_lines_skipped > 0
 
-    def _reset(self, directory: Path, messages_path: Path | None) -> None:
-        self.directory = directory
-        self.messages_path = messages_path
-        self.messages_offset = 0
-        self.messages_mtime_ns = 0
-        self.corrupt_lines_skipped = 0
-        self.trailing_partial_skipped = False
-        self.collected_count = 0
-        for ids in self.seen_ids.values():
-            ids.clear()
-        self.raw_messages.clear()
-        self.combo_groups.clear()
-        self.type_counts = {k: 0 for k in ALL_EVENT_TYPES}
-        self.member_user_keys.clear()
-        self.gift_sender_keys.clear()
-        self.light_gift_diamonds = 0
-        self.light_gift_count = 0
-        self.first_msg_ts = None
-        self.last_msg_ts = None
+    def size(self):
+        return (sum(sys.getsizeof(o) for o in (self.offsets, self.types, self.times, self.sequences, self.hits,
+                self.seen_ids, self.member_user_keys, self.gift_sender_keys, self.combo_groups,
+                self.representatives, self.givers, self.search_dirty)) + self.key_bytes + self.other_bytes + self.page_bytes
+                + len(self.blocks) * 768 + sum(map(len, self.trend.values())) * 640
+                + sum(self.rank_bytes.values()) + sum(v[2] for v in self.enriched.values())
+                + self.profile_bytes + self.visitor_bytes + self.projecting + 8192
+                + sum(len(rows) * 384 for rows, _ in self.cached_trend.values()))
 
-    def _ingest_record(self, rec: dict[str, Any]) -> None:
-        seq = self.collected_count
-        self.collected_count += 1
-        event_type = rec["event_type"]
-        mid = rec.get("message_id")
-        # 只认采集端写出的正整数字符串。缺编号时保留每一条，不按内容猜测。
-        if isinstance(mid, str) and mid.isascii() and mid.isdigit() and not mid.startswith("0"):
-            ids = self.seen_ids[event_type]
-            if mid in ids:
-                return
-            ids.add(mid)
-        self.type_counts[event_type] += 1
+    def trim_idle(self):
+        """调用方已持读层总锁且本场无在用请求。只释放可按页重建的展示数据。"""
+        self.page = self.visitor_page = self.top = None
+        self.page_bytes = self.visitor_bytes = self.profile_bytes = 0
+        self.cached_trend.clear()
+        self.profiles.clear()
+        self.enriched.clear()
+        for source, rank in self.ranks.items():
+            rank.selected = None
+            if released := rank.view_bytes.pop("selected", 0):
+                self.rank_bytes[source] -= released
+        self.reserved = self.size()
 
-        ts_raw = rec.get("received_at")
-        ts = float(ts_raw) if isinstance(ts_raw, (int, float)) else None
-        if ts is not None:
-            if self.first_msg_ts is None or ts < self.first_msg_ts:
-                self.first_msg_ts = ts
-            if self.last_msg_ts is None or ts > self.last_msg_ts:
-                self.last_msg_ts = ts
+    def _charge(self, additional):
+        if self.reserve and additional > self.allowance:
+            self.allowance = max(65536, additional)
+            if not self.reserve(self, self.size() + self.allowance):
+                self.allowance = 0
+                raise _Full
+        self.allowance -= additional
 
-        detail = rec.get("detail") if isinstance(rec.get("detail"), dict) else {}
-        sender = rec.get("sender") if isinstance(rec.get("sender"), dict) else None
-        ukey = canonical_user_key(sender)
+    @staticmethod
+    def _growth(keys):
+        # CPython set 在填充到 3/5 时扩容。预留增长而不是给每类键划死额度。
+        n = len(keys) + 1
+        slots = max(8, (keys.__sizeof__() - set().__sizeof__()) // 16)
+        if n * 5 < (slots - 1) * 3:
+            return 0
+        return 16 * ((1 << (n * (2 if n > 50000 else 4)).bit_length()) - slots)
 
-        enriched = dict(rec)
-        enriched["_seq"] = seq
-        enriched["_user_key"] = ukey
-
-        if event_type == "member":
-            if ukey:
-                self.member_user_keys.add(ukey)
-        elif event_type == "gift":
-            if ukey:
-                self.gift_sender_keys.add(ukey)
+    def _ingest_record(self, rec, offset=0):
+        etype = rec["event_type"]
+        mid = message_key(etype, rec.get("message_id"))
+        if mid is not None and mid in self.seen_ids:
+            self.collected_count += 1
+            return
+        stamp = float(rec["received_at"])
+        sender = rec.get("sender") or {}
+        key = canonical_user_key(sender) if etype in ("member", "gift") else None
+        person = _numeric_key(key)
+        keys = self.member_user_keys if etype == "member" else self.gift_sender_keys
+        new_key = bool(key and person not in keys)
+        charge = (sys.getsizeof(mid) if mid is not None else 0) + (sys.getsizeof(person) if new_key else 0)
+        if isinstance(mid, tuple):
+            charge += sys.getsizeof(mid[1])
+        growth = (self._growth(self.seen_ids) if mid is not None else 0) + (self._growth(keys) if new_key else 0)
+        i = len(self.offsets)
+        detail = rec.get("detail") or {}
+        extra = 0
+        if etype == "gift":
             gid = _pos_int(detail.get("group_id"))
-            gift_id = detail.get("gift_id")
-            combo_key = (ukey or "unknown", gift_id, gid) if gid is not None else ("__single__", seq)
-            unit = _nonneg_int(detail.get("diamond_count"))
-            cnt = _standard_gift_count(detail)
-            is_end = _nonneg_int(detail.get("repeat_end")) == 1
-            webcast_uid = _clean_id(sender.get("webcast_uid")) if sender else None
-            enriched["_gift_summary"] = {
-                "effective_count": cnt,
-                "diamond_unit": unit,
-                "estimated_diamonds": (unit * cnt) if unit is not None else None,
-                "combo_finalized": is_end if gid is not None else True,
-                "frame_count": 1,
-                "is_light_gift": False,
-            }
-            existing = self.combo_groups.get(combo_key)
-            if existing is None:
-                self.combo_groups[combo_key] = _ComboState(
-                    seq=seq,
-                    record=enriched,
-                    latest_ts=ts,
-                    effective_count=cnt,
-                    end_frame_count=cnt if is_end else None,
-                    diamond_unit=unit,
-                    estimated_diamonds=(unit * cnt) if unit is not None else None,
-                    combo_finalized=is_end if gid is not None else True,
-                    frame_count=1,
-                    webcast_uid=webcast_uid,
-                )
+            group = (key, detail.get("gift_id"), gid) if gid else i
+            if group not in self.combo_groups:
+                extra = (768 + sys.getsizeof(key) + sys.getsizeof(rec.get("content") or detail.get("gift_name"))
+                         + sys.getsizeof(sender.get("webcast_uid")))
+            if key and key not in self.givers:
+                extra += 1280 + sum(map(sys.getsizeof, sender.values()))
+        # 只在分配边界检查真实容量。为数组扩容和新桶留余量。
+        alloc = sum((i // 16 + 10) * a.itemsize for a in (self.offsets, self.times, self.types, self.sequences)
+                    if a.__sizeof__() <= 64 + i * a.itemsize)
+        self._charge(charge + growth + extra + alloc + (768 if i % BLOCK == 0 else 0) +
+                     640 * sum(int(stamp // span) * span not in buckets for span, buckets in self.trend.items()))
+        self.key_bytes += charge
+        self.other_bytes += extra
+        if mid is not None:
+            self.seen_ids.add(mid)
+        if new_key:
+            keys.add(person)
+        self.sequences.append(self.collected_count)
+        self.collected_count += 1
+        self.offsets.append(offset)
+        self.types.append(TYPE_CODE[etype])
+        self.times.append(stamp)
+        if not i % BLOCK:
+            self.blocks.append([stamp, stamp, [0] * len(ALL_EVENT_TYPES), 0])
+        block = self.blocks[-1]
+        block[0] = min(block[0], stamp)
+        block[1] = max(block[1], stamp)
+        block[2][TYPE_CODE[etype]] += 1
+        self.type_counts[etype] += 1
+        self.first_msg_ts = stamp if self.first_msg_ts is None else min(self.first_msg_ts, stamp)
+        self.last_msg_ts = stamp if self.last_msg_ts is None else max(self.last_msg_ts, stamp)
+        self.page = None
+        self.page_bytes = 0
+        self.cached_trend.clear()
+        if etype == "gift":
+            self._gift(i, group, rec, key)
+        else:
+            amount = 0
+            if etype == "light_gift":
+                self.light_gift_count += 1
+                amount = _single_gift(rec)["estimated_diamonds"] or 0
+                self.light_gift_diamonds += amount
+            self._bucket(i, etype, amount, _nonneg_int(detail.get("member_count")))
+
+    def _bucket(self, i, kind, diamonds, members=None, delta=1):
+        for span, buckets in self.trend.items():
+            start = int(self.times[i] // span) * span
+            if start not in buckets:
+                buckets[start] = _empty_bucket(start)
+            row = buckets[start]
+            if kind in ("chat", "emoji_chat"):
+                row["chat_count"] += 1
+            elif kind == "member":
+                row["member_count"] += 1
+                if members is not None:
+                    row["peak_room_members"] = max(row["peak_room_members"] or 0, members)
+            elif kind in ("gift", "light_gift"):
+                row["gift_count"] += delta
+                row["gift_diamonds"] += diamonds * delta
+                if delta < 0 and not any(row[k] for k in ("chat_count", "gift_count", "member_count", "other_count")):
+                    del buckets[start]
             else:
-                # 最后一帧可能没有单场标识。仅将组内唯一的有效值用于榜单筛选。
-                if webcast_uid and not existing.webcast_conflict:
-                    if existing.webcast_uid and existing.webcast_uid != webcast_uid:
-                        existing.webcast_conflict = True
-                        existing.webcast_uid = None
-                    else:
-                        existing.webcast_uid = webcast_uid
-                existing.frame_count += 1
-                next_unit = unit if unit is not None else existing.diamond_unit
-                existing.diamond_unit = next_unit
-                # 优先采用 repeat_end == 1 帧中的最大有效次数；缺结束帧时取全部帧最大值。
-                if is_end:
-                    existing.combo_finalized = True
-                    existing.end_frame_count = cnt if existing.end_frame_count is None else max(existing.end_frame_count, cnt)
-                    existing.effective_count = existing.end_frame_count
-                elif existing.end_frame_count is None:
-                    existing.effective_count = max(existing.effective_count, cnt)
-                existing.estimated_diamonds = (next_unit * existing.effective_count) if next_unit is not None else None
-                # 展示代表记录取最新帧时间，同时间优先结束帧。
-                if ts is not None and (existing.latest_ts is None or ts > existing.latest_ts or (ts == existing.latest_ts and is_end)):
-                    existing.latest_ts = ts
-                    existing.record = enriched
-                    existing.seq = seq
-                elif existing.latest_ts is None and is_end:
-                    existing.record = enriched
-                    existing.seq = seq
-        elif event_type == "light_gift":
-            unit = _nonneg_int(detail.get("diamond_count"))
-            cnt = _light_gift_count(detail)
-            est = (unit * cnt) if unit is not None else None
-            self.light_gift_count += 1
-            if est is not None:
-                self.light_gift_diamonds += est
-            enriched["_gift_summary"] = {
-                "effective_count": cnt,
-                "diamond_unit": unit,
-                "estimated_diamonds": est,
-                "combo_finalized": True,
-                "frame_count": 1,
-                "is_light_gift": True,
-            }
+                row["other_count"] += 1
 
-        self.raw_messages.append(enriched)
+    def _gift(self, i, group, rec, key):
+        detail, sender = rec.get("detail") or {}, rec.get("sender") or {}
+        wuid = _clean_id(sender.get("webcast_uid"))
+        unit, count = _nonneg_int(detail.get("diamond_count")), _standard_gift_count(detail)
+        end = _nonneg_int(detail.get("repeat_end")) == 1
+        combo = self.combo_groups.get(group)
+        giver = self.givers.get(key)
+        old = 0
+        if combo is None:
+            combo = _ComboState(i, count, unit, wuid, rec.get("content") or detail.get("gift_name") or "礼物")
+            self.combo_groups[group] = combo
+            if key:
+                if not giver:
+                    giver = self.givers[key] = dict(estimated_diamonds=0, gift_count=0, gifts={})
+                giver["gift_count"] += 1
+        else:
+            previous_index = combo.index
+            old = combo.diamonds
+            self._bucket(combo.index, "gift", old, delta=-1)
+            self.blocks[combo.index // BLOCK][3] -= 1
+            self.representatives.pop(combo.index)
+            if wuid and not combo.webcast_conflict:
+                if combo.webcast_uid and combo.webcast_uid != wuid:
+                    combo.webcast_conflict = True
+                    combo.webcast_uid = None
+                else:
+                    combo.webcast_uid = wuid
+            combo.frames += 1
+            if unit is not None:
+                combo.diamond_unit = unit
+            if self.times[i] > self.times[combo.index] or (end and self.times[i] == self.times[combo.index]):
+                combo.index = i
+                combo.gift = rec.get("content") or detail.get("gift_name") or "礼物"
+            if self.search_key and self.search_key[2] and self.searched:
+                # 尚未搜索的行会由下面的增量游标访问，不为每一帧另留脏标记。
+                if previous_index < self.searched:
+                    self.search_dirty.add(previous_index)
+                if combo.index < self.searched:
+                    self.search_dirty.add(combo.index)
+        if end:
+            combo.end_count = max(combo.end_count, count)
+        combo.effective_count = combo.end_count or max(combo.effective_count, count)
+        self.representatives[combo.index] = combo
+        self.blocks[combo.index // BLOCK][3] += 1
+        self.std_diamonds += combo.diamonds - old
+        self._bucket(combo.index, "gift", combo.diamonds)
+        if giver:
+            giver["estimated_diamonds"] += combo.diamonds - old
+            giver["gifts"][group] = combo
+            giver["user"] = sender
+            self.top = None
 
-    def sync_messages(self, directory: Path) -> None:
+    def standard_gift_diamonds(self):
+        return self.std_diamonds
+
+    def build_top_gifters(self, limit=20):
+        if self.top is None:
+            winners = heapq.nlargest(limit, self.givers.items(), key=lambda pair: (
+                pair[1]["estimated_diamonds"], pair[1]["gift_count"], pair[1]["user"].get("nickname") or ""))
+            self.top = [dict(public_user(g["user"]), rank=idx + 1, user_key=key,
+                             estimated_diamonds=g["estimated_diamonds"], gift_count=g["gift_count"],
+                             top_gift_name=max(g["gifts"].values(), key=lambda combo: combo.diamonds).gift)
+                        for idx, (key, g) in enumerate(winners)]
+        return self.top
+
+    def build_buckets(self, bucket_sec):
+        if bucket_sec not in self.cached_trend:
+            buckets = self.trend[bucket_sec]
+            if not buckets:
+                return []
+            left, right = min(buckets), max(buckets)
+            starts = (range(left, right + bucket_sec, bucket_sec) if (right-left)//bucket_sec < MAX_DENSE_BUCKETS
+                      else sorted(buckets))
+            self._charge(len(starts) * 384)
+            rows = [buckets[b].copy() if b in buckets else _empty_bucket(b) for b in starts]
+            self.cached_trend[bucket_sec] = (rows, self.build_highlights(rows, bucket_sec))
+        return self.cached_trend[bucket_sec][0]
+
+    def sync_messages(self, directory):
         path = directory / MESSAGES_FILE
         try:
             stat = path.stat()
         except FileNotFoundError:
             if not directory.is_dir():
                 raise
-            self._reset(directory, None)
+            if self.messages_path:
+                self._reset(directory, None)
             return
-
-        resolved = path.resolve()
-        if (
-            self.messages_path == resolved
-            and stat.st_size == self.messages_size and stat.st_ino == self.messages_inode
-            and stat.st_mtime_ns == self.messages_mtime_ns
-        ):
+        if (self.messages_path == path and stat.st_ino == self.messages_inode
+                and stat.st_size == self.messages_size and stat.st_mtime_ns == self.messages_mtime_ns
+                and not self.incomplete):
             return
-
-        if self.messages_path != resolved or stat.st_ino != self.messages_inode or stat.st_size <= self.messages_size:
-            self._reset(directory, resolved)
-        self.messages_inode = stat.st_ino
-        self.messages_size = stat.st_size
-
-        trailing_partial = False
-        new_offset = self.messages_offset
-        with resolved.open("rb") as stream:
-            stream.seek(self.messages_offset)
-            while True:
-                line_start = stream.tell()
-                raw_line = stream.readline()
-                if not raw_line:
-                    break
-                # 末尾尚未以换行符结束时，统一保留偏移至最后完整换行符，防止并发写入截断。
-                if not raw_line.endswith(b"\n"):
-                    trailing_partial = True
-                    new_offset = line_start
-                    break
-                stripped = raw_line.strip()
-                if not stripped:
-                    new_offset = stream.tell()
-                    continue
-                parsed = parse_line(raw_line)
-                if parsed is None:
-                    self.corrupt_lines_skipped += 1
-                else:
-                    self._ingest_record(parsed)
-                new_offset = stream.tell()
-
-        self.messages_offset = new_offset
+        if self.messages_path != path or stat.st_ino != self.messages_inode or (
+                stat.st_size <= self.messages_size and not self.incomplete) or stat.st_size < self.messages_offset:
+            self._reset(directory, path)
+        self.messages_inode, self.messages_size = stat.st_ino, stat.st_size
         self.messages_mtime_ns = stat.st_mtime_ns
-        self.trailing_partial_skipped = trailing_partial
+        self.trailing_partial_skipped = self.incomplete = False
+        with path.open("rb") as stream:
+            stream.seek(self.messages_offset)
+            while stream.tell() < stat.st_size:
+                line = stream.readline(min(MAX_LINE + 1, stat.st_size - stream.tell()))
+                if len(line) > MAX_LINE:
+                    self.incomplete = True
+                    break
+                if not line.endswith(b"\n"):
+                    self.trailing_partial_skipped = True
+                    break
+                rec = parse_line(line)
+                if rec is not None:
+                    try:
+                        self._ingest_record(rec, self.messages_offset)
+                    except _Full:
+                        self.incomplete = True
+                        break
+                elif line.strip():
+                    self.corrupt_lines_skipped += 1
+                self.messages_offset = stream.tell()
 
-    def standard_gift_diamonds(self) -> int:
-        return sum(c.estimated_diamonds for c in self.combo_groups.values() if c.estimated_diamonds is not None)
-
-    def build_top_gifters(self, limit: int = 20) -> list[dict[str, Any]]:
-        """基于折叠后的标准礼物汇总本场送礼榜 Top N（轻量礼物无发送者不计入）。"""
-        agg: dict[str, dict[str, Any]] = {}
-        for combo in self.combo_groups.values():
-            sender = combo.record.get("sender")
-            ukey = combo.record.get("_user_key") or canonical_user_key(sender)
-            if not ukey:
-                continue
-            user = _public_user(sender) or {}
-            nick = user.get("nickname") or user.get("desensitized_nickname") or _clean_id(user.get("uid"))
-            diamonds = combo.estimated_diamonds or 0
-            detail = combo.record.get("detail") if isinstance(combo.record.get("detail"), dict) else {}
-            gift_name = combo.record.get("content") or detail.get("gift_name") or "礼物"
-
-            slot = agg.get(ukey)
-            if slot is None:
-                slot = {
-                    "user_key": _public_key(sender, ukey, combo),
-                    "nickname": str(nick) if nick else "未知观众",
-                    "estimated_diamonds": 0,
-                    "gift_count": 0,
-                    "top_gift_name": str(gift_name),
-                    "_top_gift_val": -1,
-                }
-                agg[ukey] = slot
-            elif user.get("mystery_man") == 2:
-                slot.update(nickname="神秘人", user_key=_public_key(sender, ukey, combo))
-            slot["estimated_diamonds"] += diamonds
-            slot["gift_count"] += 1
-            if diamonds > slot["_top_gift_val"]:
-                slot["_top_gift_val"] = diamonds
-                slot["top_gift_name"] = str(gift_name)
-
-        ranked = sorted(
-            agg.values(),
-            key=lambda it: (it["estimated_diamonds"], it["gift_count"], it["nickname"]),
-            reverse=True,
-        )[:limit]
-        return [
-            {
-                "rank": idx + 1,
-                "user_key": item["user_key"],
-                "nickname": item["nickname"],
-                "estimated_diamonds": item["estimated_diamonds"],
-                "gift_count": item["gift_count"],
-                "top_gift_name": item["top_gift_name"],
-            }
-            for idx, item in enumerate(ranked)
-        ]
+    def _record(self, stream, i):
+        stream.seek(self.offsets[i])
+        rec = parse_line(stream.readline(MAX_LINE + 1))
+        if not rec:
+            raise OSError("读取时消息档案已变化")
+        rec["_seq"] = self.sequences[i]
+        rec["_user_key"] = canonical_user_key(rec.get("sender"))
+        return rec
 
     @staticmethod
     def build_highlights(buckets: list[dict[str, Any]], bucket_sec: int, limit: int = 3) -> list[dict[str, Any]]:
@@ -820,93 +822,430 @@ class _ParsedRoomCache:
 
         return [picked[k] for k in sorted(picked)]
 
-    def build_buckets(self, bucket_sec: int) -> list[dict[str, Any]]:
-        buckets: dict[int, dict[str, Any]] = {}
 
-        def _ensure(b_start: int) -> dict[str, Any]:
-            slot = buckets.get(b_start)
-            if slot is None:
-                slot = {
-                    "bucket_start": float(b_start),
-                    "chat_count": 0,
-                    "gift_count": 0,
-                    "gift_diamonds": 0,
-                    "member_count": 0,
-                    "other_count": 0,
-                    "peak_room_members": None,
-                }
-                buckets[b_start] = slot
-            return slot
+    def _search(self, stream, needle, user, collapse):
+        key = needle, user, collapse
+        if key != self.search_key:
+            self.hits = array("I")
+            self.searched = 0
+            self.search_dirty = set()
+            self.search_key = key
 
-        for rec in self.raw_messages:
-            etype = rec.get("event_type")
-            if etype == "gift":
+        def matches(i):
+            combo = self.representatives.get(i) if collapse else None
+            if collapse and self.types[i] == TYPE_CODE["gift"] and not combo:
+                return False
+            rec = self._record(stream, i)
+            return (not user or _matches_user_key(rec, user, combo)) and (not needle or _matches_query(rec, needle))
+
+        for i in self.search_dirty:
+            if i >= self.searched:
                 continue
-            ts = rec.get("received_at")
-            if not isinstance(ts, (int, float)):
-                continue
-            b_start = int(ts // bucket_sec) * bucket_sec
-            slot = _ensure(b_start)
-            if etype in ("chat", "emoji_chat"):
-                slot["chat_count"] += 1
-            elif etype == "light_gift":
-                slot["gift_count"] += 1
-                gs = rec.get("_gift_summary")
-                if gs and gs.get("estimated_diamonds"):
-                    slot["gift_diamonds"] += int(gs["estimated_diamonds"])
-            elif etype == "member":
-                slot["member_count"] += 1
-                detail = rec.get("detail") if isinstance(rec.get("detail"), dict) else {}
-                mc = _nonneg_int(detail.get("member_count"))
-                if mc is not None:
-                    prev = slot["peak_room_members"]
-                    slot["peak_room_members"] = mc if prev is None else max(prev, mc)
-            elif etype in ("social", "fansclub"):
-                slot["other_count"] += 1
+            pos = bisect_left(self.hits, i)
+            if pos < len(self.hits) and self.hits[pos] == i:
+                self.hits.pop(pos)
+            if matches(i):
+                self.hits.insert(pos, i)
+        self.search_dirty.clear()
+        for i in range(self.searched, len(self.offsets)):
+            if matches(i):
+                self._charge(5)
+                self.hits.append(i)
+            self.searched = i + 1
+        return self.hits
 
-        for combo in self.combo_groups.values():
-            ts = combo.record.get("received_at")
-            if not isinstance(ts, (int, float)):
+    def _select(self, stream, types, collapse, needle, user, start, end, reverse, limit, offset):
+        eligible = {TYPE_CODE[k] for k in (types if types is not None else ALL_EVENT_TYPES)}
+        gift = TYPE_CODE["gift"]
+        left = start if start is not None else float("-inf")
+        right = end if end is not None else float("inf")
+        chosen, total = [], 0
+        if needle or user:
+            hits = self._search(stream, needle, user, collapse)
+            indices = reversed(hits) if reverse else hits
+            for i in indices:
+                if self.types[i] in eligible and left <= self.times[i] < right:
+                    if offset <= total < offset + limit:
+                        chosen.append(i)
+                    total += 1
+            return chosen, total
+        blocks = range(len(self.blocks))
+        for b in reversed(blocks) if reverse else blocks:
+            low, high, counts, folded = self.blocks[b]
+            if high < left or low >= right:
                 continue
-            b_start = int(ts // bucket_sec) * bucket_sec
-            slot = _ensure(b_start)
-            slot["gift_count"] += 1
-            if combo.estimated_diamonds is not None:
-                slot["gift_diamonds"] += combo.estimated_diamonds
+            count = sum(folded if collapse and k == gift else counts[k] for k in eligible)
+            if not count:
+                continue
+            if left <= low and high < right and (total + count <= offset or len(chosen) == limit):
+                total += count
+                continue
+            block = range(b * BLOCK, min((b + 1) * BLOCK, len(self.offsets)))
+            for i in reversed(block) if reverse else block:
+                k = self.types[i]
+                if k not in eligible or not left <= self.times[i] < right:
+                    continue
+                if collapse and k == gift and i not in self.representatives:
+                    continue
+                if offset <= total < offset + limit:
+                    chosen.append(i)
+                total += 1
+        return chosen, total
 
-        if not buckets:
-            return []
-        min_b, max_b = min(buckets), max(buckets)
-        span_count = ((max_b - min_b) // bucket_sec) + 1
-        if span_count <= MAX_DENSE_BUCKETS:
-            return [
-                buckets.get(
-                    b,
-                    {
-                        "bucket_start": float(b),
-                        "chat_count": 0,
-                        "gift_count": 0,
-                        "gift_diamonds": 0,
-                        "member_count": 0,
-                        "other_count": 0,
-                        "peak_room_members": None,
-                    },
-                )
-                for b in range(min_b, max_b + bucket_sec, bucket_sec)
-            ]
-        return [buckets[b] for b in sorted(buckets)]
+    def messages(self, segments, types, collapse, needle, user, start, end, order, limit, offset):
+        args = (frozenset(types) if types is not None else None, collapse, needle, user, start, end, order, limit, offset)
+        if not self.messages_path or not self.offsets:
+            return [], 0
+        if self.page and self.page[0] == args:
+            raw, total = self.page[1:]
+        else:
+            raw = []
+            size = 0
+            with self.messages_path.open("rb") as stream:
+                selected, total = self._select(stream, types, collapse, needle, user, start, end,
+                                               order == "desc", limit, offset)
+                for i in selected:
+                    rec = self._record(stream, i)
+                    combo = self.representatives.get(i) if collapse else None
+                    gift = combo.summary() if combo else (
+                        _single_gift(rec) if rec["event_type"] in ("gift", "light_gift") else None)
+                    size += stream.tell() - self.offsets[i]
+                    if size > 2 * 1024 * 1024:
+                        raise _Full
+                    raw.append((rec, gift))
+            self.page_bytes = 0
+            self.page = None
+            self._charge(size * 4 + len(raw) * 3000)
+            self.page_bytes = size * 4 + len(raw) * 3000
+            self.page = args, raw, total
+        return [_public_message(rec, gift, _locate_segment(rec["received_at"], segments)) for rec, gift in raw], total
+
+
+
+def _stamp(path):
+    try:
+        stat = path.stat()
+        return stat.st_ino, stat.st_size, stat.st_mtime_ns
+    except FileNotFoundError:
+        return 0, 0, 0
+
+
+class _RankIndex:
+    """历史只存行偏移、涉及的身份与差异摘要。末版和最近回看的版本各留一份。"""
+    def __init__(self, directory, source):
+        self.source = source
+        self.history = directory / (THOUSAND_HISTORY_FILE if source == "thousand" else AUDIENCE34_HISTORY_FILE)
+        self.latest = directory / (THOUSAND_LATEST_FILE if source == "thousand" else AUDIENCE34_LATEST_FILE)
+        self.side = directory / MILESTONES
+        self.hstamp = self.lstamp = self.sstamp = None
+        self.offset = self.side_offset = 0
+        self.offsets, self.identities, self.affected = {}, {}, {}
+        self.timeline, self.latest_data = [], {}
+        self.last = self.selected = None
+        self.milestones, self.supplements = [], []
+        self.seen = set()
+        self.dirty = set()
+        self.view_bytes = {}
+        self.supplement_dirty = True
+        self.pending = False
+        self.stopped_at = None
+        self.side_bytes = self.side_lines = 0
+        self.side_blocked = None
+
+    def _read(self, seq):
+        offset = self.offsets[seq]
+        if offset is None:
+            data = self.latest_data
+            return dict(data, observed_at=data.get("last_changed_at", data.get("last_checked_at")),
+                        observed_at_bj=data.get("last_checked_at_bj"))
+        with self.history.open("rb") as stream:
+            stream.seek(offset)
+            return json.loads(stream.readline(8 * 1024 * 1024))
+
+    def _include(self, data, offset, cache):
+        rows = data["entries"]
+        if len(rows) > 2000:
+            raise _Full
+        seq = int(data.get("change_seq") or len(self.offsets) + 1)
+        if not 0 < seq < 2**32:
+            raise ValueError("榜单版本号无效")
+        # 先为本版的新键、关联序号和时间线预留。失败时上个完整偏移和待更新版本都不变。
+        growth = 800 if seq not in self.offsets else 0
+        keys = {}
+        for row in rows:
+            if isinstance(row, dict) and (wuid := _clean_id(row.get("webcast_uid"))):
+                keys.setdefault(wuid, []).append(row)
+        for wuid, changes in keys.items():
+            if wuid not in self.identities:
+                growth += 640 + sys.getsizeof(wuid) + sys.getsizeof(changes[0].get("sec_uid"))
+            if wuid not in self.affected or not self.affected[wuid] or self.affected[wuid][-1] != seq:
+                growth += 5
+        self._reserve(cache, growth)
+        self.offsets[seq] = offset
+        self.dirty.add(seq)
+        for wuid, changes in keys.items():
+            if wuid not in self.identities:
+                self.identities[wuid] = _RankIdentity()
+                self.affected[wuid] = array("I")
+            identity = self.identities[wuid]
+            conflicted = identity.conflict
+            for row in changes:
+                identity.include(row)
+            if not conflicted and identity.conflict:
+                self.dirty.update(self.affected[wuid])
+            if not self.affected[wuid] or self.affected[wuid][-1] != seq:
+                self.affected[wuid].append(seq)
+
+    def _view(self, cache, name, rows):
+        size = sum(2200 + sum(map(sys.getsizeof, row.values())) for row in rows if isinstance(row, dict))
+        delta = size - self.view_bytes.get(name, 0)
+        self._reserve(cache, delta)
+        self.view_bytes[name] = size
+
+    def _build(self, seq, previous):
+        raw = self._read(seq)
+        prev = _rank_entries(self._read(previous)["entries"], self.identities, self.source) if previous else None
+        entries = _rank_entries(raw["entries"], self.identities, self.source)
+        rows, added, moved = _compute_rank_diff(prev, entries, source=self.source)
+        item = dict(change_seq=seq, observed_at=raw.get("observed_at"), observed_at_bj=raw.get("observed_at_bj"),
+                    capture_phase=raw.get("capture_phase") or "live")
+        snap = dict(item, entries=rows)
+        if self.source == "thousand":
+            snap["groups"] = raw.get("groups") or []
+        else:
+            snap.update(platform_total=raw.get("platform_total"), has_more=raw.get("has_more"))
+        return snap, dict(item, entry_count=len(rows), added_count=added, moved_count=moved)
+
+    def _reserve(self, cache, extra):
+        if extra > 0:
+            cache._charge(extra)
+        cache.rank_bytes[self.source] = cache.rank_bytes.get(self.source, 4096) + extra
+
+    def _update(self, hs, ls, cache):
+        dirty = self.dirty
+        if ls[1] > 2 * 1024 * 1024:
+            raise _Full
+        if ls != self.lstamp:
+            latest = _read_json_safe(self.latest) or {}
+            if not isinstance(latest.get("entries", []), list) or len(latest.get("entries", [])) > 2000:
+                raise _Full
+            self._view(cache, "latest", latest.get("entries", []))
+            self.latest_data = latest
+        if hs[1] > self.offset:
+            with self.history.open("rb") as stream:
+                stream.seek(self.offset)
+                while stream.tell() < hs[1]:
+                    line = stream.readline(min(hs[1] - stream.tell(), 2 * 1024 * 1024 + 1))
+                    if len(line) > 2 * 1024 * 1024:
+                        raise _Full
+                    if not line.endswith(b"\n"):
+                        break
+                    try:
+                        data = json.loads(line)
+                        if isinstance(data, dict) and isinstance(data.get("entries"), list):
+                            self._include(data, self.offset, cache)
+                    except (ValueError, TypeError):
+                        pass
+                    self.offset = stream.tell()
+        latest_seq = int(self.latest_data.get("change_seq") or 1)
+        if isinstance(self.latest_data.get("entries"), list) and latest_seq > max(self.offsets, default=0):
+            self._include(self.latest_data, None, cache)
+        if dirty:
+            ordered = sorted(self.offsets)
+            keep = {item["change_seq"]: item for item in self.timeline}
+            self.selected = None
+            self._view(cache, "selected", [])
+            for i, seq in enumerate(ordered):
+                previous = ordered[i - 1] if i else None
+                if seq in dirty or previous in dirty:
+                    snap, keep[seq] = self._build(seq, previous)
+                    if seq == ordered[-1]:
+                        self._view(cache, "last", snap["entries"])
+                        self.last = snap
+            self.timeline = [keep[seq] for seq in ordered]
+            dirty.clear()
+        self.hstamp, self.lstamp = hs, ls
+
+    def _clear_side(self, cache):
+        self._reserve(cache, -self.side_bytes)
+        self.milestones.clear()
+        self.seen.clear()
+        self.side_offset = self.side_bytes = self.side_lines = 0
+        self.sstamp = None
+        self.supplements = []
+        cache.enriched.pop("milestones", None)
+
+    def _read_side(self, meta, cache):
+        committed = meta.get("milestone_length", 0)
+        proof = meta.get("milestone_stamp")
+        stamp = (meta.get("visitor_generation"), committed, proof, meta.get("milestone_count", 0))
+        actual = _stamp(self.side) if committed else (0, 0, 0)
+        self.pending = bool(meta.get("visitor_pending") or meta.get("visitor_incomplete"))
+        if self.side_blocked == (stamp, actual):
+            self.pending = True
+            return False
+        if committed and (not stamp[0] or not isinstance(proof, list) or len(proof) != 3
+                          or proof[1] != committed or actual[0] != proof[0] or actual[1] < committed
+                          or (actual[1] == committed and actual[2] != proof[2])
+                          or self.side.resolve() != self.side):
+            self._clear_side(cache)
+            self.pending = True
+            return False
+        if stamp == self.sstamp:
+            return False
+        if self.sstamp and (stamp[0] != self.sstamp[0] or committed <= self.side_offset
+                            or not self.sstamp[2] or proof[0] != self.sstamp[2][0]):
+            self._clear_side(cache)
+        self.side_blocked = None
+        if committed:
+            with self.side.open("rb") as stream:
+                stream.seek(self.side_offset)
+                while stream.tell() < committed:
+                    raw = stream.readline(min(MAX_LINE, committed - stream.tell()))
+                    record = json.loads(raw) if raw.endswith(b"\n") else None
+                    if not isinstance(record, dict) or not isinstance(record.get("milestone_no"), str):
+                        raise ValueError("补录行不完整")
+                    key = message_key("thousand_milestone", record.get("message_id"))
+                    if key is None or key not in self.seen:
+                        growth = 2100 + sum(map(sys.getsizeof, record.values()))
+                        self._reserve(cache, growth)
+                        self.side_bytes += growth
+                        if key is not None:
+                            self.seen.add(key)
+                        self.milestones.append(record)
+                    self.side_offset = stream.tell()
+                    self.side_lines += 1
+        if self.side_lines != stamp[3]:
+            raise ValueError("补录行数与摘要不符")
+        self.sstamp = stamp
+        return True
+
+    def _supplement(self):
+        http = (self.last or {}).get("entries", [])
+        # 两个账号键、冲突集合、单场号及归一化行按 1.5 KiB/人预留，字符串复用原行。
+        if (len(http) + len(self.milestones)) * 1536 > READ_SCRATCH:
+            raise _Full
+        # 只复制补录涉及的单场号。身份历史本身不受 WS 临时冲突影响。
+        identities = {}
+        for item in self.milestones:
+            if wuid := account(item.get("webcast_uid")):
+                if wuid not in identities:
+                    old = self.identities.get(wuid)
+                    identities[wuid] = (_RankIdentity(old.uid, old.sec_uid, old.conflict)
+                                        if old else _RankIdentity())
+                identities[wuid].include(item)
+        keys, conflicts = {}, set()
+        records = [*http, *self.milestones]
+        normalized = []
+        for row in records:
+            uid, sec, w = account(row.get("uid"), True), account(row.get("sec_uid")), account(row.get("webcast_uid"))
+            identity = identities.get(w)
+            if identity and identity.conflict:
+                w = None
+            elif identity:
+                uid = uid or account(identity.uid, True)
+                sec = sec or account(identity.sec_uid)
+            if uid and sec:
+                for a, b in ((("uid", uid), sec), (("sec", sec), uid)):
+                    if keys.setdefault(a, b) != b:
+                        conflicts.add(a)
+            normalized.append((uid, sec, w))
+        added, known = [], set()
+        for index, (uid, sec, w) in enumerate(normalized):
+            if uid and not sec and ("uid", uid) not in conflicts:
+                sec = keys.get(("uid", uid))
+            if sec and not uid and ("sec", sec) not in conflicts:
+                uid = keys.get(("sec", sec))
+            ids = {(kind, val) for kind, val in (("uid", uid), ("sec", sec), ("wuid", w))
+                   if val and (kind, val) not in conflicts}
+            if not ids:
+                continue
+            if index >= len(http) and not ids.intersection(known):
+                item = public_user(records[index])
+                item.update(online=None, score=None, exactly_score=None, rank=None, supplement_source="ws_milestone",
+                            user_key=_rank_user_key(item, identities.get(account(item.get("webcast_uid")))))
+                added.append(item)
+            known.update(ids)
+        self.supplements = added
+
+    def read(self, cache, meta, seq=None):
+        hs, ls = _stamp(self.history), _stamp(self.latest)
+        if self.hstamp and (hs[0] != self.hstamp[0] or hs[1] < self.offset
+                            or hs != self.hstamp and hs[1] == self.hstamp[1]):
+            cache.rank_bytes.pop(self.source, None)
+            self.__init__(self.history.parent, self.source)
+        changed = hs != self.hstamp or ls != self.lstamp
+        if self.stopped_at == (hs, ls, meta.get("milestone_stamp"), seq):
+            raise _Full
+        if changed:
+            self._update(hs, ls, cache)
+            self.supplement_dirty = True
+        if self.source == "thousand" and seq is None:
+            try:
+                if self._read_side(meta, cache) or self.supplement_dirty:
+                    if self.milestones:
+                        self._supplement()
+                    else:
+                        self.supplements = []
+                    # HTTP 追平后不会再调用 _enrich，更新时就释放上次补录的投影。
+                    cache.enriched.pop("milestones", None)
+                    self.supplement_dirty = False
+            except (OSError, ValueError, _Full):
+                # 副档损坏或内存不足不影响 HTTP 榜单。相同坏版本不会每次刷新重读。
+                self._clear_side(cache)
+                self.pending = True
+                self.side_blocked = ((meta.get("visitor_generation"), meta.get("milestone_length", 0),
+                                      meta.get("milestone_stamp"), meta.get("milestone_count", 0)), _stamp(self.side))
+        snap = self.last
+        if seq is not None:
+            if seq not in self.offsets:
+                raise ControlError("rank_snapshot_not_found", "找不到指定的榜单历史快照", 404)
+            if not snap or seq != snap["change_seq"]:
+                if not self.selected or self.selected["change_seq"] != seq:
+                    previous = max((s for s in self.offsets if s < seq), default=None)
+                    selected = self._build(seq, previous)[0]
+                    self._view(cache, "selected", selected["entries"])
+                    self.selected = selected
+                snap = self.selected
+        return snap
+
+def _read_batch(method):
+    @wraps(method)
+    def read(self, *args, **kwargs):
+        with self._readers:
+            self._request.pinned = []
+            try:
+                return method(self, *args, **kwargs)
+            except (sqlite3.Error, _Full):
+                raise ControlError("room_index_pending", "房间索引资源暂不足，已保留进度", 503) from None
+            finally:
+                with self._lock:
+                    for item in self._request.pinned:
+                        item.busy -= 1
+                        item.last_use = self.clock()
+                        if not item.busy:
+                            item.reserved = item.size()
+                            item.allowance = 0
+                            self._release_books(item)
+                    self._request.pinned = []
+    return read
 
 
 class CompanionRoomReader:
-    """只读读取与缓存场次伴随档案；绝不阻塞写入或修改数据库。"""
+    """只读访问场次原档与台账，必要时从已封口游客文件重建可丢弃的私有索引。"""
 
     def __init__(self, runtime: Any, *, max_cached_rooms: int = 8, clock=time.time):
         self.runtime = runtime
-        self.max_cached_rooms = max(1, int(max_cached_rooms))
+        self.max_cached_rooms = min(8, max(1, int(max_cached_rooms)))
         self.clock = clock
         self._lock = threading.RLock()
         self._cache: OrderedDict[tuple[str, str], _ParsedRoomCache] = OrderedDict()
-        self._history = {}
+        self._history = OrderedDict()
+        self._last_list = 0
+        self._readers = threading.BoundedSemaphore(2)
+        self._request = threading.local()
+        # 另给列表与完整行计数缓存留 1 MiB，SQLite 写端 2 MiB、读端合计 2 MiB。
+        self.budget = 43 * 1024 * 1024
 
     def _require_store(self):
         store = getattr(self.runtime, "store", None)
@@ -921,12 +1260,14 @@ class CompanionRoomReader:
         if not raw_dir:
             return None
         candidate = Path(raw_dir)
+        if candidate.name != COMPANION_SUBDIR or candidate.parent.parent.name.casefold() == "_录制中":
+            return None
         for root in roots:
             try:
                 resolved_root = root.resolve()
                 if not resolved_root.is_dir():
                     continue
-                if recording_archive.stable(candidate) and candidate.is_relative_to(resolved_root):
+                if candidate.parent.parent.parent == resolved_root and recording_archive.stable(candidate):
                     return candidate
             except OSError:
                 continue
@@ -948,21 +1289,18 @@ class CompanionRoomReader:
                 roots.append(p)
         return roots
 
-    def _build_room_identity(self, db, rows: list[Any]) -> RoomIdentity:
+    def _room_source(self, db, rows):
+        """只定位同场目录和摘要。榜单、游客无需触发消息计数或录像查询。"""
         latest = next((r for r in rows if r["session_key"] == r["target_session"]), rows[0])
         target_id = latest["target_id"]
         room_id = latest["room_id"]
         roots = self._candidate_roots(db, target_id, room_id)
 
         formal_candidates: list[Path] = []
-        other_candidates: list[Path] = []
         for r in rows:
             safe = self._safe_dir(r["directory"], roots)
             if safe is not None:
-                if _is_formal_companion_dir(safe):
-                    formal_candidates.append(safe)
-                else:
-                    other_candidates.append(safe)
+                formal_candidates.append(safe)
 
         anchor_uid = next((r["anchor_uid"] for r in rows if r["anchor_uid"]), latest["target_anchor_uid"])
         if anchor_uid:
@@ -977,13 +1315,9 @@ class CompanionRoomReader:
                     if safe is not None:
                         formal_candidates.insert(0, safe)
 
-        chosen_dir: Path | None = None
-        for path in formal_candidates + other_candidates:
-            if path.is_dir():
-                chosen_dir = path
-                break
-        if chosen_dir is None and (formal_candidates or other_candidates):
-            chosen_dir = (formal_candidates + other_candidates)[0]
+        chosen_dir = next((path for path in formal_candidates if path.is_dir()), None)
+        if chosen_dir is None and formal_candidates:
+            chosen_dir = formal_candidates[0]
 
         chosen_root = roots[0]
         if chosen_dir is not None:
@@ -1004,6 +1338,16 @@ class CompanionRoomReader:
             and latest["session_key"] == latest["target_session"]
             and latest["state"] in LIVE_STATES
         )
+        if meta and meta.get("visitor_generation") and not any(
+            r["anchor_uid"] == meta.get("anchor_uid") and r["session_key"] == meta.get("session_key")
+            and meta.get("room_id") == room_id for r in rows
+        ):
+            raise ControlError("path_forbidden", "伴随档案与本场台账不符", 403)
+        return latest, anchor_uid, chosen_dir, chosen_root, is_live, meta
+
+    def _build_room_identity(self, db, rows: list[Any], *, count=True) -> RoomIdentity:
+        latest, anchor_uid, chosen_dir, chosen_root, is_live, meta = self._room_source(db, rows)
+        target_id, room_id = latest["target_id"], latest["room_id"]
         state = latest["state"]
         tail = db.execute("""SELECT j.status,j.error_reason,f.detail FROM jobs j
             LEFT JOIN segments s ON s.job_id=j.id
@@ -1057,7 +1401,7 @@ class CompanionRoomReader:
 
         message_count = int(latest["message_count"] or 0)
         message_read_error = False
-        if chosen_dir:
+        if chosen_dir and count:
             path = chosen_dir / MESSAGES_FILE
             try:
                 if path.is_file():
@@ -1082,6 +1426,7 @@ class CompanionRoomReader:
             state=state,
             directory=chosen_dir,
             recording_root=chosen_root,
+            archive_meta=None if count else meta,
             started_at=started_at,
             ended_at=ended_at,
             updated_at=float(latest["updated_at"] or 0),
@@ -1105,34 +1450,270 @@ class CompanionRoomReader:
             raise ControlError("room_not_found", "找不到该场次的伴随数据记录", 404)
         return rows
 
+    def _resolve_source(self, target_id, room_id):
+        with self._require_store().read_snapshot() as db:
+            _, _, directory, _, live, meta = self._room_source(db, self._query_room_rows(db, target_id, room_id))
+        return directory, live, meta or {}
+
     def _resolve_room(self, target_id: str, room_id: str) -> tuple[RoomIdentity, list[dict[str, Any]]]:
         store = self._require_store()
         with store.read_snapshot() as db:
             rows = self._query_room_rows(db, target_id, room_id)
-            ident = self._build_room_identity(db, rows)
+            ident = self._build_room_identity(db, rows, count=False)
             uid = next((r["anchor_uid"] for r in rows if r["anchor_uid"]), rows[0]["target_anchor_uid"])
             segments = playback.room_segments(db, target_id, room_id, uid)
         return ident, segments
 
-    def _get_room_cache_slot(self, target_id: str, room_id: str, directory: Path) -> _ParsedRoomCache:
-        key = (target_id, room_id)
+    def retire_book(self, key, path):
         with self._lock:
+            item = self._cache.get(key)
+            if item and item.busy:
+                item.retired.add(path)
+                return
+            path.unlink(missing_ok=True)
+
+    @staticmethod
+    def _release_books(entry):
+        for path in tuple(entry.retired):
+            try:
+                path.unlink(missing_ok=True)
+                entry.retired.remove(path)
+            except OSError:
+                pass
+
+    def _drop(self, key):
+        entry = self._cache.pop(key)
+        if entry.derived_path:
+            entry.retired.add(entry.derived_path)
+        self._release_books(entry)
+
+    def release_idle(self):
+        with self._lock:
+            now = self.clock()
+            if now - self._last_list >= 300:
+                self._history.clear()
+            for key, item in list(self._cache.items()):
+                if not item.busy and now - item.last_use >= 300:
+                    self._drop(key)
+
+    def _reserve(self, owner, needed):
+        with self._lock:
+            # 使用中的页在最后一个请求退出前始终计费。
+            others = [(k, e) for k, e in self._cache.items() if e is not owner]
+            total = needed + sum(e.reserved for _, e in others)
+            # 先还闲置展示页，再按最近使用顺序淘汰冷场。活跃场保留精确索引。
+            for _, other in others:
+                if total <= self.budget:
+                    break
+                if not other.busy:
+                    before = other.reserved
+                    other.trim_idle()
+                    total -= before - other.reserved
+            for key, other in others:
+                if total <= self.budget:
+                    break
+                if not other.busy and not other.live:
+                    self._drop(key)
+                    total -= other.reserved
+            if total > self.budget:
+                return False
+            owner.reserved = needed
+            return True
+
+    def _get_room_cache_slot(self, target_id, room_id, directory, live=False):
+        key = target_id, room_id
+        with self._lock:
+            self.release_idle()
             entry = self._cache.get(key)
+            if entry and entry.directory != directory:
+                if entry.busy:
+                    raise _Full
+                self._drop(key)
+                entry = None
             if entry is None:
-                entry = _ParsedRoomCache(directory=directory)
+                if len(self._cache) >= self.max_cached_rooms:
+                    victim = next((k for k, v in self._cache.items() if not v.busy and not v.live), None)
+                    if victim is None:
+                        raise _Full
+                    self._drop(victim)
+                entry = _ParsedRoomCache(directory, self._reserve)
+                entry.derived_path = entry.derived_stamp = None
+                if not self._reserve(entry, entry.size()):
+                    raise _Full
                 self._cache[key] = entry
-                while len(self._cache) > self.max_cached_rooms:
-                    self._cache.popitem(last=False)
-            else:
-                self._cache.move_to_end(key)
+            self._cache.move_to_end(key)
+            entry.last_use = self.clock()
+            entry.live = live
+            if entry not in self._request.pinned:
+                entry.busy += 1
+                self._request.pinned.append(entry)
             return entry
+
+    @contextmanager
+    def _profiles(self, entry, meta):
+        token = (meta or {}).get("visitor_generation")
+        if not token:
+            yield None
+            return
+        try:
+            path = book_path(self.runtime.config.data_dir, token)
+        except ValueError:
+            yield None
+            return
+        if not path.is_file() and meta.get("visitors_sealed"):
+            # 只在封口文件完整且没有工作库时按需还原，避免整场字典常驻内存。
+            source = entry.directory / VISITORS
+            if list(_stamp(source)) != meta.get("visitor_stamp") or source.resolve() != source:
+                yield None
+                return
+            path = path.with_suffix(".read.sqlite3")
+            if entry.derived_path != path or entry.derived_stamp != meta.get("visitor_stamp"):
+                if entry.derived_path:
+                    entry.derived_path.unlink(missing_ok=True)
+                    entry.derived_path = None
+                path.unlink(missing_ok=True)
+                try:
+                    with closing(connect(path)) as db:
+                        restore(db, source)
+                    if list(_stamp(source)) != meta["visitor_stamp"]:
+                        raise _Full
+                except (OSError, ValueError, sqlite3.Error, _Full):
+                    path.unlink(missing_ok=True)
+                    raise _Full from None
+                entry.derived_path, entry.derived_stamp = path, meta["visitor_stamp"]
+        if not path.is_file():
+            yield None
+            return
+        with closing(connect(path, readonly=True)) as db:
+            db.execute("BEGIN")
+            if path != entry.derived_path:
+                row = db.execute("SELECT state FROM progress WHERE id=1").fetchone()
+                if not row or json.loads(row[0]).get("owner") != [meta["anchor_uid"], meta["room_id"]]:
+                    yield None
+                    return
+            yield db
+
+    def _profile_version(self, entry, meta):
+        version = (meta.get("visitor_generation"), meta.get("visitor_sources"), meta.get("visitor_stamp"),
+                   meta.get("visitors_sealed"), meta.get("visitor_pending"), meta.get("visitor_incomplete"))
+        if version != entry.profile_version:
+            entry.profiles.clear()
+            entry.enriched.clear()
+            entry.visitor_page = None
+            entry.profile_bytes = entry.visitor_bytes = 0
+            entry.profile_version = version
+
+    @contextmanager
+    def _lookup(self, entry, meta):
+        self._profile_version(entry, meta)
+        with ExitStack() as stack:
+            database = []
+
+            def find(raw):
+                key = tuple(raw.get(k) for k in ("uid", "sec_uid", "webcast_uid"))
+                if key in entry.profiles:
+                    return entry.profiles[key]
+                if not database:
+                    database.append(stack.enter_context(self._profiles(entry, meta)))
+                if not database[0]:
+                    return None
+                user = profile_for(database[0], raw)
+                if len(entry.profiles) < 256:
+                    size = 768 + sum(map(sys.getsizeof, key)) + sum(map(sys.getsizeof, (user or {}).values()))
+                    entry._charge(size)
+                    entry.profile_bytes += size
+                    entry.profiles[key] = user
+                return user
+
+            yield find
+
+    @staticmethod
+    def _safe_key(key, raw, user):
+        if user and user.get("conflict"):
+            return None
+        if user and user.get("wconflict") and str(key).startswith("wuid:"):
+            return canonical_user_key({"uid": raw.get("uid"), "sec_uid": raw.get("sec_uid")})
+        return key
+
+    def _enrich(self, entry, meta, items, view=None):
+        if not items or not meta or not meta.get("visitor_generation"):
+            return items
+        with self._lookup(entry, meta) as find:
+            if view:
+                cached = entry.enriched.get(view)
+                if cached and cached[0] is items:
+                    return cached[1]
+                entry.enriched.pop(view, None)
+            output = []
+            try:
+                for raw in items:
+                    user = find(raw)
+                    item = public_user(raw, user)
+                    item["user_key"] = self._safe_key(item.get("user_key"), raw, user)
+                    if view:
+                        # 原行、账号与现场名共享，只另存本次投影的字典及补齐值。
+                        growth = sys.getsizeof(item) + 16 + sum(sys.getsizeof(v) for k, v in item.items()
+                                                                if raw.get(k) is not v)
+                        entry._charge(growth)
+                        entry.projecting += growth
+                    output.append(item)
+                if view:
+                    entry.enriched[view] = items, output, entry.projecting
+                return output
+            finally:
+                entry.projecting = 0
+
+    def _rank(self, entry, source, meta, seq=None):
+        if source not in entry.ranks:
+            entry.ranks[source] = _RankIndex(entry.directory, source)
+        index = entry.ranks[source]
+        try:
+            snap = index.read(entry, meta or {}, seq)
+        except _Full:
+            # 压力下相同请求不自动重复冷扫。保留游标，源变化或释放缓存后再试。
+            index.stopped_at = (_stamp(index.history), _stamp(index.latest), (meta or {}).get("milestone_stamp"), seq)
+            raise
+        return index, snap
+
+    @_read_batch
+    def get_visitors(self, target_id, room_id, *, limit=50, offset=0):
+        directory, live, meta = self._resolve_source(target_id, room_id)
+        result = dict(items=[], total=0, offset=offset, limit=limit, sealed=False, available=False)
+        if not directory:
+            return result
+        entry = self._get_room_cache_slot(target_id, room_id, directory, live)
+        with entry.lock:
+            self._profile_version(entry, meta)
+            if entry.visitor_page and entry.visitor_page[:2] == (offset, limit):
+                return entry.visitor_page[2]
+            with self._profiles(entry, meta) as db:
+                if db is None:
+                    return result
+                total = meta.get("visitor_count")
+                if total is None:
+                    total = db.execute("SELECT count(*) FROM visitor").fetchone()[0]
+                rows = db.execute("SELECT * FROM visitor ORDER BY id LIMIT ? OFFSET ?", (limit, offset))
+                size = 0
+                for row in rows:
+                    item = as_profile(row)
+                    item["user_key"] = None if item.get("conflict") else canonical_user_key(item)
+                    size += 640 + sum(map(sys.getsizeof, item.values()))
+                    if size > 2 * 1024 * 1024:
+                        raise _Full
+                    result["items"].append(item)
+                result.update(total=total, available=True, sealed=bool(meta.get("visitors_sealed")),
+                              pending=bool(meta.get("visitor_pending") or meta.get("visitor_incomplete")))
+                entry._charge(max(0, size - entry.visitor_bytes))
+                entry.visitor_bytes = size
+                entry.visitor_page = offset, limit, result
+                return result
 
     def _load_room_with_retry(self, target_id: str, room_id: str) -> tuple[RoomIdentity, list[dict[str, Any]], _ParsedRoomCache | None]:
         for attempt in range(2):
             ident, segments = self._resolve_room(target_id, room_id)
             if ident.directory is None:
                 return ident, segments, None
-            entry = self._get_room_cache_slot(target_id, room_id, ident.directory)
+            entry = self._get_room_cache_slot(target_id, room_id, ident.directory, ident.is_live)
             with entry.lock:
                 try:
                     entry.sync_messages(ident.directory)
@@ -1181,15 +1762,21 @@ class CompanionRoomReader:
                 count(c.job_id),sum(c.version),sum(c.attempt),sum(c.phase IN ('held','archived'))
                 FROM jobs j LEFT JOIN segments s ON s.job_id=j.id LEFT JOIN segment_checks c
                 ON c.job_id=j.id AND c.segment_index=s.segment_index GROUP BY j.target_id,j.room_id""")}
+            self._last_list = self.clock()
             for key, rows in grouped.items():
                 stamp = (tuple(map(tuple, rows)), changes.get(key))
-                cached = self._history.get(key)
+                with self._lock:
+                    cached = self._history.get(key)
                 if cached and cached[0] == stamp and cached[1] == _file_stamp(cached[2].directory):
                     ident = cached[2]
                 else:
                     ident = self._build_room_identity(db, rows)
                     if not ident.is_live and not ident.finalizing and not ident.message_read_error and ident.directory is not None:
-                        self._history[key] = (stamp, _file_stamp(ident.directory), ident)
+                        saved = stamp, _file_stamp(ident.directory), ident
+                        with self._lock:
+                            self._history[key] = saved
+                            if len(self._history) > 128:
+                                self._history.popitem(last=False)
                 if live_only is True and not ident.is_live:
                     continue
                 if live_only is False and ident.is_live:
@@ -1247,12 +1834,20 @@ class CompanionRoomReader:
             "generated_at": now,
         }
 
+    @_read_batch
     def get_summary(self, target_id: str, room_id: str, *, bucket_sec: int = 60) -> dict[str, Any]:
         now = self.clock()
         ident, segments, parsed = self._load_room_with_retry(target_id, room_id)
-        meta = _read_json_safe(ident.directory / META_FILE) if (ident.directory and ident.directory.is_dir()) else None
-        t_latest = _read_json_safe(ident.directory / THOUSAND_LATEST_FILE) if (ident.directory and ident.directory.is_dir()) else None
-        a_latest = _read_json_safe(ident.directory / AUDIENCE34_LATEST_FILE) if (ident.directory and ident.directory.is_dir()) else None
+        meta = ident.archive_meta
+        t_entries = []
+        audience_count = supplements = 0
+        if parsed is not None:
+            with parsed.lock:
+                thousand, latest = self._rank(parsed, "thousand", meta)
+                t_entries = (latest or {}).get("entries", [])
+                supplements = len(thousand.supplements)
+                _, audience = self._rank(parsed, "audience34", meta)
+                audience_count = len((audience or {}).get("entries", []))
 
         gaps_raw = meta.get("gaps") if (meta and isinstance(meta.get("gaps"), list)) else []
         gaps: list[dict[str, Any]] = []
@@ -1273,8 +1868,6 @@ class CompanionRoomReader:
                 }
             )
 
-        t_entries = t_latest.get("entries") if (t_latest and isinstance(t_latest.get("entries"), list)) else []
-        audience_count = _audience_count(ident.directory, a_latest, parsed)
         thousand_online = sum(1 for item in t_entries if isinstance(item, dict) and item.get("online") is True)
 
         if parsed is not None:
@@ -1287,10 +1880,10 @@ class CompanionRoomReader:
                 gift_senders = len(parsed.gift_sender_keys)
                 unique_members = len(parsed.member_user_keys)
                 total_msgs = parsed.collected_count if parsed.messages_path else ident.message_count
-                effective_msgs = len(parsed.raw_messages) if parsed.messages_path else None
+                effective_msgs = len(parsed.offsets) if parsed.messages_path and not parsed.incomplete else None
                 buckets = parsed.build_buckets(bucket_sec)
-                top_gifters = parsed.build_top_gifters()
-                highlights = parsed.build_highlights(buckets, bucket_sec)
+                top_gifters = self._enrich(parsed, meta, parsed.build_top_gifters())
+                highlights = parsed.cached_trend[bucket_sec][1] if buckets else []
                 first_msg_ts = parsed.first_msg_ts
                 last_msg_ts = parsed.last_msg_ts
                 partial_skipped = parsed.has_partial_line_skipped
@@ -1321,6 +1914,7 @@ class CompanionRoomReader:
                 "pending_segments": ident.pending_segments, "pending_reason": ident.pending_reason,
                 "state": ident.state,
                 "directory_ready": bool(ident.directory and ident.directory.is_dir()),
+                "index_incomplete": bool(parsed and parsed.incomplete),
                 "started_at": started_at,
                 "ended_at": ended_at,
                 "duration_sec": duration_sec,
@@ -1344,7 +1938,8 @@ class CompanionRoomReader:
                 "unique_member_users": unique_members,
                 "social_count": type_counts["social"],
                 "fansclub_count": type_counts["fansclub"],
-                "thousand_count": len(t_entries),
+                "thousand_count": len(t_entries) + supplements,
+                "thousand_supplement_count": supplements,
                 "thousand_online_count": thousand_online,
                 "audience34_count": audience_count,
                 "gap_count": max(ident.gap_count, len(gaps)),
@@ -1362,6 +1957,7 @@ class CompanionRoomReader:
             "generated_at": now,
         }
 
+    @_read_batch
     def get_messages(
         self,
         target_id: str,
@@ -1392,184 +1988,56 @@ class CompanionRoomReader:
 
         needle = q.strip().lower() if q and q.strip() else None
         ukey = user_key.strip() if user_key and user_key.strip() else None
-
         with parsed.lock:
-            combo_by_seq = {c.seq: c for c in parsed.combo_groups.values()} if collapse_gifts else {}
+            meta = _ident.archive_meta or {}
+            with self._lookup(parsed, meta) as find:
+                # 关联冲突后不能继续使用旧的按人查询命中页。
+                if ukey and meta.get("visitor_generation") and ":" in ukey:
+                    prefix, value = ukey.split(":", 1)
+                    field = {"wuid": "webcast_uid", "uid": "uid", "sec": "sec_uid"}.get(prefix)
+                    if field and self._safe_key(ukey, {}, find({field: value})) is None:
+                        raise ControlError("room_identity_conflict", "账号关联有冲突，请清除筛选后重新选择", 409)
+                items, total = parsed.messages(segments, types, collapse_gifts, needle, ukey, from_time, to_time,
+                                               order, limit, offset)
+                if meta.get("visitor_generation"):
+                    for item in items:
+                        for field in ("sender", "recipient"):
+                            raw = item.get(field)
+                            if raw:
+                                profile = find(raw)
+                                item[field] = public_user(raw, profile)
+                                if field == "sender":
+                                    item["user_key"] = self._safe_key(item["user_key"], raw, profile)
+        return dict(items=items, total=total, limit=limit, offset=offset, collapse_gifts=collapse_gifts,
+                    order=order, generated_at=now, index_incomplete=parsed.incomplete)
 
-            candidates: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
-            source_iter = reversed(parsed.raw_messages) if order == "desc" else iter(parsed.raw_messages)
-            for rec in source_iter:
-                etype = rec.get("event_type")
-                if types is not None and etype not in types:
-                    continue
-                gift_summary: dict[str, Any] | None = None
-                combo = None
-                if etype == "gift":
-                    if collapse_gifts:
-                        combo = combo_by_seq.get(rec["_seq"])
-                        if combo is None:
-                            continue
-                        gift_summary = {
-                            "effective_count": combo.effective_count,
-                            "diamond_unit": combo.diamond_unit,
-                            "estimated_diamonds": combo.estimated_diamonds,
-                            "combo_finalized": combo.combo_finalized,
-                            "frame_count": combo.frame_count,
-                            "is_light_gift": False,
-                        }
-                    else:
-                        gift_summary = rec.get("_gift_summary")
-                elif etype == "light_gift":
-                    gift_summary = rec.get("_gift_summary")
-
-                ts = rec.get("received_at")
-                if from_time is not None and (not isinstance(ts, (int, float)) or ts < from_time):
-                    continue
-                if to_time is not None and (not isinstance(ts, (int, float)) or ts >= to_time):
-                    continue
-                if ukey is not None and not _matches_user_key(rec, ukey, combo):
-                    continue
-                if needle is not None and not _matches_query(rec, needle):
-                    continue
-                candidates.append((rec, gift_summary))
-
-            total = len(candidates)
-            page_items = [
-                _public_message(
-                    rec,
-                    gs,
-                    _locate_segment(
-                        float(rec["received_at"]) if isinstance(rec.get("received_at"), (int, float)) else None,
-                        segments,
-                    ),
-                )
-                for rec, gs in candidates[offset : offset + limit]
-            ]
-        return {
-            "items": page_items,
-            "total": total,
-            "limit": limit,
-            "offset": offset,
-            "collapse_gifts": collapse_gifts,
-            "order": order,
-            "generated_at": now,
-        }
-
-    def get_ranks(self, target_id: str, room_id: str, source: str, *, change_seq: int | None = None) -> dict[str, Any]:
+    @_read_batch
+    def get_ranks(self, target_id, room_id, source, *, change_seq=None):
         if source not in ("thousand", "audience34"):
             raise ControlError("invalid_parameters", "不支持的榜单类型", 422)
-        now = self.clock()
-        hist_file = THOUSAND_HISTORY_FILE if source == "thousand" else AUDIENCE34_HISTORY_FILE
-        latest_file = THOUSAND_LATEST_FILE if source == "thousand" else AUDIENCE34_LATEST_FILE
-
-        latest: dict[str, Any] | None = None
-        snapshots: list[dict[str, Any]] = []
-        # 遇暂存目录原子迁往正式目录瞬间触发 FileNotFoundError 时，重新查库定位最新目录重试一次。
+        result = dict(source=source, timeline=[], snapshot=None, latest_checked_at=None,
+                      latest_changed_at=None, supplements=[], generated_at=self.clock())
         for attempt in range(2):
-            ident, _segments = self._resolve_room(target_id, room_id)
-            directory = ident.directory
-            if directory is None:
-                break
+            directory, live, meta = self._resolve_source(target_id, room_id)
+            if not directory:
+                if change_seq is not None:
+                    raise ControlError("rank_snapshot_not_found", "找不到指定的榜单历史快照", 404)
+                return result
             try:
-                latest = _read_json_safe(directory / latest_file)
-                hist_path = directory / hist_file
-                snapshots = _read_rank_history(hist_path) if hist_path.is_file() else []
-                if not snapshots and latest is None and not directory.is_dir():
-                    raise FileNotFoundError(directory)
-                break
+                entry = self._get_room_cache_slot(target_id, room_id, directory, live)
+                with entry.lock:
+                    index, snap = self._rank(entry, source, meta, change_seq)
+                    if snap:
+                        result["snapshot"] = dict(snap, entries=self._enrich(entry, meta, snap["entries"], source))
+                    if change_seq is None and index.supplements:
+                        result["supplements"] = self._enrich(entry, meta, index.supplements, "milestones")
+                    latest = index.latest_data
+                    return dict(result, timeline=index.timeline, supplement_pending=change_seq is None and index.pending,
+                                latest_checked_at=latest.get("last_checked_at", (index.last or {}).get("observed_at")),
+                                latest_changed_at=latest.get("last_changed_at", (index.last or {}).get("observed_at")))
             except FileNotFoundError:
-                if attempt == 0:
-                    continue
-                latest = None
-                snapshots = []
-
-        # 按 change_seq 递增稳定排序，并在 latest 比历史末条更新时自动补齐对齐。
-        snapshots = [
-            snap
-            for _, snap in sorted(
-                enumerate(snapshots),
-                key=lambda pair: (int(pair[1].get("change_seq") or (pair[0] + 1)), pair[0]),
-            )
-        ]
-        if latest and isinstance(latest.get("entries"), list):
-            latest_seq = int(latest.get("change_seq") or 1)
-            last_hist_seq = int(snapshots[-1].get("change_seq") or len(snapshots)) if snapshots else 0
-            if not snapshots or latest_seq > last_hist_seq:
-                snapshots.append(
-                    {
-                        "observed_at": latest.get("last_changed_at") or latest.get("last_checked_at"),
-                        "observed_at_bj": latest.get("last_checked_at_bj"),
-                        "capture_phase": latest.get("capture_phase") or "live",
-                        "change_seq": latest_seq,
-                        "groups": latest.get("groups"),
-                        "platform_total": latest.get("platform_total"),
-                        "has_more": latest.get("has_more"),
-                        "entries": latest.get("entries") or [],
-                    }
-                )
-
-        if not snapshots:
-            if change_seq is not None:
-                raise ControlError("rank_snapshot_not_found", "找不到指定的榜单历史快照", 404)
-            return {
-                "source": source,
-                "latest_checked_at": latest.get("last_checked_at") if latest else None,
-                "latest_changed_at": latest.get("last_changed_at") if latest else None,
-                "timeline": [],
-                "snapshot": None,
-                "generated_at": now,
-            }
-
-        timeline: list[dict[str, Any]] = []
-        enriched_snapshots: list[dict[str, Any]] = []
-        prev_entries: list[dict[str, Any]] | None = None
-
-        identities = _rank_identities(snapshots)
-        for idx, snap in enumerate(snapshots):
-            seq_val = int(snap.get("change_seq") or (idx + 1))
-            entries = _rank_entries(snap["entries"], identities, source)
-            diff_entries, added_cnt, moved_cnt = _compute_rank_diff(prev_entries, entries, source=source)
-            timeline.append(
-                {
-                    "change_seq": seq_val,
-                    "observed_at": snap.get("observed_at"),
-                    "observed_at_bj": snap.get("observed_at_bj"),
-                    "capture_phase": snap.get("capture_phase") or "live",
-                    "entry_count": len(diff_entries),
-                    "added_count": added_cnt,
-                    "moved_count": moved_cnt,
-                }
-            )
-            built = {
-                "change_seq": seq_val,
-                "observed_at": snap.get("observed_at"),
-                "observed_at_bj": snap.get("observed_at_bj"),
-                "capture_phase": snap.get("capture_phase") or "live",
-                "entries": diff_entries,
-            }
-            if source == "thousand":
-                built["groups"] = snap.get("groups") or []
-            else:
-                built["platform_total"] = snap.get("platform_total")
-                built["has_more"] = snap.get("has_more")
-            enriched_snapshots.append(built)
-            prev_entries = entries
-
-        if change_seq is None:
-            selected = enriched_snapshots[-1]
-        else:
-            selected = next((s for s in enriched_snapshots if s["change_seq"] == change_seq), None)
-            if selected is None:
-                raise ControlError("rank_snapshot_not_found", f"找不到第 {change_seq} 版榜单快照", 404)
-
-        return {
-            "source": source,
-            "latest_checked_at": (latest.get("last_checked_at") if latest else selected.get("observed_at")),
-            "latest_changed_at": (latest.get("last_changed_at") if latest else selected.get("observed_at")),
-            "timeline": timeline,
-            "snapshot": selected,
-            "generated_at": now,
-        }
+                if attempt:
+                    raise ControlError("room_index_pending", "场次档案暂不可用", 503) from None
 
     def resolve_room_folder(self, target_id: str, room_id: str) -> Path:
         """为本机桌面打开目录接口解析并复核场次伴随目录安全边界。"""
@@ -1594,8 +2062,6 @@ class CompanionRoomReader:
             raise ControlError("folder_not_found", f"伴随数据目录不存在：{ident.directory}", 404)
         anchor = next((r["anchor_uid"] for r in rows if r["anchor_uid"]), None)
         meta = _read_json_safe(ident.directory / META_FILE)
-        staging = ident.recording_root / "_录制中" / "_伴随" / room_id
-        if (not meta or not anchor or meta.get("anchor_uid") != anchor or meta.get("room_id") != room_id
-                or (ident.directory.name != COMPANION_SUBDIR and ident.directory != staging)):
+        if not meta or not anchor or meta.get("anchor_uid") != anchor or meta.get("room_id") != room_id:
             raise ControlError("path_forbidden", "无法核实伴随数据目录的主播与场次", 403)
         return ident.directory

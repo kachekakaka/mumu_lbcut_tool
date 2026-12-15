@@ -30,6 +30,8 @@ class WatchdogSnapshot:
     login_blocked: bool = False
     picture_static_sec: float = 0.0
     confirming_progress: bool = False
+    static_interval: int | None = None
+    frozen_frame_seq: int | None = None
 
 
 class StallWatchdog:
@@ -68,6 +70,8 @@ class StallWatchdog:
         self._stall_start_time = None
         self._frozen_since = None
         self._static_since = None
+        self._interval_number = 0
+        self._frozen_interval = self._frozen_frame = None
         self._reset_at = None
         self._frame_seq = None
         self._last_visual_probe_time = float('-inf')
@@ -110,25 +114,37 @@ class StallWatchdog:
         if view is None or not view.available:
             self._previous_roi = self._frame_seq = self._motion = None
             self._frozen_since = self._static_since = None
+            self._frozen_interval = self._frozen_frame = None
             return
         if view.frozen_since is not None:
             # 流分析已核实录像本身没有新画面；新建看门狗只从自身创建时刻起算。
             since = max(view.frozen_since, self._reset_at)
             self._frozen_since = since if self._frozen_since is None else min(self._frozen_since, since)
+            if self._frozen_frame != view.frame_seq:
+                # 两次探测之间仍可能出帧，最后一帧也须核实没有恢复运动。
+                roi = self._roi(view.frame)
+                previous = self._previous_roi
+                same = (self._static_since is not None and previous is not None and roi is not None
+                        and roi.shape == previous.shape and np.mean(np.abs(roi - previous)) < .003 * 255)
+                self._frozen_interval = self._interval_number if same else None
+                self._frozen_frame = view.frame_seq
             self._static_since = None
             self._motion = 0.0
             return
         self._frozen_since = None
+        self._frozen_interval = self._frozen_frame = None
         if view.frame is None or view.frame_seq == self._frame_seq:
             return  # 暂无新帧：是否冻结由流分析的无帧核实决定，这里不推断。
         self._frame_seq = view.frame_seq
         roi = self._roi(view.frame)
         if roi is None:
+            self._static_since = self._previous_roi = None
             return
         if self._previous_roi is not None and roi.shape == self._previous_roi.shape:
             self._motion = float(np.mean(np.abs(roi - self._previous_roi)) / 255.0)
             if self._motion < .003:
                 if self._static_since is None:
+                    self._interval_number += 1
                     self._static_since = now
             else:
                 self._static_since = None
@@ -221,7 +237,9 @@ class StallWatchdog:
                     and min(self._stall_start_time, self._media_stall_since) > self._confirm_since
                     and max(byte_age, media_age) <= self.check_interval_sec):
                 self._confirm_since = None
-        if now - self._last_visual_probe_time >= self.visual_probe_interval_sec:
+        if (now - self._last_visual_probe_time >= self.visual_probe_interval_sec
+                or not view or not view.available or view.frozen_since is not None
+                or self._frozen_frame is not None):
             self._last_visual_probe_time = now
             self._sample_view(view, now)
         if not view or not view.available or view.frozen_since is None:
@@ -233,7 +251,9 @@ class StallWatchdog:
         static = now - self._static_since if self._static_since is not None else 0.0
         self._snapshot = WatchdogSnapshot(self._generation_id, now, self._motion, frozen,
                                           max(byte_age, media_age), self._visual_stall_count > 0, static,
-                                          self._confirm_since is not None)
+                                          self._confirm_since is not None,
+                                          self._interval_number if self._static_since is not None else self._frozen_interval,
+                                          self._frozen_frame)
         return MediaProgress(now, size, media, view.frame_seq if view else None, byte_age, media_age, frozen)
 
     def _level(self, duration):

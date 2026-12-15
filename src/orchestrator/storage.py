@@ -14,7 +14,7 @@ from src.mvp.room_resolver import ResolvedRoom
 from src.worker.room_locator import valid_identity_id
 from . import session_ledger
 from . import recording_archive
-from . import recording_tail
+from . import recording_tail, quality_decisions
 
 
 logger = logging.getLogger(__name__)
@@ -353,7 +353,10 @@ class Store:
                 return False
             db.execute("UPDATE targets SET applied_observation_seq=? WHERE id=?", (meta["seq"], t["id"]))
             self._observe(t["id"], room, meta["observed_at"], ended_interval_sec=ended_interval_sec)
-            recording_tail.observe(db, meta, room, time.time(), time.monotonic(), ended_interval_sec)
+            completed = time.time()
+            recording_tail.observe(db, meta, room, completed, time.monotonic(), ended_interval_sec)
+            from src.companion.rank_health import record_observation
+            record_observation(db, meta, room, completed, ended_interval_sec)
             return True
 
     def _observe(self, target_id: str, room: ResolvedRoom, now: float,
@@ -901,8 +904,9 @@ class Store:
                     reason += f"；原原因：{job['error_reason']}"
                 db.execute("UPDATE jobs SET status='failed',exit_code=?,error_reason=? WHERE id=?",
                            (job["exit_code"] or 30, reason, job_id))
+            quality_decisions.recompute(db, job_id, idx)
             return issue
-        db.execute("UPDATE jobs SET status='finished_with_warnings' WHERE id=? AND status='finished' AND exit_code=0", (job_id,))
+        quality_decisions.recompute(db, job_id, idx)
         return None
 
     def finish_worker(self, job_id, now, process_code=None, context=""):
@@ -952,7 +956,7 @@ class Store:
                 reason = next((e.get("reason") for e in reversed(matching)
                                if e["event"] == "worker_failed" and e.get("reason")), f"worker_exit_{code}")
             from .segment_checks import settle_tails
-            settle_tails(db, job_id, matching, not problems and not context)
+            settle_tails(db, job_id, matching, not problems and not context, getattr(self, "scan_interval", 30))
             recording_tail.settle(db, job_id, matching, not problems and not context, now)
             self.finish_job(job_id, code, now, not problems, reason, ended_at=ended,
                             problems=problems, context=context, worker_reason=reason)
@@ -1016,6 +1020,7 @@ class Store:
                        worker_reason=? WHERE id=?""",
                        (status, code, reason or None, ended_at if ended_at is not None else now,
                         int(collection_complete), worker_reason or None, job_id))
+            quality_decisions.recompute(db, job_id)
             if job["status"] == "archive_failed":
                 db.execute("DELETE FROM job_archive_retries WHERE job_id=?", (job_id,))
             db.execute("DELETE FROM job_rechecks WHERE job_id=?", (job_id,))

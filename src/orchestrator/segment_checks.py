@@ -3,9 +3,9 @@ import json
 import math
 from pathlib import Path
 
-from . import recording_archive, recording_tail, session_ledger
+from . import quality_decisions, recording_archive, recording_tail, session_ledger
 
-SCHEMA = """
+SCHEMA = quality_decisions.SCHEMA + """
 CREATE TABLE IF NOT EXISTS segment_checks(
  job_id TEXT NOT NULL, segment_index INTEGER NOT NULL, run_id TEXT NOT NULL, generation INTEGER NOT NULL,
  origin TEXT NOT NULL, source TEXT NOT NULL, source_id TEXT, handoff TEXT NOT NULL,
@@ -35,13 +35,14 @@ CREATE TABLE IF NOT EXISTS check_history(
 
 ROW = """SELECT s.*,j.id,j.recording_root,j.worker_run_id,j.room_id,j.session_key,j.target_id,
  j.status job_status,j.collection_complete,j.stop_reason,a.anchor_uid,r.recording_directory,r.recording_root session_root,
- r.room_id session_room,r.anchor_uid session_uid,c.phase,c.origin,c.version,c.source,c.source_id,c.handoff,
+ q.ignored,q.effective_count,q.last_effective,r.room_id session_room,r.anchor_uid session_uid,c.phase,c.origin,c.version,c.source,c.source_id,c.handoff,
  c.verdict,c.detail,c.attempt,c.attempted_at,c.first_error,c.last_error,c.trace,c.process,c.work,c.work_id,
  c.decoded,c.cleanup_error,c.cleanup_at,c.due,c.free_bytes,c.generation,c.run_id,c.created,c.original_reason,
  c.result_at,c.publish_path,f.detail archive_error,m.checkpoint,m.preserve_reason
  FROM segments s JOIN jobs j ON j.id=s.job_id LEFT JOIN recording_admissions a ON a.job_id=j.id
  LEFT JOIN recording_sessions r ON r.target_id=j.target_id AND r.session_key=j.session_key
  LEFT JOIN segment_checks c ON c.job_id=s.job_id AND c.segment_index=s.segment_index
+ LEFT JOIN segment_quality q ON q.job_id=s.job_id AND q.segment_index=s.segment_index
  LEFT JOIN media_progress m ON m.job_id=s.job_id AND m.segment_index=s.segment_index
  LEFT JOIN archive_file_errors f ON f.job_id=s.job_id AND f.segment_index=s.segment_index
  WHERE s.job_id=? AND s.segment_index=?"""
@@ -240,6 +241,7 @@ def receive(db, job, idx, old, event, stamp):
         db.execute("UPDATE segment_checks SET phase='held',version=version+1 WHERE job_id=? AND segment_index=?", key)
         db.execute("""UPDATE jobs SET collection_complete=0,status='failed',error_reason='segment_terminal_conflict'
                     WHERE id=? AND status IN ('finished','finished_with_warnings')""", (job,))
+        quality_decisions.recompute(db, *key)
         return
     reason = event.get("interruption_reason")
     verdict = None if event.get("tail") else "aborted" if reason or not event["closed"] else "finished"
@@ -255,7 +257,7 @@ def receive(db, job, idx, old, event, stamp):
         recording_tail.record_resume(db, job, event, stamp)
 
 
-def settle_tails(db, job_id, matching, complete):
+def settle_tails(db, job_id, matching, complete, scan_interval=30):
     job = db.execute("SELECT stop_reason FROM jobs WHERE id=?", (job_id,)).fetchone()
     check = db.execute("SELECT * FROM tail_room_checks WHERE job_id=?", (job_id,)).fetchone()
     for item in list(db.execute("SELECT * FROM segment_checks WHERE job_id=? AND verdict IS NULL", (job_id,))):
@@ -270,6 +272,8 @@ def settle_tails(db, job_id, matching, complete):
                  and tail.get("reason") in ("video_frozen", "file_progress_stalled", "recovered_tail")
                  and not recording_tail.may_have_later_media(matching, item["generation"])
                  and event.get("closed") and not proof_error(db, row, complete=complete) and recording_tail.near_end(tail, check))
+        if final and tail["reason"] == "video_frozen":
+            quality_decisions.covered(db, key, event, check, scan_interval)
         if resumed and not proof_error(db, row):
             db.execute("UPDATE segment_recoveries SET confirmed=1 WHERE job_id=? AND segment_index=?", key)
         detail = ("尾片覆盖下播" if final else "中断片，末尾可能漏录" if not later and not resumed
@@ -381,4 +385,5 @@ def control(db, op, job, payload, now=None):
         db.execute("""UPDATE segments SET status='aborted',is_final=0,reason='已转待核对，原片待归档'
             WHERE job_id=? AND segment_index=?""", key)
         decision(db, row, "人工转为待核对", now)
+    quality_decisions.recompute(db, *key)
     return dict(job_id=job, segment_index=key[1], outcome="registered")

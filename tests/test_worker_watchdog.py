@@ -77,6 +77,8 @@ def test_freeze_after_static_counts_from_confirmed_missing_frames():
         pipe.get_current_file_size_mb.return_value = 1 + tick
         dog.check_once(float(tick))
     assert dog.snapshot().picture_static_sec > 20 and actions == []
+    interval = dog.snapshot().static_interval
+    assert interval is not None
     pipe.monitor.new_frames = False
     pipe.monitor.frozen_since = 29.5
     for tick in range(30, 35):
@@ -84,6 +86,15 @@ def test_freeze_after_static_counts_from_confirmed_missing_frames():
         dog.check_once(float(tick))
     assert dog.snapshot().picture_static_sec == 0
     assert [a.reason for a in actions] == ['video_frozen', 'video_frozen']
+    assert dog.snapshot().static_interval == interval
+    assert dog.snapshot().frozen_frame_seq == actions[-1].progress.frame_seq
+    pipe.monitor.frozen_since = None
+    pipe.monitor.new_frames = True
+    pipe.monitor.set_value(225)
+    dog.check_once(36.)
+    assert dog.snapshot().static_interval is None and dog.snapshot().frozen_frame_seq is None
+    dog.check_once(37.)
+    assert dog.snapshot().static_interval != interval
 
 
 def test_login_page_posts_fatal_without_direct_clicks():

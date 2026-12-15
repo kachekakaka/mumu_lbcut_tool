@@ -162,6 +162,7 @@ class Scheduler:
         self.output_dir = Path(output_dir).resolve()
         self.preset = set(instance_indices) if instance_indices is not None else None
         self.scan_interval = max(.1, scan_interval_sec)
+        self.store.scan_interval = self.scan_interval
         self.ended_interval = ended_interval_sec
         self.auto_scan, self.segment_duration = auto_scan, segment_duration_sec
         self.pool = pool or InstancePool()

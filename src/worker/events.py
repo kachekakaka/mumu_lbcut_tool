@@ -206,6 +206,7 @@ class SegmentQualityWarningEvent(BaseWorkerEvent):
     continued: bool = False
     generation_id: int | None = None
     identity_risk_number: int | None = None
+    static_interval: int | None = None
     position_kind: str | None = None
     offset_sec: float | None = None
 

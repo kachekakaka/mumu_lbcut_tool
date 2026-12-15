@@ -4,15 +4,23 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from functools import partial
 import logging
+import sqlite3
+from uuid import uuid4
 from pathlib import Path
 import time
 from typing import Any, Callable
 
 from src.orchestrator import recording_archive, playback
 
+from . import rank_health
+from .visitor_archive import advance, stamp
+from .visitors import VISITORS, book_path
 from .account_gate import AccountGate, GateError
-from .archive_writer import CompanionArchiveWriter, COMPANION_SUBDIR, META_FILE, MESSAGES_FILE, _atomic_write_json, _read_json
+from .archive_writer import (
+    COMPANION_SUBDIR, META_FILE, MESSAGES_FILE, CompanionArchiveWriter, FrameTiming, _atomic_write_json, _read_json,
+)
 from .message_log import count_messages
 from .config import CompanionConfig, load_companion_config
 from .credentials import CredentialStore
@@ -39,7 +47,11 @@ from .protocol import (
 
 logger = logging.getLogger(__name__)
 
-SCHEMA = """
+SCHEMA = rank_health.SCHEMA + """
+CREATE TABLE IF NOT EXISTS companion_visitor_work(
+ target_id TEXT NOT NULL, room_id TEXT NOT NULL, token TEXT NOT NULL, retry_at REAL NOT NULL DEFAULT 0,
+ PRIMARY KEY(target_id,room_id));
+
 CREATE TABLE IF NOT EXISTS companion_settings (
  target_id TEXT PRIMARY KEY REFERENCES targets(id),
  enabled INTEGER NOT NULL DEFAULT 0,
@@ -81,6 +93,7 @@ END;
 
 FINAL_RANK_TIMEOUT_SEC = 10.0
 SUMMARY_INTERVAL_SEC = 15.0
+SLOW_FRAME_SEC = 0.5
 
 
 async def _disk(fn, *args, **kwargs):
@@ -102,7 +115,6 @@ class ActiveSessionTarget:
     web_rid: str
     nickname: str | None
     recording_root: Path
-    formal_session_dir: Path | None
 
     @property
     def identity(self):
@@ -140,10 +152,24 @@ class _SessionRunner:
             anchor_uid=spec.anchor_uid,
             web_rid=spec.web_rid,
             nickname=spec.nickname,
-            formal_session_dir=spec.formal_session_dir,
+            formal_session_dir=manager.lookup_formal_session_dir(spec),
+            resolve_session_dir=partial(recording_archive.resolve_room_directory, manager.store,
+                                        spec.recording_root, spec.anchor_uid, spec.room_id, spec.nickname),
             started_at=manager.clock(),
         )
         self.writer.take_over(self, spec.session_key)
+        self.natural_end = False
+        self.scan = getattr(manager.store, "scan_interval", getattr(manager.runtime.config, "scan_interval", 30.0))
+        self.health = rank_health.RankHealth(self.writer.extra_meta.get("rank_health"))
+        self.token = self.writer.extra_meta.get("visitor_generation")
+        if not self.token or self.writer.extra_meta.get("visitors_sealed"):
+            self.token = uuid4().hex
+        if self.token != self.writer.extra_meta.get("visitor_generation"):
+            self.writer.extra_meta = {}
+        self.writer.extra_meta.update(visitor_generation=self.token, visitors_sealed=False)
+        self.visitor_error = None
+        self._visitor_retry = 0.0
+        self._registered = False
         if resumed_gap is not None:
             now = manager.clock()
             self.writer.record_gap(resumed_gap[0], now, resumed_gap[1])
@@ -157,11 +183,6 @@ class _SessionRunner:
         if self.final_rank and not self.final_rank.done():
             self.final_rank.cancel()
 
-    def update_formal_dir_if_available(self, formal_dir: Path | None) -> None:
-        with self.writer.serial:
-            if self.current() and formal_dir is not None and not self.writer.is_formal:
-                self.writer.promote_to_formal(formal_dir)
-
     def _collect_segments(self) -> list[dict[str, Any]]:
         store = self.manager.store
         if store is None:
@@ -173,7 +194,27 @@ class _SessionRunner:
         with self.writer.serial:
             if not self.current():
                 return
+            if self.writer.has_data:
+                if not self._registered:
+                    self._commit_summary(None)
+                self._advance_visitors(ended_at is not None)
             self._commit_summary(ended_at)
+
+    def _advance_visitors(self, final):
+        if not final and self.manager.clock() < self._visitor_retry:
+            return
+        try:
+            directory = self.writer.directory
+            info = advance(directory, self.manager.runtime.config.data_dir, self.token, self.spec.anchor_uid,
+                           self.spec.room_id, final=final, current=self.current, single=not final)
+            if self.current():
+                self.writer.extra_meta.update(info)
+                self._visitor_retry = 0.0
+                self.visitor_error = None
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            self.visitor_error = "游客档案尚未封口，将重试：" + type(exc).__name__
+            self._visitor_retry = self.manager.clock() + 60
+            logger.warning("%s", self.visitor_error)
 
     def _commit_summary(self, ended_at):
         store = self.manager.store
@@ -181,13 +222,18 @@ class _SessionRunner:
             return
         now = self.manager.clock()
         state, code, detail = self.state, self.last_error_code, self.last_error_detail
+        if not code:
+            code, detail = self.health.error()
+        if not code and self.visitor_error:
+            code, detail = "visitor_archive_failed", self.visitor_error
+        self.writer.extra_meta["rank_health"] = {k: dict(v) for k, v in self.health.sources.items()}
         queue = store.row("SELECT version FROM companion_refresh WHERE target_id=? AND room_id=?",
                           (self.spec.target_id, self.spec.room_id))
         self.writer.update_segments(self._collect_segments())
         result = self.writer.write_meta(state=state, ended_at=ended_at, current=self.current)
         if result is None or not self.current():
             return
-        revision, meta = result
+        revision, meta, directory = result
         try:
             with store.transaction() as db:
                 if not self.current():
@@ -221,7 +267,7 @@ class _SessionRunner:
                         self.spec.anchor_uid,
                         self.spec.web_rid,
                         state,
-                        str(self.writer.directory) if (self.writer.is_formal or self.writer.has_data) else None,
+                        str(directory) if directory is not None else None,
                         meta["message_count"],
                         meta["thousand_updated_at"],
                         meta["thousand_changes"],
@@ -233,10 +279,20 @@ class _SessionRunner:
                         now,
                     ),
                 )
+                visitor_key = (self.spec.target_id, self.spec.room_id)
+                if meta.get("visitors_sealed"):
+                    db.execute("DELETE FROM companion_visitor_work WHERE target_id=? AND room_id=? AND token=?",
+                               (*visitor_key, self.token))
+                elif directory is not None and (not self._registered or self.visitor_error):
+                    db.execute("INSERT OR REPLACE INTO companion_visitor_work VALUES(?,?,?,?)",
+                               (*visitor_key, self.token, self._visitor_retry))
                 if queue:
                     db.execute("DELETE FROM companion_refresh WHERE target_id=? AND room_id=? AND version=?",
                                (self.spec.target_id, self.spec.room_id, queue["version"]))
+            self._registered = directory is not None
             self.writer.saved_revision = revision
+            if meta.get("visitors_sealed"):
+                self.manager._retire_book(visitor_key, directory, meta)
         except Exception:
             logger.warning("写入伴随会话摘要失败，将重试")
             raise
@@ -256,7 +312,7 @@ class _SessionRunner:
             try:
                 await asyncio.wait_for(self.summary_needed.wait(), SUMMARY_INTERVAL_SEC)
             except TimeoutError:
-                if self.writer.saved_revision == self.writer.revision:
+                if self.writer.saved_revision == self.writer.revision and not self.visitor_error:
                     continue
             self.summary_needed.clear()
             if self.stop_event.is_set():
@@ -264,12 +320,26 @@ class _SessionRunner:
             try:
                 await _disk(self._persist_summary)
                 self._write_error = None
+                if self.writer.extra_meta.get("visitor_pending") and not self.visitor_error:
+                    # 追赶批只写游客事务，追平或到下一次摘要时才一起发布进度。
+                    deadline = self.manager.monotonic() + SUMMARY_INTERVAL_SEC
+                    while (not self.stop_event.is_set() and not self.summary_needed.is_set()
+                           and self.manager.monotonic() < deadline and self.current()):
+                        await _disk(self._catch_up)
+                        if self.visitor_error or not self.writer.extra_meta.get("visitor_pending"):
+                            break
+                    self.summary_needed.set()
             except Exception as exc:
                 self._write_error = type(exc).__name__
                 await self._report_error("summary_failed", self._write_error)
                 if not await self._sleep_or_stop(1):
                     break
                 self.summary_needed.set()
+
+    def _catch_up(self):
+        with self.writer.serial:
+            if self.current():
+                self._advance_visitors(False)
 
     async def _report_error(self, code, detail):
         logger.warning("伴随采集异常 %s，正在恢复：%s", code, detail)
@@ -335,7 +405,8 @@ class _SessionRunner:
             parsed = (
                 parse_thousand_rank(resp.body, observed_at=now, capture_phase=capture_phase)
                 if source == "thousand"
-                else parse_audience34_rank(resp.body, observed_at=now, capture_phase=capture_phase)
+                else parse_audience34_rank(resp.body, observed_at=now, capture_phase=capture_phase,
+                                                anchor_uid=self.spec.anchor_uid)
             )
             def current():
                 return self.current() and cred.version == self.manager.gate.credential_version
@@ -344,6 +415,7 @@ class _SessionRunner:
             await _disk(self.writer.record_rank, parsed, current=current)
             if not current():
                 return False
+            self.health.success(source)
             if self.state in ("rate_limited", "credential_invalid"):
                 self.state = "collecting"
                 self.last_error_code = None
@@ -351,31 +423,39 @@ class _SessionRunner:
             await self._persist_summary_async()
             return True
         except TimeoutError:
-            if cred.version != self.manager.gate.credential_version:
+            if not self.current() or cred.version != self.manager.gate.credential_version:
                 return False
-            self.last_error_code = f"{source}_timeout"
-            self.last_error_detail = f"拉取榜单超过 {timeout:.0f} 秒上限"
+            self.health.failure(source, f"{source}_timeout", f"拉取榜单超过 {timeout:.0f} 秒上限",
+                                self.manager.clock())
             await self._persist_summary_async()
             return False
         except GateError as exc:
-            if exc.code == "credential_changed":
+            if not self.current() or cred.version != self.manager.gate.credential_version or exc.code == "credential_changed":
                 return False
             if exc.code == "credential_invalid":
                 await self._set_state_async("credential_invalid", "credential_invalid", str(exc))
             elif exc.code == "rate_limited":
                 await self._set_state_async("rate_limited", "rate_limited", str(exc))
             else:
-                self.last_error_code = exc.code
-                self.last_error_detail = str(exc)
+                self.health.failure(source, exc.code, str(exc), self.manager.clock())
                 await self._persist_summary_async()
             return False
         except (RankParseError, OSError, ValueError) as exc:
             if cred.version != self.manager.gate.credential_version:
                 return False
-            if capture_phase == "after_end" and isinstance(exc, RankParseError) and exc.status_code == 10014:
+            if not self.current():
                 return False
-            self.last_error_code = f"{source}_parse_failed"
-            self.last_error_detail = str(exc) if isinstance(exc, RankParseError) else type(exc).__name__
+            if isinstance(exc, RankParseError) and exc.status_code == 10014:
+                observed = await asyncio.to_thread(rank_health.snapshot, self.manager.store, self.spec)
+                if not self.current() or cred.version != self.manager.gate.credential_version:
+                    return False
+                if not (observed.get("natural") and not self.shutdown_requested and not self.manual_disabled
+                        and now >= observed["confirmed"]):
+                    self.health.defer(source, now, observed, self.scan)
+            else:
+                self.health.failure(source, f"{source}_parse_failed",
+                                    str(exc) if isinstance(exc, RankParseError) else type(exc).__name__,
+                                    self.manager.clock())
             await self._persist_summary_async()
             return False
 
@@ -426,27 +506,55 @@ class _SessionRunner:
             if waiter is not None:
                 await asyncio.wait_for(waiter, timeout=10.0)
 
-    def _consume_messages(self, raw_messages: Any) -> int:
+    def _consume_messages(self, raw_messages: Any, queued_at: float, timing: FrameTiming) -> int:
+        started = time.perf_counter()
+        timing.queue = started - queued_at
         now = self.manager.clock()
         parsed_batch: list[dict[str, Any]] = []
         for raw in raw_messages:
             try:
-                item = parse_webcast_message(raw, room_id=self.spec.room_id, received_at=now)
+                item = parse_webcast_message(raw, room_id=self.spec.room_id, received_at=now,
+                                             anchor_uid=self.spec.anchor_uid)
                 if item is not None:
                     parsed_batch.append(item)
             except Exception:
                 logger.debug("单条互动消息解析失败，跳过", exc_info=True)
-        if parsed_batch:
-            self.writer.append_messages(parsed_batch)
-            return len(parsed_batch)
-        return 0
+        timing.parse = time.perf_counter() - started
+        return self.writer.append_messages(parsed_batch, timing=timing)
 
-    async def _append_batch(self, batch, version):
+    async def _append_batch(self, batch, version, timing):
         self.manager.gate.check_version(version)
-        added = await _disk(self._consume_messages, batch)
+        added = await _disk(self._consume_messages, batch, time.perf_counter(), timing)
         if added and self._first_batch:
             self._first_batch = False
             self.summary_needed.set()
+        return added
+
+    async def _prepare_ack(self, frame_data: bytes, version: int) -> bytes | None:
+        """计时到回执就绪，不含网络发送。快帧不格式化日志，也不保留帧历史。"""
+        timing = FrameTiming()
+        started = time.perf_counter()
+        decoded = None
+        added = 0
+        try:
+            decoded = decode_push_frame(frame_data)
+            unpacked = time.perf_counter()
+            if decoded.messages:
+                added = await self._append_batch(decoded.messages, version, timing)
+            if decoded.need_ack and decoded.internal_ext:
+                return build_ack_frame(decoded.log_id, decoded.internal_ext)
+            return None
+        finally:
+            total = time.perf_counter() - started
+            if total >= SLOW_FRAME_SEC:
+                decode = total if decoded is None else unpacked - started
+                logger.warning(
+                    "伴随慢帧 room_id=%s messages=%d written=%d first_dir=%s decode_ms=%.3f queue_ms=%.3f "
+                    "parse_ms=%.3f resolve_ms=%.3f lock_wait_ms=%.3f io_open_ms=%.3f io_write_ms=%.3f total_ms=%.3f",
+                    self.spec.room_id, len(decoded.messages) if decoded else 0, added, timing.first_dir, decode * 1000,
+                    timing.queue * 1000, timing.parse * 1000, timing.resolve * 1000, timing.lock_wait * 1000,
+                    timing.io_open * 1000, timing.io_write * 1000, total * 1000,
+                )
 
     async def _ws_loop(self) -> None:
         backoff = 1.0
@@ -485,7 +593,7 @@ class _SessionRunner:
                     resp = await self.manager.gate.http_get(fetch_req, timeout=10.0, version=cred.version)
                     cursor, internal_ext, init_messages = parse_im_fetch_response(resp.body, self.spec.room_id)
                     if init_messages:
-                        await self._append_batch(init_messages, cred.version)
+                        await self._append_batch(init_messages, cred.version, FrameTiming())
                     sig = await asyncio.to_thread(self.manager.sign_ws, self.spec.room_id, cred.collector_uid)
                     ws_req = websocket_request(
                         self.spec.room_id, cred.collector_uid, cursor, internal_ext, sig, cred.cookie
@@ -528,11 +636,9 @@ class _SessionRunner:
                                     recv_task = None
                                     if isinstance(frame_data, str):
                                         frame_data = frame_data.encode("utf-8")
-                                    decoded = decode_push_frame(frame_data)
-                                    if decoded.messages:
-                                        await self._append_batch(decoded.messages, cred.version)
-                                    if decoded.need_ack and decoded.internal_ext:
-                                        await ws.send(build_ack_frame(decoded.log_id, decoded.internal_ext))
+                                    ack = await self._prepare_ack(frame_data, cred.version)
+                                    if ack is not None:
+                                        await ws.send(ack)
                         finally:
                             conn_stop.set()
                             for task in (recv_task, hb_task, stop_task, changed):
@@ -616,67 +722,32 @@ class _SessionRunner:
             await _disk(self._persist_summary)
         except Exception as exc:
             await self._report_error("summary_failed", type(exc).__name__)
-            # 终态摘要仍将重试，不因一次摘要失败丢掉最后两份榜单。
-        for source in ("thousand", "audience34"):
-            if self.manual_disabled or self.shutdown_requested or not self.current():
-                break
+        if self.natural_end and self.current():
+            latest = await asyncio.to_thread(rank_health.snapshot, self.manager.store, self.spec)
+            self.natural_end = bool(latest.get("natural"))
+        if self.natural_end and not self.manual_disabled and not self.shutdown_requested and self.current():
             self.final_rank = asyncio.create_task(self._fetch_rank_once(
-                source, capture_phase="after_end", timeout=FINAL_RANK_TIMEOUT_SEC))
+                "audience34", capture_phase="after_end", timeout=FINAL_RANK_TIMEOUT_SEC))
             try:
                 await self.final_rank
             except asyncio.CancelledError:
                 if self.current() and not self.shutdown_requested:
                     raise
-                break
             finally:
                 self.final_rank = None
+        if self.current():
+            obs = await asyncio.to_thread(rank_health.snapshot, self.manager.store, self.spec)
+            if not self.natural_end or self.manual_disabled or self.shutdown_requested:
+                obs["natural"] = False
+            self.health.reconcile(obs, self.manager.clock(), self.scan, closing=True)
         if not self.current():
             return
-        await _disk(self._finalize_directory)
         end_state = "stopped" if (self.manual_disabled or self.shutdown_requested) else "finished"
         self.state = end_state
         if self.shutdown_requested:
             self.last_error_code = "scheduler_shutdown"
             self.last_error_detail = "主控服务关闭中断伴随采集"
         await _disk(self._persist_summary, self.manager.clock())
-
-    def _finalize_directory(self) -> None:
-        with self.writer.serial:
-            if self.current():
-                self._resolve_directory()
-
-    def _resolve_directory(self):
-        formal = self.manager.lookup_formal_session_dir(
-            self.spec.target_id,
-            self.spec.session_key,
-            self.spec.room_id,
-            self.spec.anchor_uid,
-            recording_root=self.spec.recording_root,
-        )
-        if formal is not None:
-            self.writer.promote_to_formal(formal)
-            return
-        if not self.writer.has_data:
-            self.writer.cleanup_empty_staging()
-            return
-        # 无正式视频切片但已采到伴随数据时，同样归口到 `<主播>/<YYYY-MM-DD_HHMM>_<room_id>/伴随数据/`（不建 recording_sessions、不触发投稿）。
-        store = self.manager.store
-        if store is not None and self.spec.anchor_uid:
-            try:
-                resolved = recording_archive.resolve_room_directory(
-                    store,
-                    self.spec.recording_root,
-                    self.spec.anchor_uid,
-                    self.spec.room_id,
-                    self.spec.nickname,
-                    self.writer.started_at,
-                    self.spec.session_key,
-                )
-                self.writer.promote_to_formal(resolved)
-            except (OSError, ValueError) as exc:
-                self.last_error_code = "companion_directory_failed"
-                self.last_error_detail = f"正式目录暂不可用，已保留暂存数据（{type(exc).__name__}）"
-                raise
 
 
 class CompanionManager:
@@ -739,37 +810,13 @@ class CompanionManager:
         self.gate.notify_credential_updated()
         self._set_wake_threadsafe()
 
-    def lookup_formal_session_dir(
-        self,
-        target_id: str,
-        session_key: str,
-        room_id: str,
-        anchor_uid: str | None,
-        *,
-        recording_root: Path | None = None,
-    ) -> Path | None:
-        store = self.store
-        if store is None:
-            return None
-        root = Path(recording_root or self.runtime.config.output_dir).resolve()
-        row = store.row(
-            "SELECT recording_directory FROM recording_sessions WHERE target_id=? AND session_key=? AND recording_directory IS NOT NULL",
-            (target_id, session_key),
+    def lookup_formal_session_dir(self, spec: ActiveSessionTarget) -> Path | None:
+        """仅在新建写者时加载已有绑定，避免巡检和热写逐次找目录。"""
+        binding = self.store.row(
+            "SELECT directory FROM session_room_bindings WHERE recording_root=? AND anchor_uid=? AND room_id=?",
+            (str(spec.recording_root), spec.anchor_uid, spec.room_id),
         )
-        if row and row["recording_directory"]:
-            candidate = Path(row["recording_directory"])
-            if candidate.is_relative_to(root):
-                return candidate
-        if anchor_uid:
-            binding = store.row(
-                "SELECT directory FROM session_room_bindings WHERE recording_root=? AND anchor_uid=? AND room_id=? LIMIT 1",
-                (str(root), anchor_uid, room_id),
-            )
-            if binding and binding["directory"]:
-                candidate = Path(binding["directory"])
-                if candidate.is_relative_to(root):
-                    return candidate
-        return None
+        return Path(binding["directory"]) if binding else None
 
     def _discover_active_targets(self) -> dict[tuple[str, str], ActiveSessionTarget]:
         store = self.store
@@ -780,9 +827,7 @@ class CompanionManager:
                       t.auto_record, t.record_session_key, t.suppressed_session, t.note,
                       (SELECT rs.recording_root FROM recording_sessions rs
                        WHERE rs.target_id=t.id AND rs.anchor_uid=t.anchor_uid AND rs.room_id=t.room_id
-                       AND rs.recording_root IS NOT NULL ORDER BY rs.started_at LIMIT 1) AS session_root,
-                      (SELECT rs.recording_directory FROM recording_sessions rs
-                       WHERE rs.target_id=t.id AND rs.session_key=t.session_key LIMIT 1) AS session_dir
+                       AND rs.recording_root IS NOT NULL ORDER BY rs.started_at LIMIT 1) AS session_root
                FROM targets t
                JOIN companion_settings cs ON cs.target_id=t.id
                WHERE t.enabled=1 AND cs.enabled=1
@@ -799,9 +844,6 @@ class CompanionManager:
                 continue
             key = (r["target_id"], r["session_key"])
             root = Path(r["session_root"]).resolve() if r["session_root"] else default_root
-            formal_dir = Path(r["session_dir"]).resolve() if r["session_dir"] else self.lookup_formal_session_dir(
-                r["target_id"], r["session_key"], r["room_id"], r["anchor_uid"], recording_root=root
-            )
             active[key] = ActiveSessionTarget(
                 target_id=r["target_id"],
                 session_key=r["session_key"],
@@ -810,7 +852,6 @@ class CompanionManager:
                 web_rid=r["canonical"],
                 nickname=r["nickname"],
                 recording_root=root,
-                formal_session_dir=formal_dir,
             )
         return active
 
@@ -848,6 +889,11 @@ class CompanionManager:
 
         # 停止不再活跃的会话
         for key, runner in list(self._runners.items()):
+            if key not in desired or any("pending" in v for v in runner.health.sources.values()):
+                obs = await asyncio.to_thread(rank_health.snapshot, self.store, runner.spec)
+                if runner.health.reconcile(obs, self.clock(), runner.scan, closing=key not in desired):
+                    runner.summary_needed.set()
+                runner.natural_end = key not in desired and bool(obs.get("natural"))
             if key not in desired:
                 enabled = await asyncio.to_thread(self.store.row, """SELECT 1 FROM companion_settings
                     WHERE target_id=? AND enabled=1
@@ -856,23 +902,17 @@ class CompanionManager:
                     runner.manual_disabled = True
                 runner.stop_event.set()
 
-        # 启动新发现的活跃会话，或刷新已分配的正式场次目录
+        # 同场继续使用原写者，录像首片归档无需干预伴随采集。
         for key, spec in desired.items():
             existing = self._runners.get(key)
             if (existing is not None and existing.spec.identity == spec.identity
                     and not existing.stop_event.is_set() and existing.state != "closing"):
-                if spec.formal_session_dir is not None and not await asyncio.to_thread(lambda: existing.writer.is_formal):
-                    try:
-                        await _disk(existing.update_formal_dir_if_available, spec.formal_session_dir)
-                        existing.summary_needed.set()
-                    except (OSError, ValueError) as exc:
-                        await existing._report_error("companion_directory_failed", type(exc).__name__)
                 continue
             if self.monotonic() < self._retry_after.get(key, 0):
                 continue
             prior = next((r for r in self._runners.values() if r.spec.identity == spec.identity), None)
             prev_row = await asyncio.to_thread(self.store.row,
-                """SELECT state,directory,last_error_code,updated_at FROM companion_sessions
+                """SELECT state,last_error_code,updated_at FROM companion_sessions
                    WHERE target_id=? AND anchor_uid=? AND room_id=? ORDER BY updated_at DESC,rowid DESC LIMIT 1""",
                 (spec.target_id, spec.anchor_uid, spec.room_id),
             )
@@ -889,10 +929,6 @@ class CompanionManager:
                     resumed_gap = (prev_time, "session_reopened")
                 elif prev_state == "stopped":
                     resumed_gap = (prev_time, "manual_resumed")
-                if spec.formal_session_dir is None and prev_row["directory"]:
-                    prev_path = Path(prev_row["directory"])
-                    if prev_path.name == "伴随数据" and prev_path.parent.is_relative_to(spec.recording_root):
-                        spec = ActiveSessionTarget(**{**spec.__dict__, "formal_session_dir": prev_path.parent})
             if prior is not None:
                 # 接管与消息追加共用写入锁。先完成所有权移交，再取消旧任务的下播补拉。
                 resumed_gap = (prev_row["updated_at"] if prev_row else self.clock(), "session_reopened")
@@ -915,15 +951,33 @@ class CompanionManager:
         for key in await _disk(self._refresh_archives, set(active)):
             active[key].summary_needed.set()
 
+    def _retire_book(self, key, directory, meta):
+        """仅在摘要、台账和游客文件一致后释放可重建的工作库。"""
+        try:
+            if (not meta.get("visitors_sealed") or stamp(directory / VISITORS) != meta.get("visitor_stamp")
+                    or (_read_json(directory / META_FILE) or {}).get("visitor_generation") != meta["visitor_generation"]):
+                return
+            path = book_path(self.runtime.config.data_dir, meta["visitor_generation"])
+            reader = getattr(self.runtime, "companion_reader", None)
+            if reader:
+                reader.retire_book(key, path)
+            else:
+                path.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            logger.info("游客工作库仍在使用，稍后回收")
+
     def _refresh_archives(self, active):
         """巡检与交接串行。活跃目录只唤醒原写入者，历史目录分批核对。"""
         store = self.store
+        if reader := getattr(self.runtime, "companion_reader", None):
+            reader.release_idle()
         if not self._history_started and store.row("SELECT 1 FROM companion_sessions WHERE directory IS NOT NULL LIMIT 1"):
             with store.transaction() as db:
                 db.execute("""INSERT OR IGNORE INTO companion_refresh(target_id,room_id,version)
                     SELECT target_id,room_id,0 FROM companion_sessions WHERE directory IS NOT NULL""")
         self._history_started = True
         wake = []
+        attempted = set()
         for item in store.rows("""SELECT * FROM companion_refresh WHERE retry_at<=?
                 ORDER BY version>0 DESC,rowid LIMIT 8""", (self.clock(),)):
             key = item["target_id"], item["room_id"]
@@ -931,12 +985,30 @@ class CompanionManager:
                 wake.append(key)
                 continue
             try:
+                attempted.add(key)
                 self._repair_archive(key, item["version"])
-            except (OSError, ValueError, RuntimeError) as exc:
+            except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
                 logger.warning("伴随档案未能核对，将重试：%s", type(exc).__name__)
                 with store.transaction() as db:
                     db.execute("UPDATE companion_refresh SET retry_at=? WHERE target_id=? AND room_id=? AND version=?",
                                (self.clock() + 60, *key, item["version"]))
+                    db.execute("UPDATE companion_visitor_work SET retry_at=? WHERE target_id=? AND room_id=?",
+                               (self.clock() + 60, *key))
+        for item in store.rows("""SELECT * FROM companion_visitor_work WHERE retry_at<=?
+                ORDER BY retry_at,rowid LIMIT ?""", (self.clock(), 8 + len(active))):
+            key = item["target_id"], item["room_id"]
+            if len(attempted) >= 8:
+                break
+            if key in active or key in attempted:
+                continue
+            try:
+                attempted.add(key)
+                self._repair_archive(key, None)
+            except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+                logger.warning("游客档案补导未完成：%s", type(exc).__name__)
+                with store.transaction() as db:
+                    db.execute("UPDATE companion_visitor_work SET retry_at=? WHERE target_id=? AND room_id=? AND token=?",
+                               (self.clock() + 60, *key, item["token"]))
         return wake
 
     def _repair_archive(self, key, version):
@@ -951,7 +1023,7 @@ class CompanionManager:
                 root = Path(bound["recording_root"] if bound else self.runtime.config.output_dir).resolve()
                 path = directory / META_FILE
                 if (not recording_archive.stable(path) or not directory.is_relative_to(root)
-                        or (directory.name != COMPANION_SUBDIR and directory != root / "_录制中" / "_伴随" / key[1])):
+                        or directory.name != COMPANION_SUBDIR):
                     raise ValueError("档案路径不符")
                 meta = _read_json(path)
                 if not meta or (meta.get("room_id"), meta.get("anchor_uid"), meta.get("session_key")) != (
@@ -960,6 +1032,9 @@ class CompanionManager:
                 segments = playback.room_segments(db, *key, row["anchor_uid"])
             else:
                 row = None
+        pending = self.store.row("SELECT * FROM companion_visitor_work WHERE target_id=? AND room_id=?", key)
+        if pending and not row:
+            raise ValueError("游客待办缺少对应档案，保留待核对")
         if row:
             count = count_messages(directory / MESSAGES_FILE)
             changes = dict(message_count=count, segments=segments)
@@ -967,6 +1042,22 @@ class CompanionManager:
             if interrupted:
                 ended_at = meta.get("ended_at") or row["updated_at"]
                 changes.update(state="stopped", ended_at=ended_at, ended_at_bj=format_bj_iso(ended_at))
+            if pending and pending["token"] != meta.get("visitor_generation"):
+                raise ValueError("游客写入代次不符")
+            health = rank_health.RankHealth(meta.get("rank_health"))
+            if any("pending" in item for item in health.sources.values()):
+                spec = ActiveSessionTarget(key[0], row["session_key"], key[1], row["anchor_uid"],
+                                           row["web_rid"], None, root)
+                obs = rank_health.snapshot(self.store, spec)
+                health.reconcile(obs, self.clock(), getattr(self.runtime.config, "scan_interval", 30), closing=True)
+                changes["rank_health"] = health.sources
+            if pending and not meta.get("visitors_sealed"):
+                token = pending["token"]
+                identity = stamp(path)
+                if _read_json(path) != meta:
+                    raise ValueError("档案已变化")
+                changes.update(advance(directory, self.runtime.config.data_dir, token, row["anchor_uid"], key[1],
+                                       final=True, current=lambda: stamp(path) == identity))
             if any(meta.get(k) != v for k, v in changes.items()):
                 if _read_json(path) != meta or not recording_archive.stable(path):
                     raise ValueError("档案已变化")
@@ -977,13 +1068,24 @@ class CompanionManager:
                     state=CASE WHEN ? THEN 'stopped' ELSE state END,
                     last_error_code=CASE WHEN ? THEN 'scheduler_shutdown' ELSE last_error_code END
                     WHERE target_id=? AND session_key=?""", (count, interrupted, interrupted, key[0], row["session_key"]))
+                if (pending or "rank_health" in changes) and not interrupted:
+                    code, detail = health.error()
+                    db.execute("""UPDATE companion_sessions SET last_error_code=?,last_error_detail=?
+                        WHERE target_id=? AND session_key=? AND (last_error_code IS NULL
+                        OR last_error_code='visitor_archive_failed' OR last_error_code LIKE 'thousand_%'
+                        OR last_error_code LIKE 'audience34_%')""", (code, detail, key[0], row["session_key"]))
             db.execute("DELETE FROM companion_refresh WHERE target_id=? AND room_id=? AND version=?", (*key, version))
+            if pending and row:
+                db.execute("DELETE FROM companion_visitor_work WHERE target_id=? AND room_id=? AND token=?",
+                           (*key, pending["token"]))
+
+        if row and (meta | changes).get("visitors_sealed"):
+            self._retire_book(key, directory, meta | changes)
 
     async def _retry_close(self, runner):
         await asyncio.sleep(1)
         if runner.current():
-            await _disk(runner._finalize_directory)
-            runner.state = "finished" if not runner.manual_disabled else "stopped"
+            runner.state = "stopped" if runner.manual_disabled or runner.shutdown_requested else "finished"
             await _disk(runner._persist_summary, self.clock())
 
     async def run(self, stop: asyncio.Event) -> None:

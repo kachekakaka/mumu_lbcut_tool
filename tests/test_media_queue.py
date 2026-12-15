@@ -208,10 +208,16 @@ def test_handoff_tail_uses_capture_time_in_either_order(tmp_path, valid_media, e
         shutil.copyfile(valid_media, path)
         fields = dict(generation_id=1, segment_index=1, file_path=str(path), room_identity_status="verified")
         emit(store, job, "segment_started", STARTED+1, **fields)
+        if early_check:
+            emit(store, job, "segment_quality_warning", STARTED+7, generation_id=1, segment_index=1,
+                 flag="static_picture", suspected_start_time=STARTED+2, continued=False, static_interval=1)
+        emit(store, job, "segment_quality_warning", STARTED+9, generation_id=1, segment_index=1,
+             flag="terminal_stall", suspected_start_time=STARTED+8, static_interval=1)
         emit(store, job, "segment_handed_off", STARTED+10, **fields, closed=True,
              interruption_reason="video_frozen", source_identity=recording_archive.identity(path),
              start_identity={"room_identity_status":"verified"},
-             tail=dict(reason="video_frozen", last_media_at=STARTED+8, last_media_mono=108))
+             tail=dict(reason="video_frozen", last_media_at=STARTED+8, last_media_mono=108,
+                       static_interval=1, frozen_frame_seq=321, closed_frame_seq=321))
         if early_check:
             assert step(store, job, 1, STARTED+11)["phase"] == "validated"
         if resumed:
@@ -222,6 +228,9 @@ def test_handoff_tail_uses_capture_time_in_either_order(tmp_path, valid_media, e
             db.execute("INSERT INTO tail_room_checks VALUES(?,?,?,?,?)",
                        (job, STARTED, STARTED+13, STARTED+15, 115))
         finish_worker(store, job, STARTED+16)
+        def status():
+            return store.row("SELECT status FROM jobs WHERE id=?", (job,))["status"]
+        assert status() == "finished_with_warnings"
         if not early_check:
             assert step(store, job, 1, STARTED+480)["phase"] == "validated"
         final = step(store, job, 1, STARTED+481)
@@ -229,6 +238,38 @@ def test_handoff_tail_uses_capture_time_in_either_order(tmp_path, valid_media, e
         assert final["status"] == ("aborted" if resumed else "finished")
         assert bool(store.row("SELECT is_final FROM segments")["is_final"]) == (not resumed)
         assert final["attempt"] == 1
+        assert status() == ("finished_with_warnings" if resumed else "finished")
+        original = json.loads(final["risk_json"])
+        assert len(original) == (2 if early_check else 1)
+        assert final["effective_count"] == (len(original) if resumed else 0)
+        if not resumed:
+            from src.orchestrator import queries, quality_decisions
+            assert not quality_decisions.effective(final)
+            with store.read_snapshot() as db:
+                row = db.execute(queries.SEGMENT_SQL + " WHERE s.job_id=?", (job,)).fetchone()
+                assert not queries.segment_object(row, db)["quality_flags"]
+            # 自然尾片已消警后，迟到的媒体问题、待核对及复核通过均须双向更新。
+            def recalculate(**values):
+                assignments = ",".join(k + "=?" for k in values)
+                with store.transaction() as db:
+                    db.execute(f"UPDATE segment_checks SET {assignments} WHERE job_id=?",
+                               (*values.values(), job))
+                    quality_decisions.recompute(db, job, 1)
+                return status()
+
+            for issue in ({"warnings": ["decode"]}, {"audio_action": "repaired"}):
+                assert recalculate(decoded=json.dumps(issue)) == "finished_with_warnings"
+                assert recalculate(decoded=final["decoded"]) == "finished"
+            assert recalculate(phase="held") == "finished_with_warnings"
+            assert recalculate(phase="archived") == "finished"
+            warning = emit(store, job, "segment_quality_warning", STARTED+500, generation_id=1,
+                           segment_index=1, flag="low_frame_rate", suspected_start_time=STARTED+5)
+            store.record_event(job, warning, STARTED+501, replay=True)
+            assert status() == "finished_with_warnings"
+            row = store.row(segment_checks.ROW, (job, 1))
+            assert [r["flag"] for r in quality_decisions.effective(row)] == ["low_frame_rate"]
+            assert row["last_effective"] == STARTED+500
+            assert json.loads(row["risk_json"])[:-1] == original
 
 
 def test_six_pieces_second_stuck(tmp_path, valid_media, monkeypatch):
@@ -603,3 +644,69 @@ def test_summary_keeps_missing_sibling_without_blocking_recovery(tmp_path,valid_
         summary=(Path(row["recording_directory"])/"待核对说明.txt").read_text(encoding="utf8")
         assert "002" in summary and "原文件不存在或已移动" in summary and "001 片复验通过" in summary
         assert moved.read_bytes()==valid_media.read_bytes() and not missing.exists()
+
+
+@pytest.mark.parametrize("live,start,change,merged", [
+    (100, 101, {}, True), (100, 100, {}, False), (100, 99, {}, False),
+    (None, 108, {}, True), (None, 107.99, {}, False), (100, 142, {}, False),
+    (100, 101, {"continued": True}, False), (100, 101, {"static_interval": 9}, False),
+    (100, 101, {"generation_id": 2}, False), (100, 101, {"run_id": "old"}, False),
+    (100, 101, {"continued": None}, False), (100, 101, {"new_frame": True}, False),
+])
+def test_static_only_same_unbroken_interval_in_observed_end_window(live, start, change, merged):
+    from src.orchestrator.quality_decisions import _exclude
+    identity = dict(job_id="job", segment_index=2, generation_id=1, run_id="worker")
+    tail = dict(last_media_at=135, reason="video_frozen", static_interval=4,
+                frozen_frame_seq=15, closed_frame_seq=16 if change.get("new_frame") else 15)
+    handoff = dict(**identity, event_seq=100, closed=True, tail=tail)
+    proof = dict(scan=12, last_live=live, first_ended=120, confirmed=141,
+                 generation=1, run="worker", handoff=100)
+    row = dict(job_id="job", segment_index=2, generation=1, run_id="worker", worker_run_id="worker", started_at=80,
+               coverage=json.dumps(proof), handoff=json.dumps(handoff), last_piece=True, archive_path="正式片",
+               archive_state="archived", archive_identity="有效", decoded="{}", phase="archived",
+               origin="automatic", status="finished", verdict="finished", stop_reason="anchor_offline", is_final=1)
+    end = dict(**identity, event_seq=99, static_interval=4, flag="terminal_stall", suspected_start_time=135)
+    still = dict(**identity, event_seq=95, static_interval=4, flag="static_picture", continued=False,
+                 suspected_start_time=start) | change
+    assert _exclude(row, [still, end]) == ([99, 95] if merged else [99])
+    assert _exclude(row, [end, end | dict(event_seq=96)]) == []
+    assert _exclude(row, [end | dict(generation_id=None)]) == []
+    assert _exclude(row | dict(coverage=None), [end]) == []
+    assert _exclude(row | dict(origin="manual"), [end]) == []
+    assert _exclude(row | dict(last_piece=False), [end]) == []
+    assert _exclude(row | dict(started_at=start + 1), [still, end]) == [99]
+    assert _exclude(row | dict(started_at=None), [still, end]) == [99]
+
+
+@pytest.mark.parametrize("index,live,first,alarm,confirmation,static_alarm", [
+    (4, 48*60+23.100, 48*60+53.153, 49*60+18.765, 49*60+19.276, 49*60+14.612),
+    (1, 83*60+26.800, 83*60+56.809, 84*60+4.672, 84*60+17.221, None),
+])
+def test_recorded_tail_timelines_require_new_generation_proof(index, live, first, alarm, confirmation, static_alarm):
+    """现场报告只提供时序和告警种类。关联编号、起点、帧序号均为单列的合成条件。"""
+    from src.orchestrator.quality_decisions import _exclude
+
+    identity = dict(job_id="test", segment_index=index, generation_id=1, run_id="capture")
+    tail = dict(last_media_at=alarm-1, reason="video_frozen", static_interval=2,
+                frozen_frame_seq=17, closed_frame_seq=17)
+    proof = dict(scan=30, last_live=live, first_ended=first, confirmed=confirmation,
+                 generation=1, run="capture", handoff=12)
+    row = dict(job_id="test", segment_index=index, generation=1, run_id="capture", worker_run_id="capture",
+               started_at=live-600,
+               coverage=json.dumps(proof), handoff=json.dumps(dict(**identity, event_seq=12, closed=True, tail=tail)),
+               last_piece=True, archive_path="正式片", archive_state="archived", archive_identity="有效",
+               decoded="{}", phase="archived", origin="automatic", status="finished", verdict="finished",
+               stop_reason="anchor_offline", is_final=1)
+    risks = [dict(**identity, flag="terminal_stall", timestamp=alarm, static_interval=2, event_seq=11,
+                  suspected_start_time=tail["last_media_at"])]
+    if static_alarm:
+        risks.append(dict(**identity, flag="static_picture", event_seq=10, timestamp=static_alarm,
+                          static_interval=2, suspected_start_time=static_alarm-10, continued=False))
+    # 原记录不带同代关联证据，不能反向消警。退出到归档的窗口内同样不消警。
+    assert not _exclude(row, [r | dict(generation_id=None) for r in risks])
+    assert not _exclude(row | dict(archive_state="pending"), risks)
+    assert len(_exclude(row, risks)) == len(risks)
+    if index == 4:
+        # 第一场第二片 23:43:25 已恢复静画，独立于尾片，整场仍有有效风险。
+        earlier = risks[1] | dict(segment_index=2, timestamp=-994.679, static_interval=1)
+        assert not _exclude(row | dict(segment_index=2, last_piece=False, coverage=None), [earlier])

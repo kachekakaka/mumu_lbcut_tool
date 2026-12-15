@@ -12,7 +12,7 @@ from pydantic import Field
 
 from .storage import ControlError
 from .upload_platform import BridgeError, DTO
-from . import recording_archive, recording_review, segment_checks, session_ledger
+from . import quality_decisions, recording_archive, recording_review, segment_checks, session_ledger
 from .segment_upload_store import selection_evidence, encode
 from .session_deliveries import session_name
 from .queries import quality_flags
@@ -100,7 +100,7 @@ def selection(uploads,key,*,view_only=False):
             items.append(dict(number=clip["session_index"],path=str(path) if path else None,
                 has_audio=info.get("has_audio"),identity_resolved=bool(not reason and segment_checks.risk(row)),
                 reason=reason,selectable=not reason and not locked,interrupted=clip["status"]=="aborted",
-                quality_flags=quality_flags(json.loads(row["risk_json"] or "[]"),duration=row["duration_sec"]),
+                quality_flags=quality_flags(quality_decisions.effective(row),duration=row["duration_sec"]),
                 notes=list(filter(None,[info.get("audio_action"),*info.get("warnings",[])]))))
         snapshot = encode([[c["job_id"],c["segment_index"],c["archive_identity"],item["number"],item["reason"]]
                            for c,item in zip(evidence,items)])

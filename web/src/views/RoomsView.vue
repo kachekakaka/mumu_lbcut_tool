@@ -11,6 +11,7 @@ import {
   type RoomMessageItem,
   type RoomRanksResponse,
   type RoomSummaryResponse,
+  type RoomVisitorsResponse,
 } from '../api/rooms'
 import { onLocalConsole } from '../api/segmentUploads'
 import { fmtClock, fmtDuration, fmtTime } from '../format'
@@ -23,6 +24,7 @@ import {
   DEFAULT_MESSAGE_TYPES,
   eventTypeLabel,
   fmtGiftSummary,
+  fmtLevels,
   fmtNumber,
   fmtSegmentOffset,
   fmtShortMinute,
@@ -88,6 +90,14 @@ const roomPage = ref(1)
 const roomPageSize = 100
 const clipLabel = { normal: '正常片', aborted: '中断片', review: '待核对原片' }
 let listGen = 0
+const visitors = ref<RoomVisitorsResponse | null>(null)
+const visitorPage = ref(1)
+const visitorError = ref('')
+const visitorLoading = ref(false)
+const pageVisible = ref(!document.hidden)
+const visitorVisible = computed(() => rankTab.value === 'visitors' && pageVisible.value &&
+  (!mobile.value || mobileSectionTab.value === 'ranks') && !!selectedTargetId.value && !!selectedRoomId.value)
+let activeVisitor: AbortController | null = null
 let refreshGen = 0
 const refreshFailed = ref(false)
 const retryDelay = ref(5000)
@@ -178,6 +188,7 @@ function selectRoom(targetId: string, roomId: string, pushRoute = true) {
   selectedRoomId.value = roomId
   drawerOpen.value = false
   if (changed) {
+    resetVisitors()
     refreshFailed.value = false
     retryDelay.value = 5000
     summary.value = null
@@ -256,8 +267,45 @@ async function loadMessages() {
   }
 }
 
+function resetVisitors() {
+  activeVisitor?.abort()
+  activeVisitor = null
+  visitorPage.value = 1
+  visitors.value = null
+  visitorError.value = ''
+  visitorLoading.value = false
+}
+
+async function loadVisitors(page = visitorPage.value) {
+  if (!visitorVisible.value || !selectedTargetId.value || !selectedRoomId.value || (activeVisitor && page === visitorPage.value)) return
+  activeVisitor?.abort()
+  const controller = new AbortController()
+  activeVisitor = controller
+  visitorLoading.value = true
+  visitorPage.value = page
+  try {
+    const data = await roomsApi.visitors(selectedTargetId.value, selectedRoomId.value, (page - 1) * 50, controller.signal)
+    if (activeVisitor !== controller || !visitorVisible.value) return
+    visitors.value = data
+    visitorError.value = ''
+  } catch (err) {
+    if (activeVisitor !== controller) return
+    visitorError.value = errorText(err)
+    return false
+  } finally {
+    if (activeVisitor === controller) {
+      activeVisitor = null
+      visitorLoading.value = false
+    }
+  }
+}
+
+function visibilityChanged() {
+  pageVisible.value = !document.hidden
+}
+
 async function loadRanks() {
-  if (!selectedTargetId.value || !selectedRoomId.value || rankTab.value === 'gifters') return
+  if (!selectedTargetId.value || !selectedRoomId.value || rankTab.value === 'gifters' || rankTab.value === 'visitors') return
   const tid = selectedTargetId.value
   const rid = selectedRoomId.value
   const src: RankSource = rankTab.value
@@ -287,7 +335,8 @@ async function refreshSelectedRoom(isAuto = false) {
   const fetchRoom = async (withList: boolean) => {
     const tasks: Promise<unknown>[] = [loadSummary(), loadMessages()]
     if (withList) tasks.push(loadRoomList())
-    if (rankTab.value !== 'gifters' && (!isAuto || selectedRankSeq.value === null)) tasks.push(loadRanks())
+    if (visitorVisible.value) tasks.push(loadVisitors())
+    else if (rankTab.value !== 'gifters' && (!isAuto || selectedRankSeq.value === null)) tasks.push(loadRanks())
     return !(await Promise.all(tasks)).includes(false)
   }
   try {
@@ -369,6 +418,7 @@ async function openRoomFolder() {
 }
 
 function formatMessageContent(row: RoomMessageItem): string {
+  if (row.event_type === 'thousand_milestone') return `成为本场千钻贡献用户 · No.${row.detail.milestone_no}`
   if (row.gift_summary) {
     return fmtGiftSummary(row.content || String(row.detail?.gift_name || '礼物'), row.gift_summary)
   }
@@ -410,18 +460,26 @@ watch(
 watch(bucketSec, () => void loadSummary())
 watch([collapseGifts, msgOrder, msgPage, msgPageSize], () => void loadMessages())
 watch(rankTab, (next) => {
-  if (next !== 'gifters') {
-    selectedRankSeq.value = null
-    void loadRanks()
-  }
+  rankGen++
+  rankLoading.value = false
+  rankData.value = null
+  if (selectedRankSeq.value !== null) selectedRankSeq.value = null
+  else if (next === 'thousand' || next === 'audience34') void loadRanks()
+})
+watch(visitorVisible, (visible) => {
+  if (visible) void loadVisitors()
+  else resetVisitors()
 })
 watch(selectedRankSeq, () => void loadRanks())
 watch([needsPolling, autoRefresh, retryDelay], () => restartLivePolling(), { immediate: true })
 
 onMounted(() => {
+  document.addEventListener('visibilitychange', visibilityChanged)
   void loadRoomList(true)
 })
 onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', visibilityChanged)
+  resetVisitors()
   refreshGen++
   listGen++
   detailGen++
@@ -495,6 +553,7 @@ onBeforeUnmount(() => {
     </header>
 
     <el-alert v-if="listError" type="error" :title="listError" :closable="false" show-icon />
+    <el-alert v-if="summary?.room.index_incomplete" type="warning" title="正在补齐互动索引，当前统计未完成" :closable="false" />
     <el-alert v-if="summaryError" type="error" :title="summaryError" :closable="false" show-icon />
     <el-alert
       v-if="summary?.room.has_partial_line_skipped"
@@ -536,7 +595,7 @@ onBeforeUnmount(() => {
         <div class="kpi-cell accent-indigo">
           <div class="kpi-label">千钻 / 34 榜单</div>
           <div class="kpi-value">{{ summary.metrics.thousand_count }} <span class="kpi-slash">/</span> {{ summary.metrics.audience34_count }}</div>
-          <div class="kpi-sub">千钻在线 {{ summary.metrics.thousand_online_count }} · 变动 {{ summary.room.thousand_changes }}/{{ summary.room.audience34_changes }}</div>
+          <div class="kpi-sub">千钻在线 {{ summary.metrics.thousand_online_count }}<span v-if="summary.metrics.thousand_supplement_count"> · 补录 {{ summary.metrics.thousand_supplement_count }}</span> · 变动 {{ summary.room.thousand_changes }}/{{ summary.room.audience34_changes }}</div>
         </div>
         <div class="kpi-cell accent-slate">
           <div class="kpi-label">切片与采集缺口</div>
@@ -746,6 +805,8 @@ onBeforeUnmount(() => {
                   <span v-else class="danmu-user muted">
                     {{ row.event_type === 'light_gift' ? '轻量礼物' : fmtUserDisplay(row.sender) }}
                   </span>
+                  <small v-if="fmtLevels(row.sender)" class="muted">{{ fmtLevels(row.sender) }}</small>
+                  <span v-if="row.recipient" class="danmu-user"> → {{ fmtUserDisplay(row.recipient) }} {{ fmtLevels(row.recipient) }}</span>
                   <span class="danmu-sep">{{ row.gift_summary ? '送出' : '：' }}</span>
                   <span class="danmu-body" :class="{ 'gift-highlight-text': Boolean(row.gift_summary) }">
                     {{ formatMessageContent(row) }}
@@ -783,7 +844,11 @@ onBeforeUnmount(() => {
           :top-gifters="topGifters"
           :selected-seq="selectedRankSeq"
           :selected-user-key="selectedUser?.userKey ?? null"
-          :loading="rankLoading"
+          :loading="rankTab === 'visitors' ? visitorLoading : rankLoading"
+          :visitors="visitors"
+          :visitor-page="visitorPage"
+          :visitor-error="visitorError"
+          @visitor-page="loadVisitors"
           @select-seq="selectedRankSeq = $event"
           @select-user="handleSelectUser"
         />

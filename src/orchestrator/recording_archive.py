@@ -9,7 +9,7 @@ import re
 import stat
 import time
 
-from . import session_ledger, recording_review
+from . import quality_decisions, session_ledger, recording_review
 
 
 log = logging.getLogger(__name__)
@@ -179,7 +179,7 @@ def _ensure_anchor_dir(store, root, anchor_uid, nickname):
 
 
 def resolve_room_directory(store, recording_root, anchor_uid, room_id, nickname, started_at, session_key):
-    """按 (recording_root, anchor_uid, room_id) 唯一解析或创建场次目录，供录像归档与无视频伴随档案共用。"""
+    """按 (recording_root, anchor_uid, room_id) 唯一解析或创建场次目录，录像与伴随谁先落盘谁绑定。"""
     root = Path(recording_root).resolve()
     root.mkdir(parents=True, exist_ok=True)
     if not stable(root):
@@ -333,6 +333,7 @@ def hold(db, job_id, index, reason, state="review"):
         WHERE job_id=? AND segment_index=?""", (state, reason, job_id, index))
     db.execute("DELETE FROM archive_preparations WHERE job_id=? AND segment_index=?", (job_id, index))
     db.execute("DELETE FROM archive_file_errors WHERE job_id=? AND segment_index=?", (job_id, index))
+    quality_decisions.recompute(db, job_id, index)
 
 
 def queue_terminal(db, job_id, index, event, expected=None, tail=False, review_reason=None):
@@ -749,6 +750,7 @@ def publish(store, *, scheduled=False, now=None, clock=None):
                 if updated:
                     db.execute("DELETE FROM archive_file_errors WHERE job_id=? AND segment_index=?", key)
                     completed = clock() if clock else time.time() if now is None else now
+                    quality_decisions.recompute(db, *key)
                     session_ledger.archived(db, row, completed, store.merge_grace_sec())
                     if review:
                         db.execute("""UPDATE segment_checks SET phase='held',detail=CASE WHEN verdict='review'

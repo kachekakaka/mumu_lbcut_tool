@@ -18,6 +18,7 @@ MAX_LENGTH_DELIMITED_BYTES = 64 * 1024 * 1024
 MAX_RANK_ROWS = 2000
 
 SUPPORTED_METHODS: dict[str, tuple[str, str]] = {
+    "WebcastRoomMessage": ("thousand_milestone", "RoomMessage"),
     "WebcastChatMessage": ("chat", "ChatMessage"),
     "WebcastEmojiChatMessage": ("emoji_chat", "EmojiChatMessage"),
     "WebcastGiftMessage": ("gift", "GiftMessage"),
@@ -132,38 +133,84 @@ def format_bj_iso(timestamp: float) -> str:
     return datetime.fromtimestamp(timestamp, tz=BEIJING).isoformat(timespec="milliseconds")
 
 
-def _extract_user(user_obj: Any, user_wire: bytes | None) -> dict[str, Any] | None:
+MILESTONE_KEY = "live_signal_msg_special_key"
+MILESTONE_PATTERN = "恭喜{0:user}成为No.{1:string}本场1000贡献用户"
+PLACEHOLDERS = {"0", "-1", "111111"}
+
+
+def _positive(value):
+    if type(value) is int:
+        return value if 0 < value < 2**63 else None
+    if isinstance(value, str) and len(value) <= 20 and value.isascii() and value.isdecimal():
+        return _positive(int(value))
+    return None
+
+
+def _grades(pay, level, owner, anchor_uid):
+    result = {}
+    if grade := _positive(pay):
+        result["pay_grade_level"] = grade
+    if anchor_uid and _clean_id(owner) == str(anchor_uid) and (club := _positive(level)):
+        result["fans_club_level"] = club
+    return result
+
+
+def _extract_user(user_obj, user_wire, anchor_uid=None):
     if user_wire is None and user_obj is None:
         return None
-    uid_var = first_varint(user_wire, 1) if user_wire else None
-    uid_str = _text(first_bytes(user_wire, 1)) if user_wire else None
-    uid = (
-        str(uid_var)
-        if uid_var is not None
-        else uid_str
-        or str(getattr(user_obj, "id_str", "") or getattr(user_obj, "id", "") or "")
-        or None
-    )
-    sec_uid = (_text(first_bytes(user_wire, 46)) if user_wire else None) or str(
-        getattr(user_obj, "sec_uid", "") or ""
-    ) or None
-    webcast_uid = (_text(first_bytes(user_wire, 73)) if user_wire else None) or str(
-        getattr(user_obj, "webcast_uid", "") or ""
-    ) or None
-    nickname = (_text(first_bytes(user_wire, 3)) if user_wire else None)
-    if nickname is None and user_obj is not None:
-        raw_nick = getattr(user_obj, "nickname", "")
-        nickname = str(raw_nick) if raw_nick else None
-    desensitized = _text(first_bytes(user_wire, 68)) if user_wire else None
-    mystery_man = first_varint(user_wire, 66) if user_wire else None
-    return {
-        "uid": uid,
-        "sec_uid": sec_uid,
-        "webcast_uid": webcast_uid,
-        "nickname": nickname,
-        "desensitized_nickname": desensitized,
-        "mystery_man": mystery_man,
+    # 真实的 id 和荣耀等级可能走 varint，描述符中却是字符串。用户正文只遍历一遍。
+    fields = {f.number: f.value for f in parse_wire_fields(user_wire or b"") if f.wire_type in (0, 2)}
+
+    def string(n):
+        val = fields.get(n)
+        return _text(val) if isinstance(val, bytes) else str(val) if val is not None else None
+
+    # 线上的 id 可能显式为 0，此时仍应优先采用有效的 id_str。
+    raw_uid = string(1)
+    uid = _clean_id(raw_uid)
+    if uid is None:
+        raw_uid = _scalar_str(raw_uid)
+        for value in (string(1028), getattr(user_obj, "id_str", None), getattr(user_obj, "id", None)):
+            if uid := _clean_id(value):
+                break
+            raw_uid = raw_uid or _scalar_str(value)
+    sec = string(46) or None
+    mystery = fields.get(66)
+    user = {
+        "uid": uid or raw_uid, "sec_uid": sec, "webcast_uid": string(73) or None,
+        "nickname": string(3), "desensitized_nickname": string(68),
+        "mystery_man": mystery if type(mystery) is int else None,
     }
+    if (uid is None and raw_uid) or (sec and not _clean_id(sec)):
+        user["id_placeholder"] = True
+    if 71 in fields:
+        user["hidden"] = fields[71] == 1
+    fan = first_bytes(fields[24], 1) if isinstance(fields.get(24), bytes) else None
+    pay = fields.get(23) if isinstance(fields.get(23), bytes) else None
+    user.update(_grades(_numeric_value(pay, 6), _numeric_value(fan, 2),
+                        _numeric_value(fan, 6), anchor_uid))
+    return user
+
+
+def _milestone(common, anchor_uid):
+    raw = first_bytes(common, 8)
+    if not raw:
+        return None
+    fields = parse_wire_fields(raw)
+    strings = {f.number: f.value for f in fields if f.wire_type == 2 and f.number in (1, 2)}
+    if strings.get(1) != MILESTONE_KEY.encode() or strings.get(2) != MILESTONE_PATTERN.encode():
+        return None
+    pieces = [f.value for f in fields if f.number == 4 and f.wire_type == 2]
+    if len(pieces) != 2:
+        return None
+    number = _text(first_bytes(pieces[1], 11))
+    if not number or not re.fullmatch(r"[1-9][0-9]*", number):
+        return None
+    user = _extract_user(None, first_bytes(first_bytes(pieces[0], 21), 1), anchor_uid)
+    if not user or not (_positive(_clean_id(user["uid"])) or _clean_id(user["sec_uid"])
+                        or _clean_id(user["webcast_uid"])):
+        return None
+    return user, number
 
 
 def _platform_time(payload: bytes, method: str) -> tuple[int | None, str | None]:
@@ -186,7 +233,7 @@ def _platform_time(payload: bytes, method: str) -> tuple[int | None, str | None]
 
 
 def parse_webcast_message(
-    raw_message: Any, *, room_id: str, received_at: float
+    raw_message: Any, *, room_id: str, received_at: float, anchor_uid: str | None = None
 ) -> dict[str, Any] | None:
     """解析单条 Response.messages 条目；显式过滤点赞与范围外消息。"""
     method = str(getattr(raw_message, "method", "") or "")
@@ -198,8 +245,9 @@ def parse_webcast_message(
     if cls is None:
         return None
     payload = bytes(raw_message.payload)
-    decoded = cls()
-    decoded.ParseFromString(payload)
+    if method != "WebcastRoomMessage":
+        decoded = cls()
+        decoded.ParseFromString(payload)
 
     msg_id_val = getattr(raw_message, "msg_id", 0)
     message_id = str(msg_id_val) if isinstance(msg_id_val, int) and not isinstance(msg_id_val, bool) and msg_id_val > 0 else None
@@ -213,11 +261,17 @@ def parse_webcast_message(
     content: str | None = None
     detail: dict[str, Any] = {}
 
-    if method == "WebcastChatMessage":
-        sender = _extract_user(decoded.user, first_bytes(payload, 2))
+    if method == "WebcastRoomMessage":
+        if not msg_room or effective_room != room_id or not (hit := _milestone(common, anchor_uid)):
+            return None
+        sender, number = hit
+        detail = {"milestone_no": number}
+        content = f"本场千钻达标 · No.{number}"
+    elif method == "WebcastChatMessage":
+        sender = _extract_user(decoded.user, first_bytes(payload, 2), anchor_uid)
         content = str(decoded.content)
     elif method == "WebcastEmojiChatMessage":
-        sender = _extract_user(decoded.user, first_bytes(payload, 2))
+        sender = _extract_user(decoded.user, first_bytes(payload, 2), anchor_uid)
         text = str(decoded.default_content or "")
         if not text and decoded.emoji_content.default_pattern:
             pieces = decoded.emoji_content.pieces
@@ -232,8 +286,8 @@ def parse_webcast_message(
         content = text or "[表情]"
         detail = {"emoji_id": str(decoded.emoji_id) if decoded.emoji_id else None}
     elif method == "WebcastGiftMessage":
-        sender = _extract_user(decoded.user, first_bytes(payload, 7))
-        recipient = _extract_user(decoded.to_user, first_bytes(payload, 8)) if first_bytes(payload, 8) is not None else None
+        sender = _extract_user(decoded.user, first_bytes(payload, 7), anchor_uid)
+        recipient = _extract_user(decoded.to_user, first_bytes(payload, 8), anchor_uid) if first_bytes(payload, 8) is not None else None
         gift_wire = first_bytes(payload, 15)
         gift_name = str(decoded.gift.name) or None
         content = gift_name
@@ -274,7 +328,7 @@ def parse_webcast_message(
             "sender_unavailable": True,
         }
     elif method == "WebcastMemberMessage":
-        sender = _extract_user(decoded.user, first_bytes(payload, 2))
+        sender = _extract_user(decoded.user, first_bytes(payload, 2), anchor_uid)
         action = _numeric_value(payload, 10)
         content = "来了" if action == 1 else (str(decoded.action_description) or None)
         detail = {
@@ -283,13 +337,13 @@ def parse_webcast_message(
             "member_count": _numeric_value(payload, 3),
         }
     elif method == "WebcastSocialMessage":
-        sender = _extract_user(decoded.user, first_bytes(payload, 2))
+        sender = _extract_user(decoded.user, first_bytes(payload, 2), anchor_uid)
         action = int(decoded.action)
         kind = {1: "follow", 3: "share"}.get(action, "other")
         content = {1: "关注了主播", 3: "分享了直播间"}.get(action, f"社交互动({action})")
         detail = {"action": action, "kind": kind}
     elif method == "WebcastFansclubMessage":
-        sender = _extract_user(decoded.user, first_bytes(payload, 4))
+        sender = _extract_user(decoded.user, first_bytes(payload, 4), anchor_uid)
         action = _numeric_value(payload, 2)
         content = str(decoded.content) or "粉丝团通知"
         detail = {"action": action}
@@ -354,7 +408,7 @@ def _scalar_str(value: object) -> str | None:
 
 def _clean_id(value: object) -> str | None:
     text = _scalar_str(value)
-    return None if text in ("0", "-1", "111111") else text
+    return None if not text or text in PLACEHOLDERS or not text.strip("*＊") else text
 
 
 def _mystery_man(user: dict[str, Any]) -> int | None:
@@ -372,7 +426,7 @@ def _is_hidden(row: dict[str, Any], user: dict[str, Any]) -> bool:
     )
 
 
-def _rank_entry(row: dict[str, Any], *, source: str, online: bool | None) -> dict[str, Any]:
+def _rank_entry(row: dict[str, Any], *, source: str, online: bool | None, anchor_uid=None) -> dict[str, Any]:
     user_key = "user_info" if source == "thousand" else "user"
     user = row.get(user_key)
     user = user if isinstance(user, dict) else {}
@@ -397,8 +451,18 @@ def _rank_entry(row: dict[str, Any], *, source: str, online: bool | None) -> dic
         "score_description": _scalar_str(row.get("score_description")),
         "gap_description": _scalar_str(row.get("gap_description")),
     }
+    if any(_scalar_str(user.get(k)) in PLACEHOLDERS for k in ("id", "id_str", "user_id", "sec_uid", "sec_id")):
+        entry["id_placeholder"] = True
+    if user.get("desensitized_nickname"):
+        entry["desensitized_nickname"] = _scalar_str(user["desensitized_nickname"])
     if source == "thousand":
         entry["online"] = online
+    else:
+        def obj(value):
+            return value if isinstance(value, dict) else {}
+        fan = obj(obj(user.get("fans_club")).get("data"))
+        entry.update(_grades(obj(user.get("pay_grade")).get("level"), fan.get("level"),
+                             fan.get("anchor_id"), anchor_uid))
     return entry
 
 
@@ -488,13 +552,13 @@ def parse_thousand_rank(body: bytes, *, observed_at: float, capture_phase: str =
     )
 
 
-def parse_audience34_rank(body: bytes, *, observed_at: float, capture_phase: str = "live") -> ParsedRank:
+def parse_audience34_rank(body: bytes, *, observed_at: float, capture_phase: str = "live", anchor_uid=None) -> ParsedRank:
     data = _decode_rank_json(body)
     ranks = data.get("ranks")
     if not isinstance(ranks, list):
         raise RankParseError("34 榜单缺少 ranks 列表")
     entries = [
-        _rank_entry(row, source="audience34", online=None)
+        _rank_entry(row, source="audience34", online=None, anchor_uid=anchor_uid)
         for row in ranks[:MAX_RANK_ROWS]
         if isinstance(row, dict)
     ]

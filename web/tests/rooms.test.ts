@@ -28,6 +28,7 @@ const mockRoomsApi = vi.hoisted(() => ({
   summary: vi.fn(),
   messages: vi.fn(),
   ranks: vi.fn(),
+  visitors: vi.fn(),
   openFolder: vi.fn(),
 }))
 
@@ -52,11 +53,15 @@ afterEach(() => {
 })
 
 describe('房间数据纯逻辑：格式化与 ECharts 图表配置', () => {
-  it('普通观众没有昵称时跳过占位账号，神秘人优先保护身份', () => {
+  it('没有昵称时跳过占位账号，同时保留本场有效名和当时显示名', () => {
     const user = { uid: '111111', sec_uid: null, webcast_uid: 'abc', nickname: null, desensitized_nickname: null, mystery_man: 1 }
     expect(fmtUserDisplay(user)).toBe('未知观众')
     expect(fmtUserDisplay({ ...user, uid: '123' })).toBe('UID:123')
-    expect(fmtUserDisplay({ ...user, nickname: '真实昵称', mystery_man: 2 })).toBe('神秘人')
+    expect(fmtUserDisplay({ ...user, nickname: '真实昵称', mystery_man: 2 })).toBe('神秘人（真实昵称）')
+    expect(fmtUserDisplay({ ...user, display_name: '普通', nickname: '新名' })).toBe('普通')
+    expect(fmtUserDisplay({ ...user, display_name: '🗽*＊', nickname: '自由女神' })).toBe('🗽*＊（自由女神）')
+    expect(fmtUserDisplay({ ...user, display_name: 'dou1229', nickname: '新名' })).toBe('dou1229')
+    expect(fmtUserDisplay({ ...user, display_name: 'dou1229', hidden: true, nickname: '新名' })).toBe('dou1229（新名）')
   })
 
   it('34 榜仅对隐藏观众显示徽标，筛选标签与榜单使用相同的安全名称', async () => {
@@ -72,15 +77,15 @@ describe('房间数据纯逻辑：格式化与 ECharts 图表配置', () => {
       props: { tab: 'audience34', data, loading: false, topGifters: [], selectedSeq: null },
       global: { plugins: [ElementPlus] },
     })
-    expect(wrapper.findAll('.rank-user-name').map(row => row.text())).toEqual(['大哥甲', '神秘人', '神秘人'])
+    expect(wrapper.findAll('.rank-user-name').map(row => row.text())).toEqual(['大哥甲', '神秘人（真实昵称）', '另一真名'])
     expect(wrapper.findAll('.micro-badge.gray').map(b => b.text())).toEqual(['隐藏', '隐藏'])
     await wrapper.findAll('button.rank-user-name')[1].trigger('click')
-    expect(wrapper.emitted('select-user')).toEqual([[{ userKey: 'wuid:b', label: '神秘人' }]])
+    expect(wrapper.emitted('select-user')).toEqual([[{ userKey: 'wuid:b', label: '神秘人（真实昵称）' }]])
   })
 
   it('默认筛选排除进场，切片偏移和礼物连击文案准确', () => {
     expect(DEFAULT_MESSAGE_TYPES).not.toContain('member')
-    expect(DEFAULT_MESSAGE_TYPES).toEqual(['chat', 'emoji_chat', 'gift', 'light_gift', 'social', 'fansclub'])
+    expect(DEFAULT_MESSAGE_TYPES).toEqual(['chat', 'emoji_chat', 'gift', 'light_gift', 'social', 'fansclub', 'thousand_milestone'])
     expect(eventTypeLabel('chat')).toBe('聊天')
     expect(eventTypeLabel('light_gift')).toBe('轻量礼物')
 
@@ -249,7 +254,7 @@ function stubRoomResponses(isLive = true) {
       total_messages: 174,
       effective_messages: 164,
     },
-    type_counts: { chat: 40, emoji_chat: 5, gift: 10, light_gift: 3, member: 100, social: 4, fansclub: 2 },
+    type_counts: { chat: 40, emoji_chat: 5, gift: 10, light_gift: 3, member: 100, social: 4, fansclub: 2, thousand_milestone: 0 },
     bucket_sec: 60,
     buckets: [
       { bucket_start: t0, chat_count: 20, gift_count: 4, gift_diamonds: 800, member_count: 50, other_count: 3, peak_room_members: 120 },
@@ -351,6 +356,62 @@ function stubRoomResponses(isLive = true) {
 }
 
 describe('RoomsView 房间数据看板交互', () => {
+  it('仅最新视图展示达标补录，未知在线状态不进入离线列表，也不伪造排名和分值', async () => {
+    stubRoomResponses(false)
+    const ranks = await mockRoomsApi.ranks('t-1', '7100', 'thousand')
+    const extra = [{ milestone_no: '113', display_name: '神秘人六阶', nickname: '张三', fans_club_level: 4,
+      pay_grade_level: 31, supplement_source: 'ws_milestone', online: null, rank: null, score: null, user_key: 'wuid:test' }]
+    const wrapper = mount(RoomRankPanel, {
+      props: { tab: 'thousand', data: { ...ranks, timeline: [], snapshot: null, supplements: extra },
+        selectedSeq: null, loading: false, topGifters: [] },
+      global: { plugins: [ElementPlus] },
+    })
+    expect(wrapper.text()).toContain('消息补录 · No.113')
+    expect(wrapper.text()).toContain('神秘人六阶（张三）')
+    expect(wrapper.text()).toContain('团 4 · 荣耀 31')
+    expect(wrapper.text()).toContain('离线 0')
+    expect(wrapper.find('.rank-feed .status-dot, .rank-score-val, .rank-badge, .rank-diff-tag').exists()).toBe(false)
+    await wrapper.findAll('.mini-pill')[2].trigger('click')
+    expect(wrapper.text()).not.toContain('No.113')
+    await wrapper.findAll('.mini-pill')[0].trigger('click')
+    await wrapper.setProps({ data: { ...ranks, supplements: extra }, selectedSeq: 2 })
+    expect(wrapper.text()).not.toContain('No.113')
+    expect(wrapper.text()).toContain('回最新')
+    await wrapper.get('.icon-step-btn.primary').trigger('click')
+    expect(wrapper.emitted('select-seq')).toEqual([[null]])
+  })
+
+  it('游客不可见时零预取，切房、切页和卸载撤销，迟到结果不串场', async () => {
+    stubRoomResponses(false)
+    const router = makeRouter()
+    await router.isReady()
+    let finish!: (value: unknown) => void
+    mockRoomsApi.visitors.mockImplementation(() => new Promise((resolve) => { finish = resolve }))
+    const wrapper = mount(RoomsView, { global: { plugins: [ElementPlus, router], stubs: { RoomTrendChart: true } } })
+    await flushPromises()
+    const tab = (name: string) => wrapper.findAll('.wb-rank-pane .seg-pill').find(b => b.text().includes(name))!
+    expect(mockRoomsApi.visitors).not.toHaveBeenCalled()
+    await tab('房间游客').trigger('click')
+    expect(mockRoomsApi.visitors).toHaveBeenCalledTimes(1)
+    const first = mockRoomsApi.visitors.mock.calls[0]
+    expect(first.slice(0, 3)).toEqual(['t-1', '7100', 0])
+    const late = finish
+    await router.push('/rooms/t-2/7200')
+    await flushPromises()
+    expect(first[3].aborted).toBe(true)
+    const second = mockRoomsApi.visitors.mock.calls[1]
+    expect(second.slice(0, 3)).toEqual(['t-2', '7200', 0])
+    late({ items: [{ nickname: '旧场游客' }], total: 1, limit: 50, available: true })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('旧场游客')
+    await tab('千钻排行').trigger('click')
+    expect(second[3].aborted).toBe(true)
+    await tab('房间游客').trigger('click')
+    const last = mockRoomsApi.visitors.mock.calls.at(-1)!
+    wrapper.unmount()
+    expect(last[3].aborted).toBe(true)
+  })
+
   it('默认隐藏进场、支持点击观众筛选与图表时间定位、且非本机隐藏打开目录按钮', async () => {
     mockLocal.value = false
     stubRoomResponses(false)

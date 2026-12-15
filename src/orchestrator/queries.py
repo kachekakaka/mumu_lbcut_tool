@@ -9,6 +9,7 @@ from src.companion.credentials import CredentialStore
 from src.orchestrator.storage import ACTIVE, NEEDS_FIX, ControlError
 from src.orchestrator.reasons import reason_object
 from src.orchestrator import recording_archive, recording_review
+from . import quality_decisions
 from .playback import finite_time, interrupted_playback
 
 ACTIVE_SQL = "('pending','starting','running','stopping','needs_reconcile')"
@@ -42,7 +43,7 @@ JOB_SQL = """SELECT j.*,t.nickname,t.raw target_raw,
     AND e.kind IN ('stall_detected','stall_healed','room_navigation','recovery_attempt_failed','worker_stopped','worker_failed')
     ORDER BY e.rowid)) recovery_events_json
  FROM jobs j LEFT JOIN targets t ON t.id=j.target_id"""
-SEGMENT_SQL = """SELECT s.*,j.target_id,j.recording_root,t.nickname,t.raw target_raw,f.detail archive_error,
+SEGMENT_SQL = """SELECT s.*,q.ignored,q.effective_count,q.last_effective,j.target_id,j.recording_root,t.nickname,t.raw target_raw,f.detail archive_error,
  (s.status='finished' AND s.is_final=1 AND s.archive_state='archived' AND j.stop_reason='anchor_offline'
   AND tc.confirmed_at>=tc.first_ended) saved_offline_tail,
  terminal.payload terminal_event,measurement.payload measured_event,
@@ -59,6 +60,7 @@ SEGMENT_SQL = """SELECT s.*,j.target_id,j.recording_root,t.nickname,t.raw target
  COALESCE(s.started_at,s.created_at) sort_time, p.started_at playback_origin,p.job_id IS NULL legacy_clock,
  CASE WHEN r.confirmed=1 THEN r.resumed_index END resumed_index,r.last_failure retry_failure
  FROM segments s JOIN jobs j ON j.id=s.job_id LEFT JOIN targets t ON t.id=j.target_id
+ LEFT JOIN segment_quality q ON q.job_id=s.job_id AND q.segment_index=s.segment_index
  LEFT JOIN archive_file_errors f ON f.job_id=s.job_id AND f.segment_index=s.segment_index
  LEFT JOIN tail_room_checks tc ON tc.job_id=s.job_id
  LEFT JOIN segment_playback p ON p.job_id=s.job_id AND p.segment_index=s.segment_index
@@ -210,7 +212,7 @@ def segment_object(row, db=None):
     if (approximate and row['status'] == 'finished' and row['started_at'] and row['ended_at']
             and row['duration_sec'] and abs(row['ended_at'] - row['started_at'] - row['duration_sec']) <= 3):
         origin = row['started_at']
-    risks = json.loads(row["risk_json"] or "[]")
+    risks = quality_decisions.effective(row)
     if row['status'] in ('aborted', 'tail_pending'):
         terminal = json.loads(row['terminal_event'] or '{}')
         measured = json.loads(row['measured_event'] or 'null')
@@ -308,7 +310,8 @@ def segment_group_page(db, where, values, limit, offset, now):
     # 先按任务分页，再在同一个快照里取回这一页的匹配切片。
     summary = """SELECT s.job_id,j.status,j.started_at,j.target_id,t.nickname,t.raw target_raw,
         MAX(COALESCE(s.started_at,s.created_at)) latest
-        FROM segments s JOIN jobs j ON j.id=s.job_id LEFT JOIN targets t ON t.id=j.target_id"""
+        FROM segments s JOIN jobs j ON j.id=s.job_id LEFT JOIN targets t ON t.id=j.target_id
+        LEFT JOIN segment_quality q ON q.job_id=s.job_id AND q.segment_index=s.segment_index"""
     def group(row):
         return dict(fields(row, "job_id,status,started_at,target_id,nickname,target_raw"), segments=[])
 
@@ -371,7 +374,7 @@ class Queries:
                     else:
                         condition(("j." if key == "target_id" else "s.") + key + "=?", filters[key])
             if filters.get("has_quality_flags") is not None:
-                condition("(COALESCE(s.risk_json,'[]')<>'[]')=?", filters["has_quality_flags"])
+                condition("(COALESCE(q.effective_count,COALESCE(s.risk_json,'[]')<>'[]')>0)=?", filters["has_quality_flags"])
         for key, op in (("from_time", ">="), ("to_time", "<")):
             if filters.get(key) is not None:
                 condition(("j.created_at" if kind == "jobs" else "COALESCE(s.started_at,s.created_at)") + op + "?", filters[key])
@@ -518,9 +521,12 @@ class Queries:
                 alerts.append(dict(type=kind, object_type="job", target_id=j["target_id"], nickname=j["nickname"], target_raw=j["target_raw"], job_id=j["id"], segment_index=None,
                                    reason=reason_object(j["publish_error"] or j["error_reason"] or kind), attempts=None, retry_at=None, timestamp=j["ended_at"] or j["created_at"]))
             for s in db.execute(SEGMENT_SQL + " WHERE s.updated_at>=?", (now - 86400,)):
-                risks = json.loads(s["risk_json"] or "[]")
-                times = [finite_time(r.get("timestamp")) for r in risks]
-                risk_time = max((stamp if stamp is not None else s["updated_at"] for stamp in times), default=0)
+                risks = s["effective_count"]
+                risk_time = s["last_effective"] or 0
+                if risks is None:
+                    risks = quality_decisions.effective(s)
+                    times = [finite_time(r.get("timestamp")) for r in risks]
+                    risk_time = max((stamp if stamp is not None else s["updated_at"] for stamp in times), default=0)
                 for kind, stamp, message in (("segment_quality", risk_time, "segment_quality"), ("segment_aborted", s["ended_at"] or 0, s["reason"] or "segment_aborted")):
                     if stamp < now - 86400 or (kind == "segment_quality" and not risks) or (kind == "segment_aborted" and s["status"] != "aborted"):
                         continue

@@ -1,16 +1,16 @@
-"""场次伴随目录落盘与原子迁移：支持暂存切换正式目录、主控重启续写与无哈希榜单去重。"""
+"""单场伴随档案首次有效写入即使用正式场次目录，重启从原档续写。"""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
-import shutil
 import tempfile
 from src.temp_cleanup import discard_temp
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 from .parser import ParsedRank, format_bj_iso, rank_entries_changed
 from .message_log import count_messages, separate_partial_line
@@ -58,27 +58,21 @@ def _count_jsonl_lines(path: Path) -> int:
         return 0
 
 
-def _append_file_lines(source: Path, dest: Path) -> None:
-    if not source.is_file():
-        return
-    data = source.read_bytes()
-    if not data:
-        return
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    with dest.open("a+b") as out:
-        separate_partial_line(out)
-        out.write(data)
-        out.flush()
-        os.fsync(out.fileno())
+@dataclass(slots=True)
+class FrameTiming:
+    """单帧跨线程传递的秒数，只在慢帧写日志时转为毫秒。"""
 
-
-def _safe_room_component(room_id: str) -> str:
-    cleaned = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in str(room_id).strip())
-    return cleaned or "unknown"
+    queue: float = 0.0
+    parse: float = 0.0
+    resolve: float = 0.0
+    lock_wait: float = 0.0
+    io_open: float = 0.0
+    io_write: float = 0.0
+    first_dir: bool = False
 
 
 class CompanionArchiveWriter:
-    """单个直播场次的伴随档案单写者：负责暂存目录到正式目录的原子切换与续写。"""
+    """单场单写者。首次写入确定目录，之后消息追加不经过榜单和摘要的串行锁。"""
 
     def __init__(
         self,
@@ -90,6 +84,7 @@ class CompanionArchiveWriter:
         web_rid: str | None,
         nickname: str | None,
         formal_session_dir: Path | None = None,
+        resolve_session_dir: Callable[[float, str], Path] | None = None,
         started_at: float | None = None,
     ):
         self._lock = threading.RLock()
@@ -103,14 +98,9 @@ class CompanionArchiveWriter:
         self.anchor_uid = anchor_uid
         self.web_rid = web_rid
         self.nickname = nickname
-        self._staging_dir = self.recording_root / "_录制中" / "_伴随" / _safe_room_component(self.room_id)
-        self._is_formal = formal_session_dir is not None
-        self._dir: Path = (
-            Path(formal_session_dir).resolve() / COMPANION_SUBDIR
-            if formal_session_dir is not None
-            else self._staging_dir
-        )
-        self._dir.mkdir(parents=True, exist_ok=True)
+        self._formal_session_dir = formal_session_dir
+        self._resolve_session_dir = resolve_session_dir
+        self._dir: Path | None = None
 
         self.started_at: float = time.time() if started_at is None else started_at
         self.ended_at: float | None = None
@@ -129,17 +119,17 @@ class CompanionArchiveWriter:
         self._prev_audience34_entries: list[dict[str, Any]] | None = None
         self._has_written_data: bool = False
 
-        self._load_existing_state()
+        self.extra_meta = {}
+        if formal_session_dir is not None:
+            directory = self._checked_directory(formal_session_dir)
+            if directory.is_dir():
+                self._dir = directory
+                self._load_existing_state()
 
     @property
-    def directory(self) -> Path:
+    def directory(self) -> Path | None:
         with self._lock:
             return self._dir
-
-    @property
-    def is_formal(self) -> bool:
-        with self._lock:
-            return self._is_formal
 
     @property
     def has_data(self) -> bool:
@@ -154,6 +144,10 @@ class CompanionArchiveWriter:
     def _load_existing_state(self) -> None:
         meta = _read_json(self._dir / META_FILE)
         if meta:
+            if meta.get("room_id") != self.room_id or (meta.get("anchor_uid") and meta["anchor_uid"] != self.anchor_uid):
+                raise ValueError("伴随档案归属不符")
+            self.extra_meta = {k: v for k, v in meta.items()
+                               if k.startswith(("visitor", "milestone_", "rank_health"))}
             if isinstance(meta.get("started_at"), (int, float)):
                 self.started_at = float(meta["started_at"])
             self.message_count = int(meta.get("message_count") or 0)
@@ -189,87 +183,64 @@ class CompanionArchiveWriter:
         if self.message_count > 0 or self._prev_thousand_entries is not None or self._prev_audience34_entries is not None:
             self._has_written_data = True
 
-    def promote_to_formal(self, formal_session_dir: Path) -> Path:
-        """将暂存目录原子迁入 `<正式场次目录>/伴随数据/` 并切换为直写；目标已存在时合并续写不覆盖。"""
-        with self.serial, self._lock:
-            target = Path(formal_session_dir).resolve() / COMPANION_SUBDIR
-            if not target.is_relative_to(self.recording_root) or target.resolve() != target:
-                raise OSError("伴随数据目录已改变")
-            if self._dir == target:
-                self._is_formal = True
-                return self._dir
-            source = self._dir
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if not target.exists():
-                try:
-                    os.replace(source, target)
-                except OSError:
-                    target.mkdir(parents=True, exist_ok=True)
-                    for child in source.iterdir():
-                        if child.is_file():
-                            shutil.copy2(child, target / child.name)
-                    shutil.rmtree(source, ignore_errors=True)
-            else:
-                # 正式目录已存在（例如同 room_id 续播或重启恢复）：逐文件合并追加，绝不覆盖历史。
-                existing_meta = _read_json(target / META_FILE)
-                existing_t_latest = _read_json(target / THOUSAND_LATEST_FILE)
-                existing_a_latest = _read_json(target / AUDIENCE34_LATEST_FILE)
+    def _checked_directory(self, session_dir: Path) -> Path:
+        directory = session_dir / COMPANION_SUBDIR
+        if (session_dir.parent.parent != self.recording_root or directory.resolve() != directory
+                or session_dir.parent.name.casefold() == "_录制中"):
+            raise ValueError("伴随数据目录已改变")
+        return directory
 
-                _append_file_lines(source / MESSAGES_FILE, target / MESSAGES_FILE)
-                _append_file_lines(source / THOUSAND_HISTORY_FILE, target / THOUSAND_HISTORY_FILE)
-                _append_file_lines(source / AUDIENCE34_HISTORY_FILE, target / AUDIENCE34_HISTORY_FILE)
+    def _ensure_directory(self) -> Path:
+        # 调用者持有消息锁。首次消息和两榜只有一个进入解析，失败不缓存，下一批可重试。
+        if self._dir is None:
+            parent = self._formal_session_dir
+            if parent is None:
+                if self._resolve_session_dir is None:
+                    raise ValueError("缺少正式场次目录")
+                parent = self._resolve_session_dir(self.started_at, self.session_key)
+            directory = self._checked_directory(parent)
+            directory.mkdir(parents=True, exist_ok=True)
+            self._dir = directory
+        return self._dir
 
-                for fname, old_latest in (
-                    (THOUSAND_LATEST_FILE, existing_t_latest),
-                    (AUDIENCE34_LATEST_FILE, existing_a_latest),
-                ):
-                    new_latest = _read_json(source / fname)
-                    if new_latest and (
-                        not old_latest
-                        or float(new_latest.get("last_checked_at") or 0)
-                        >= float(old_latest.get("last_checked_at") or 0)
-                    ):
-                        _atomic_write_json(target / fname, new_latest)
-
-                if existing_meta:
-                    if isinstance(existing_meta.get("started_at"), (int, float)):
-                        self.started_at = min(self.started_at, float(existing_meta["started_at"]))
-                    old_gaps = [g for g in existing_meta.get("gaps", []) if isinstance(g, dict)]
-                    self.gaps = old_gaps + [g for g in self.gaps if g not in old_gaps]
-                    self.thousand_checks += int(existing_meta.get("thousand_checks") or 0)
-                    self.audience34_checks += int(existing_meta.get("audience34_checks") or 0)
-
-                shutil.rmtree(source, ignore_errors=True)
-
-            self._dir = target
-            self._is_formal = True
-            self.message_count = count_messages(self._dir / MESSAGES_FILE)
-            self.thousand_changes = max(self.thousand_changes, _count_jsonl_lines(self._dir / THOUSAND_HISTORY_FILE))
-            self.audience34_changes = max(self.audience34_changes, _count_jsonl_lines(self._dir / AUDIENCE34_HISTORY_FILE))
-            t_latest = _read_json(self._dir / THOUSAND_LATEST_FILE)
-            if t_latest and isinstance(t_latest.get("entries"), list):
-                self._prev_thousand_entries = t_latest["entries"]
-                if isinstance(t_latest.get("last_checked_at"), (int, float)):
-                    self.thousand_updated_at = float(t_latest["last_checked_at"])
-            a_latest = _read_json(self._dir / AUDIENCE34_LATEST_FILE)
-            if a_latest and isinstance(a_latest.get("entries"), list):
-                self._prev_audience34_entries = a_latest["entries"]
-                if isinstance(a_latest.get("last_checked_at"), (int, float)):
-                    self.audience34_updated_at = float(a_latest["last_checked_at"])
-            self.revision += 1
-            return self._dir
-
-    def append_messages(self, records: list[dict[str, Any]]) -> int:
+    def append_messages(self, records: list[dict[str, Any]], *, timing: FrameTiming | None = None) -> int:
         if not records:
             return 0
+        timing = timing or FrameTiming()
+        encoding = time.perf_counter()
+        lines = "".join(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n" for rec in records).encode()
+        waiting = time.perf_counter()
+        timing.parse += waiting - encoding
         with self._lock:
-            self._dir.mkdir(parents=True, exist_ok=True)
-            path = self._dir / MESSAGES_FILE
-            lines = "".join(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n" for rec in records)
-            with path.open("a+b") as stream:
-                separate_partial_line(stream)
-                stream.write(lines.encode("utf-8"))
-                stream.flush()
+            opened = time.perf_counter()
+            timing.lock_wait = opened - waiting
+            directory = self._dir
+            if directory is None:
+                timing.first_dir = True
+                try:
+                    directory = self._ensure_directory()
+                finally:
+                    resolved = time.perf_counter()
+                    timing.resolve = resolved - opened
+                    opened = resolved
+            path = directory / MESSAGES_FILE
+            writing = None
+            try:
+                try:
+                    output = path.open("a+b")
+                except FileNotFoundError:
+                    self._checked_directory(directory.parent).mkdir(parents=True, exist_ok=True)
+                    output = path.open("a+b")
+                with output as stream:
+                    separate_partial_line(stream)
+                    writing = time.perf_counter()
+                    stream.write(lines)
+                    stream.flush()
+            finally:
+                finished = time.perf_counter()
+                timing.io_open = (finished if writing is None else writing) - opened
+                if writing is not None:
+                    timing.io_write = finished - writing
             self.message_count += len(records)
             self.revision += 1
             self._has_written_data = True
@@ -280,7 +251,11 @@ class CompanionArchiveWriter:
         with self.serial:
             if not current():
                 return False
-            self._dir.mkdir(parents=True, exist_ok=True)
+            if self._dir is None:
+                with self._lock:
+                    if not current():
+                        return False
+                    self._ensure_directory()
             is_thousand = rank.source == "thousand"
             prev = self._prev_thousand_entries if is_thousand else self._prev_audience34_entries
             # 下播后补拉若平台已清空榜单（返回空列表），保留下播前最后一次非空有效快照，不覆盖清空。
@@ -370,6 +345,7 @@ class CompanionArchiveWriter:
             if ended_at is not None:
                 self.ended_at = ended_at
             meta = {
+                **self.extra_meta,
                 "schema_version": 1,
                 "room_id": self.room_id,
                 "session_key": self.session_key,
@@ -391,11 +367,7 @@ class CompanionArchiveWriter:
                 "gaps": list(self.gaps),
                 "segments": list(self.segments),
             }
-            path = self._dir / META_FILE
-        _atomic_write_json(path, meta, current=current)
-        return revision, meta
-
-    def cleanup_empty_staging(self) -> None:
-        with self._lock:
-            if not self._is_formal and not self.has_data:
-                shutil.rmtree(self._dir, ignore_errors=True)
+            directory = self._dir if self._has_written_data or meta.get("visitors_sealed") else None
+        if directory is not None:
+            _atomic_write_json(directory / META_FILE, meta, current=current)
+        return revision, meta, directory

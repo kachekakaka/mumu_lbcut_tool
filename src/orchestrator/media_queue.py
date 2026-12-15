@@ -10,7 +10,7 @@ import time
 import psutil
 
 from src.worker import executor, segment_verifier as media
-from . import recording_archive as archive, recording_review, segment_checks as checks, session_ledger
+from . import quality_decisions, recording_archive as archive, recording_review, segment_checks as checks, session_ledger
 
 SLOTS = 2
 
@@ -155,6 +155,8 @@ def postpone(store, row, exc, trace, now):
                    (*key, row["attempt"], json.dumps(dict(error=error, trace=trace)), now))
         db.execute("UPDATE segments SET reason=? WHERE job_id=? AND segment_index=?",
                    (("待核对，" if failed else "等待复验，") + reason, *key))
+        if failed:
+            quality_decisions.recompute(db, *key)
 
 
 def check(store, row, clock, cancel):
@@ -238,6 +240,8 @@ def check(store, row, clock, cancel):
                 now+30 if waiting else 0, int(bool(problem and not waiting)), *key))
             db.execute("INSERT INTO check_history VALUES(?,?,?,?,?)",
                        (*key, row["attempt"], json.dumps(dict(result=result, trace=trace)), now))
+            if problem and not waiting:
+                quality_decisions.recompute(db, *key)
     except Exception as exc:
         postpone(store, row, exc, trace, clock())
     finally:
@@ -253,6 +257,7 @@ def hold(store, row, reason, now):
         db.execute("""UPDATE segments SET status='aborted',is_final=0,file_path=NULL,reason=?,
             archive_state=CASE WHEN archive_state='review_saved' THEN archive_state ELSE 'review' END
             WHERE job_id=? AND segment_index=? AND status<>'conflicted'""", (reason, *key))
+        quality_decisions.recompute(db, *key)
         session_ledger.close_session(db, row["target_id"], row["session_key"], now=now,
                                      merge_grace_sec=store.merge_grace_sec())
 
@@ -286,7 +291,7 @@ def review(store, row, now):
                 WHERE job_id=? AND segment_index=? AND phase='review'""", key).rowcount:
             return
         db.execute("UPDATE segments SET status='aborted',is_final=0 WHERE job_id=? AND segment_index=?", key)
-        db.execute("UPDATE jobs SET status='finished_with_warnings' WHERE id=? AND status='finished'", (key[0],))
+        quality_decisions.recompute(db, *key)
         archive.queue_terminal(db, *key, json.loads(row["handoff"]), expected=json.loads(row["source_id"]),
                                review_reason=reason)
 
@@ -317,6 +322,7 @@ def publish(store, row, clock):
             if reason:
                 db.execute("""UPDATE segment_checks SET phase='review',detail=?,version=version+1
                     WHERE job_id=? AND segment_index=?""", (reason, *key))
+                quality_decisions.recompute(db, *key)
                 return
             db.execute("""UPDATE segment_checks SET phase='publishing',version=version+1,publish_path=?
                         WHERE job_id=? AND segment_index=?""", (str(target), *key))
@@ -348,6 +354,7 @@ def publish(store, row, clock):
         if problem:
             db.execute("""UPDATE segment_checks SET phase='review',detail=?,version=version+1,due=0
                 WHERE job_id=? AND segment_index=?""", (problem,*key))
+            quality_decisions.recompute(db, *key)
             return
         now = clock()
         db.execute("""UPDATE segments SET archive_state='archived',archive_path=?,archive_identity=?,
@@ -361,8 +368,7 @@ def publish(store, row, clock):
         db.execute("DELETE FROM archive_file_errors WHERE job_id=? AND segment_index=?", key)
         if row["origin"] == "manual" and row["verdict"] == "finished":
             checks.decision(db, row, "历史原片手动复验通过", now)
-        if row["verdict"] == "aborted" or result.get("warnings") or result.get("audio_action"):
-            db.execute("UPDATE jobs SET status='finished_with_warnings' WHERE id=? AND status='finished'", (key[0],))
+        quality_decisions.recompute(db, *key)
         session_ledger.archived(db, row, now, store.merge_grace_sec())
 
 

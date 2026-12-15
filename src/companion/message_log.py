@@ -6,7 +6,17 @@ import threading
 from pathlib import Path
 
 
-ALL_EVENT_TYPES = ("chat", "emoji_chat", "gift", "light_gift", "member", "social", "fansclub")
+ALL_EVENT_TYPES = ("chat", "emoji_chat", "gift", "light_gift", "member", "social", "fansclub", "thousand_milestone")
+TYPE_CODE = {name: index for index, name in enumerate(ALL_EVENT_TYPES)}
+
+
+def message_key(event_type, mid):
+    """T57 只折叠同类正整数编号，保留其余所有行。"""
+    if not isinstance(mid, str) or not mid.isascii() or not mid.isdigit() or mid.startswith("0"):
+        return None
+    if len(mid) > 20:  # 超出协议整数范围时仍作精确字符串比较。
+        return event_type, mid
+    return (int(mid) << 3) | TYPE_CODE[event_type]
 
 
 def parse_line(line: bytes):
@@ -20,8 +30,18 @@ def parse_line(line: bytes):
         if type(stamp) not in (int, float) or not math.isfinite(stamp):
             return None
         detail = rec.get("detail")
-        if isinstance(detail, dict) and isinstance(detail.get("gift_id"), (list, dict)):
+        if detail is not None and (not isinstance(detail, dict) or isinstance(detail.get("gift_id"), (list, dict))):
             return None
+        for field in ("sender", "recipient"):
+            user = rec.get(field)
+            if user is not None and (not isinstance(user, dict)
+                                     or any(isinstance(v, (dict, list)) for v in user.values())):
+                return None
+        if rec["event_type"] == "thousand_milestone":
+            number = (detail or {}).get("milestone_no")
+            if not (isinstance(number, str) and number.isascii() and number.isdigit()
+                    and not number.startswith("0") and rec.get("sender")):
+                return None
         return rec
     except (ValueError, OverflowError, RecursionError):
         return None

@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import type { RankEntry, RankSource, RoomRanksResponse, TopGifter } from '../api/rooms'
+import type { RankEntry, RankSource, RoomRanksResponse, RoomVisitorsResponse, TopGifter, Visitor } from '../api/rooms'
 import { fmtClock, fmtTime } from '../format'
-import { fmtNumber, fmtRankDiff, rankDiffRowClass, rankDiffTagType } from '../rooms/formatting'
+import { fmtLevels, fmtNumber, fmtRankDiff, fmtUserDisplay, rankDiffRowClass, rankDiffTagType } from '../rooms/formatting'
 
-export type RankPanelTab = RankSource | 'gifters'
+export type RankPanelTab = RankSource | 'gifters' | 'visitors'
 
 const props = defineProps<{
   tab: RankPanelTab
@@ -13,10 +13,14 @@ const props = defineProps<{
   selectedSeq: number | null
   selectedUserKey?: string | null
   loading: boolean
+  visitors?: RoomVisitorsResponse | null
+  visitorPage?: number
+  visitorError?: string
 }>()
 
 const emit = defineEmits<{
   'update:tab': [tab: RankPanelTab]
+  'visitor-page': [page: number]
   'select-seq': [seq: number | null]
   'select-user': [payload: { userKey: string; label: string }]
 }>()
@@ -25,10 +29,9 @@ const onlineFilter = ref<'all' | 'online' | 'offline'>('all')
 
 const timeline = computed(() => props.data?.timeline ?? [])
 const currentSeq = computed(() => props.data?.snapshot?.change_seq ?? null)
-const latestSeq = computed(() => (timeline.value.length ? timeline.value[timeline.value.length - 1].change_seq : null))
-const isViewingHistory = computed(
-  () => props.tab !== 'gifters' && props.selectedSeq !== null && latestSeq.value !== null && props.selectedSeq !== latestSeq.value,
-)
+const isViewingHistory = computed(() => props.selectedSeq !== null)
+const supplements = computed(() => props.tab === 'thousand' && !isViewingHistory.value
+  ? props.data?.supplements ?? [] : [])
 
 const currentIdx = computed(() => {
   if (currentSeq.value === null) return -1
@@ -39,23 +42,23 @@ function stepVersion(delta: number) {
   const nextIdx = currentIdx.value + delta
   if (nextIdx < 0 || nextIdx >= timeline.value.length) return
   const targetSeq = timeline.value[nextIdx].change_seq
-  emit('select-seq', targetSeq === latestSeq.value ? null : targetSeq)
+  emit('select-seq', targetSeq)
 }
 
 function handleSeqChange(val: number | string) {
   const seq = Number(val)
   if (!Number.isFinite(seq)) return
-  emit('select-seq', seq === latestSeq.value ? null : seq)
+  emit('select-seq', seq)
 }
 
 const allEntries = computed(() => props.data?.snapshot?.entries ?? [])
 const onlineCount = computed(() => allEntries.value.filter((e) => e.online === true).length)
-const offlineCount = computed(() => allEntries.value.length - onlineCount.value)
+const offlineCount = computed(() => allEntries.value.filter((e) => e.online === false).length)
 
 const displayedEntries = computed(() => {
   if (props.tab !== 'thousand') return allEntries.value
   if (onlineFilter.value === 'online') return allEntries.value.filter((e) => e.online === true)
-  if (onlineFilter.value === 'offline') return allEntries.value.filter((e) => e.online !== true)
+  if (onlineFilter.value === 'offline') return allEntries.value.filter((e) => e.online === false)
   return allEntries.value
 })
 
@@ -75,21 +78,8 @@ function isHidden(row: RankEntry) {
   return row.hidden === true || row.mystery_man === 2
 }
 
-function rankUserLabel(row: RankEntry) {
-  return isHidden(row) ? '神秘人' : row.nickname || row.uid || '未知观众'
-}
-
-function clickRankUser(row: RankEntry) {
-  if (!row.user_key) return
-  emit('select-user', {
-    userKey: row.user_key,
-    label: rankUserLabel(row),
-  })
-}
-
-function clickGifter(g: TopGifter) {
-  if (!g.user_key) return
-  emit('select-user', { userKey: g.user_key, label: g.nickname })
+function selectUser(row: Visitor) {
+  if (row.user_key) emit('select-user', { userKey: row.user_key, label: fmtUserDisplay(row) })
 }
 </script>
 
@@ -121,11 +111,39 @@ function clickGifter(g: TopGifter) {
         >
           本场送礼榜<span v-if="topGifters.length" class="pill-count">{{ topGifters.length }}</span>
         </button>
+        <button type="button" class="seg-pill" :class="{ active: tab === 'visitors' }" @click="$emit('update:tab', 'visitors')">
+          房间游客
+        </button>
       </div>
     </div>
 
-    <!-- 本场送礼榜 Tab -->
-    <template v-if="tab === 'gifters'">
+    <template v-if="tab === 'visitors'">
+      <div class="wb-pane-subbar muted">
+        <span v-if="visitors?.available">本场 {{ fmtNumber(visitors.total) }} 人 · {{ visitors.sealed ? '已封口' : '采集中，资料可能稍晚更新' }}</span>
+        <span v-else>{{ loading ? '正在读取游客…' : '本场暂无游客档案' }}</span>
+      </div>
+      <div class="wb-pane-scroll">
+        <div v-if="visitorError" role="alert" class="wb-empty warn-text">{{ visitorError }}</div>
+        <div v-for="(person, i) in visitors?.items" :key="person.user_key ?? i" class="rank-feed-row">
+          <div class="rank-user-col">
+            <button v-if="person.user_key" type="button" class="user-filter-link rank-user-name" @click="selectUser(person)">
+              {{ fmtUserDisplay(person) }}
+            </button>
+            <span v-else class="rank-user-name">{{ fmtUserDisplay(person) }}</span>
+            <span class="muted rank-sub-meta">{{ fmtLevels(person) }}</span>
+          </div>
+          <span v-if="person.hidden || person.mystery_man === 2" class="micro-badge gray">
+            {{ person.mystery_man === 2 ? '神秘人' : '隐身' }}
+          </span>
+        </div>
+      </div>
+      <div v-if="visitors && visitors.total > visitors.limit" class="wb-pane-foot">
+        <el-pagination size="small" layout="prev, pager, next" :pager-count="5" :current-page="visitorPage"
+          :total="visitors.total" :page-size="visitors.limit" @current-change="$emit('visitor-page', $event)" />
+      </div>
+    </template>
+
+    <template v-else-if="tab === 'gifters'">
       <div class="wb-pane-subbar muted">
         <span>按标准礼物连击折叠估算排序（不含无发送者轻量礼物）</span>
       </div>
@@ -140,11 +158,11 @@ function clickGifter(g: TopGifter) {
           >
             <span class="rank-badge" :class="medalClass(g.rank)">{{ g.rank }}</span>
             <div class="rank-user-col">
-              <button v-if="g.user_key" type="button" class="user-filter-link rank-user-name" @click="clickGifter(g)">
-                {{ g.nickname }}
+              <button v-if="g.user_key" type="button" class="user-filter-link rank-user-name" @click="selectUser(g)">
+                {{ fmtUserDisplay(g) }}
               </button>
-              <span v-else class="rank-user-name">{{ g.nickname }}</span>
-              <span class="muted rank-sub-meta">主力：{{ g.top_gift_name }} · {{ g.gift_count }} 笔</span>
+              <span v-else class="rank-user-name">{{ fmtUserDisplay(g) }}</span>
+              <span class="muted rank-sub-meta">{{ fmtLevels(g) }} 主力：{{ g.top_gift_name }} · {{ g.gift_count }} 笔</span>
             </div>
             <div class="rank-score-col">
               <span class="gifter-diamonds">约 {{ fmtNumber(g.estimated_diamonds) }} 钻</span>
@@ -168,7 +186,7 @@ function clickGifter(g: TopGifter) {
             上一版
           </button>
           <el-select
-            :model-value="currentSeq ?? undefined"
+            :model-value="isViewingHistory ? currentSeq ?? undefined : undefined" :placeholder="currentSeq ? '最新 #' + currentSeq : '最新'"
             size="small"
             class="rank-seq-compact"
             @update:model-value="handleSeqChange"
@@ -195,9 +213,9 @@ function clickGifter(g: TopGifter) {
         </div>
 
         <div class="rank-meta-row">
-          <div v-if="tab === 'thousand' && allEntries.length" class="mini-filter-pills">
+          <div v-if="tab === 'thousand' && (allEntries.length || supplements.length)" class="mini-filter-pills">
             <button type="button" class="mini-pill" :class="{ active: onlineFilter === 'all' }" @click="onlineFilter = 'all'">
-              全部 {{ allEntries.length }}
+              全部 {{ allEntries.length + supplements.length }}
             </button>
             <button type="button" class="mini-pill" :class="{ active: onlineFilter === 'online' }" @click="onlineFilter = 'online'">
               <i class="status-dot online" />在线 {{ onlineCount }}
@@ -214,14 +232,15 @@ function clickGifter(g: TopGifter) {
           </span>
         </div>
 
+        <div v-if="data?.supplement_pending && !isViewingHistory" class="muted">达标补录正在追赶，暂只展示已核实记录</div>
         <div v-if="isViewingHistory" class="rank-history-banner">
-          正在回看第 #{{ currentSeq }} 版历史快照（{{ fmtTime(data?.snapshot?.observed_at) }}，自动刷新不会强制跳走）
+          正在回看第 #{{ currentSeq }} 版历史快照（{{ fmtTime(data?.snapshot?.observed_at) }}，括号内昵称与等级来自本场资料）
         </div>
       </div>
 
       <div class="wb-pane-scroll">
         <div v-if="loading && !data" class="wb-empty muted">榜单加载中…</div>
-        <div v-else-if="!data?.snapshot || !displayedEntries.length" class="wb-empty muted">
+        <div v-else-if="!displayedEntries.length && !(onlineFilter === 'all' && supplements.length)" class="wb-empty muted">
           暂无{{ tab === 'thousand' ? '千钻排行' : '34 榜单' }}数据
         </div>
         <div v-else class="rank-feed">
@@ -231,25 +250,26 @@ function clickGifter(g: TopGifter) {
             class="rank-feed-row"
             :class="[rankDiffRowClass(row.diff_status), { selected: Boolean(row.user_key && selectedUserKey === row.user_key) }]"
           >
-            <span class="rank-badge" :class="medalClass(row.rank ?? idx + 1)">{{ row.rank ?? idx + 1 }}</span>
+            <span class="rank-badge" :class="medalClass(row.rank)">{{ row.rank ?? '—' }}</span>
 
             <div class="rank-user-col">
               <div class="rank-user-line">
                 <i
-                  v-if="tab === 'thousand'"
+                  v-if="tab === 'thousand' && row.online != null"
                   class="status-dot"
                   :class="row.online ? 'online' : 'offline'"
                   :title="row.online ? '在线' : '离线'"
                 />
-                <button v-if="row.user_key" type="button" class="user-filter-link rank-user-name" @click="clickRankUser(row)">
-                  {{ rankUserLabel(row) }}
+                <button v-if="row.user_key" type="button" class="user-filter-link rank-user-name" @click="selectUser(row)">
+                  {{ fmtUserDisplay(row) }}
                 </button>
-                <span v-else class="rank-user-name">{{ rankUserLabel(row) }}</span>
+                <span v-else class="rank-user-name">{{ fmtUserDisplay(row) }}</span>
                 <span v-if="row.online_changed" class="micro-badge" :class="row.online ? 'green' : 'gray'">
                   {{ row.online ? '上线' : '离线' }}
                 </span>
                 <span v-if="isHidden(row)" class="micro-badge gray">隐藏</span>
               </div>
+              <span v-if="fmtLevels(row)" class="muted rank-sub-meta">{{ fmtLevels(row) }}</span>
               <span v-if="row.gap_description" class="muted rank-sub-meta">{{ row.gap_description }}</span>
             </div>
 
@@ -266,8 +286,24 @@ function clickGifter(g: TopGifter) {
               </el-tag>
             </div>
           </div>
+          <template v-if="onlineFilter === 'all'">
+            <div v-for="(item, i) in supplements" :key="'extra-' + i" class="rank-feed-row">
+              <div class="rank-user-col">
+                <button v-if="item.user_key" type="button" class="user-filter-link rank-user-name" @click="selectUser(item)">
+                  {{ fmtUserDisplay(item) }}
+                </button>
+                <span v-else class="rank-user-name">{{ fmtUserDisplay(item) }}</span>
+                <span class="muted rank-sub-meta">{{ fmtLevels(item) }}</span>
+              </div>
+              <span class="micro-badge">消息补录 · No.{{ item.milestone_no }}</span>
+            </div>
+          </template>
         </div>
       </div>
     </template>
   </div>
 </template>
+
+<style scoped>
+.wb-rank-pane .seg-pills { flex-wrap: wrap; }
+</style>

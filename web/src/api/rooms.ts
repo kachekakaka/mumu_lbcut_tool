@@ -2,7 +2,7 @@ import { request, type Query } from './client'
 import { localCompanionRequest } from './companion'
 import type { OpenFolderResponse, Page, Reason } from './types'
 
-export type CompanionEventType = 'chat' | 'emoji_chat' | 'gift' | 'light_gift' | 'member' | 'social' | 'fansclub'
+export type CompanionEventType = 'chat' | 'emoji_chat' | 'gift' | 'light_gift' | 'member' | 'social' | 'fansclub' | 'thousand_milestone'
 
 export interface RoomListItem {
   target_id: string
@@ -65,10 +65,10 @@ export interface RoomHighlight {
   gift_diamonds: number
 }
 
-export interface TopGifter {
+export interface TopGifter extends Partial<RoomUserInfo> {
   rank: number
   user_key: string | null
-  nickname: string
+  nickname: string | null
   estimated_diamonds: number
   gift_count: number
   top_gift_name: string
@@ -93,6 +93,7 @@ export interface RoomSummaryResponse {
     thousand_changes: number
     audience34_changes: number
     last_error: Reason | null
+    index_incomplete?: boolean
     has_partial_line_skipped: boolean
   }
   metrics: {
@@ -110,6 +111,7 @@ export interface RoomSummaryResponse {
     social_count: number
     fansclub_count: number
     thousand_count: number
+    thousand_supplement_count?: number
     thousand_online_count: number
     audience34_count: number
     gap_count: number
@@ -128,6 +130,11 @@ export interface RoomSummaryResponse {
 }
 
 export interface RoomUserInfo {
+  display_name?: string | null
+  hidden?: boolean | null
+  id_placeholder?: boolean
+  fans_club_level?: number | null
+  pay_grade_level?: number | null
   uid: string | null
   sec_uid: string | null
   webcast_uid: string | null
@@ -193,7 +200,7 @@ export interface RankTimelineItem {
   moved_count: number
 }
 
-export interface RankEntry {
+export interface RankEntry extends Partial<RoomUserInfo> {
   rank: string | null
   uid: string | null
   sec_uid: string | null
@@ -226,7 +233,30 @@ export interface RankSnapshot {
   entries: RankEntry[]
 }
 
+export interface Visitor extends Partial<RoomUserInfo> {
+  user_key: string | null
+}
+
+export interface RoomVisitorsResponse {
+  items: Visitor[]
+  available: boolean
+  sealed: boolean
+  total: number
+  limit: number
+  offset: number
+}
+
+export interface MilestoneEntry extends Visitor {
+  supplement_source: 'ws_milestone'
+  milestone_no: string
+  rank: null
+  score: null
+  online: null
+}
+
 export interface RoomRanksResponse {
+  supplements?: MilestoneEntry[]
+  supplement_pending?: boolean
   source: RankSource
   latest_checked_at: number | null
   latest_changed_at: number | null
@@ -236,7 +266,7 @@ export interface RoomRanksResponse {
 }
 
 const enc = (value: string) => encodeURIComponent(value)
-const get = <T>(path: string, query?: Query) => request<T>('GET', path, { query, timeoutMs: 15000 }).then((r) => r.data)
+const get = <T>(path: string, query?: Query, signal?: AbortSignal) => request<T>('GET', path, { query, signal, timeoutMs: 15000 }).then((r) => r.data)
 
 export const roomsApi = {
   list: (query?: Query) => get<Page<RoomListItem>>('/api/companion/rooms', query),
@@ -244,6 +274,8 @@ export const roomsApi = {
     get<RoomSummaryResponse>(`/api/companion/rooms/${enc(targetId)}/${enc(roomId)}/summary`, { bucket_sec: bucketSec }),
   messages: (targetId: string, roomId: string, query?: Query) =>
     get<RoomMessagesResponse>(`/api/companion/rooms/${enc(targetId)}/${enc(roomId)}/messages`, query),
+  visitors: (targetId: string, roomId: string, offset: number, signal: AbortSignal) =>
+    get<RoomVisitorsResponse>(`/api/companion/rooms/${enc(targetId)}/${enc(roomId)}/visitors`, { limit: 50, offset }, signal),
   ranks: (targetId: string, roomId: string, source: RankSource, changeSeq?: number) =>
     get<RoomRanksResponse>(
       `/api/companion/rooms/${enc(targetId)}/${enc(roomId)}/ranks/${source}`,

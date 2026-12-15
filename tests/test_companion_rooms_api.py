@@ -60,7 +60,7 @@ def test_rooms_list_merges_same_room_id_and_orders_live_first(tmp_path: Path):
         t1 = _add_live_target(store, "https://live.douyin.com/111", "111", "101", "在播主播", "7001", 1765400100.0, live=True)
         t2 = _add_live_target(store, "https://live.douyin.com/222", "222", "u2", "历史主播", "7002", 1765400000.0, live=False)
 
-        # t1：正在播，暂存目录
+        # t1 在播期间已经直写正式场次目录
         w1 = CompanionArchiveWriter(
             recording_root=media_dir,
             room_id="7001",
@@ -68,6 +68,7 @@ def test_rooms_list_merges_same_room_id_and_orders_live_first(tmp_path: Path):
             anchor_uid="101",
             web_rid="111",
             nickname="在播主播",
+            formal_session_dir=media_dir / "在播主播" / "2026-12-11_2000_7001",
             started_at=1765400100.0,
         )
         w1.append_messages([
@@ -460,7 +461,7 @@ def test_room_summary_aggregates_metrics_combo_diamonds_buckets_and_segments(tmp
         store.close()
 
 
-def test_room_summary_incremental_append_partial_line_and_staging_promotion(tmp_path: Path, monkeypatch):
+def test_room_summary_incremental_append_partial_line_and_video_binding(tmp_path: Path, monkeypatch):
     store, media_dir, client = _setup_app(tmp_path)
     try:
         t0 = 1765401000.0
@@ -472,6 +473,7 @@ def test_room_summary_incremental_append_partial_line_and_staging_promotion(tmp_
             anchor_uid="u4",
             web_rid="444",
             nickname="增量主播",
+            formal_session_dir=media_dir / "增量主播" / "2026-12-11_2010_7200",
             started_at=t0,
         )
         writer.append_messages([_msg("chat", t0 + 1, uid="1", nick="甲", content="第一条", room_id="7200")])
@@ -530,15 +532,12 @@ def test_room_summary_incremental_append_partial_line_and_staging_promotion(tmp_
         metrics = client.get(f"/api/companion/rooms/{tid}/7200/summary").json()["metrics"]
         assert (metrics["total_messages"], metrics["effective_messages"]) == (4, 3)
 
-        # 暂存目录迁移至正式场次目录，再追加第 4 条独立互动。
-        formal_dir = media_dir / "增量主播" / "2026-12-11_2010_7200"
-        writer.promote_to_formal(formal_dir)
-        writer.append_messages([_msg("chat", t0 + 15, uid="4", nick="丁", content="第四条", room_id="7200")])
+        # 录像归档也指向原目录，追加消息时已构建的增量缓存继续有效。
         with store.transaction() as db:
-            db.execute(
-                "UPDATE companion_sessions SET directory=?, message_count=4, updated_at=? WHERE target_id=? AND room_id=?",
-                (str(writer.directory), t0 + 16, tid, "7200"),
-            )
+            db.execute("INSERT INTO session_room_bindings VALUES(?,?,?,?,?,?,?)",
+                       (str(media_dir), "u4", "7200", str(writer.directory.parent), "room:7200", t0, t0))
+        writer.append_messages([_msg("chat", t0 + 15, uid="4", nick="丁", content="第四条", room_id="7200")])
+        assert msg_file == writer.directory / "messages.jsonl"
 
         r4 = client.get(f"/api/companion/rooms/{tid}/7200/summary").json()
         assert r4["metrics"]["chat_count"] == 4
@@ -646,6 +645,8 @@ def rank_room(tmp_path):
     try:
         def create(rid="7100"):
             tid = _add_live_target(store, rid, rid, "u6", "榜单主播", rid, 1000, live=False)
+            # 只读接口夹具也覆盖已有空档案，写者本身不预建目录。
+            (media / "榜单主播" / rid / "伴随数据").mkdir(parents=True)
             writer = CompanionArchiveWriter(
                 recording_root=media, room_id=rid, session_key=f"room:{rid}", anchor_uid="u6",
                 web_rid=rid, nickname="榜单主播", formal_session_dir=media / "榜单主播" / rid, started_at=1000,
@@ -662,6 +663,7 @@ def rank_room(tmp_path):
                 assert response.status_code == 200, response.text
                 return response.json()
 
+            get.reader = client.app.state.companion_reader
             return writer, get
 
         yield create
@@ -805,24 +807,24 @@ def test_hidden_rank_does_not_hide_another_account_with_conflicting_webcast_id(r
     _rank_snapshot(writer, [_rank_row("conflict", 1, 7, uid="51", hidden=True, nickname="私密"),
                             _rank_row("conflict", 2, 6, uid="52", nickname="普通")])
     private, public = get("ranks/audience34")["snapshot"]["entries"]
-    assert private["hidden"] and not private["user_key"] and not private["uid"]
+    assert private["hidden"] and (private["user_key"], private["uid"]) == ("uid:51", "51")
     assert not public["hidden"] and (public["user_key"], public["nickname"]) == ("uid:52", "普通")
 
 
-def test_hidden_secondary_never_exposes_identity_on_lan_or_history(rank_room):
+def test_hidden_secondary_preserves_observed_names_and_account_in_home_network(rank_room):
     writer, get = rank_room()
-    _rank_snapshot(writer, [_rank_row("secret", 1, 10, nickname="真实昵称", uid="private-id", sec_uid="private-sec")])
-    _rank_snapshot(writer, [_rank_row("secret", 1, 11, nickname="真实昵称", uid="private-id"),
+    _rank_snapshot(writer, [_rank_row("secret", 1, 10, nickname="真实昵称", uid="551", sec_uid="private-sec")])
+    _rank_snapshot(writer, [_rank_row("secret", 1, 11, nickname="真实昵称", uid="551"),
                             _rank_row("secret", 10, 0, mystery_man=2, hidden=True),
-                            _rank_row(None, 11, 0, nickname="真实昵称", hidden=True, uid="private-id")], 2)
+                            _rank_row(None, 11, 0, nickname="真实昵称", hidden=True, uid="551")], 2)
     for seq in (1, 2):
         data = get("ranks/audience34", change_seq=seq)
-        text = json.dumps(data, ensure_ascii=False)
-        assert not any(s in text for s in ("真实昵称", "private-id", "private-sec"))
         rows = data["snapshot"]["entries"]
-        assert rows[0]["hidden"] and rows[0]["user_key"] == "wuid:secret"
+        assert rows[0]["display_name"] == rows[0]["nickname"] == "真实昵称"
+        assert not rows[0]["hidden"] and rows[0]["user_key"] == "wuid:secret"
+        assert rows[0]["uid"] == "551" and rows[0]["sec_uid"] == "private-sec"
         if seq == 2:
-            assert len(rows) == 2 and rows[1]["user_key"] is None
+            assert len(rows) == 2 and rows[1]["user_key"] == "uid:551" and rows[1]["hidden"]
 
 
 def test_rank_filters_collapsed_gift_without_changing_message_statistics(rank_room):
@@ -860,17 +862,17 @@ def test_rank_filters_collapsed_gift_without_changing_message_statistics(rank_ro
     assert [(r["user_key"], r["estimated_diamonds"]) for r in summary["top_gifters"]] == [("uid:101", 50), ("uid:102", 30)]
 
 
-def test_mystery_message_and_gifter_never_send_private_name_or_account(rank_room):
+def test_mystery_message_and_gifter_have_same_observed_name_and_key(rank_room):
     writer, get = rank_room()
-    gift = _msg("gift", 1010, nick="保密名字", uid="private-id", detail={"gift_id": 3, "diamond_count": 20})
+    gift = _msg("gift", 1010, nick="保密名字", uid="551", detail={"gift_id": 3, "diamond_count": 20})
     gift["sender"].update(sec_uid="private-sec", webcast_uid="abc", mystery_man=2)
     writer.append_messages([gift])
     message, = get("messages", user_key="wuid:abc")["items"]
     gifter, = get("summary")["top_gifters"]
-    assert message["user_key"] == gifter["user_key"] == "wuid:abc"
-    assert gifter["nickname"] == message["sender"]["nickname"] == "神秘人"
-    assert get("messages", user_key="uid:private-id")["total"] == get("messages", q="保密名字")["total"] == 0
-    assert not any(s in json.dumps([message, gifter], ensure_ascii=False) for s in ("保密名字", "private-"))
+    assert message["user_key"] == gifter["user_key"] == "uid:551"
+    assert gifter["nickname"] == message["sender"]["nickname"] == "保密名字"
+    assert message["sender"]["mystery_man"] == 2 and message["sender"]["sec_uid"] == "private-sec"
+    assert get("messages", user_key="uid:551")["total"] == get("messages", q="保密名字")["total"] == 1
 
 
 def test_later_conflict_stops_enrichment_and_refreshes_cached_rank_count(rank_room):
@@ -1031,7 +1033,14 @@ def test_rooms_lan_readonly_and_local_open_folder_guard(tmp_path: Path, monkeypa
             formal_session_dir=formal_dir,
             started_at=t0,
         )
-        writer.append_messages([_msg("chat", t0 + 5, uid="1", nick="甲", content="测试", room_id="7500")])
+        from src.companion.visitor_archive import advance
+
+        first = _msg("chat", t0 + 5, uid="1", nick="甲", content="测试", room_id="7500")
+        first["sender"].update(fans_club_level=12, pay_grade_level=35)
+        masked = _msg("chat", t0 + 6, uid="1", nick="神秘人六阶", room_id="7500")
+        masked["sender"].update(hidden=True, mystery_man=2)
+        writer.append_messages([first, masked])
+        writer.extra_meta.update(advance(writer.directory, store.path.parent, "3"*32, "u7", "7500", final=True))
         writer.write_meta(state="finished", ended_at=t0 + 60)
 
         # 另建一条路径越界记录用于测试 path_forbidden
@@ -1040,7 +1049,7 @@ def test_rooms_lan_readonly_and_local_open_folder_guard(tmp_path: Path, monkeypa
         with store.transaction() as db:
             db.execute(
                 "INSERT INTO companion_sessions(target_id, session_key, room_id, anchor_uid, web_rid, state, directory, message_count, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
-                (tid, "room:7500", "7500", "u7", "777", "finished", str(writer.directory), 1, t0 + 60),
+                (tid, "room:7500", "7500", "u7", "777", "finished", str(writer.directory), 2, t0 + 60),
             )
             db.execute(
                 "INSERT INTO companion_sessions(target_id, session_key, room_id, anchor_uid, web_rid, state, directory, message_count, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
@@ -1054,10 +1063,20 @@ def test_rooms_lan_readonly_and_local_open_folder_guard(tmp_path: Path, monkeypa
             f"/api/companion/rooms/{tid}/7500/summary",
             f"/api/companion/rooms/{tid}/7500/messages",
             f"/api/companion/rooms/{tid}/7500/ranks/thousand",
+            f"/api/companion/rooms/{tid}/7500/ranks/audience34",
+            f"/api/companion/rooms/{tid}/7500/visitors",
         ):
             r = lan_client.get(url, headers=lan_headers)
             assert r.status_code == 200
             assert "SUPER_SECRET_COOKIE_TOKEN_987654" not in r.text
+            if url.endswith(("/visitors", "/messages")):
+                assert r.json()["items"] == client.get(url).json()["items"]
+                item = r.json()["items"][0]
+                person = item.get("sender", item)
+                assert (person["display_name"], person["nickname"]) == ("神秘人六阶", "甲")
+                assert (person["fans_club_level"], person["pay_grade_level"]) == (12, 35)
+                assert person["hidden"] and item["user_key"] == "uid:1"
+        assert client.get(f"/api/companion/rooms/{tid}/7500/visitors?limit=101").status_code == 422
 
         # 非回环调用本机打开目录被 local_only 拒绝
         r_lan_open = lan_client.post(f"/api/local/companion/rooms/{tid}/7500/open-folder", headers=lan_headers)

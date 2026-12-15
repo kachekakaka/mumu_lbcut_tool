@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 from console_helpers import DeferredQueries
 from src.companion.manager import ActiveSessionTarget, CompanionManager
+from src.companion.rank_health import RankHealth
 from src.orchestrator.scheduler import Scheduler
 from src.orchestrator.server import Runtime, ServerConfig
 from src.orchestrator.session_deliveries import SessionDeliveries
@@ -81,10 +82,12 @@ def test_companion_stop_resume_and_failed_open_are_off_event_loop(tmp_path, monk
         target = store.add_target("test")
         cfg = ServerConfig(store.path.parent, tmp_path / "output")
         manager = CompanionManager(SimpleNamespace(store=store, config=cfg))
-        old = SimpleNamespace(task=None, stop_event=asyncio.Event(), spec=SimpleNamespace(
-            identity=("other",), target_id=target, room_id="123"))
+        old = SimpleNamespace(
+            task=None, stop_event=asyncio.Event(), health=RankHealth(), scan=30,
+            spec=ActiveSessionTarget(target, "old", "123", "987", "test", None, cfg.output_dir),
+        )
         manager._runners[target, "old"] = old
-        spec = ActiveSessionTarget(target, "new", "456", "987", "test", None, cfg.output_dir, None)
+        spec = ActiveSessionTarget(target, "new", "456", "987", "test", None, cfg.output_dir)
         monkeypatch.setattr(manager, "_discover_active_targets", lambda: {(target, "new"): spec})
 
         def unavailable(*args, **kwargs):

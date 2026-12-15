@@ -21,6 +21,7 @@ from src.companion.archive_writer import (
     AUDIENCE34_HISTORY_FILE,
     AUDIENCE34_LATEST_FILE,
     COMPANION_SUBDIR,
+    FrameTiming,
     MESSAGES_FILE,
     META_FILE,
     THOUSAND_HISTORY_FILE,
@@ -603,7 +604,7 @@ def test_shared_ssl_context_keeps_verification_and_isolates_clients(monkeypatch)
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("block", ["meta.json", "rank_34_latest.json", "database"])
+@pytest.mark.parametrize("block", ["meta.json", "rank_34_latest.json", "database", "visitors"])
 def test_ack_does_not_wait_for_summary_rank_or_database(tmp_path, monkeypatch, block):
     import threading
     from src.companion import archive_writer
@@ -612,6 +613,10 @@ def test_ack_does_not_wait_for_summary_rank_or_database(tmp_path, monkeypatch, b
         mgr, target, tx = _capture_env(tmp_path)
         ready, release = threading.Event(), threading.Event()
         original = archive_writer._atomic_write_json
+        # 这里模拟摘要台账卡住。预置录像绑定，避免把首次建立绑定本身也拦截。
+        if block == "database":
+            archive.resolve_room_directory(mgr.store, mgr.runtime.config.output_dir, "9001", "1200",
+                                           "测试主播", STARTED, "room:1200")
         transaction = mgr.store.transaction
         def slow(path, data, *args, **kw):
             if path.name == block:
@@ -627,6 +632,14 @@ def test_ack_does_not_wait_for_summary_rank_or_database(tmp_path, monkeypatch, b
                 yield db
         monkeypatch.setattr(archive_writer, "_atomic_write_json", slow)
         monkeypatch.setattr(mgr.store, "transaction", delayed)
+        if block == "visitors":
+            from src.companion.visitor_archive import advance
+
+            def slow_visitors(*args, **kwargs):
+                ready.set()
+                release.wait(6)
+                return advance(*args, **kwargs)
+            monkeypatch.setattr("src.companion.manager.advance", slow_visitors)
         try:
             tx.ws_frames *= 20
             await mgr.sync_once()
@@ -642,7 +655,222 @@ def test_ack_does_not_wait_for_summary_rank_or_database(tmp_path, monkeypatch, b
     asyncio.run(run())
 
 
-def test_rank_10014_only_suppressed_during_final_refresh(tmp_path):
+@pytest.mark.parametrize("video_first", [False, True])
+def test_no_credential_or_valid_data_keeps_ledger_without_creating_directory(tmp_path, video_first):
+    from src.companion.manager import _SessionRunner
+
+    async def run():
+        manager, _, tx = _capture_env(tmp_path)
+        store, root = manager.store, manager.runtime.config.output_dir
+        try:
+            if video_first:
+                formal = archive.resolve_room_directory(store, root, "9001", "1200", "测试主播", STARTED, "room:1200")
+            manager.credentials.clear()
+            manager.notify_credential_updated()
+            await manager.sync_once()
+            runner, = manager._runners.values()
+            await _until(lambda: store.row("SELECT 1 FROM companion_sessions WHERE last_error_code='credential_unconfigured'"))
+            assert not tx.http_calls and not tx.ws_calls
+            await manager.shutdown()
+            assert runner.writer.directory is None
+            assert store.row("SELECT directory FROM companion_sessions") == {"directory": None}
+            assert not store.row("SELECT 1 FROM companion_visitor_work")
+            assert not list(root.rglob(COMPANION_SUBDIR))
+            if video_first:
+                assert formal.is_dir() and not list(formal.iterdir())
+            else:
+                assert not root.exists() and not store.row("SELECT 1 FROM session_room_bindings")
+
+            # 有凭据但只收到过滤项、过时结果和无效榜单时也不写目录。
+            _set_account(manager, "777001")
+            runner = _SessionRunner(manager, runner.spec)
+            await runner._append_batch([SimpleNamespace(method="WebcastLikeMessage")],
+                                       manager.gate.credential_version, FrameTiming())
+            assert not runner.writer.record_rank(parse_thousand_rank(_thousand_json(), observed_at=STARTED),
+                                                 current=lambda: False)
+            async def invalid(_):
+                return HttpResponse(200, {}, b'{"status_code":0,"data":{}}')
+            tx.http_handler = invalid
+            assert not await runner._fetch_rank_once("thousand", capture_phase="live")
+            await asyncio.to_thread(runner._persist_summary, STARTED + 1)
+            assert runner.writer.directory is None and not list(root.rglob(COMPANION_SUBDIR))
+            assert not store.row("SELECT 1 FROM companion_visitor_work")
+            assert len(store.rows("SELECT 1 FROM session_room_bindings")) == int(video_first)
+        finally:
+            await manager.shutdown()
+            store.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("source", ["thousand", "audience34"])
+def test_rank_alone_binds_once_and_restart_without_video_preserves_archive(tmp_path, source):
+    from src.companion.manager import _SessionRunner
+
+    async def run():
+        manager, _, _ = _capture_env(tmp_path)
+        store = manager.store
+        try:
+            spec, = manager._discover_active_targets().values()
+            runner = _SessionRunner(manager, spec)
+            assert await runner._fetch_rank_once(source, capture_phase="live")
+            directory = runner.writer.directory
+            assert directory == Path(store.row("SELECT directory FROM session_room_bindings")["directory"]) / COMPANION_SUBDIR
+            assert not (directory / MESSAGES_FILE).exists()
+            await asyncio.to_thread(runner._persist_summary)
+            first = json.loads((directory / META_FILE).read_text("utf8"))
+            history, = directory.glob("*_history.jsonl")
+            original = history.read_bytes()
+            resumed = _SessionRunner(manager, spec)
+            assert resumed.token == runner.token == first["visitor_generation"]
+            assert resumed.writer.directory == directory
+            assert await resumed._fetch_rank_once(source, capture_phase="live")
+            await asyncio.to_thread(resumed._persist_summary, STARTED + 3)
+            assert history.read_bytes() == original
+            assert json.loads((directory / META_FILE).read_text("utf8"))["visitors_sealed"]
+            assert (directory / "visitors.jsonl").stat().st_size > 0
+            assert not store.row("SELECT 1 FROM recording_sessions")
+            assert not store.row("SELECT 1 FROM companion_visitor_work")
+            assert len(store.rows("SELECT 1 FROM session_room_bindings")) == 1
+        finally:
+            store.close()
+    asyncio.run(run())
+
+
+def test_first_message_rank_and_recording_share_one_directory_then_append_avoids_store_and_serial(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from src.companion.manager import _SessionRunner
+
+    manager, target, _ = _capture_env(tmp_path)
+    store, root = manager.store, manager.runtime.config.output_dir
+    try:
+        job = add_job(store, target, room(), STARTED)
+        raw = capture(store, job, root) / "part_000001.mp4"
+        start_clip(store, job, 1, raw, STARTED)
+        row = store.row("SELECT * FROM jobs WHERE id=?", (job,))
+        spec, = manager._discover_active_targets().values()
+        writer = _SessionRunner(manager, spec).writer
+        rank = parse_thousand_rank(_thousand_json(), observed_at=STARTED)
+        batch = [dict(event_type="chat", received_at=STARTED, room_id="1200")]
+        barrier = Barrier(3, timeout=5)
+        def start(fn, *args):
+            barrier.wait()
+            return fn(*args)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            video = pool.submit(start, archive.directory_for, store, row)
+            message = pool.submit(start, writer.append_messages, batch)
+            board = pool.submit(start, writer.record_rank, rank)
+            assert message.result(5) == 1 and board.result(5)
+            parent = video.result(5)
+            assert writer.directory == parent / COMPANION_SUBDIR
+            assert store.rows("SELECT directory FROM session_room_bindings") == [{"directory": str(parent)}]
+            assert store.row("SELECT recording_directory FROM recording_sessions")["recording_directory"] == str(parent)
+            assert list(parent.parent.iterdir()) == [parent]
+            assert (writer.directory / THOUSAND_LATEST_FILE).is_file()
+
+            def forbidden(*args, **kwargs):
+                pytest.fail("热写不得重新绑定目录或访问数据库")
+            with monkeypatch.context() as patch, writer.serial:
+                for name in ("row", "rows", "transaction", "read_snapshot"):
+                    patch.setattr(store, name, forbidden)
+                patch.setattr(writer, "_resolve_session_dir", forbidden)
+                patch.setattr(writer, "_ensure_directory", forbidden)
+                assert pool.submit(writer.append_messages, batch * 10).result(2) == 10
+            assert len((writer.directory / MESSAGES_FILE).read_bytes().splitlines()) == 11
+    finally:
+        store.close()
+
+
+def test_directory_error_does_not_ack_or_cache_failing_path_and_can_retry(tmp_path, monkeypatch):
+    from src.companion.manager import _SessionRunner
+
+    async def run():
+        manager, _, tx = _capture_env(tmp_path)
+        try:
+            runner = _SessionRunner(manager, next(iter(manager._discover_active_targets().values())))
+            version = manager.gate.credential_version
+            with monkeypatch.context() as patch:
+                patch.setattr(runner.writer, "_resolve_session_dir", lambda *_: tmp_path / "越界" / "1200")
+                with pytest.raises(ValueError, match="目录"):
+                    await runner._prepare_ack(tx.ws_frames[0], version)
+            assert runner.writer.directory is None and not (tmp_path / "越界").exists()
+            assert runner.writer.message_count == 0 and runner._first_batch
+            assert await runner._prepare_ack(tx.ws_frames[0], version)
+            assert runner.writer.message_count == 8 and not runner._first_batch
+            await asyncio.to_thread(runner._persist_summary)
+            file = runner.writer.directory / MESSAGES_FILE
+            before = file.read_bytes()
+            meta = runner.writer.directory / META_FILE
+            meta.write_text('{"room_id":"1201","anchor_uid":"9001"}', encoding="utf8")
+            with pytest.raises(ValueError, match="归属"):
+                _SessionRunner(manager, runner.spec)
+            assert file.read_bytes() == before
+        finally:
+            manager.store.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("elapsed", [499, 500])
+def test_frame_diagnostics_exact_threshold_and_private_stage_times(tmp_path, monkeypatch, caplog, elapsed):
+    from contextlib import contextmanager
+    from src.companion import archive_writer, manager as capture_manager
+
+    mgr, _, tx = _capture_env(tmp_path)
+    try:
+        runner = capture_manager._SessionRunner(mgr, next(iter(mgr._discover_active_targets().values())))
+        ticks = [0]
+        timer = SimpleNamespace(perf_counter=lambda: ticks[0] / 1000)
+        monkeypatch.setattr(capture_manager, "time", timer)
+        monkeypatch.setattr(archive_writer, "time", timer)
+
+        def delay(obj, name, ms):
+            original = getattr(obj, name)
+            def timed(*args, **kwargs):
+                ticks[0] += ms
+                return original(*args, **kwargs)
+            monkeypatch.setattr(obj, name, timed)
+
+        delay(capture_manager, "decode_push_frame", 10)
+        delay(capture_manager, "_disk", 20)
+        delay(capture_manager, "parse_webcast_message", 1)
+        delay(runner.writer, "_resolve_session_dir", 100)
+        delay(archive_writer, "separate_partial_line", 60)
+        delay(capture_manager, "build_ack_frame", elapsed - 399)
+        original_lock, original_open = runner.writer._lock, Path.open
+
+        @contextmanager
+        def lock():
+            ticks[0] += 50
+            with original_lock:
+                yield
+
+        @contextmanager
+        def slow_close(path, *args, **kwargs):
+            with original_open(path, *args, **kwargs) as stream:
+                yield stream
+                ticks[0] += 150
+
+        monkeypatch.setattr(runner.writer, "_lock", lock())
+        monkeypatch.setattr(Path, "open", slow_close)
+        with caplog.at_level("WARNING", logger=capture_manager.__name__):
+            assert asyncio.run(runner._prepare_ack(tx.ws_frames[0], mgr.gate.credential_version))
+        assert ticks == [elapsed]
+        logs = [r for r in caplog.records if r.name == capture_manager.__name__]
+        if elapsed < 500:
+            assert not logs
+        else:
+            record, = logs
+            assert record.levelname == "WARNING"
+            assert record.getMessage() == (
+                "伴随慢帧 room_id=1200 messages=9 written=8 first_dir=True decode_ms=10.000 queue_ms=20.000 "
+                "parse_ms=9.000 resolve_ms=100.000 lock_wait_ms=50.000 io_open_ms=60.000 "
+                "io_write_ms=150.000 total_ms=500.000"
+            )
+    finally:
+        mgr.store.close()
+
+
+def test_rank_10014_without_natural_evidence_is_deferred_even_in_final_refresh(tmp_path):
     async def run():
         mgr, target, tx = _capture_env(tmp_path)
         from src.companion.manager import _SessionRunner
@@ -656,7 +884,10 @@ def test_rank_10014_only_suppressed_during_final_refresh(tmp_path):
             await runner._fetch_rank_once("thousand", capture_phase="after_end")
             assert runner.last_error_code == "audience34_timeout" and runner.writer.thousand_changes == 1
             await runner._fetch_rank_once("thousand", capture_phase="live")
-            assert "10014" in runner.last_error_detail
+            pending = runner.health.sources["thousand"]["pending"]
+            assert pending["deadline"] - pending["at"] == 70
+            assert runner.health.reconcile({}, pending["deadline"], runner.scan, closing=True)
+            assert "10014" in runner.health.error()[1]
         finally:
             mgr.store.close()
     asyncio.run(run())
@@ -666,7 +897,7 @@ def test_restart_reconciles_only_complete_valid_messages(tmp_path):
     from src.companion.archive_writer import CompanionArchiveWriter
     from src.companion.reader import _ParsedRoomCache
     args = dict(recording_root=tmp_path, room_id="1200", session_key="room:1200",
-                anchor_uid="9001", web_rid="live-a", nickname="主播")
+                anchor_uid="9001", web_rid="live-a", nickname="主播", formal_session_dir=tmp_path / "主播" / "1200")
     writer = CompanionArchiveWriter(**args)
     message = {"event_type": "chat", "received_at": STARTED, "room_id": "1200"}
     writer.append_messages([message])
@@ -679,7 +910,7 @@ def test_restart_reconciles_only_complete_valid_messages(tmp_path):
     writer.write_meta()
     cache = _ParsedRoomCache(writer.directory)
     cache.sync_messages(writer.directory)
-    assert writer.message_count == len(cache.raw_messages) == 2
+    assert writer.message_count == len(cache.offsets) == 2
     assert cache.has_partial_line_skipped
 
 
@@ -719,6 +950,7 @@ def test_rank_parser_ignores_timestamp_and_avatar_noise_without_hashing(tmp_path
         anchor_uid="3001",
         web_rid="live-a",
         nickname="主播甲",
+        formal_session_dir=tmp_path / "主播甲" / "1200",
         started_at=1000.0,
     )
     assert writer.record_rank(first) is True
@@ -832,7 +1064,7 @@ def test_companion_end_to_end_capture_dedup_worker_retry_restart_and_no_video(tm
                     return HttpResponse(200, {}, _build_im_fetch_body(rid))
                 if "/webcast/ranklist/paygrade_seats/" in req.url:
                     thousand_calls[0] += 1
-                    # 第 1 次 score=1200，第 2 次（after_end）改为 score=1500
+                    # 若误补拉千钻，分数变更会暴露在历史档案中
                     score = "1200" if thousand_calls[0] == 1 else "1500"
                     return HttpResponse(200, {}, _thousand_json(score=score, avatar_sig=f"s{thousand_calls[0]}"))
                 if "/webcast/ranklist/audience/" in req.url:
@@ -854,7 +1086,7 @@ def test_companion_end_to_end_capture_dedup_worker_retry_restart_and_no_video(tm
                 poll_interval_sec=0.05,
             )
 
-            # 1) 直播开播但尚未产出首个正式视频切片 -> 暂写 _录制中/_伴随/1200/
+            # 1) 首片尚未产生，伴随已按房间独立绑定正式目录。
             observe_room(store, target, room(number="1200"), STARTED)
             await mgr.sync_once()
             for _ in range(40):
@@ -869,7 +1101,16 @@ def test_companion_end_to_end_capture_dedup_worker_retry_restart_and_no_video(tm
             assert row["thousand_changes"] == 1 and row["audience34_changes"] == 1
             assert len(tx.sockets[0].sent) == 1  # 已发 ACK 帧
 
-            # 2) Worker 1 录 1 片后崩溃退出、Worker 2 续录：伴随采集跨任务持续运行，且正式目录建立后自动迁入 伴随数据/
+            bound = store.row("SELECT * FROM session_room_bindings")
+            assert (bound["recording_root"], bound["anchor_uid"], bound["room_id"]) == (str(root), "9001", "1200")
+            formal = Path(bound["directory"])
+            assert formal.name == "2026-11-20_2009_1200" and Path(row["directory"]) == formal / COMPANION_SUBDIR
+            messages = formal / COMPANION_SUBDIR / MESSAGES_FILE
+            file_id = messages.stat().st_ino
+            assert not (root / "_录制中").exists()
+            assert not store.row("SELECT 1 FROM recording_sessions")
+
+            # 2) 首片和退出后续录都使用原目录，片号连续，消息文件不重建。
             job1 = add_job(store, target, room(number="1200"), STARTED + 1)
             dir1 = capture(store, job1, root, first_media=STARTED + 2)
             raw1 = dir1 / "part_000001.mp4"
@@ -881,8 +1122,21 @@ def test_companion_end_to_end_capture_dedup_worker_retry_restart_and_no_video(tm
 
             session_dir = Path(store.row("SELECT recording_directory FROM recording_sessions WHERE target_id=?", (target,))["recording_directory"])
             comp_dir = session_dir / COMPANION_SUBDIR
-            assert comp_dir.is_dir()
-            assert not (root / "_录制中" / "_伴随" / "1200").exists()
+            assert session_dir == formal and (formal / "001.mp4").is_file()
+            with store.read_snapshot() as db:
+                current = db.execute("SELECT * FROM targets WHERE id=?", (target,)).fetchone()
+                previous = archive.continuation_rows(db, current)
+            assert len(previous) == 1 and archive.continuation_problem(previous, current) is None
+            job2 = add_job(store, target, room(number="1200"), STARTED + 7)
+            assert job2 and job2 != job1
+            raw2 = capture(store, job2, root, first_media=STARTED + 8) / "part_000001.mp4"
+            start_clip(store, job2, 1, raw2, STARTED + 8)
+            finish_clip(store, job2, 1, raw2, STARTED + 10)
+            archive.publish(store, now=STARTED + 11)
+            finish_worker(store, job2, STARTED + 12, code=20)
+            assert (formal / "002.mp4").is_file()
+            assert [p for p in formal.parent.iterdir() if p.is_dir()] == [formal]
+            assert messages.stat().st_ino == file_id and len(store.rows("SELECT * FROM session_room_bindings")) == 1
             assert len(tx.ws_calls) == 1  # 未因 Worker 1 退出重建 WS！
 
             # 3) 模拟主控重启：停掉旧 manager，但保持直播仍在播 -> 新 manager 续写原文件、记 host_restart 缺口且不重复写未变榜单
@@ -907,7 +1161,10 @@ def test_companion_end_to_end_capture_dedup_worker_retry_restart_and_no_video(tm
             assert any(g["reason"] == "host_restart" for g in meta_mid["gaps"])
             assert meta_mid["thousand_changes"] == 1  # 未重复追加快照
 
-            # 4) 自然下播收尾：触发终版补拉（千钻变为 1500 -> 第 2 条快照；34 榜不变 -> 仍 1 条快照）
+            assert messages.stat().st_ino == file_id and meta_mid["message_count"] >= 10
+            assert Path(row["directory"]) == comp_dir
+            # 4) 自然下播只补 34 榜。
+            before_end = thousand_calls[0], aud34_calls[0]
             now_box[0] = STARTED + 60
             observe_room(store, target, ResolvedRoom("live-a", RoomStatus.ENDED, "1200"), STARTED + 50)
             observe_room(store, target, ResolvedRoom("live-a", RoomStatus.ENDED, "1200"), STARTED + 65)
@@ -934,8 +1191,8 @@ def test_companion_end_to_end_capture_dedup_worker_retry_restart_and_no_video(tm
             assert len(light_gifts) == 1 and light_gifts[0]["detail"]["diamond_count"] == 1
 
             t_hist = [json.loads(line) for line in (comp_dir / THOUSAND_HISTORY_FILE).read_text(encoding="utf-8").splitlines() if line]
-            assert len(t_hist) == 2
-            assert t_hist[0]["capture_phase"] == "live" and t_hist[1]["capture_phase"] == "after_end"
+            assert len(t_hist) == 1 and t_hist[0]["capture_phase"] == "live"
+            assert (thousand_calls[0], aud34_calls[0]) == (before_end[0], before_end[1] + 1)
             a_hist = [json.loads(line) for line in (comp_dir / AUDIENCE34_HISTORY_FILE).read_text(encoding="utf-8").splitlines() if line]
             assert len(a_hist) == 1
             meta_final = json.loads((comp_dir / META_FILE).read_text(encoding="utf-8"))
@@ -952,6 +1209,8 @@ def test_companion_end_to_end_capture_dedup_worker_retry_restart_and_no_video(tm
                 r1500 = store.row("SELECT * FROM companion_sessions WHERE target_id=? AND room_id='1500'", (target,))
                 if r1500 and r1500["message_count"] >= 1:
                     break
+            live_dir = Path(r1500["directory"])
+            assert (live_dir / MESSAGES_FILE).is_file() and live_dir.parent != formal
             observe_room(store, target, ResolvedRoom("live-a", RoomStatus.ENDED, "1500"), STARTED + 210)
             observe_room(store, target, ResolvedRoom("live-a", RoomStatus.ENDED, "1500"), STARTED + 225)
             await mgr2.sync_once()
@@ -963,7 +1222,10 @@ def test_companion_end_to_end_capture_dedup_worker_retry_restart_and_no_video(tm
             assert r1500["state"] == "finished" and r1500["directory"]
             no_video_dir = Path(r1500["directory"])
             assert no_video_dir.name == COMPANION_SUBDIR and no_video_dir.parent.name.endswith("_1500")
-            assert (no_video_dir / MESSAGES_FILE).is_file()
+            assert no_video_dir == live_dir
+            assert (no_video_dir / "visitors.jsonl").is_file()
+            assert json.loads((no_video_dir / META_FILE).read_text(encoding="utf8"))["visitors_sealed"]
+            assert not store.row("SELECT 1 FROM jobs WHERE room_id='1500'")
             assert store.row("SELECT 1 FROM recording_sessions WHERE target_id=? AND room_id='1500'", (target,)) is None
             await mgr2.shutdown()
         finally:
@@ -1189,3 +1451,74 @@ def test_local_companion_api_security_yaml_import_external_ref_and_401_recovery(
             assert deleted.status_code == 200 and deleted.json()["credential"]["state"] == "unconfigured"
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("reason", ["natural", "manual", "shutdown", "other_room", "yield"])
+def test_only_current_natural_end_requests_one_final_audience34(tmp_path, reason):
+    from src.companion.manager import _SessionRunner
+
+    async def replay():
+        manager, target, _ = _capture_env(tmp_path)
+        try:
+            runner = _SessionRunner(manager, next(iter(manager._discover_active_targets().values())))
+            requests = []
+
+            async def record(source, *, capture_phase, timeout):
+                requests.append((source, capture_phase, timeout))
+                return True
+
+            runner._fetch_rank_once = record
+            runner.natural_end = reason != "yield"
+            runner.manual_disabled = reason == "manual"
+            runner.shutdown_requested = reason == "shutdown"
+            for tick in (20, 35):
+                observe_room(manager.store, target, ResolvedRoom("live-a", RoomStatus.ENDED, "1200"), STARTED + tick)
+            if reason == "other_room":
+                with manager.store.transaction() as db:
+                    db.execute("UPDATE targets SET room_id='1201' WHERE id=?", (target,))
+            runner.stop_event.set()
+            await runner.run()
+            assert requests == ([("audience34", "after_end", 10)] if reason == "natural" else [])
+            assert not manager.store.row("SELECT 1 FROM companion_visitor_work")
+            assert runner.writer.directory is None
+            assert not manager.store.row("SELECT 1 FROM session_room_bindings")
+            assert not manager.runtime.config.output_dir.exists()
+        finally:
+            manager.store.close()
+
+    asyncio.run(replay())
+
+
+@pytest.mark.parametrize("interrupt", [None, RoomStatus.UNKNOWN, RoomStatus.LIVE])
+def test_10014_uses_intervening_observations_without_a_recording_job(tmp_path, monkeypatch, interrupt):
+    from src.companion import rank_health
+    from src.orchestrator import storage
+    import time
+
+    manager, target, _ = _capture_env(tmp_path)
+    try:
+        now = [STARTED + 1]
+        monkeypatch.setattr(storage, "time", SimpleNamespace(time=lambda: now[0], monotonic=time.monotonic))
+        spec = next(iter(manager._discover_active_targets().values()))
+        observe_room(manager.store, target, room(), STARTED + .1, ended_interval=10)
+        live = rank_health.snapshot(manager.store, spec)
+        assert live["last_live"] == STARTED + 1
+        health = rank_health.RankHealth()
+        health.defer("thousand", STARTED + 20, live, scan=30)
+        # 即使两次伴随巡检之间已经再次确认下播，也不能略过中途的未知或复播。
+        if interrupt is not None:
+            now[0] = STARTED + 24
+            sample = room() if interrupt == RoomStatus.LIVE else ResolvedRoom("live-a", interrupt)
+            observe_room(manager.store, target, sample, STARTED + 23, ended_interval=10)
+        for at in (30, 60):
+            now[0] = STARTED + at + .5
+            observe_room(manager.store, target, ResolvedRoom("live-a", RoomStatus.ENDED, "1200"),
+                         STARTED + at, ended_interval=10)
+        observed = rank_health.snapshot(manager.store, spec)
+        assert observed["natural"] and observed["first_end"] == STARTED + 30
+        assert observed["confirmed"] == STARTED + 60.5
+        assert health.reconcile(observed, STARTED + 61, 30, closing=True)
+        assert health.error()[0] == ("thousand_parse_failed" if interrupt is not None else None)
+        assert not manager.store.row("SELECT 1 FROM jobs")
+    finally:
+        manager.store.close()

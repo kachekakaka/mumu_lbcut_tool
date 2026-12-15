@@ -738,7 +738,8 @@ class ContinuousSession:
                 self.apply_identity_risks([f.index], unresolved=True)
                 if row['tail']['reason'] in ('video_frozen', 'file_progress_stalled'):
                     c.emitter.emit(SegmentQualityWarningEvent(segment_index=f.index, flag='terminal_stall',
-                        suspected_start_time=row['tail']['last_media_at'] or 0))
+                        suspected_start_time=row['tail']['last_media_at'] or 0,
+                        generation_id=row['generation'], static_interval=row['tail'].get('static_interval')))
             if self.handoff:
                 self.apply_identity_risks([f.index], unresolved=True)
                 source, error = None, None
@@ -827,6 +828,10 @@ class ContinuousSession:
         if c.config.session_key:
             c.wait_status("正在等待旧采集退出")
         ok=self.pipe.stop(timeout_sec=max(.001,8-(self.clock()-stop_started)))
+        if self.handoff and self.tail_evidence and 'frozen_frame_seq' in self.tail_evidence:
+            monitor = getattr(self.pipe, 'monitor', None)
+            if monitor and ok:
+                self.tail_evidence['closed_frame_seq'] = monitor.view().frame_seq
         if c._wait_reason == "正在等待旧采集退出":
             c.wait_status("")
         if (self.handoff and interrupted == 'audio_capture_failed' and not self.epoch_accepted
@@ -915,6 +920,11 @@ class ContinuousSession:
             self.freeze_detected_at = None
             evidence = self.media_evidence(reason)
             if reason in ('file_progress_stalled', 'video_frozen'):
+                if self.handoff and reason == 'video_frozen' and stall_details:
+                    snap = self.watchdog_snapshot()
+                    if (snap and snap.static_interval and snap.frozen_frame_seq is not None
+                            and snap.frozen_frame_seq == stall_details[1].frame_seq):
+                        evidence.update(static_interval=snap.static_interval, frozen_frame_seq=snap.frozen_frame_seq)
                 self.tail_evidence = evidence
             last = evidence['last_media_at']
         c.emitter.emit(StallDetectedEvent(action=action, reason=reason,
@@ -1100,19 +1110,26 @@ class ContinuousSession:
                     self.frame_rate_ok_since=None
         latest=self.latest_segment_index
         if not latest:return
-        static=self.picture_static_sec()
+        snap = self.watchdog_snapshot()
+        static = snap.picture_static_sec if snap else 0.0
         for flag,active,lookback in (('visual_check_unavailable',monitor.unavailable,0),
                                      ('low_frame_rate',self.low_frame_rate,60),
                                      ('static_picture',static>=STATIC_MARK_SEC,static)):
             if not active:
                 self.quality_marks.pop(flag,None)
                 continue
-            episode=self.quality_marks.setdefault(flag,{'since':time.time()-lookback,'marked':set()})
+            interval = getattr(snap, 'static_interval', None) if flag == 'static_picture' else None
+            if self.quality_marks.get(flag, {}).get('interval') != interval:
+                self.quality_marks.pop(flag, None)
+            delay = max(0.0, self.clock() - snap.sampled_at) if interval else 0.0
+            episode = self.quality_marks.setdefault(flag, dict(since=time.time() - lookback - delay,
+                                                               marked=set(), interval=interval))
             if latest not in episode['marked']:
                 continued = latest - 1 in episode['marked']
                 episode['marked'].add(latest)
                 c.emitter.emit(SegmentQualityWarningEvent(segment_index=latest,flag=flag,
-                    suspected_start_time=episode['since'], continued=continued))
+                    suspected_start_time=episode['since'], continued=continued,
+                    generation_id=c.current_generation_id, static_interval=interval))
 
     def watchdog_snapshot(self):
         c=self.c

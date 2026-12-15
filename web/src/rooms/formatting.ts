@@ -7,6 +7,7 @@ export const DEFAULT_MESSAGE_TYPES: CompanionEventType[] = [
   'light_gift',
   'social',
   'fansclub',
+  'thousand_milestone',
 ]
 
 export const ALL_MESSAGE_TYPES: CompanionEventType[] = [
@@ -16,6 +17,7 @@ export const ALL_MESSAGE_TYPES: CompanionEventType[] = [
   'light_gift',
   'social',
   'fansclub',
+  'thousand_milestone',
   'member',
 ]
 
@@ -27,6 +29,7 @@ const EVENT_LABELS: Record<CompanionEventType, string> = {
   member: '进场',
   social: '关注/分享',
   fansclub: '粉丝团',
+  thousand_milestone: '千钻达标',
 }
 
 const EVENT_TAG_TYPES: Record<CompanionEventType, 'primary' | 'success' | 'warning' | 'danger' | 'info'> = {
@@ -37,6 +40,7 @@ const EVENT_TAG_TYPES: Record<CompanionEventType, 'primary' | 'success' | 'warni
   member: 'info',
   social: 'success',
   fansclub: 'danger',
+  thousand_milestone: 'warning',
 }
 
 const pad = (n: number) => String(n).padStart(2, '0')
@@ -72,14 +76,25 @@ export function fmtSegmentOffset(ref: SegmentRef | null | undefined): string {
   return `${ref.file_name} · 约${clock}`
 }
 
-export function fmtUserDisplay(user: RoomUserInfo | null | undefined): string {
+export function fmtUserDisplay(user: Partial<RoomUserInfo> | null | undefined): string {
   if (!user) return '未知观众'
-  if (user.mystery_man === 2) return '神秘人'
-  if (user.nickname) return user.nickname
-  if (user.desensitized_nickname) return user.desensitized_nickname
+  const name = user.nickname?.trim()
+  const display = user.display_name?.trim() || (user.mystery_man === 2 ? '神秘人' : '')
+  if (display) {
+    const masked = /[*＊]{2,}|^[*＊]+$|^匿名用户$|^神秘人(?:[一二三四五六七]阶|[0-9]+)?$/.test(display)
+      || (/^dou[0-9]+$/.test(display) && (user.id_placeholder || user.hidden || user.mystery_man === 2))
+    return name && name !== display && (masked || user.mystery_man === 2 || user.hidden)
+      ? `${display}（${name}）` : display
+  }
   const uid = user.uid?.trim()
-  if (uid && !['0', '-1', '111111'].includes(uid)) return `UID:${uid}`
-  return '未知观众'
+  return name || user.desensitized_nickname?.trim() ||
+    (uid && /^[0-9]+$/.test(uid) && !/^0+$|^111111$/.test(uid) ? `UID:${uid}` : '未知观众')
+}
+
+export function fmtLevels(user?: Partial<RoomUserInfo> | null): string {
+  const fan = user?.fans_club_level
+  const pay = user?.pay_grade_level
+  return [fan && fan > 0 ? `团 ${fan}` : '', pay && pay > 0 ? `荣耀 ${pay}` : ''].filter(Boolean).join(' · ')
 }
 
 export function fmtGiftSummary(giftName: string | null | undefined, summary: GiftSummary | null | undefined): string {

@@ -1,0 +1,257 @@
+"""伴随摘要的后台增量批次。消息写入和 WS 回执均不进入此模块。"""
+from __future__ import annotations
+
+from contextlib import closing
+import json
+import os
+import threading
+import tempfile
+from pathlib import Path
+from uuid import uuid4
+
+from .message_log import parse_line
+from .visitors import MILESTONES, VISITORS, as_profile, book_path, connect, observe
+
+WRITE_BATCH = threading.Lock()
+BATCH_BYTES = 512 * 1024
+BATCH_ROWS = 512
+SOURCES = ("messages.jsonl", "rank_thousand_history.jsonl", "rank_34_history.jsonl")
+LATEST = ("rank_thousand_latest.json", "rank_34_latest.json")
+
+
+def stamp(path):
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return [0, 0, 0]
+    if path.resolve() != path or not path.is_file():
+        raise ValueError("伴随源文件路径不符")
+    return [stat.st_ino, stat.st_size, stat.st_mtime_ns]
+
+
+def _line(item):
+    return (json.dumps(item, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+
+
+def _milestone(record, user):
+    fields = ("uid", "sec_uid", "webcast_uid", "nickname", "hidden", "mystery_man", "id_placeholder",
+              "desensitized_nickname", "fans_club_level", "pay_grade_level")
+    return _line(dict(message_id=record.get("message_id"), received_at=record["received_at"],
+                      milestone_no=record["detail"]["milestone_no"],
+                      **{k: user[k] for k in fields if k in user}))
+
+
+def _side_path(root, state):
+    name = state.get("rebuild")
+    if not name:
+        return root / MILESTONES
+    if len(name) != 32 or not all(c in "0123456789abcdef" for c in name):
+        raise ValueError("补录代次无效")
+    return root / (".milestones-" + name + ".tmp")
+
+
+def _advance(db, root, state, anchor, room, final, current):
+    """每次事务一个批次。只发布已提交前缀，崩溃恢复时原始输入始终只读。"""
+    if state and state.get("owner") != [anchor, room]:
+        raise ValueError("游客工作库归属不符")
+    files = state.setdefault("sources", {})
+    extra = _side_path(root, state)
+    side = stamp(extra)
+    prior = state.get("side", [0, 0, 0])
+    # 上次已替换成功但尚未提交发布结果。
+    if state.get("rebuild") and not side[0] and prior[0] and stamp(root / MILESTONES) == prior:
+        state.pop("rebuild")
+        extra = root / MILESTONES
+        side = prior
+    replaced = any(files[name][0] and (files[name][0] != current[name][0]
+                   or files[name][1] > current[name][1]
+                   or (files[name][1] == current[name][1] and files[name] != current[name]))
+                   for name in SOURCES if name in files)
+    if (replaced or side[1] < prior[1] or side[0] != prior[0]
+            or (side[1] == prior[1] and side != prior)):
+        # 续播、合并目录或来源被换代时，从本场原档分批派生到新文件。
+        # 旧代已提交前缀保持可读，绝不截短旧代或身份不明的文件。
+        db.execute("DELETE FROM visitor")
+        state.clear()
+        files = state.setdefault("sources", {})
+        if side[0] or (root / MILESTONES).exists():
+            state["rebuild"] = uuid4().hex
+            state["old_side"] = stamp(root / MILESTONES)
+        extra = _side_path(root, state)
+        side = prior = [0, 0, 0]
+    if side[1] > prior[1]:
+        if not prior[0] or side[0] != prior[0]:
+            raise ValueError("无法核实副档写入代次")
+        with extra.open("r+b") as stream:
+            if os.fstat(stream.fileno()).st_ino != prior[0]:
+                raise ValueError("副档已替换")
+            stream.truncate(prior[1])
+        side = stamp(extra)
+    state["owner"] = [anchor, room]
+    state["side"] = side
+    state.setdefault("visitor_count", 0)
+    additions = bytearray()
+    seen_batch = set()
+    for name in (*SOURCES, *LATEST):
+        actual = current[name]
+        old = files.get(name, [0, 0, 0])
+        if old == actual:
+            continue
+        state.pop("published", None)
+        if not actual[1]:
+            files[name] = actual
+            continue
+        latest = name in LATEST
+        offset = 0 if latest else old[1]
+        with (root / name).open("rb") as stream:
+            stream.seek(offset)
+            for _ in range(BATCH_ROWS if name == SOURCES[0] else 1):
+                start = stream.tell()
+                if start >= actual[1]:
+                    break
+                limit = BATCH_BYTES if name == SOURCES[0] else 8 * 1024 * 1024
+                size = min(actual[1] - start, limit + 1)
+                line = stream.read(size) if latest else stream.readline(size)
+                if len(line) > limit:
+                    raise ValueError("伴随单行过大，尚未封口")
+                if not line.endswith(b"\n"):
+                    if final:
+                        raise ValueError("伴随源文件尾行不完整")
+                    stream.seek(start)
+                    break
+                if start > offset and stream.tell() - offset > BATCH_BYTES:
+                    stream.seek(start)
+                    break
+                if name == SOURCES[0]:
+                    record = parse_line(line)
+                    if not record or record.get("room_id") not in (None, room):
+                        state["invalid_rows"] = state.get("invalid_rows", 0) + 1
+                        continue
+                    user = record.get("sender")
+                    if isinstance(user, dict):
+                        if record["event_type"] == "thousand_milestone":
+                            additions.extend(_milestone(record, user))
+                            state["milestone_count"] = state.get("milestone_count", 0) + 1
+                        # 同一帧时间相同的重复观察只查一次。达标原行仍全部保留。
+                        observation = (record["received_at"], *user.items())
+                        if observation not in seen_batch:
+                            seen_batch.add(observation)
+                            state["visitor_count"] += observe(db, user, record["received_at"], anchor)
+                else:
+                    rank = json.loads(line)
+                    if not isinstance(rank, dict):
+                        raise ValueError("榜单内容无效")
+                    at = rank.get("last_checked_at" if latest else "observed_at")
+                    entries = rank.get("entries")
+                    if type(at) not in (int, float) or not isinstance(entries, list) or len(entries) > 2000:
+                        raise ValueError("榜单行数超限")
+                    cursor = state.get("rank", {})
+                    index = cursor.get("index", 0) if cursor.get("source") == [name, start, actual[0]] else 0
+                    used = 0
+                    for entry in entries[index:index + BATCH_ROWS]:
+                        size = len(_line(entry))
+                        if used + size > BATCH_BYTES:
+                            if not used:
+                                raise ValueError("榜单单行超限")
+                            break
+                        used += size
+                        if not isinstance(entry, dict):
+                            raise ValueError("榜单条目无效")
+                        state["visitor_count"] += observe(db, entry, at, anchor)
+                        index += 1
+                    if index < len(entries):
+                        state["rank"] = dict(source=[name, start, actual[0]], index=index)
+                        stream.seek(start)
+                    else:
+                        state.pop("rank", None)
+            files[name] = [actual[0], stream.tell(), actual[2]]
+        if additions:
+            with extra.open("ab") as output:
+                output.write(additions)
+                output.flush()
+                os.fsync(output.fileno())
+            state["side"] = stamp(extra)
+        return any(files.get(n, [0, 0, 0]) != v for n, v in current.items()) and (files[name][1] > offset or "rank" in state)
+    return False
+
+
+def _export(db, directory, state, current):
+    dest = directory / VISITORS
+    if state.get("published") and stamp(dest) == state["published"]:
+        return
+    fd, name = tempfile.mkstemp(dir=directory, prefix=".visitors-", suffix=".tmp")
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            exported = 0
+            for row in db.execute("SELECT * FROM visitor ORDER BY id"):
+                out.write(_line({"version": 1, **as_profile(row)}))
+                exported += 1
+            if exported != state["visitor_count"]:
+                raise ValueError("游客导出条数不符")
+            out.flush()
+            os.fsync(out.fileno())
+        if (not current() or stamp(directory / MILESTONES) != state["side"]
+                or any(stamp(directory / n) != state["sources"].get(n, [0, 0, 0]) for n in (*SOURCES, *LATEST))):
+            raise ValueError("游客封口期间源文件或归属改变")
+        state["published"] = stamp(tmp)
+        with db:
+            _save(db, state)
+        if not current():
+            raise ValueError("游客写入代次已变化")
+        os.replace(tmp, dest)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _save(db, state):
+    db.execute("INSERT OR REPLACE INTO progress VALUES(1,?)", (json.dumps(state),))
+
+
+def advance(directory, data_dir, token, anchor, room, *, final=False, current=lambda: True, single=False):
+    """每批释放写权。直播时可主动让位，封口只处理已确认归属的本场文件。"""
+    path = book_path(data_dir, token)
+    # 追赶积压时复用连接和已编译语句，每批事务结束归还全局写权。
+    with WRITE_BATCH:
+        connection = connect(path)
+    with closing(connection) as db:
+        while True:
+            with WRITE_BATCH:
+                if not current():
+                    raise ValueError("写者已切换")
+                raw = db.execute("SELECT state FROM progress WHERE id=1").fetchone()
+                state = json.loads(raw[0]) if raw else {}
+                sources = {name: stamp(directory / name) for name in (*SOURCES, *LATEST)}
+                with db:
+                    again = _advance(db, directory, state, anchor, room, final, sources)
+                    if not current():
+                        raise ValueError("写者已切换")
+                    if not raw or json.dumps(state) != raw[0]:
+                        _save(db, state)
+                if again and (not single or final):
+                    continue
+                if not again and state.get("rebuild"):
+                    tmp = _side_path(directory, state)
+                    dest = directory / MILESTONES
+                    if not current() or stamp(dest) != state["old_side"]:
+                        raise ValueError("副档已换代")
+                    if not tmp.exists():
+                        tmp.touch(exist_ok=False)
+                    os.replace(tmp, dest)
+                    state.pop("rebuild")
+                    state.pop("old_side")
+                    state["side"] = stamp(dest)
+                    with db:
+                        _save(db, state)
+                count = state["visitor_count"]
+                if final:
+                    if state.get("invalid_rows"):
+                        raise ValueError("伴随数据含无效行，请核对原档")
+                    _export(db, directory, state, current)
+                side = [0, 0, 0] if state.get("rebuild") else state["side"]
+                return dict(visitor_generation=token, visitors_sealed=final, visitor_count=count,
+                            visitor_pending=bool(again), visitor_incomplete=bool(state.get("invalid_rows") or
+                                (not again and any(state["sources"].get(n, [0, 0, 0]) != v for n, v in sources.items()))),
+                            visitor_sources=state["sources"],
+                            milestone_count=state.get("milestone_count", 0) if side[1] else 0,
+                            milestone_length=side[1], milestone_stamp=side, visitor_stamp=state.get("published"))
