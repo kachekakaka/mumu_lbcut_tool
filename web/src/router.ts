@@ -19,6 +19,7 @@ export const router = createRouter({
     { path: '/uploads', component: () => import('./views/UploadsView.vue'), meta: { uploadPage: 'overview' } },
     { path: '/uploads/works/:workId?', component: () => import('./views/UploadsView.vue'), meta: { uploadPage: 'works' } },
     { path: '/uploads/tasks/:taskId?', component: () => import('./views/UploadsView.vue'), meta: { uploadPage: 'tasks' } },
+    { path: '/uploads/batches/:batchId', component: () => import('./views/UploadsView.vue'), meta: { uploadPage: 'batches' } },
     { path: '/:rest(.*)', redirect: '/' },
   ],
 })

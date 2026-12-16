@@ -175,7 +175,7 @@ def _advance(db, root, state, anchor, room, final, current):
     return False
 
 
-def _export(db, directory, state, current):
+def _export(db, directory, state, current, before_publish):
     dest = directory / VISITORS
     if state.get("published") and stamp(dest) == state["published"]:
         return
@@ -199,6 +199,8 @@ def _export(db, directory, state, current):
             _save(db, state)
         if not current():
             raise ValueError("游客写入代次已变化")
+        if before_publish:
+            before_publish()
         os.replace(tmp, dest)
     finally:
         tmp.unlink(missing_ok=True)
@@ -208,7 +210,8 @@ def _save(db, state):
     db.execute("INSERT OR REPLACE INTO progress VALUES(1,?)", (json.dumps(state),))
 
 
-def advance(directory, data_dir, token, anchor, room, *, final=False, current=lambda: True, single=False):
+def advance(directory, data_dir, token, anchor, room, *, final=False, current=lambda: True, single=False,
+            before_publish=None):
     """每批释放写权。直播时可主动让位，封口只处理已确认归属的本场文件。"""
     path = book_path(data_dir, token)
     # 追赶积压时复用连接和已编译语句，每批事务结束归还全局写权。
@@ -237,6 +240,8 @@ def advance(directory, data_dir, token, anchor, room, *, final=False, current=la
                         raise ValueError("副档已换代")
                     if not tmp.exists():
                         tmp.touch(exist_ok=False)
+                    if before_publish:
+                        before_publish()
                     os.replace(tmp, dest)
                     state.pop("rebuild")
                     state.pop("old_side")
@@ -247,7 +252,7 @@ def advance(directory, data_dir, token, anchor, room, *, final=False, current=la
                 if final:
                     if state.get("invalid_rows"):
                         raise ValueError("伴随数据含无效行，请核对原档")
-                    _export(db, directory, state, current)
+                    _export(db, directory, state, current, before_publish)
                 side = [0, 0, 0] if state.get("rebuild") else state["side"]
                 return dict(visitor_generation=token, visitors_sealed=final, visitor_count=count,
                             visitor_pending=bool(again), visitor_incomplete=bool(state.get("invalid_rows") or

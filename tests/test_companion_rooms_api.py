@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -643,20 +644,22 @@ def test_room_messages_filtering_user_key_time_window_collapse_and_segment_ref(t
 def rank_room(tmp_path):
     store, media, client = _setup_app(tmp_path)
     try:
-        def create(rid="7100"):
-            tid = _add_live_target(store, rid, rid, "u6", "榜单主播", rid, 1000, live=False)
+        def create(rid="7100", *, live=False):
+            uid = "106" if live else "u6"
+            tid = _add_live_target(store, rid, rid, uid, "榜单主播", rid, 1000, live=live)
             # 只读接口夹具也覆盖已有空档案，写者本身不预建目录。
             (media / "榜单主播" / rid / "伴随数据").mkdir(parents=True)
             writer = CompanionArchiveWriter(
-                recording_root=media, room_id=rid, session_key=f"room:{rid}", anchor_uid="u6",
+                recording_root=media, room_id=rid, session_key=f"room:{rid}", anchor_uid=uid,
                 web_rid=rid, nickname="榜单主播", formal_session_dir=media / "榜单主播" / rid, started_at=1000,
             )
-            writer.write_meta(state="finished", ended_at=2000)
+            state = "collecting" if live else "finished"
+            writer.write_meta(state=state, ended_at=None if live else 2000)
             with store.transaction() as db:
                 db.execute("""INSERT INTO companion_sessions
                     (target_id,session_key,room_id,anchor_uid,web_rid,state,directory,updated_at)
-                    VALUES(?,?,?,?,?,'finished',?,?)""",
-                    (tid, f"room:{rid}", rid, "u6", rid, str(writer.directory), 2000))
+                    VALUES(?,?,?,?,?,?,?,?)""",
+                    (tid, f"room:{rid}", rid, uid, rid, state, str(writer.directory), 2000))
 
             def get(path, **params):
                 response = client.get(f"/api/companion/rooms/{tid}/{rid}/{path}", params=params)
@@ -669,6 +672,51 @@ def rank_room(tmp_path):
         yield create
     finally:
         store.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 打开的普通读句柄阻止替换")
+def test_meta_replace_waits_for_windows_reader(rank_room, monkeypatch):
+    from types import SimpleNamespace
+    from src.companion import archive_writer
+    writer, get = rank_room(live=True)
+    writer.append_messages([_msg("chat", 1001, uid="42")])
+    writer.write_meta(state="collecting")
+    meta = writer.directory / "meta.json"
+    writer.append_messages([_msg("chat", 1002, uid="43")])
+    waits = []
+    with meta.open("rb") as previous:
+        def release(delay):
+            waits.append(delay)
+            assert json.load(previous)["message_count"] == 1
+            previous.close()
+
+        # 用真实文件句柄阻挡首次替换。只接管退避时钟，避免按调度时机猜测读者何时关闭。
+        monkeypatch.setattr(archive_writer, "time", SimpleNamespace(monotonic=lambda: sum(waits), sleep=release))
+        writer.write_meta(state="collecting")
+    assert waits == [.01] and json.loads(meta.read_bytes())["message_count"] == 2
+    assert get("messages")["total"] == 2 and not list(meta.parent.glob("*.tmp"))
+
+
+def test_live_room_list_retries_missing_meta_on_next_read(rank_room, monkeypatch):
+    writer, get = rank_room(live=True)
+    writer.append_messages([_msg("chat", 1001, uid="42")])
+    writer.write_meta(state="collecting")
+    meta = writer.directory / "meta.json"
+    read = Path.read_text
+    attempts = []
+
+    def unavailable_once(path, *args, **kwargs):
+        if path == meta:
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise PermissionError(13, "busy")
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", unavailable_once)
+    first = get.reader.list_rooms()["items"][0]
+    assert first["is_live"] and first["message_count"] == 1 and first["started_at"] == 2000
+    assert get.reader.list_rooms()["items"][0]["started_at"] == 1000
+    assert len(attempts) == 2
 
 
 def test_replayed_messages_keep_first_time_and_original_sequence(rank_room):

@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import stat
 import tempfile
+import unicodedata
 from src.temp_cleanup import discard_temp
 
 import yaml
@@ -38,6 +39,53 @@ def file_snapshot(path, root):
 
 def version(content):
     return blake2b(content, digest_size=32).hexdigest()
+
+
+def baidu_path(raw):
+    """与上传平台 normalize_baidu_remote_path 一致。父目录允许为根。"""
+    if not isinstance(raw, str) or raw != raw.strip() or not raw.startswith("/") or "//" in raw:
+        raise BridgeError("invalid_directory", "网盘父目录应以 / 开头，不能有连续斜杠或首尾空白", 422)
+    if raw == "/":
+        return raw
+    parts = unicodedata.normalize("NFC", raw.removesuffix("/")).split("/")[1:]
+    for part in parts:
+        if (part in ("", ".", "..") or any(c in '\\:*?"<>|' or ord(c) < 32 or ord(c) == 127 for c in part)
+                or any(0xd800 <= ord(c) <= 0xdfff for c in part) or len(part.encode("utf-16-le")) > 510):
+            raise BridgeError("invalid_directory", "网盘路径含无效字符、父级引用或超长目录名", 422)
+    return "/" + "/".join(parts)
+
+
+def baidu_manifest(root, work_id, binding, videos, companions):
+    parent = baidu_path(binding["parent"])
+    remote = baidu_path(parent.rstrip("/") + "/" + root.name)
+    paths = [remote]
+    directories = []
+    if companions:
+        directories.append(dict(id="companion", relative_path="伴随数据"))
+        paths.append(baidu_path(remote + "/伴随数据"))
+    seen = {p.casefold() for p in paths}
+    assets, files = [], []
+    for name in [*videos, *companions]:
+        if "/" in name or name.endswith((" ", ".")):
+            raise BridgeError("invalid_path", "素材文件名不合法")
+        relative = "伴随数据/" + name if name in companions else name
+        cloud = baidu_path(remote + "/" + relative)
+        if cloud.casefold() in seen:
+            raise BridgeError("invalid_path", "网盘文件或目录同名，请核对整场")
+        seen.add(cloud.casefold())
+        source = f"网盘交付/{work_id}/{relative}" if name in companions else name
+        code = f"f{len(files)+1}"
+        assets.append(dict(id=code, path=source))
+        files.append(dict(asset=code, relative_path=cloud[len(remote)+1:]))
+    target = dict(platform="baidu", account=binding["account"]["id"], enabled=True,
+                  options=dict(remote_directory=remote, conflict_policy="fail"))
+    manifest = dict(version=2, work=dict(id=work_id, ready=True, title=root.name), assets=dict(files=assets),
+                    upload_units=[dict(id="recording", mode="file_set", files=files,
+                                       directories=directories, targets=[target])])
+    content = yaml.safe_dump(manifest, allow_unicode=True, sort_keys=False).encode("utf8")
+    if len(content) > 1024**2:
+        raise BridgeError("invalid_manifest", "网盘清单超过 1 MiB")
+    return content, paths
 
 
 def manifest_for(root, work_id, frozen):

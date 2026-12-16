@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { request } from '../api/segmentUploads'
 import type { UploadAccount } from '../api/segmentUploads'
 import { fmtTime } from '../format'
 import UploadPanel from './UploadPanel.vue'
 import SessionChoicePanel from './SessionChoicePanel.vue'
+import BaiduSettings from './BaiduSettings.vue'
 
 interface Settings {
   enabled: boolean
@@ -15,7 +16,23 @@ interface Settings {
   preview: { session_key: string | null; frozen: boolean; cancelled: boolean; clip_count: number }
   problem?: string
 }
+interface BaiduDelivery {
+  id: string
+  version: number
+  phase: string
+  batch_id: string | null
+  reason: string | null
+  notice: string | null
+  logical: number | null
+  copied: number | null
+  cleanup_error: string | null
+  terminal?: boolean
+  can_close: boolean
+  issues: { id: string; status: string }[]
+  counts: Record<string, number>
+}
 interface Session {
+  baidu?: BaiduDelivery | null
   session_key: string
   started_at: number
   title: string | null
@@ -49,6 +66,11 @@ const saving = ref(false)
 const accountsOpen = ref(false)
 const error = ref('')
 const statusError = ref('')
+const closing = ref('')
+const cloudStates: Record<string, string> = {
+  recording: '录制中', waiting: '等待交付', prepared: '已准备', sending: '确认受理中', tracking: '平台已受理',
+  paused: '已暂停', review: '待核对', cancelled: '已作废', closed: '人工结案', succeeded: '全部成功',
+}
 let generation = 0
 let timer: ReturnType<typeof setInterval> | undefined
 let statusGeneration = -1
@@ -77,6 +99,27 @@ function sessionStatusLabel(row: Session): string {
 
 function recoverMessage(cause: unknown) {
   return cause instanceof Error ? cause.message : '本机投稿服务未响应'
+}
+
+async function closeCloud(item: BaiduDelivery) {
+  if (closing.value || !item.can_close) return
+  const current = generation
+  closing.value = item.id
+  try {
+    await ElMessageBox.confirm('请确认已核实批次 ' + item.batch_id +
+      ' 的异常，不再重试。请勿在其他窗口同时重提。核实结束后将释放快照，原录像和档案保留。', '核实结案',
+      { type: 'warning', confirmButtonText: '确认不再重试', cancelButtonText: '保留快照' })
+    if (current !== generation) return
+    await request(path.value + '/baidu-deliveries/' + item.id + '/close',
+      { confirmed: true, version: item.version }, 90000)
+    if (current !== generation) return
+    ElMessage.success('已人工结案，释放前会再次核对引用')
+    await loadSessions()
+  } catch (cause) {
+    if (current === generation && cause instanceof Error) ElMessage.error(cause.message)
+  } finally {
+    closing.value = ''
+  }
 }
 
 async function loadSessions() {
@@ -185,7 +228,7 @@ onUnmounted(() => { clearInterval(timer); generation++ })
 </script>
 
 <template>
-  <el-dialog v-model="model" :title="(choosing ? '本场录像 · ' : '自动投稿 · ') + nickname" width="min(720px, 96vw)" destroy-on-close>
+  <el-dialog v-model="model" :title="(choosing ? '本场录像 · ' : '自动投稿与网盘 · ') + nickname" width="min(870px, 96vw)" destroy-on-close>
     <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon />
     <SessionChoicePanel v-if="choosing" :path="path" :session-key="choosing" :accounts="settings?.accounts ?? []"
       :deployment="settings?.deployment" @close="returnToList" @refresh="refreshAccounts" />
@@ -193,7 +236,7 @@ onUnmounted(() => { clearInterval(timer); generation++ })
     <div v-loading="loading">
       <template v-if="settings">
         <el-form label-position="top" @submit.prevent="save">
-          <el-form-item label="自动投稿">
+          <el-form-item label="B 站自动投稿">
             <el-switch v-model="enabled" :disabled="saving" aria-label="自动投稿" />
           </el-form-item>
           <el-form-item v-if="settings.saved" label="已保存账号">
@@ -226,6 +269,7 @@ onUnmounted(() => { clearInterval(timer); generation++ })
         </el-form>
       </template>
     </div>
+    <BaiduSettings v-if="model" :path="path" @saved="loadSessions" @manage="accountsOpen = true" />
     <h3>最近场次</h3>
     <div class="pages">
       <el-checkbox v-model="review" @change="page(0)">只看待核对</el-checkbox>
@@ -240,7 +284,7 @@ onUnmounted(() => { clearInterval(timer); generation++ })
           <el-button v-if="row.can_choose" link type="primary" @click="choosing = row.session_key">选择录像</el-button>
         </template>
       </el-table-column>
-      <el-table-column label="交付结果" min-width="150">
+      <el-table-column label="B 站交付结果" min-width="150">
         <template #default="{ row }">
           <div>{{ sessionStatusLabel(row) }}<template v-if="row.observed === 'UNCERTAIN'"> · 平台待核验</template></div>
           <router-link v-if="row.task_id" :to="'/uploads/tasks/' + row.task_id">查看任务</router-link>
@@ -252,6 +296,27 @@ onUnmounted(() => { clearInterval(timer); generation++ })
           <details v-if="row.excluded?.length"><summary>查看未选录像</summary>
             <div v-for="item in row.excluded" :key="item.number">{{ String(item.number).padStart(3, '0') }} · {{ item.reason }}</div>
           </details>
+        </template>
+      </el-table-column>
+      <el-table-column label="百度网盘" min-width="200">
+        <template #default="{ row }">
+          <template v-if="row.baidu">
+            <strong>{{ cloudStates[row.baidu.phase] || row.baidu.phase }}</strong>
+            <router-link v-if="row.baidu.batch_id" :to="'/uploads/batches/' + row.baidu.batch_id"> 查看批次</router-link>
+            <div class="muted">{{ row.baidu.reason }}</div>
+            <div class="warn-text">{{ row.baidu.notice }}</div>
+            <div v-if="row.baidu.logical">快照 {{ row.baidu.logical.toLocaleString() }} 字节，
+              实际复制 {{ (row.baidu.copied ?? 0).toLocaleString() }} 字节</div>
+            <div class="warn-text">{{ row.baidu.cleanup_error }}</div>
+            <details v-if="Object.keys(row.baidu.counts).length">
+              <summary>查看结果 · 异常 {{ row.baidu.issues.length }} 项</summary>
+              <div v-for="(count, state) in row.baidu.counts" :key="state">{{ state }} × {{ count }}</div>
+              <div v-for="issue in row.baidu.issues" :key="issue.id">{{ issue.status }} · {{ issue.id }}</div>
+            </details>
+            <el-button v-if="row.baidu.can_close" link type="warning" :disabled="!!closing"
+              :loading="closing === row.baidu.id" @click="closeCloud(row.baidu)">核实结案并释放快照</el-button>
+          </template>
+          <span v-else class="muted">未安排</span>
         </template>
       </el-table-column>
     </el-table>

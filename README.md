@@ -2,7 +2,7 @@
 
 本项目用于在 MuMu 上长期无人值守录播。命令行和网页控制台通过 HTTP 查询和控制任务。调度器用 SQLite 保存任务，负责开下播查询、去重排队、实例分配和后台验片。单路录制进程（Worker）负责进房核验、持续采集、[故障恢复](docs/设计说明.md#原任务续录冷却与退出退避规则)和切片交接。
 
-在录制机控制台可以给主播启用整场自动投稿，也可以从切片页预览并确认单片上传。[整场投稿](docs/运行说明.md#在主播页启用自动投稿) · [手动安排单片](docs/运行说明.md#在切片页手动安排上传)
+在录制机控制台可以分别给主播启用 [B 站整场投稿](docs/运行说明.md#在主播页启用自动投稿)和[百度网盘自动上传](docs/运行说明.md#在主播页设置百度网盘)，也可以从切片页[手动安排单片](docs/运行说明.md#在切片页手动安排上传)。
 
 运行环境：Windows、Python 3.11、MuMu、scrcpy（含 PR #7180 补丁），以及固定的 Gyan FFmpeg/ffprobe 9.0.2 full build。工具部署见 [运行说明](docs/运行说明.md#源码环境与部署)。Python 运行依赖见 `requirements.txt`，测试依赖见 `requirements-test.txt` 和 [测试入口](tests/README.md)。
 
@@ -52,6 +52,7 @@ Windows x64 整合包解压后双击「启动MuMu.cmd」，首次选择工作目
 | 工作目录 `upload-platform/` | 整合包上传端的数据库、引擎私有状态和上传日志，由上传端管理 |
 | 工作目录 `recordings/` 或指定的录像根 | `_录制中/` 保存采集台账和过程媒体，已归档录像在 `<主播>/<场次>/`。中断文件的去向见[场次目录决定](docs/adr/0023-recording-workspace-and-session-directories.md) |
 | 正式录像的场次目录 | 安排投稿时生成整场 `upload.yaml` 或手动单片 `投稿/<片号>/upload.yaml`，两者引用本场原视频 |
+| 场次内的 `网盘交付/<作品号>/` | 百度独立的 `upload.yaml` 和本次交付所需的伴随快照。视频直接引用正式成片。请勿手工清理仍在排队或待核对的快照 |
 | `%LOCALAPPDATA%\MuMuLBCut` | 同一 Windows 用户共享的便携启动锁和实例锁 |
 | `../mumu_lbcut_tool_dev/runtime-console/` | 旧版调度与安排数据，保留原目录 |
 | `../mumu_lbcut_tool_dev/runtime/` | 保留旧运行数据及共享实例锁；新服务不读取旧库、不迁移或覆盖已有数据库 |

@@ -12,7 +12,7 @@ import uuid
 from src.companion.config import load_companion_config
 from src.mvp.room_resolver import ResolvedRoom
 from src.worker.room_locator import valid_identity_id
-from . import session_ledger
+from . import baidu_ledger, session_ledger
 from . import recording_archive
 from . import recording_tail, quality_decisions
 
@@ -605,10 +605,11 @@ class Store:
         if original and original["arrangement_id"]:
             session_ledger.record_reopen(db, key, now)
             session = "room:" + t["room_id"] + ":" + uuid.uuid4().hex
+            baidu_ledger.split(db, key, (target_id, session))
             db.execute("""UPDATE targets SET session_key=?,record_session_key=?,control_revision=control_revision+1
                 WHERE id=?""", (session, session, target_id))
         else:
-            session_ledger.reopen(db, key, now)
+            session_ledger.reopen(db, key, now, scan=getattr(self, "scan_interval", 30))
         return session
 
     def create_pending(self, target_id: str, now: float) -> str | None:
@@ -860,6 +861,9 @@ class Store:
         session_ledger.invalidate_check(db,key)
         sent = db.execute("SELECT sent FROM deliveries WHERE id=?",(session["arrangement_id"],)).fetchone()
         note = "迟到的身份冲突，请核对本场录像"
+        baidu = baidu_ledger.delivery(db, key)
+        if baidu and baidu["phase"] not in ("cancelled", "closed"):
+            baidu_ledger.withdraw(db, baidu, "review", note)
         if sent and sent[0]:
             note += "，仅查询原单"
         db.execute("""UPDATE recording_sessions SET problem=?,status=CASE WHEN status='delivered'
@@ -1193,6 +1197,10 @@ class Store:
                 db.execute("""INSERT INTO companion_settings(target_id,enabled,updated_at) VALUES(?,?,?)
                     ON CONFLICT(target_id) DO UPDATE SET enabled=excluded.enabled,updated_at=excluded.updated_at""",
                     (subject, int(payload["companion_enabled"]), now))
+                if payload["companion_enabled"]:
+                    db.execute("""UPDATE baidu_deliveries SET companion=1,version=version+1 WHERE target_id=?
+                        AND session_key=(SELECT session_key FROM targets WHERE id=? AND trusted_status='live')
+                        AND phase='recording' AND companion=0""", (subject, subject))
                 db.execute("UPDATE targets SET updated_at=? WHERE id=?", (now, subject))
             row_t = db.execute("""SELECT t.auto_record, COALESCE(cs.enabled, 0) AS companion_enabled
                 FROM targets t LEFT JOIN companion_settings cs ON cs.target_id=t.id WHERE t.id=?""", (subject,)).fetchone()

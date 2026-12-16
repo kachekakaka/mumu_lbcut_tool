@@ -124,7 +124,7 @@ class UploadPlatform:
     def __init__(self, *, transport=None):
         self.transport = transport
 
-    async def request(self, path, *, body=None, key=None, deployment=None, html=False, preview=False):
+    async def request(self, path, *, body=None, key=None, deployment=None, html=False, preview=False, baidu=False):
         headers = {"Accept-Encoding": "identity"}
         if path.startswith(API) and not path.startswith(API + "/submissions"):
             headers["X-Upload-Platform-Client"] = "cli-v1"
@@ -133,6 +133,8 @@ class UploadPlatform:
         if deployment:
             headers[DEPLOYMENT_HEADER] = deployment
         limit = PREVIEW_TIMEOUT if preview else REQUEST_TIMEOUT
+        if baidu and body is not None and path == API + "/submissions":
+            limit = 60
         clock = asyncio.get_running_loop().time
         cutoff = clock() + PREVIEW_TOTAL_TIMEOUT
         deadline = asyncio.timeout(limit)
@@ -158,7 +160,7 @@ class UploadPlatform:
                             raise BridgeError("panel_unavailable", "上传平台页面暂不可用", 503)
                         return None
                     reported = response.headers.get_list(DEPLOYMENT_HEADER)
-                    if deployment and reported and reported != [deployment]:
+                    if deployment and (reported or baidu) and reported != [deployment]:
                         raise BridgeError("binding", "上传平台部署已切换，请核对原单")
                     if response.headers.get("content-encoding", "identity") != "identity":
                         raise protocol()
@@ -191,8 +193,9 @@ class UploadPlatform:
         except (ValueError, RecursionError):
             raise protocol() from None
 
-    async def binding(self, expected=None):
-        data = await self.request(API + "/system/health")
+    async def binding(self, expected=None, *, baidu=False):
+        data = await self.request(API + "/system/health", **(
+            {"deployment": expected, "baidu": True} if baidu else {}))
         deployment = data.get("deployment_id")
         if not isinstance(deployment, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", deployment):
             raise BridgeError("binding", "上传平台未提供可核对的部署标识", 503)
@@ -203,11 +206,12 @@ class UploadPlatform:
         return deployment
 
     async def bound_request(self, deployment, path, **kwargs):
-        await self.binding(deployment)
+        checks = {"baidu": True} if kwargs.get("baidu") else {}
+        await self.binding(deployment, **checks)
         try:
             return await self.request(API + path, deployment=deployment, **kwargs)
         finally:
-            await self.binding(deployment)
+            await self.binding(deployment, **checks)
 
     async def accounts(self, deployment):
         data = await self.bound_request(deployment, "/accounts?view=summary")

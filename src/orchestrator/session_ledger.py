@@ -3,6 +3,8 @@
 import json
 import time
 
+from . import baidu_ledger
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS posting_settings (
@@ -75,11 +77,11 @@ CREATE TABLE IF NOT EXISTS session_failures(
 CREATE TABLE IF NOT EXISTS upload_media_checks(
  job_id TEXT,segment_index INTEGER,identity TEXT NOT NULL,PRIMARY KEY(job_id,segment_index)
 );
-"""
+""" + baidu_ledger.SCHEMA
 
 
 def first_segment(db, job_id, stamp, now, replay):
-    db.execute("""INSERT OR IGNORE INTO recording_sessions
+    inserted = db.execute("""INSERT OR IGNORE INTO recording_sessions
         (target_id,session_key,first_job_id,started_at,room_id,anchor_uid,nickname,web_rid,
          title_step,title_deadline,close_reason)
         SELECT j.target_id,j.session_key,j.id,?,a.room_id,a.anchor_uid,a.nickname,a.web_rid,?,?,
@@ -95,7 +97,10 @@ def first_segment(db, job_id, stamp, now, replay):
         FROM jobs j JOIN recording_admissions a ON a.job_id=j.id JOIN targets t ON t.id=j.target_id
         LEFT JOIN job_session_endings ending ON ending.job_id=j.id
         LEFT JOIN job_control_versions v ON v.job_id=j.id
-        WHERE j.id=?""", (stamp, 'opening_done' if replay else 'opening_wait', now + 30, job_id))
+        WHERE j.id=? RETURNING target_id,session_key""",
+        (stamp, 'opening_done' if replay else 'opening_wait', now + 30, job_id)).fetchone()
+    if inserted and not replay:
+        baidu_ledger.opened(db, tuple(inserted))
     db.execute("DELETE FROM job_session_endings WHERE job_id=?", (job_id,))
 
 
@@ -120,10 +125,11 @@ def unresolved(db, key):
 
 def archived(db, row, now, grace):
     key = row["target_id"], row["session_key"]
-    if db.execute("INSERT OR IGNORE INTO archive_times VALUES(?,?,?)",
-                  (row["job_id"], row["segment_index"], now)).rowcount:
+    added = db.execute("INSERT OR IGNORE INTO archive_times VALUES(?,?,?)",
+                       (row["job_id"], row["segment_index"], now)).rowcount
+    if added:
         invalidate_check(db, key)
-    close_session(db, *key, now=now, merge_grace_sec=grace)
+    close_session(db, *key, now=now, merge_grace_sec=grace, new_archive=bool(added))
 
 
 def clear_boundary(db, session):
@@ -147,7 +153,7 @@ def clear_boundary(db, session):
                 and 0 < (events[-1].get("capture_stopped_at") or 0) <= change["observed"])
 
 
-def gather_evidence(db, session, *, selection=False):
+def gather_evidence(db, session, *, selection=False, posting=True):
     """按任务首片及台账次序排列，验证完整性和 Worker 记录的身份。"""
     jobs = list(db.execute("""SELECT j.*,a.anchor_uid,a.room_id AS admitted_room
         FROM jobs j LEFT JOIN recording_admissions a ON a.job_id=j.id
@@ -156,7 +162,7 @@ def gather_evidence(db, session, *, selection=False):
             (SELECT MIN(s.started_at) FROM segments s WHERE s.job_id=j.id) NULLS LAST, j.rowid""",
                            (session['target_id'], session['session_key'])))
     issues, clips, paths = [], [], set()
-    if not selection and not session["arrangement_id"] and (reason := manual_reason(db, session)):
+    if posting and not selection and not session["arrangement_id"] and (reason := manual_reason(db, session)):
         issues.append(reason)
     previous = None
     for job in jobs:
@@ -164,6 +170,10 @@ def gather_evidence(db, session, *, selection=False):
         segments = list(db.execute("SELECT * FROM segments WHERE job_id=? ORDER BY segment_index", (job_id,)))
         if not segments and job['status'] == 'cancelled':
             continue
+        if not posting and (job["status"] not in ("finished", "finished_with_warnings") or not job["ended_at"]
+                            or job["stop_reason"] != "anchor_offline" or not segments
+                            or job["recording_root"] != session["recording_root"]):
+            issues.append(f"任务 {job_id} 未核实自然下播、退出或录像归属")
         if not job['collection_complete']:
             issues.append(f"任务 {job_id} 的 Worker 事件未收齐")
         proof = {}
@@ -196,6 +206,12 @@ def gather_evidence(db, session, *, selection=False):
             from . import segment_checks
             checked = segment_checks.get(db, (job_id, index))
             error = None
+            if not posting:
+                decoded = json.loads(checked["decoded"] or "{}") if checked else {}
+                if (not checked or checked["phase"] != "archived" or checked["status"] != "finished"
+                        or decoded.get("format") != "mp4" or decoded.get("has_video") is not True
+                        or "has_audio" not in decoded or decoded.get("duration", 0) <= 0):
+                    issues.append(f"{label} 缺少正式成片验片凭据")
             if checked and checked["phase"]:
                 # 待核对原件已经阻止交单，无需再报缺少正式成片。保留额外的归属或身份冲突。
                 error = segment_checks.proof_error(db, checked, archived=not review)
@@ -266,11 +282,12 @@ def record_reopen(db, key, now):
             short_break=excluded.short_break,reopened_count=reopened_count+1""", (now, now, *key))
 
 
-def reopen(db, key, now):
+def reopen(db, key, now, *, scan=30):
     session = db.execute("SELECT * FROM recording_sessions WHERE target_id=? AND session_key=?", key).fetchone()
     if not session or session["arrangement_id"] or (session["status"] == "recording" and not session["close_reason"]):
         return
     invalidate_check(db, key)
+    baidu_ledger.reopened(db, key, now, scan)
     record_reopen(db, key, now)
     db.execute("DELETE FROM session_end_times WHERE target_id=? AND session_key=?", key)
     db.execute("DELETE FROM session_merge_windows WHERE target_id=? AND session_key=?", key)
@@ -304,7 +321,7 @@ def promote_merge_window(db, target_id, session_key, *, now=None):
         WHERE target_id=? AND session_key=?""", (status, json.dumps(clips), problem, *key))
 
 
-def close_session(db, target_id, session_key, reason=None, *, now=None, merge_grace_sec=300):
+def close_session(db, target_id, session_key, reason=None, *, now=None, merge_grace_sec=300, new_archive=False):
     key = (target_id, session_key)
     if reason:
         saved = db.execute("""UPDATE recording_sessions SET
@@ -319,11 +336,18 @@ def close_session(db, target_id, session_key, reason=None, *, now=None, merge_gr
                 AND COALESCE(j.stop_reason,'') NOT IN ('manual_stop','anchor_offline','live_session_changed')""",
                        (reason, *key))
     session = db.execute("SELECT * FROM recording_sessions WHERE target_id=? AND session_key=?", key).fetchone()
-    if not session or session['status'] not in ('recording', 'waiting_archive') or not session['close_reason']:
+    if not session:
         return
+    closing = session['status'] in ('recording', 'waiting_archive') and session['close_reason']
     now_ts = time.time() if now is None else now
-    if session['close_reason'] == 'anchor_offline':
+    if closing and session['close_reason'] == 'anchor_offline':
         db.execute("INSERT OR IGNORE INTO session_end_times VALUES(?,?,?,?)", (*key, now_ts, merge_grace_sec))
+    if reason or session["close_reason"] or new_archive:
+        # 迟到的自然下播不能掩盖首片到达前已发生的手停、让位或强制换场。
+        effective = session["close_reason"] if reason in (None, "anchor_offline") else reason
+        baidu_ledger.schedule(db, key, effective or reason, new_archive=new_archive)
+    if not closing:
+        return
     if db.execute("""SELECT 1 FROM jobs WHERE target_id=? AND session_key=?
         AND status IN ('pending','starting','running','stopping','needs_reconcile')""", key).fetchone():
         return

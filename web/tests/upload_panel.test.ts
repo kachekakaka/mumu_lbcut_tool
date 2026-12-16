@@ -11,6 +11,33 @@ vi.mock('../src/api/segmentUploads', async original => ({
   request: vi.fn(),
 }))
 
+it('切换百度批次重建页面并丢弃旧请求，不发送 open-task', async () => {
+  const dep = 'a2817465-d30d-4d7f-8b15-f2f8f9106eb1'
+  const id = (n: number) => dep.slice(0, -1) + n
+  const panel = (n: number) => ({ deployment: dep, path: '/embed/app/batches/' + id(n) })
+  let finish!: (data: unknown) => void
+  vi.mocked(request).mockReset().mockResolvedValueOnce(panel(1))
+    .mockImplementationOnce(() => new Promise(resolve => { finish = resolve })).mockResolvedValueOnce(panel(3))
+  const view = mount(UploadPanel, { attachTo: document.body, props: { page: 'batches', batchId: id(1) },
+    global: { stubs: { ElAlert: true, ElButton: true } } })
+  try {
+    await flushPromises()
+    const old = view.get('iframe').element
+    const send = vi.spyOn(old.contentWindow!, 'postMessage')
+    await view.setProps({ batchId: id(2) })
+    await view.setProps({ batchId: id(3) })
+    await flushPromises()
+    finish(panel(2))
+    await flushPromises()
+    expect(request).toHaveBeenLastCalledWith('/panel?page=batches&batch_id=' + id(3))
+    expect(view.get('iframe').element).not.toBe(old)
+    expect(view.get('iframe').attributes('src')).toBe(PLATFORM_ORIGIN + panel(3).path + '?deployment=' + dep)
+    expect(send).not.toHaveBeenCalled()
+  } finally {
+    view.unmount()
+  }
+})
+
 it('切回时已就绪的 iframe 可立即操作并上报更新，核对失败则移除页面', async () => {
   const panel = { deployment: 'a2817465-d30d-4d7f-8b15-f2f8f9106eb1', path: '/embed/app/overview' }
   vi.mocked(request).mockResolvedValueOnce(panel)

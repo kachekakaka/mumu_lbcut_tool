@@ -22,24 +22,67 @@ THOUSAND_LATEST_FILE = "rank_thousand_latest.json"
 AUDIENCE34_HISTORY_FILE = "rank_34_history.jsonl"
 AUDIENCE34_LATEST_FILE = "rank_34_latest.json"
 META_FILE = "meta.json"
+_WINDOWS = os.name == "nt"
 
 
-def _atomic_write_json(path: Path, data: dict[str, Any], *, current=lambda: True, before_replace=None) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}-", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(text)
-            stream.flush()
-            os.fsync(stream.fileno())
-        if current():
-            if before_replace is not None:
-                before_replace()
+def _replace_json(tmp_path: Path, path: Path, current: Callable[[], bool]) -> None:
+    # 只重试同一份已刷盘的临时文件，不能重放榜单历史或再次推进序号。
+    deadline = None
+    for delay in (0.01, 0.02, 0.04, None):
+        try:
             os.replace(tmp_path, path)
-    finally:
-        discard_temp(tmp_path)
+            return
+        except OSError as exc:
+            code = getattr(exc, "winerror", None)
+            conflict = code in (5, 32, 33) or (code is None and isinstance(exc, PermissionError))
+            if not _WINDOWS or not conflict or delay is None:
+                raise
+            if deadline is None:
+                deadline = time.monotonic() + 0.1
+            if not current():
+                return
+            if time.monotonic() + delay > deadline:
+                raise
+            time.sleep(delay)
+            if not current():
+                return
+            if time.monotonic() >= deadline:
+                raise
+
+
+def _atomic_write_json(path: Path, data: dict[str, Any], *, current=lambda: True, before_replace=None,
+                       create_parent=True) -> None:
+    step = "mkdir"
+    try:
+        if create_parent:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        step = "serialize"
+        text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+        step = "mkstemp"
+        fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}-", suffix=".tmp")
+        tmp_path = Path(tmp_name)
+        try:
+            step = "write"
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(text)
+                step = "flush"
+                stream.flush()
+                step = "fsync"
+                os.fsync(stream.fileno())
+                step = "close"
+            step = "current"
+            if current():
+                if before_replace is not None:
+                    step = "before_replace"
+                    before_replace()
+                step = "replace"
+                _replace_json(tmp_path, path, current)
+            step = "cleanup"
+        finally:
+            discard_temp(tmp_path)
+    except Exception as exc:
+        exc.companion_step = step
+        raise
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:

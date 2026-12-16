@@ -12,14 +12,14 @@ from pathlib import Path
 import time
 from typing import Any, Callable
 
-from src.orchestrator import recording_archive, playback
+from src.orchestrator import baidu_ledger, recording_archive, playback
 
-from . import rank_health
+from . import archive_repair, rank_health
 from .visitor_archive import advance, stamp
 from .visitors import VISITORS, book_path
 from .account_gate import AccountGate, GateError
 from .archive_writer import (
-    COMPANION_SUBDIR, META_FILE, MESSAGES_FILE, CompanionArchiveWriter, FrameTiming, _atomic_write_json, _read_json,
+    META_FILE, MESSAGES_FILE, CompanionArchiveWriter, FrameTiming, _atomic_write_json, _read_json,
 )
 from .message_log import count_messages
 from .config import CompanionConfig, load_companion_config
@@ -89,7 +89,7 @@ BEGIN
  AND EXISTS (SELECT 1 FROM companion_sessions c WHERE c.target_id=j.target_id AND c.room_id=j.room_id)
  ON CONFLICT(target_id,room_id) DO UPDATE SET version=version+1,retry_at=0;
 END;
-"""
+""" + archive_repair.SCHEMA
 
 FINAL_RANK_TIMEOUT_SEC = 10.0
 SUMMARY_INTERVAL_SEC = 15.0
@@ -170,9 +170,12 @@ class _SessionRunner:
         self.visitor_error = None
         self._visitor_retry = 0.0
         self._registered = False
+        self._reopen_gap = None
         if resumed_gap is not None:
             now = manager.clock()
             self.writer.record_gap(resumed_gap[0], now, resumed_gap[1])
+            if resumed_gap[1] == "session_reopened":
+                self._reopen_gap = (resumed_gap[0], now)
         self.task: asyncio.Task[None] | None = None
 
     def current(self):
@@ -280,6 +283,18 @@ class _SessionRunner:
                     ),
                 )
                 visitor_key = (self.spec.target_id, self.spec.room_id)
+                if ended_at is not None and directory is not None:
+                    baidu_ledger.sealed(db, self.spec, self.token)
+                if self._reopen_gap:
+                    start, end = self._reopen_gap
+                    db.execute("""UPDATE baidu_reopen_history SET resumed_at=?
+                        WHERE target_id=? AND session_key=? AND room_id=? AND anchor_uid=?
+                        AND previous_at=? AND reopened_at<=? AND resumed_at IS NULL
+                        AND seq=(SELECT MAX(seq) FROM baidu_reopen_history WHERE target_id=? AND session_key=?)""",
+                        (end, self.spec.target_id, self.spec.session_key, self.spec.room_id, self.spec.anchor_uid,
+                         start, end, self.spec.target_id, self.spec.session_key))
+                if not self._registered and directory is not None:
+                    db.execute("DELETE FROM companion_repair_faults WHERE target_id=? AND room_id=?", visitor_key)
                 if meta.get("visitors_sealed"):
                     db.execute("DELETE FROM companion_visitor_work WHERE target_id=? AND room_id=? AND token=?",
                                (*visitor_key, self.token))
@@ -290,10 +305,12 @@ class _SessionRunner:
                     db.execute("DELETE FROM companion_refresh WHERE target_id=? AND room_id=? AND version=?",
                                (self.spec.target_id, self.spec.room_id, queue["version"]))
             self._registered = directory is not None
+            self._reopen_gap = None
             self.writer.saved_revision = revision
             if meta.get("visitors_sealed"):
                 self.manager._retire_book(visitor_key, directory, meta)
-        except Exception:
+        except Exception as exc:
+            exc.companion_step = "summary_db"
             logger.warning("写入伴随会话摘要失败，将重试")
             raise
 
@@ -331,7 +348,7 @@ class _SessionRunner:
                     self.summary_needed.set()
             except Exception as exc:
                 self._write_error = type(exc).__name__
-                await self._report_error("summary_failed", self._write_error)
+                await self._report_error("summary_failed", exc)
                 if not await self._sleep_or_stop(1):
                     break
                 self.summary_needed.set()
@@ -341,8 +358,17 @@ class _SessionRunner:
             if self.current():
                 self._advance_visitors(False)
 
-    async def _report_error(self, code, detail):
-        logger.warning("伴随采集异常 %s，正在恢复：%s", code, detail)
+    async def _report_error(self, code, exc):
+        detail = type(exc).__name__
+        if code == "summary_failed":
+            # 台账仍只存类型。异常正文和文件路径可能含有私人信息。
+            errno = getattr(exc, "errno", None)
+            winerror = getattr(exc, "winerror", None)
+            logger.warning("伴随采集异常 %s，正在恢复：%s step=%s errno=%s winerror=%s",
+                           code, detail, getattr(exc, "companion_step", "summary"),
+                           errno if type(errno) is int else None, winerror if type(winerror) is int else None)
+        else:
+            logger.warning("伴随采集异常 %s，正在恢复：%s", code, detail)
         def report():
             with self.manager.store.transaction() as db:
                 if self.current():
@@ -695,7 +721,7 @@ class _SessionRunner:
             except Exception as exc:
                 await _disk(self.writer.record_gap, self.manager.clock(), None, name)
                 await self._set_state_async("reconnecting", name, type(exc).__name__)
-                await self._report_error(name, type(exc).__name__)
+                await self._report_error(name, exc)
                 if not await self._sleep_or_stop(delay):
                     return
                 delay = min(delay * 2, 30)
@@ -721,7 +747,7 @@ class _SessionRunner:
         try:
             await _disk(self._persist_summary)
         except Exception as exc:
-            await self._report_error("summary_failed", type(exc).__name__)
+            await self._report_error("summary_failed", exc)
         if self.natural_end and self.current():
             latest = await asyncio.to_thread(rank_health.snapshot, self.manager.store, self.spec)
             self.natural_end = bool(latest.get("natural"))
@@ -781,6 +807,8 @@ class CompanionManager:
         self._retry_after = {}
         self._sync_lock = asyncio.Lock()
         self._history_started = False
+        self._repair_db_retry = 0.0
+        self._deferred_repair = None
         self._wake = asyncio.Event()
         self._loop: asyncio.AbstractEventLoop | None = None
 
@@ -879,7 +907,7 @@ class CompanionManager:
         for key, runner in list(self._runners.items()):
             if runner.task is not None and runner.task.done():
                 if not runner.task.cancelled() and (exc := runner.task.exception()) is not None:
-                    await runner._report_error("companion_failed", type(exc).__name__)
+                    await runner._report_error("companion_failed", exc)
                     if key not in desired and runner.current():
                         runner.task = asyncio.create_task(self._retry_close(runner))
                         continue
@@ -971,115 +999,130 @@ class CompanionManager:
         store = self.store
         if reader := getattr(self.runtime, "companion_reader", None):
             reader.release_idle()
-        if not self._history_started and store.row("SELECT 1 FROM companion_sessions WHERE directory IS NOT NULL LIMIT 1"):
-            with store.transaction() as db:
-                db.execute("""INSERT OR IGNORE INTO companion_refresh(target_id,room_id,version)
-                    SELECT target_id,room_id,0 FROM companion_sessions WHERE directory IS NOT NULL""")
-        self._history_started = True
         wake = []
-        attempted = set()
-        for item in store.rows("""SELECT * FROM companion_refresh WHERE retry_at<=?
-                ORDER BY version>0 DESC,rowid LIMIT 8""", (self.clock(),)):
-            key = item["target_id"], item["room_id"]
-            if key in active:
-                wake.append(key)
-                continue
-            try:
-                attempted.add(key)
-                self._repair_archive(key, item["version"])
-            except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
-                logger.warning("伴随档案未能核对，将重试：%s", type(exc).__name__)
-                with store.transaction() as db:
-                    db.execute("UPDATE companion_refresh SET retry_at=? WHERE target_id=? AND room_id=? AND version=?",
-                               (self.clock() + 60, *key, item["version"]))
-                    db.execute("UPDATE companion_visitor_work SET retry_at=? WHERE target_id=? AND room_id=?",
-                               (self.clock() + 60, *key))
-        for item in store.rows("""SELECT * FROM companion_visitor_work WHERE retry_at<=?
-                ORDER BY retry_at,rowid LIMIT ?""", (self.clock(), 8 + len(active))):
-            key = item["target_id"], item["room_id"]
-            if len(attempted) >= 8:
-                break
-            if key in active or key in attempted:
-                continue
-            try:
-                attempted.add(key)
-                self._repair_archive(key, None)
-            except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
-                logger.warning("游客档案补导未完成：%s", type(exc).__name__)
-                with store.transaction() as db:
-                    db.execute("UPDATE companion_visitor_work SET retry_at=? WHERE target_id=? AND room_id=? AND token=?",
-                               (self.clock() + 60, *key, item["token"]))
+        now = self.clock()
+        if now < self._repair_db_retry:
+            return wake
+        try:
+            # 共享库不可写时只保留第一件，暂停历史取件，避免其他房间逐个重复等库锁。
+            if self._deferred_repair:
+                work, problem = self._deferred_repair
+                if work.key not in active:
+                    archive_repair.defer(store, work, problem, now)
+                self._deferred_repair = None
+            if not self._history_started:
+                if store.row("SELECT 1 FROM companion_sessions WHERE directory IS NOT NULL LIMIT 1"):
+                    with store.transaction() as db:
+                        archive_repair.seed(db)
+                self._history_started = True
+            attempted = set()
+            for query in (archive_repair.SAVED, archive_repair.VISITOR, archive_repair.HISTORY):
+                if len(attempted) == 8:
+                    break
+                for item in store.rows(query, (now, 8 + len(active))):
+                    key = item["target_id"], item["room_id"]
+                    if key in active:
+                        if query != archive_repair.VISITOR:
+                            wake.append(key)
+                        continue
+                    if key in attempted:
+                        continue
+                    attempted.add(key)
+                    with store.read_snapshot() as db:
+                        work = archive_repair.Work.read(db, key)
+                    if work.version is not None or work.token is not None:
+                        try:
+                            self._repair_archive(work)
+                        except (OSError, ValueError, RuntimeError, sqlite3.Error, TypeError, LookupError,
+                                AttributeError, OverflowError) as exc:
+                            problem = archive_repair.failure(exc)
+                            self._deferred_repair = work, problem
+                            archive_repair.defer(store, work, problem, self.clock())
+                            self._deferred_repair = None
+                    if len(attempted) == 8:
+                        break
+            if self._repair_db_retry:
+                logger.info("伴随历史核对数据库已恢复")
+                self._repair_db_retry = 0.0
+        except sqlite3.Error as exc:
+            if not self._repair_db_retry:
+                logger.warning("伴随历史核对数据库暂不可用，稍后重试：%s", archive_repair.failure(exc)[1])
+            self._repair_db_retry = self.clock() + 60
         return wake
 
-    def _repair_archive(self, key, version):
-        with self.store.read_snapshot() as db:
-            row = db.execute("""SELECT * FROM companion_sessions WHERE target_id=? AND room_id=?
-                ORDER BY updated_at DESC,rowid DESC LIMIT 1""", key).fetchone()
-            if row and row["directory"] and row["anchor_uid"]:
-                directory = Path(row["directory"])
-                bound = db.execute("""SELECT recording_root,directory FROM session_room_bindings
-                    WHERE anchor_uid=? AND room_id=? AND directory=?""",
-                    (row["anchor_uid"], key[1], str(directory.parent))).fetchone()
-                root = Path(bound["recording_root"] if bound else self.runtime.config.output_dir).resolve()
-                path = directory / META_FILE
-                if (not recording_archive.stable(path) or not directory.is_relative_to(root)
-                        or directory.name != COMPANION_SUBDIR):
-                    raise ValueError("档案路径不符")
-                meta = _read_json(path)
-                if not meta or (meta.get("room_id"), meta.get("anchor_uid"), meta.get("session_key")) != (
-                        key[1], row["anchor_uid"], row["session_key"]):
-                    raise ValueError("档案归属不符")
-                segments = playback.room_segments(db, *key, row["anchor_uid"])
-            else:
-                row = None
-        pending = self.store.row("SELECT * FROM companion_visitor_work WHERE target_id=? AND room_id=?", key)
-        if pending and not row:
-            raise ValueError("游客待办缺少对应档案，保留待核对")
-        if row:
-            count = count_messages(directory / MESSAGES_FILE)
-            changes = dict(message_count=count, segments=segments)
-            interrupted = row["state"] not in ("finished", "stopped")
-            if interrupted:
-                ended_at = meta.get("ended_at") or row["updated_at"]
-                changes.update(state="stopped", ended_at=ended_at, ended_at_bj=format_bj_iso(ended_at))
-            if pending and pending["token"] != meta.get("visitor_generation"):
-                raise ValueError("游客写入代次不符")
-            health = rank_health.RankHealth(meta.get("rank_health"))
-            if any("pending" in item for item in health.sources.values()):
-                spec = ActiveSessionTarget(key[0], row["session_key"], key[1], row["anchor_uid"],
-                                           row["web_rid"], None, root)
-                obs = rank_health.snapshot(self.store, spec)
-                health.reconcile(obs, self.clock(), getattr(self.runtime.config, "scan_interval", 30), closing=True)
-                changes["rank_health"] = health.sources
-            if pending and not meta.get("visitors_sealed"):
-                token = pending["token"]
-                identity = stamp(path)
-                if _read_json(path) != meta:
-                    raise ValueError("档案已变化")
-                changes.update(advance(directory, self.runtime.config.data_dir, token, row["anchor_uid"], key[1],
-                                       final=True, current=lambda: stamp(path) == identity))
-            if any(meta.get(k) != v for k, v in changes.items()):
-                if _read_json(path) != meta or not recording_archive.stable(path):
-                    raise ValueError("档案已变化")
-                _atomic_write_json(path, meta | changes)
-        with self.store.transaction() as db:
-            if row:
-                db.execute("""UPDATE companion_sessions SET message_count=?,
-                    state=CASE WHEN ? THEN 'stopped' ELSE state END,
-                    last_error_code=CASE WHEN ? THEN 'scheduler_shutdown' ELSE last_error_code END
-                    WHERE target_id=? AND session_key=?""", (count, interrupted, interrupted, key[0], row["session_key"]))
-                if (pending or "rank_health" in changes) and not interrupted:
-                    code, detail = health.error()
-                    db.execute("""UPDATE companion_sessions SET last_error_code=?,last_error_detail=?
-                        WHERE target_id=? AND session_key=? AND (last_error_code IS NULL
-                        OR last_error_code='visitor_archive_failed' OR last_error_code LIKE 'thousand_%'
-                        OR last_error_code LIKE 'audience34_%')""", (code, detail, key[0], row["session_key"]))
-            db.execute("DELETE FROM companion_refresh WHERE target_id=? AND room_id=? AND version=?", (*key, version))
-            if pending and row:
-                db.execute("DELETE FROM companion_visitor_work WHERE target_id=? AND room_id=? AND token=?",
-                           (*key, pending["token"]))
+    def _repair_archive(self, work):
+        key, row = work.key, work.row
+        if not row.get("directory") and work.token is None:
+            # 无数据场次也可能收到归档触发器的通知，没有文件可刷新。
+            with self.store.transaction() as db:
+                if work.matches(db):
+                    db.execute("DELETE FROM companion_refresh WHERE target_id=? AND room_id=?", key)
+                    db.execute("DELETE FROM companion_repair_faults WHERE target_id=? AND room_id=?", key)
+            return
+        path, identity, meta, messages = archive_repair.read_meta(work)
+        directory = path.parent
+        message_path = directory / MESSAGES_FILE
 
-        if row and (meta | changes).get("visitors_sealed"):
+        def current():
+            return archive_repair.unchanged(path, identity)
+
+        def check_publish():
+            archive_repair.check_messages(message_path, messages)
+            with self.store.read_snapshot() as db:
+                if not work.matches(db) or not current():
+                    raise archive_repair.ChangedArchive
+            return True
+
+        with self.store.read_snapshot() as db:
+            segments = playback.room_segments(db, *key, row["anchor_uid"])
+        count = count_messages(message_path)
+        archive_repair.check_messages(message_path, messages)
+        if not count and (row["message_count"] or meta.get("message_count")):
+            # 消息消失或换代已在上面拦截。同一文件没有有效记录也不能覆盖原非零计数。
+            raise archive_repair.InvalidArchive("messages_corrupt")
+        changes = dict(message_count=count, segments=segments)
+        interrupted = row["state"] not in ("finished", "stopped")
+        if interrupted:
+            ended_at = meta.get("ended_at") or row["updated_at"]
+            changes.update(state="stopped", ended_at=ended_at, ended_at_bj=format_bj_iso(ended_at))
+        health = rank_health.RankHealth(meta.get("rank_health"))
+        if any("pending" in item for item in health.sources.values()):
+            spec = ActiveSessionTarget(key[0], row["session_key"], key[1], row["anchor_uid"],
+                                       row["web_rid"], None, work.root)
+            obs = rank_health.snapshot(self.store, spec)
+            health.reconcile(obs, self.clock(), getattr(self.runtime.config, "scan_interval", 30), closing=True)
+            changes["rank_health"] = health.sources
+        if work.token is not None and not meta.get("visitors_sealed"):
+            check_publish()
+            changes.update(advance(directory, self.runtime.config.data_dir, work.token, row["anchor_uid"], key[1],
+                                   final=True, current=current, before_publish=check_publish))
+        if any(meta.get(k) != v for k, v in changes.items()):
+            check_publish()
+            # 退避期间历史档案或工作版本可能改变，过期时必须抛错，不能继续清队列。
+            _atomic_write_json(path, meta | changes, current=check_publish, create_parent=False)
+        elif not current():
+            raise archive_repair.ChangedArchive
+        with self.store.transaction() as db:
+            if not work.matches(db):
+                return
+            db.execute("""UPDATE companion_sessions SET message_count=?,
+                state=CASE WHEN ? THEN 'stopped' ELSE state END,
+                last_error_code=CASE WHEN ? THEN 'scheduler_shutdown' ELSE last_error_code END
+                WHERE target_id=? AND session_key=?""", (count, interrupted, interrupted, key[0], row["session_key"]))
+            if (work.token is not None or "rank_health" in changes) and not interrupted:
+                code, detail = health.error()
+                db.execute("""UPDATE companion_sessions SET last_error_code=?,last_error_detail=?
+                    WHERE target_id=? AND session_key=? AND (last_error_code IS NULL
+                    OR last_error_code='visitor_archive_failed' OR last_error_code LIKE 'thousand_%'
+                    OR last_error_code LIKE 'audience34_%')""", (code, detail, key[0], row["session_key"]))
+            db.execute("DELETE FROM companion_refresh WHERE target_id=? AND room_id=? AND version=?", (*key, work.version))
+            if work.token is not None:
+                db.execute("DELETE FROM companion_visitor_work WHERE target_id=? AND room_id=? AND token=?",
+                           (*key, work.token))
+            recovered = db.execute("DELETE FROM companion_repair_faults WHERE target_id=? AND room_id=?", key).rowcount
+        if recovered:
+            logger.info("伴随历史核对已恢复 %s", work.describe())
+        if (meta | changes).get("visitors_sealed"):
             self._retire_book(key, directory, meta | changes)
 
     async def _retry_close(self, runner):

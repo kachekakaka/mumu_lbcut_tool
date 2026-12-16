@@ -538,6 +538,109 @@ def test_rank_commit_discards_result_after_save_started(tmp_path, monkeypatch, a
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("winerror", [None, 5, 32, 33])
+def test_atomic_json_retries_only_replace_once_per_temp(tmp_path, monkeypatch, winerror):
+    from src.companion import archive_writer as writer
+    dest = tmp_path / META_FILE
+    dest.write_bytes(b"old")
+    replace = writer.os.replace
+    attempts, commits, waits = [], [], []
+
+    def busy(src, dst):
+        attempts.append(src)
+        assert dst.read_bytes() == b"old"
+        if len(attempts) < 3:
+            exc = PermissionError(13, "busy") if winerror is None else OSError("busy")
+            exc.winerror = winerror
+            raise exc
+        replace(src, dst)
+
+    monkeypatch.setattr(writer, "_WINDOWS", True)
+    monkeypatch.setattr(writer, "time", SimpleNamespace(monotonic=lambda: sum(waits), sleep=waits.append))
+    monkeypatch.setattr(writer.os, "replace", busy)
+    writer._atomic_write_json(dest, {"version": 2}, before_replace=lambda: commits.append(1))
+    assert len(attempts) == 3 and len(set(attempts)) == 1
+    assert commits == [1] and waits == [.01, .02]
+    assert json.loads(dest.read_bytes()) == {"version": 2} and not list(tmp_path.glob("*.tmp"))
+
+
+@pytest.mark.parametrize("case", ["cancel", "deadline", "other_os", "disk_full", "callback"])
+def test_atomic_json_never_publishes_after_cancellation_or_nonretryable_error(tmp_path, monkeypatch, case):
+    from src.companion import archive_writer as writer
+    dest = tmp_path / META_FILE
+    dest.write_bytes(b"old")
+    calls, waits = [], []
+    error = PermissionError(13, "busy")
+    if case == "disk_full":
+        error.winerror = 112
+
+    def fail(*args):
+        calls.append(bool(args))
+        raise error
+
+    monkeypatch.setattr(writer, "_WINDOWS", case != "other_os")
+    monkeypatch.setattr(writer, "time", SimpleNamespace(monotonic=lambda: len(waits), sleep=waits.append))
+    monkeypatch.setattr(writer.os, "replace", fail)
+    if case == "cancel":
+        writer._atomic_write_json(dest, {}, current=lambda: not waits)
+    else:
+        with pytest.raises(PermissionError) as caught:
+            writer._atomic_write_json(dest, {}, before_replace=fail if case == "callback" else None)
+        assert caught.value is error
+    assert calls == [case != "callback"]
+    assert waits == ([.01] if case in ("deadline", "cancel") else [])
+    assert dest.read_bytes() == b"old" and not list(tmp_path.glob("*.tmp"))
+
+
+@pytest.mark.parametrize("step", ["replace", "fsync", "mkstemp"])
+def test_summary_write_failure_reports_safe_step_then_recovers(tmp_path, monkeypatch, caplog, step):
+    from src.companion import archive_writer as writer
+    from src.companion.manager import _SessionRunner
+
+    async def run():
+        mgr, _, _ = _capture_env(tmp_path)
+        try:
+            runner = _SessionRunner(mgr, next(iter(mgr._discover_active_targets().values())))
+            runner.writer.append_messages([dict(event_type="chat", received_at=STARTED)])
+            runner.summary_needed.set()
+            calls, waits = [], []
+
+            def fail(*args, **kwargs):
+                calls.append(1)
+                exc = PermissionError(13, "private_marker", "sensitive_path")
+                exc.winerror = 32
+                if step == "mkstemp":
+                    exc.errno = exc.winerror = "private_marker"
+                raise exc
+
+            async def stop_after_failure(seconds):
+                assert seconds == 1
+                return False
+
+            with monkeypatch.context() as patch:
+                patch.setattr(writer, "_WINDOWS", True)
+                patch.setattr(writer, "time", SimpleNamespace(monotonic=lambda: sum(waits), sleep=waits.append))
+                patch.setattr(writer.tempfile if step == "mkstemp" else writer.os, step, fail)
+                patch.setattr(runner, "_sleep_or_stop", stop_after_failure)
+                await asyncio.wait_for(runner._summary_loop(), 3)
+            assert len(calls) == (4 if step == "replace" else 1)
+            assert waits == ([.01, .02, .04] if step == "replace" else [])
+            codes = "errno=None winerror=None" if step == "mkstemp" else "errno=13 winerror=32"
+            assert f"PermissionError step={step} {codes}" in caplog.text
+            assert caplog.text.count("summary_failed") == 1
+            assert "private_marker" not in caplog.text and "sensitive_path" not in caplog.text
+            row = mgr.store.row("SELECT * FROM companion_sessions")
+            assert (row["last_error_code"], row["last_error_detail"]) == ("summary_failed", "PermissionError")
+            assert not list(runner.writer.directory.glob("*.tmp"))
+            await asyncio.to_thread(runner._persist_summary)
+            row = mgr.store.row("SELECT * FROM companion_sessions")
+            assert row["message_count"] == 1 and row["last_error_code"] is None
+        finally:
+            mgr.store.close()
+
+    asyncio.run(run())
+
+
 def test_summary_retries_single_db_failure_and_coalesces_changes(tmp_path, monkeypatch):
     from src.companion.manager import _SessionRunner, SUMMARY_INTERVAL_SEC
     from contextlib import contextmanager

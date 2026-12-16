@@ -12,6 +12,7 @@ from src.mvp.dep_manager import DependencyManager
 from src.worker.segment_verifier import verify_segment_file, PROBE_TIMEOUT
 
 from . import session_ledger
+from .baidu_deliveries import BaiduDeliveries
 from .upload_manifest import manifest_for, save_manifest
 from .upload_platform import BridgeError
 
@@ -49,9 +50,11 @@ def frozen_session(db, session, binding, clips, evidence):
 
 
 class SessionDeliveries:
-    def __init__(self, runtime, uploads, *, verify_media=None, clock=time.time):
+    def __init__(self, runtime, uploads, *, verify_media=None, clock=time.time, companion=None):
         self.runtime, self.uploads = runtime, uploads
         self.verify_media, self.clock = verify_media, clock
+        self.baidu = BaiduDeliveries(uploads, clock, companion)
+        self._baidu_task = None
 
     @property
     def ledger(self):
@@ -282,8 +285,28 @@ class SessionDeliveries:
                 session_ledger.promote_merge_window(db, row["target_id"], row["session_key"], now=now)
 
     async def run(self, stop):
+        try:
+            await self._run(stop)
+        finally:
+            if self._baidu_task:
+                # 等复制线程真正返回再关库。发送意图已入账的在途请求由原键查回。
+                await self._baidu_task
+
+    async def _baidu_step(self, stop):
+        try:
+            await self.baidu.step(stop)
+        except Exception:
+            logger.exception("百度交付暂不可用")
+            try:
+                await asyncio.wait_for(stop.wait(), 15)
+            except TimeoutError:
+                pass
+
+    async def _run(self, stop):
         while not stop.is_set():
             if self.ledger is not None and self.uploads.writable():
+                if self._baidu_task is None or self._baidu_task.done():
+                    self._baidu_task = asyncio.create_task(self._baidu_step(stop))
                 try:
                     await asyncio.to_thread(self.advance_merge_windows)
                     sessions = await asyncio.to_thread(self.ledger.rows, """SELECT s.*,COALESCE(v.version,0) check_version

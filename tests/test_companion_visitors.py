@@ -279,6 +279,21 @@ def test_all_eight_share_number_and_original_search_keys(rank_room, tmp_path):
     assert len(get("ranks/thousand")["supplements"]) == 1
 
 
+def test_busy_visitor_book_returns_pending_then_recovers(rank_room, tmp_path):
+    from src.orchestrator.storage import ControlError
+    writer, get = rank_room()
+    writer.append_messages([_msg("chat", 1010, uid="101", nick="甲")])
+    persist(writer, tmp_path)
+    tid = get.reader.list_rooms()["items"][0]["target_id"]
+    with closing(connect(book_path(tmp_path / "data", TOKEN))) as db:
+        db.execute("BEGIN EXCLUSIVE")
+        with pytest.raises(ControlError) as caught:
+            get.reader.get_messages(tid, "7100")
+        assert (caught.value.status, caught.value.code) == (503, "room_index_pending")
+        db.rollback()
+    assert get("messages")["total"] == get("visitors")["total"] == 1
+
+
 def test_zero_then_reopen_restore_and_torn_side_never_scan_messages(rank_room, tmp_path, monkeypatch):
     writer, get = rank_room()
     info = persist(writer, tmp_path, final=True)

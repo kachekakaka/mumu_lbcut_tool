@@ -5,6 +5,7 @@ import json
 import time
 from pathlib import Path as FilePath
 from typing import Annotated, Literal
+from uuid import UUID
 
 from fastapi import Path, Query
 from fastapi.responses import FileResponse
@@ -12,7 +13,8 @@ from pydantic import Field
 
 from .storage import ControlError
 from .upload_platform import BridgeError, DTO
-from . import quality_decisions, recording_archive, recording_review, segment_checks, session_ledger
+from . import baidu_ledger, baidu_platform, quality_decisions, recording_archive, recording_review, segment_checks, session_ledger
+from .upload_manifest import baidu_path
 from .segment_upload_store import selection_evidence, encode
 from .session_deliveries import session_name
 from .queries import quality_flags
@@ -28,6 +30,22 @@ class PostingSettings(DTO):
     account_id: str | None = Field(default=None, min_length=1, max_length=128)
     remote_user_id: str | None = Field(default=None, pattern=r"^[1-9][0-9]{0,31}$")
     category_id: int | None = Field(default=None, ge=1, le=65535)
+
+
+class BaiduSettings(DTO):
+    enabled: bool
+    revision: int = Field(ge=0)
+    deployment: str | None = Field(default=None, min_length=1, max_length=128)
+    account_id: str | None = Field(default=None, min_length=1, max_length=128)
+    remote_user_id: str | None = Field(default=None, pattern=r"^[1-9][0-9]*$")
+    parent: str | None = Field(default=None, max_length=4096)
+    confirmed: bool = False
+    include_companion: bool = True
+
+
+class BaiduClose(DTO):
+    version: int = Field(ge=1)
+    confirmed: bool
 
 
 class Choice(DTO):
@@ -128,8 +146,49 @@ def confirm_selection(uploads,key,body,binding):
     return uploads.store.confirm_choice(key,body,session,evidence,clips,excluded,binding,time.time())
 
 
-def install_session_uploads(router, uploads):
+def install_session_uploads(router, uploads, baidu):
     base = "/session-uploads/{target_id}"
+
+    def local_settings(target):
+        with uploads.store.ledger.read_snapshot() as db:
+            if not db.execute("SELECT 1 FROM targets WHERE id=? AND enabled=1", (target,)).fetchone():
+                raise BridgeError("target_not_found", "找不到启用的主播", 404)
+            return baidu_ledger.settings(db, target)
+
+    @router.get(base + "/baidu-settings")
+    async def get_baidu(target_id: TargetId):
+        result = await asyncio.to_thread(local_settings, target_id)
+        result.update(deployment=None, accounts=[])
+        try:
+            deployment = await asyncio.to_thread(uploads.expected_deployment)
+            result.update(deployment=deployment, accounts=await baidu_platform.accounts(uploads.core, deployment))
+        except BridgeError as exc:
+            result["problem"] = exc.message
+        return result
+
+    @router.post(base + "/baidu-settings")
+    async def set_baidu(target_id: TargetId, body: BaiduSettings):
+        uploads.require_writable()
+        binding = None
+        if body.enabled:
+            if not all((body.confirmed, body.deployment, body.account_id, body.remote_user_id, body.parent)):
+                raise BridgeError("invalid_request", "请选就绪的百度账号，确认父目录和上传范围", 422)
+            parent = baidu_path(body.parent)
+            await asyncio.to_thread(uploads.expected_deployment, body.deployment)
+            account = await baidu_platform.check_account(uploads.core, body.deployment,
+                dict(id=body.account_id, remote_user_id=body.remote_user_id), automatic=False)
+            account.pop("default_directory", None)
+            binding = dict(deployment=body.deployment, account=account, parent=parent,
+                           include_companion=body.include_companion)
+            await asyncio.to_thread(uploads.expected_deployment, body.deployment)
+        uploads.require_writable()
+        return await asyncio.to_thread(baidu_ledger.save_settings, uploads.store.ledger, target_id, body.revision, binding)
+
+    @router.post(base + "/baidu-deliveries/{delivery_id}/close")
+    async def close_baidu(target_id: TargetId, delivery_id: UUID, body: BaiduClose):
+        if not body.confirmed:
+            raise BridgeError("invalid_request", "请先核实原批次并确认不再重试", 422)
+        return await baidu.close(target_id, str(delivery_id), body.version)
 
     @router.get(base + "/settings")
     async def get_settings(target_id: TargetId):
@@ -217,15 +276,28 @@ def install_session_uploads(router, uploads):
         rows = uploads.store.ledger.rows("""SELECT s.session_key,s.started_at,s.title,s.status,s.stopped,s.problem,
             s.arrangement_id,d.task_id,d.observed,w.grace_until AS merge_grace_until,s.retry_at,
             c.decided,c.excluded, f.first_at,f.stage,f.last_error,f.recovered,
+            b.id AS baidu_id,b.version AS baidu_version,b.phase AS baidu_phase,b.reason AS baidu_reason,
+            b.notice AS baidu_notice,b.batch_id AS baidu_batch_id,b.result AS baidu_result,
+            b.phase='review' AND b.receipt IS NOT NULL AS baidu_can_close,
+            (SELECT SUM(logical) FROM baidu_snapshots WHERE delivery_id=b.id) AS baidu_logical,
+            (SELECT SUM(copied) FROM baidu_snapshots WHERE delivery_id=b.id) AS baidu_copied,
+            (SELECT MAX(error) FROM baidu_snapshots WHERE delivery_id=b.id) AS baidu_cleanup_error,
             EXISTS (SELECT 1 FROM jobs j WHERE j.target_id=s.target_id AND j.session_key=s.session_key
                 AND j.status IN ('pending','starting','running','stopping','needs_reconcile')) AS active
             FROM recording_sessions s LEFT JOIN deliveries d ON d.id=s.arrangement_id
             LEFT JOIN session_choices c ON c.target_id=s.target_id AND c.session_key=s.session_key
             LEFT JOIN session_failures f ON f.target_id=s.target_id AND f.session_key=s.session_key
             LEFT JOIN session_merge_windows w ON w.target_id=s.target_id AND w.session_key=s.session_key
-            WHERE s.target_id=? AND (?=0 OR s.status='review')
+            LEFT JOIN baidu_deliveries b ON b.target_id=s.target_id AND b.session_key=s.session_key
+            WHERE s.target_id=? AND (?=0 OR s.status='review' OR b.phase IN ('review','paused')
+                OR b.notice IS NOT NULL OR EXISTS (SELECT 1 FROM baidu_snapshots
+                    WHERE delivery_id=b.id AND error IS NOT NULL))
             ORDER BY s.started_at DESC,s.session_key LIMIT 31 OFFSET ?""", (target_id,review,offset))
         for row in rows:
+            cloud = {k.removeprefix("baidu_"): row.pop(k) for k in tuple(row) if k.startswith("baidu_")}
+            cloud["can_close"] = bool(cloud["can_close"])
+            cloud.update(json.loads(cloud.pop("result") or '{"counts":{},"issues":[]}'))
+            row["baidu"] = cloud if cloud["id"] else None
             stopped = row.pop("stopped")
             active = row.pop("active")
             row["can_choose"] = bool(not active and not row["arrangement_id"] and row["decided"] is None

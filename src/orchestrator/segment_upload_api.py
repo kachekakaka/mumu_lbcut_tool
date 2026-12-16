@@ -51,7 +51,8 @@ def failure(code, message, status):
 def install_uploads(app, config, runtime, platform=None):
     router = APIRouter(prefix=BASE)
     service = SegmentUploads(runtime, platform or UploadPlatform(), config.output_dir)
-    app.state.session_deliveries = SessionDeliveries(runtime, service)
+    app.state.session_deliveries = SessionDeliveries(
+        runtime, service, companion=getattr(app.state, "companion_manager", None))
 
     @app.middleware("http")
     async def protect(req, handler):
@@ -94,13 +95,23 @@ def install_uploads(app, config, runtime, platform=None):
         return {"message": message}
 
     @router.get("/panel")
-    async def panel(page: Literal["overview", "accounts", "works", "tasks"], task_id: UUID | None = None,
-                    work_id: UUID | None = None, compact: bool = False):
+    async def panel(page: Literal["overview", "accounts", "works", "tasks", "batches"], task_id: UUID | None = None,
+                    work_id: UUID | None = None, batch_id: UUID | None = None, compact: bool = False):
+        if (page == "batches") != (batch_id is not None) or (batch_id and (task_id or work_id)):
+            raise BridgeError("invalid_request", "请单独指定本机的网盘批次编号", 422)
         if compact and page != "accounts":
             raise BridgeError("invalid_request", "单页模式仅用于管理投稿账号", 422)
         route = page if compact else "app/" + page
         deployment = await asyncio.to_thread(service.expected_deployment)
-        await service.core.binding(deployment)
+        if batch_id:
+            row = await asyncio.to_thread(service.store.ledger.row,
+                "SELECT 1 FROM baidu_deliveries WHERE batch_id=? AND deployment=?", (str(batch_id), deployment))
+            if not row:
+                raise BridgeError("batch_not_found", "当前部署没有这个本机网盘批次", 404)
+            route += "/" + str(batch_id)
+            await service.core.binding(deployment, baidu=True)
+        else:
+            await service.core.binding(deployment)
         if task_id:
             if page != "tasks":
                 raise BridgeError("invalid_request", "请打开任务页面", 422)
@@ -166,6 +177,6 @@ def install_uploads(app, config, runtime, platform=None):
             raise BridgeError("invalid_request", "整场安排由主播设置控制", 409)
         return public(await service.drive(str(record_id), replay=True))
 
-    install_session_uploads(router, service)
+    install_session_uploads(router, service, app.state.session_deliveries.baidu)
     app.include_router(router)
     return service

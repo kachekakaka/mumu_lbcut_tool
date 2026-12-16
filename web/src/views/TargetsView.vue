@@ -220,7 +220,7 @@ async function remove(t: Target) {
           <router-link :to="{ path: '/rooms', query: { target_id: row.id } }" class="room-shortcut-link">
             <el-button size="small">房间数据</el-button>
           </router-link>
-          <el-button v-if="onLocalConsole()" size="small" @click="openPosting(row)">自动投稿</el-button>
+          <el-button v-if="onLocalConsole()" size="small" @click="openPosting(row)">自动投稿 / 网盘</el-button>
           <el-button size="small" type="danger" :disabled="!canControl" :loading="ops.busy(row.id, 'remove')" @click="remove(row)">删除</el-button>
         </template>
       </el-table-column>

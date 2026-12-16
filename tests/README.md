@@ -10,6 +10,12 @@
 
 三个 GitHub 工作流用于拉取请求或推送到 `main`：[文档工作流](../.github/workflows/docs-check.yml) · [前端工作流](../.github/workflows/web-check.yml) · [制包工作流](../.github/workflows/portable-zip-check.yml)。
 
+## 台式机隔离测试
+
+在 win250 上，每次只在 `D:\test` 或 `E:\test` 下新建独立目录，避开 `D:\lb` 和 `E:\mumuCut`。F 盘是固态硬盘，禁用作测试盘，测试包、解压文件、运行库、日志、临时文件和录像都放在本轮目录。确需复用 F 盘停用库时，按授权离线只读复制，启动前核对副本和私有存储路径均指向本轮目录。
+
+日常版运行时使用独立空闲端口、独立部署和共享实例锁，遵循日常优先让位。对日常版 8000、8765 只做获准的只读核查。下文要求独占默认端口的测试应在满足该条件的测试机执行，禁止为此停止日常版。
+
 ## 后端测试
 
 在仓库根目录、Python 3.11 环境中安装 `requirements-test.txt`。Windows 子进程与信号测试仅在 Windows 运行；真实媒体夹具使用与产品相同的固定 Gyan FFmpeg/ffprobe 9.0.2（部署见[运行说明](../docs/运行说明.md#固定媒体工具部署)），缺失时明确失败，不从 PATH 替代或跳过。
@@ -41,6 +47,12 @@ py -3.11 -m pytest tests -q -p no:cacheprovider --basetemp "$TestRoot/work" --ju
 | 设备工具与辅助脚本 | `test_config.py`、`test_dep_manager.py`、`test_mumu_client.py`、`test_adb_target_matcher.py`、`test_ui_dump_runtime.py`、`test_scrcpy_probe.py`、`test_worker_executor.py`、`test_cwd_isolation.py`、`test_instance_lock_multiprocess.py`、`test_room_resolver.py`、`test_worker_resolver.py`、`test_script_safety.py`、`test_script_worker_process.py`、`test_recovery_capture_check.py`、`test_longrun_recovery.py` | 路径发现与隔离、scrcpy 安装锁、MuMu 实例映射与开机重试、32 位 UIAutomator、进程树回收、子进程工作目录隔离、跨进程实例 OS 锁、游客签名状态解析、维护脚本预览安全边界与验收回放脚本判定 |
 
 人工桌面验收浏览器启动时，可通过夹具 `tests/fixtures/console_host.py` 显式传入 `--open-browser --browser real --static-root <已构建前端目录>`（设备仍为空闲替身）。
+
+### 百度网盘与伴随历史核对
+
+按上文命令选 [test_baidu_deliveries.py](test_baidu_deliveries.py) 和 [test_companion_repair.py](test_companion_repair.py)。前者使用真实双轨夹具、版本 7 临时库、伴随写者、进程内 HTTP 模拟，核对首片授权、复播与拆场、八份快照、只传视频、账号等待、原键查回、批次分页、人工结案与延迟释放。后者覆盖双队列、版本变化、故障退避与恢复。前端用 [主播弹窗测试](../web/tests/session_posting.test.ts) 和 [嵌入页测试](../web/tests/upload_panel.test.ts) 核对独立授权、切主播和批次导航。
+
+检查闲时查询计划和写库、请求计数。交付后逐字节比较原件，确认只有四份追加文件及不支持硬链接时的副本需要复制。进程内回包只能验证录播端，不能代替随包 Worker 执行或真实账号验收。
 
 ### 重试与性能回归
 

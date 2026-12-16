@@ -3,7 +3,10 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { onLocalConsole, PLATFORM_ORIGIN, request } from '../api/segmentUploads'
 import { connection } from '../poller'
 
-const props = withDefaults(defineProps<{ page: 'overview' | 'accounts' | 'works' | 'tasks'; taskId?: string; workId?: string; compact?: boolean; active?: boolean }>(), { active: true })
+const props = withDefaults(defineProps<{
+  page: 'overview' | 'accounts' | 'works' | 'tasks' | 'batches'
+  taskId?: string; workId?: string; batchId?: string; compact?: boolean; active?: boolean
+}>(), { active: true })
 const emit = defineEmits<{ accountUpdated: [id: string]; taskUpdated: [id: string] }>()
 const frame = ref<HTMLIFrameElement>()
 const loading = ref(false)
@@ -57,11 +60,12 @@ async function open() {
   pendingTask = undefined
   error.value = ''
   if (!local) return
-  if (props.taskId && !validId.test(props.taskId)) {
+  if ((props.taskId && !validId.test(props.taskId)) ||
+      (props.page === 'batches' && (!props.batchId || !validId.test(props.batchId)))) {
     available.value = false
     loading.value = false
     checking.value = false
-    error.value = '任务编号无效'
+    error.value = props.page === 'batches' ? '批次编号无效' : '任务编号无效'
     return
   }
   const reuseRequested = !props.compact && (props.page === 'overview' || !!props.taskId)
@@ -72,6 +76,7 @@ async function open() {
     const query = new URLSearchParams({ page: props.page })
     if (props.taskId) query.set('task_id', props.taskId)
     if (props.workId) query.set('work_id', props.workId)
+    if (props.batchId) query.set('batch_id', props.batchId)
     if (props.compact) query.set('compact', 'true')
     const panel = await request<{ deployment: string; path: string }>('/panel?' + query)
     if (current !== generation) return
@@ -134,8 +139,9 @@ function receive(event: MessageEvent) {
   }
 }
 
-watch(() => [props.active, props.page, props.taskId, props.workId, props.compact], () => {
+watch(() => [props.active, props.page, props.taskId, props.workId, props.batchId, props.compact], () => {
   if (props.active) void open()
+  else generation++
 })
 onMounted(() => {
   window.addEventListener('message', receive)

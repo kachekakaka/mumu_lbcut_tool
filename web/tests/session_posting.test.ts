@@ -1,8 +1,9 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
-import ElementPlus from 'element-plus'
+import ElementPlus, { ElMessageBox } from 'element-plus'
 import SessionPostingDialog from '../src/components/SessionPostingDialog.vue'
 import SessionChoicePanel from '../src/components/SessionChoicePanel.vue'
+import BaiduSettings from '../src/components/BaiduSettings.vue'
 
 const request = vi.hoisted(() => vi.fn())
 vi.mock('../src/api/segmentUploads', async original => ({
@@ -10,6 +11,84 @@ vi.mock('../src/api/segmentUploads', async original => ({
 }))
 enableAutoUnmount(afterEach)
 afterEach(() => request.mockReset())
+
+it('百度只预填就绪账号的目录，默认含伴随，须显式确认且修改后重新确认', async () => {
+  const account = { id: 'a', remote_user_id: '42', display_name: '甲', default_directory: '/直播' }
+  request.mockResolvedValueOnce({ enabled: false, revision: 0, accounts: [account], deployment: 'd' })
+  const panel = mount(BaiduSettings, { props: { path: '/session-uploads/t' }, global: { plugins: [ElementPlus] } })
+  await flushPromises()
+  await panel.get('.el-switch__input').setValue(true)
+  const select = panel.getComponent({ name: 'ElSelect' })
+  select.vm.$emit('update:modelValue', 'a')
+  await flushPromises()
+  select.vm.$emit('change', 'a')
+  await flushPromises()
+  expect(panel.text()).toContain('原样上传互动消息')
+  expect(panel.get('input[placeholder="/直播回放"]').element).toHaveProperty('value', '/直播')
+  const checkboxes = panel.findAll('.el-checkbox__original')
+  expect(checkboxes[0]!.element).toHaveProperty('checked', true)
+  await panel.get('form').trigger('submit')
+  expect(request).toHaveBeenCalledTimes(1)
+  await checkboxes[1]!.setValue(true)
+  await checkboxes[0]!.setValue(false)
+  await flushPromises()
+  expect(checkboxes[1]!.element).toHaveProperty('checked', false)
+  await checkboxes[1]!.setValue(true)
+  request.mockResolvedValueOnce({ enabled: true, revision: 1 })
+  await panel.get('form').trigger('submit')
+  expect(request).toHaveBeenLastCalledWith('/session-uploads/t/baidu-settings', {
+    enabled: true, confirmed: true, revision: 0, account_id: 'a', remote_user_id: '42',
+    include_companion: false, parent: '/直播', deployment: 'd',
+  }, 55000)
+})
+
+it('切换主播不采纳过期网盘设置，部署离线也能关闭', async () => {
+  let first!: (value: unknown) => void
+  request.mockImplementationOnce(() => new Promise(resolve => { first = resolve }))
+    .mockResolvedValueOnce({ enabled: true, revision: 4, accounts: [], problem: '乙离线' })
+  const panel = mount(BaiduSettings, { props: { path: '/甲' }, global: { plugins: [ElementPlus] } })
+  await panel.setProps({ path: '/乙' })
+  first({ enabled: false, revision: 1, accounts: [] })
+  await flushPromises()
+  expect(panel.text()).toContain('乙离线')
+  await panel.get('.el-switch__input').setValue(false)
+  request.mockResolvedValueOnce({ enabled: false, revision: 5 })
+  await panel.get('form').trigger('submit')
+  expect(request).toHaveBeenLastCalledWith('/乙/baidu-settings', { enabled: false, revision: 4 }, 55000)
+})
+
+it('最近场次并列显示百度异常与 B 站任务，取消保留快照，确认携带原交付版本', async () => {
+  const cloud = { id: 'd', version: 7, phase: 'review', counts: { FAILED: 1 }, batch_id: 'batch',
+    can_close: true, issues: [{ id: 'item-1', status: 'FAILED' }], logical: 256, copied: null }
+  request.mockImplementation(async (path: string) => {
+    if (path.endsWith('settings')) return { enabled: false, saved: null, accounts: [], revision: 0 }
+    return { items: [{ session_key: 's', started_at: 1, status: 'delivered', task_id: 'btask', baidu: cloud }] }
+  })
+  const ask = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValueOnce('cancel')
+    .mockResolvedValueOnce('confirm' as Awaited<ReturnType<typeof ElMessageBox.confirm>>)
+  try {
+    const view = mount(SessionPostingDialog, {
+      props: { modelValue: true, targetId: 't1', nickname: '主播' },
+      global: { plugins: [ElementPlus], stubs: { teleport: true, RouterLink: true } },
+    })
+    await flushPromises()
+    expect(view.text()).toContain('实际复制 0 字节')
+    expect(view.text()).toContain('FAILED · item-1')
+    expect(view.findAll('router-link-stub').map(link => link.attributes('to'))).toEqual([
+      '/uploads/tasks/btask', '/uploads/batches/batch',
+    ])
+    const button = view.findAll('button').find(el => el.text() === '核实结案并释放快照')!
+    await button.trigger('click')
+    await flushPromises()
+    expect(request.mock.calls.some(([path]) => path.endsWith('/close'))).toBe(false)
+    await button.trigger('click')
+    await flushPromises()
+    expect(request).toHaveBeenCalledWith('/session-uploads/t1/baidu-deliveries/d/close',
+      { confirmed: true, version: 7 }, 90000)
+  } finally {
+    ask.mockRestore()
+  }
+})
 
 const choiceView = {
   session_key: 's:1', version: 2, snapshot: '本场证据', name: '测试', name_source: '开录核实',
