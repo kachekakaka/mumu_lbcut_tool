@@ -55,7 +55,7 @@ def baidu_path(raw):
     return "/" + "/".join(parts)
 
 
-def baidu_manifest(root, work_id, binding, videos, companions):
+def baidu_manifest(root, work_id, binding, videos, companions, origin=()):
     parent = baidu_path(binding["parent"])
     remote = baidu_path(parent.rstrip("/") + "/" + root.name)
     paths = [remote]
@@ -63,17 +63,23 @@ def baidu_manifest(root, work_id, binding, videos, companions):
     if companions:
         directories.append(dict(id="companion", relative_path="伴随数据"))
         paths.append(baidu_path(remote + "/伴随数据"))
+    if origin:
+        directories.append(dict(id="origin", relative_path="原始流"))
+        paths.append(baidu_path(remote + "/原始流"))
     seen = {p.casefold() for p in paths}
     assets, files = [], []
-    for name in [*videos, *companions]:
-        if "/" in name or name.endswith((" ", ".")):
+    sources = [(name, "") for name in videos]
+    sources.extend((name, "伴随数据/") for name in companions)
+    sources.extend((name, "原始流/") for name in origin)
+    for name, prefix in sources:
+        if "/" in name or "\\" in name or name.endswith((" ", ".")):
             raise BridgeError("invalid_path", "素材文件名不合法")
-        relative = "伴随数据/" + name if name in companions else name
+        relative = prefix + name
         cloud = baidu_path(remote + "/" + relative)
         if cloud.casefold() in seen:
             raise BridgeError("invalid_path", "网盘文件或目录同名，请核对整场")
         seen.add(cloud.casefold())
-        source = f"网盘交付/{work_id}/{relative}" if name in companions else name
+        source = f"网盘交付/{work_id}/{relative}" if prefix == "伴随数据/" else relative
         code = f"f{len(files)+1}"
         assets.append(dict(id=code, path=source))
         files.append(dict(asset=code, relative_path=cloud[len(remote)+1:]))

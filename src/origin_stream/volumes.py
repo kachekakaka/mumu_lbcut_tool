@@ -1,0 +1,295 @@
+"""按正式目录预占卷号。子进程只写工作目录，发布和恢复始终由主控按身份操作。"""
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import time
+from uuid import uuid4
+
+from src.orchestrator.baidu_evidence import checked, identity, require
+from src.orchestrator.upload_platform import BridgeError
+from .segments import KEY, PART, fault, folder, source_guard, verified_raw
+from .space import FLOOR, available, error_code, planned_peak, retry, used_bytes
+from .finalizer_process import ProcessFailure, run_process
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS origin_stream_volumes(
+ target_id TEXT NOT NULL, session_key TEXT NOT NULL, volume_index INTEGER NOT NULL,
+ recording_root TEXT NOT NULL COLLATE NOCASE, anchor_uid TEXT NOT NULL, room_id TEXT NOT NULL, epoch INTEGER NOT NULL,
+ file_name TEXT NOT NULL, file_path TEXT NOT NULL, candidate_identity TEXT, file_identity TEXT,
+ size_bytes INTEGER, duration_sec REAL, has_audio INTEGER, actual_label TEXT, source_manifest TEXT NOT NULL,
+ source_count INTEGER NOT NULL, state TEXT NOT NULL, sources_cleaned INTEGER NOT NULL DEFAULT 0,
+ work_dir TEXT NOT NULL UNIQUE, work_owner TEXT, planned_peak_bytes INTEGER NOT NULL,
+ work_dir_used_bytes INTEGER NOT NULL DEFAULT 0, io_attempts INTEGER NOT NULL DEFAULT 0,
+ retry_at REAL, error_code TEXT, error_detail TEXT, published_at REAL, verification TEXT,
+ PRIMARY KEY(target_id,session_key,volume_index), UNIQUE(recording_root,anchor_uid,room_id,volume_index),
+ FOREIGN KEY(target_id,session_key) REFERENCES origin_stream_sessions(target_id,session_key)
+);
+CREATE INDEX IF NOT EXISTS origin_due ON origin_stream_volumes(state,retry_at);
+"""
+VOL = KEY + " AND volume_index=?"
+
+
+def _volume(store, pk):
+    return store.row(f"SELECT * FROM origin_stream_volumes WHERE {VOL}", pk)
+
+
+def _admission(db, store, root, peak):
+    """在同一个短写事务内决定是否预留。未获准的卷只保留卷号和源段关系。"""
+    if db.execute("SELECT 1 FROM origin_stream_volumes WHERE state='preparing' LIMIT 1").fetchone():
+        return "deferred_space", time.time(), None
+    if available(store, root) - peak < FLOOR:
+        return "deferred_space", time.time() + 300, "disk_full"
+    return "preparing", None, None
+
+
+def _destination(row, create=False):
+    root = Path(row["recording_root"])
+    target = Path(row["file_path"])
+    names = target.relative_to(root).parts
+    require(len(names) >= 3 and names[-2] == "原始流" and names[-1] == f"{row['volume_index']:03d}.mp4",
+            "成品路径不符")
+    return folder(root, *names[:-1], create=create) / names[-1]
+
+
+def reserve(store, key, sources):
+    """只在短写事务里确定卷号与分配关系。磁盘准入在真正启动前复测。"""
+    require(0 < len(sources) <= 64, "无源段或源段过多")
+    with store.transaction() as db:
+        session = db.execute(f"SELECT * FROM origin_stream_sessions WHERE {KEY}", key).fetchone()
+        root = Path(session["recording_root"])
+        scope = (str(root), session["anchor_uid"], session["room_id"])
+        number = db.execute("""SELECT coalesce(max(volume_index),0)+1 FROM origin_stream_volumes
+            WHERE recording_root=? AND anchor_uid=? AND room_id=?""", scope).fetchone()[0]
+        name = f"{number:03d}.mp4"
+        path = Path(session["directory"]) / "原始流" / name
+        path.relative_to(root)
+        work = root / "_录制中" / "origin_work" / uuid4().hex
+        manifest = []
+        for row in sources:
+            require(db.execute(f"""UPDATE origin_stream_segments SET volume_index=? WHERE {PART}
+                AND volume_index IS NULL AND state='ready' AND file_identity=? AND raw_path=?""",
+                (number, *key, row["run_seq"], row["part_seq"], row["file_identity"], row["raw_path"])).rowcount,
+                "源段已被分配或已变化")
+            manifest.append({k: row[k] for k in ("run_seq", "part_seq", "protocol", "raw_path", "file_identity")})
+        peak = planned_peak([s["size_bytes"] for s in sources])
+        state, when, code = _admission(db, store, root, peak)
+        db.execute("""INSERT INTO origin_stream_volumes(target_id,session_key,volume_index,recording_root,
+            anchor_uid,room_id,epoch,file_name,file_path,source_manifest,source_count,state,work_dir,
+            planned_peak_bytes,actual_label,retry_at,error_code) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (*key, number, *scope, session["epoch"], name, str(path), json.dumps(manifest), len(sources), state,
+             str(work), peak, session["actual_label"], when, code))
+        return *key, number
+
+
+def _work(row, create=False):
+    root = Path(row["recording_root"])
+    work = Path(row["work_dir"])
+    require(work.parent == root / "_录制中" / "origin_work" and len(work.name) == 32
+            and all(c in "0123456789abcdef" for c in work.name), "未登记的工作目录")
+    folder(root, "_录制中", "origin_work", create=create)
+    if create:
+        work.mkdir()
+    else:
+        info = identity(checked(work, directory=True))
+        require(row["work_owner"] and info[:2] == json.loads(row["work_owner"]), "工作目录归属不符")
+    return work
+
+
+def _cleanup_work(row):
+    try:
+        work = _work(row)
+    except FileNotFoundError:
+        return
+    allowed = {"manifest.json", "candidate.mp4"}
+    if row["source_count"] > 1:
+        allowed.update(f"part{i:03d}.mp4" for i in range(row["source_count"]))
+    files = list(work.iterdir())
+    for file in files:
+        require(file.name in allowed, "工作目录中存在外来文件")
+        info = identity(checked(file))
+        if file.name == "candidate.mp4" and row["candidate_identity"]:
+            require(json.loads(row["candidate_identity"]) == info, "候选成品已被替换")
+    for file in files:
+        file.unlink()
+    work.rmdir()
+
+
+def _sources(store, pk, row):
+    session = store.row(f"SELECT * FROM origin_stream_sessions WHERE {KEY}", pk[:2])
+    for part in json.loads(row["source_manifest"]):
+        yield verified_raw(session, part), json.loads(part["file_identity"])
+
+
+def _clean_published(store, pk, row):
+    _cleanup_work(row)
+    session = store.row(f"SELECT * FROM origin_stream_sessions WHERE {KEY}", pk[:2])
+    for part in json.loads(row["source_manifest"]):
+        try:
+            raw = verified_raw(session, part)
+        except FileNotFoundError:
+            continue
+        raw.unlink()
+    with store.transaction() as db:
+        db.execute(f"""UPDATE origin_stream_volumes SET sources_cleaned=1,work_dir_used_bytes=0,
+            work_owner=NULL,retry_at=NULL,error_code=NULL,error_detail=NULL
+            WHERE {VOL} AND state='published'""", pk)
+
+
+def _try_cleanup(store, pk, row):
+    # 发布已经完成。清源错误不撤销发布，也不允许重复合卷。
+    try:
+        _clean_published(store, pk, row)
+    except OSError as exc:
+        with store.transaction() as db:
+            db.execute(f"""UPDATE origin_stream_volumes SET error_code='sources_cleanup_retry',error_detail=?,
+                retry_at=? WHERE {VOL} AND state='published'""", (type(exc).__name__, time.time() + 300, *pk))
+    except (BridgeError, ValueError):
+        with store.transaction() as db:
+            db.execute(f"""UPDATE origin_stream_volumes SET error_code='sources_cleanup_anomaly',retry_at=NULL
+                WHERE {VOL} AND state='published'""", pk)
+            fault(db, pk[:2], "sources_cleanup_anomaly")
+
+
+def _published(store, pk, row, info):
+    require(row["candidate_identity"] and info == json.loads(row["candidate_identity"]), "目标路径异物占用")
+    with store.transaction() as db:
+        require(db.execute(f"""UPDATE origin_stream_volumes SET state='published',file_identity=?,
+            size_bytes=?,published_at=?,error_code=NULL,error_detail=NULL,retry_at=NULL
+            WHERE {VOL} AND state='preparing'""", (json.dumps(info), info[2], time.time(), *pk)).rowcount,
+            "成品发布状态异常")
+        db.execute(f"UPDATE origin_stream_segments SET state='published' WHERE {VOL}", pk)
+    _try_cleanup(store, pk, row)
+
+
+def publish(store, pk, result):
+    row = _volume(store, pk)
+    candidate = _work(row) / "candidate.mp4"
+    info = identity(checked(candidate))
+    require(info[2] > 0, "候选文件为空")
+    with store.transaction() as db:
+        require(db.execute(f"""UPDATE origin_stream_volumes SET candidate_identity=?,duration_sec=?,
+            has_audio=?,verification=? WHERE {VOL} AND state='preparing'""",
+            (json.dumps(info), result["duration_sec"], int(result["has_audio"]), json.dumps(result), *pk)).rowcount,
+            "卷已停止准备")
+        db.execute(f"""UPDATE origin_stream_sessions SET actual_resolution=coalesce(nullif(actual_resolution,''),?)
+            WHERE {KEY} AND epoch=?""", (result["resolution"], *pk[:2], row["epoch"]))
+    row = _volume(store, pk)
+    target = _destination(row, create=True)
+    with ExitStack() as guards:
+        for path, expected in _sources(store, pk, row):
+            guards.enter_context(source_guard(path, expected))
+        require(identity(checked(candidate)) == info, "发布前候选身份变化")
+        os.link(candidate, target)
+    _published(store, pk, row, identity(checked(target)))
+
+
+def _mark(store, pk, code, detail="", now=None):
+    row = _volume(store, pk)
+    original_code = code
+    state, count, when, code = retry(code, row["io_attempts"], time.time() if now is None else now)
+    if code == "io_retry_exhausted":
+        detail = original_code
+    with store.transaction() as db:
+        db.execute(f"""UPDATE origin_stream_volumes SET state=?,io_attempts=?,retry_at=?,error_code=?,
+            error_detail=?,work_dir_used_bytes=0 WHERE {VOL}""", (state, count, when, code, detail, *pk))
+        if state == "failed":
+            fault(db, pk[:2], code, detail)
+            db.execute(f"UPDATE origin_stream_segments SET state='failed' WHERE {VOL} AND state!='published'", pk)
+
+
+def _target_info(row):
+    try:
+        return identity(checked(_destination(row)))
+    except FileNotFoundError:
+        return None
+
+
+def recover_volume(store, pk):
+    """旧进程确认退出后执行。目标身份优先，绝不覆盖同名异物。"""
+    row = _volume(store, pk)
+    if row["state"] == "failed":
+        return
+    try:
+        info = _target_info(row)
+        if row["state"] == "published":
+            require(info and info == json.loads(row["file_identity"]), "已发布成品变化")
+            if (not row["sources_cleaned"] and row["error_code"] != "sources_cleanup_anomaly"
+                    and (row["retry_at"] or 0) <= time.time()):
+                _try_cleanup(store, pk, row)
+        elif info:
+            require(row["state"] == "preparing", "意外成品占位")
+            _published(store, pk, row, info)
+        else:
+            list(_sources(store, pk, row))
+            _cleanup_work(row)
+            # 中断的是已经获准执行的卷。原本在等待磁盘或 IO 重试的卷保留各自的期限。
+            if row["state"] == "preparing":
+                row.update(state="deferred_space", retry_at=0, error_code=None, error_detail=None)
+            with store.transaction() as db:
+                db.execute(f"""UPDATE origin_stream_volumes SET work_owner=NULL,candidate_identity=NULL,
+                    work_dir_used_bytes=0,state=?,retry_at=?,error_code=?,error_detail=? WHERE {VOL}""",
+                    (row["state"], row["retry_at"] or 0, row["error_code"], row["error_detail"], *pk))
+    except (BridgeError, ValueError, FileNotFoundError):
+        _mark(store, pk, "foreign_file_conflict")
+
+
+def process_volume(store, pk, check_cancel, *, run=run_process):
+    row = _volume(store, pk)
+    if row["state"] not in ("preparing", "retry_io", "deferred_space") or (row["retry_at"] or 0) > time.time():
+        return
+    root = Path(row["recording_root"])
+    try:
+        if row["state"] != "preparing":
+            with store.transaction() as db:
+                state, when, code = _admission(db, store, root, row["planned_peak_bytes"])
+                db.execute(f"""UPDATE origin_stream_volumes SET state=?,retry_at=?,error_code=?,error_detail=NULL,
+                    work_owner=NULL,candidate_identity=NULL WHERE {VOL}""", (state, when, code, *pk))
+                if state != "preparing":
+                    return
+        if available(store, root) < FLOOR:
+            raise ProcessFailure("disk_full")
+        check_cancel()
+        if _target_info(row):
+            raise ProcessFailure("foreign_file_conflict")
+        sources = [dict(path=str(p), identity=v) for p, v in _sources(store, pk, row)]
+        work = _work(row, create=True)
+        owner = identity(checked(work, directory=True))[:2]
+        with store.transaction() as db:
+            db.execute(f"UPDATE origin_stream_volumes SET work_owner=? WHERE {VOL}", (json.dumps(owner), *pk))
+        manifest = work / "manifest.json"
+        with manifest.open("x", encoding="utf-8") as f:
+            json.dump(dict(sources=sources), f)
+
+        def progress(stage):
+            used = used_bytes(work)
+            with store.transaction() as db:
+                db.execute(f"UPDATE origin_stream_volumes SET work_dir_used_bytes=? WHERE {VOL}", (used, *pk))
+            if available(store, root) < FLOOR:
+                raise ProcessFailure("disk_full")
+
+        result = run(manifest, progress=progress, check_cancel=check_cancel)
+        check_cancel()
+        publish(store, pk, result)
+    except (ProcessFailure, OSError, BridgeError, ValueError) as exc:
+        if isinstance(exc, TimeoutError):
+            # Job 回收本身未确认，不在进程可能存活时清工作目录。
+            raise
+        code = exc.code if isinstance(exc, ProcessFailure) else error_code(exc)
+        if code == "shutdown":
+            # 子进程树已回收，复用启动对账处理尚未发布、已连到正式路径和已发布三种状态。
+            recover_volume(store, pk)
+            return
+        if isinstance(exc, BridgeError):
+            code = "foreign_file_conflict"
+        row = _volume(store, pk)
+        if row["state"] == "published" or row["candidate_identity"]:
+            recover_volume(store, pk)
+            if _volume(store, pk)["state"] in ("published", "failed"):
+                return
+        elif code != "foreign_file_conflict":
+            try:
+                _cleanup_work(row)
+            except (BridgeError, OSError):
+                code = "foreign_file_conflict"
+        _mark(store, pk, code, getattr(exc, "detail", ""))

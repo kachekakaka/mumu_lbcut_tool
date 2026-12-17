@@ -1,17 +1,18 @@
 """只读核实整单。无录像目录猜测、媒体重解码或历史正文扫描。"""
 import ctypes
 import json
+import math
 import os
 from pathlib import Path
 import re
 import stat
+from datetime import datetime, timezone, timedelta
 
-from src.companion import rank_health
 from src.companion.archive_writer import COMPANION_SUBDIR, META_FILE
 from src.companion.visitor_archive import SOURCES, LATEST
 from src.companion.visitors import MILESTONES, VISITORS
 
-from . import baidu_ledger, session_ledger
+from . import baidu_ledger, session_ledger, recording_review
 from .upload_manifest import file_snapshot
 from .upload_platform import BridgeError
 
@@ -27,8 +28,14 @@ def require(value, message):
         raise BridgeError("baidu_review", message)
 
 
-def waiting(message):
-    raise BridgeError("baidu_wait", message, 503)
+def positive(value):
+    return type(value) in (float, int) and math.isfinite(value) and value > 0
+
+
+def waiting(message, retry_at=None):
+    exc = BridgeError("baidu_wait", message, 503)
+    exc.retry_at = retry_at or 0
+    raise exc
 
 
 def checked(path, directory=False):
@@ -70,47 +77,80 @@ def _companion(db, key, session):
         LEFT JOIN companion_visitor_work v USING(target_id,room_id)
         LEFT JOIN companion_repair_faults f ON f.target_id=k.target_id AND f.room_id=k.room_id
           AND f.session_key=? AND f.version IS r.version AND f.token IS v.token""", (key[0], room, key[1])).fetchone()
+    row = db.execute("""SELECT target_id,session_key,anchor_uid,room_id,state,directory,message_count,
+        thousand_changes,audience34_changes,gap_count,last_error_code,updated_at
+        FROM companion_sessions WHERE target_id=? AND session_key=?""", key).fetchone()
+    generation = db.execute("SELECT * FROM baidu_companion_generations WHERE target_id=? AND session_key=?", key).fetchone()
+    for item in (row, generation):
+        require(not item or (item["anchor_uid"], item["room_id"]) == (session["anchor_uid"], room),
+                "伴随登记与本场身份冲突")
+    require(not row or not row["directory"] or Path(row["directory"]) ==
+            Path(session["recording_directory"]) / COMPANION_SUBDIR, "伴随与录像目录不符")
+    fault = None
     if queued["kind"] == "confirmed":
-        raise BridgeError("baidu_review", "伴随档案核对失败：" + queued["reason"])
-    if queued["version"] is not None or queued["token"] is not None:
-        exc = BridgeError("baidu_wait", "等待伴随档案核对或游客补导", 503)
-        exc.retry_at = min(t for t in (queued["refresh_at"], queued["visitor_at"]) if t is not None)
-        raise exc
-    row = db.execute("""SELECT c.*,g.visitor_generation FROM companion_sessions c
-        LEFT JOIN baidu_companion_generations g USING(target_id,session_key,anchor_uid,room_id)
-        WHERE c.target_id=? AND c.session_key=? AND c.anchor_uid=? AND c.room_id=?""",
-        (*key, session["anchor_uid"], room)).fetchone()
-    require(row and row["state"] == "finished" and row["last_error_code"] is None and row["directory"],
-            "伴随未正常结束或无档案" + ("：" + row["last_error_code"] if row and row["last_error_code"] else ""))
-    require(Path(row["directory"]) == Path(session["recording_directory"]) / COMPANION_SUBDIR, "伴随与录像目录不符")
-    return dict(row)
+        fault = queued["reason"]
+        require(fault in ("meta_missing", "meta_corrupt", "messages_missing", "visitors_missing",
+                "visitor_archive_missing", "directory_missing", "visitor_source_missing", "messages_corrupt"),
+                "伴随档案核对失败：" + fault)
+    elif queued["version"] is not None or queued["token"] is not None:
+        waiting("等待伴随档案核对或游客补导",
+                min(t for t in (queued["refresh_at"], queued["visitor_at"]) if t is not None))
+    if not row:
+        require(not generation, "伴随写者登记缺失")
+        return None
+    switch = db.execute("SELECT enabled,updated_at FROM companion_settings WHERE target_id=?", (key[0],)).fetchone()
+    return dict(row, visitor_generation=generation["visitor_generation"] if generation else None,
+                stopped_at=switch["updated_at"] if switch and not switch["enabled"] and row["state"] == "stopped" else None,
+                fault=fault, refresh=queued["version"], token=queued["token"])
 
 
 def gate(db, row, now):
     """发单权提交时重查同一组库内条件，不在写事务中读文件或联网。"""
     key = row["target_id"], row["session_key"]
+    from . import baidu_origin, baidu_rounds
     active = db.execute("""SELECT 1 FROM baidu_deliveries d JOIN baidu_settings b USING(target_id)
+        JOIN baidu_session_freeze f USING(target_id,session_key) JOIN targets t ON d.target_id=t.id
         WHERE d.id=? AND d.version=? AND d.notice IS NULL AND b.enabled=1
-          AND b.revision=d.revision AND b.binding=d.binding""", (row["id"], row["version"])).fetchone()
+          AND f.authorized=1 AND t.enabled=1 AND d.target_id=? AND d.session_key=?
+          AND b.revision=d.revision AND b.binding=d.binding AND d.binding=? AND d.deployment=?
+          AND d.deployment=json_extract(b.binding,'$.deployment')""",
+        (row["id"], row["version"], *key, row["binding"], row["deployment"])).fetchone()
     require(active, "设置或场次已变化，请核对原单")
     require(not db.execute("SELECT 1 FROM isolated_test WHERE ended IS NOT NULL").fetchone(),
             "隔离录制已让位，未自动交付")
     session = db.execute("""SELECT s.*,e.ended_at,e.grace_sec FROM recording_sessions s
         JOIN session_end_times e USING(target_id,session_key) WHERE target_id=? AND session_key=?""", key).fetchone()
-    require(session and session["close_reason"] == "anchor_offline", "缺少本场自然下播依据")
+    require(session and session["close_reason"] == "anchor_offline" and session["anchor_uid"] and session["room_id"]
+            and positive(session["started_at"]) and session["started_at"] <= session["ended_at"],
+            "缺少本场自然下播依据")
+    origin = baidu_origin.selection(db, row, session, key)
+    published = max((v["published_at"] for v in origin["volumes"] if v["state"] == "published"),
+                    default=None) if origin else None
     if db.execute("""SELECT 1 FROM jobs WHERE target_id=? AND session_key=? AND status IN
             ('pending','starting','running','stopping','needs_reconcile','archive_failed') LIMIT 1""", key).fetchone():
         waiting("等待录制任务退出或完成对账")
-    if session_ledger.unresolved(db, key):
+    require(not db.execute("""SELECT 1 FROM jobs j JOIN segment_checks c ON j.id=c.job_id
+        WHERE j.target_id=? AND j.session_key=? AND c.phase='held' AND c.publish_path IS NOT NULL LIMIT 1""",
+        key).fetchone(), "待核对原件存在发布冲突")
+    if session_ledger.unresolved(db, key) or db.execute("""SELECT 1 FROM jobs j JOIN segment_checks c
+            ON j.id=c.job_id WHERE j.target_id=? AND j.session_key=? AND (c.phase='reviewing'
+            OR c.process IS NOT NULL OR c.work IS NOT NULL OR c.cleanup_error IS NOT NULL) LIMIT 1""", key).fetchone():
         waiting("等待切片归档或复验")
-    summary = db.execute("""SELECT COUNT(*) n,COUNT(a.completed) archived,MAX(a.completed) latest,
-        SUM(CASE WHEN s.status='finished' AND s.archive_state='archived' THEN 1 ELSE 0 END) complete
+    summary = db.execute("""SELECT COUNT(*) n,COUNT(a.completed) archived,MAX(a.completed) latest
         FROM jobs j JOIN segments s ON s.job_id=j.id LEFT JOIN archive_times a
         ON a.job_id=s.job_id AND a.segment_index=s.segment_index
         WHERE j.target_id=? AND j.session_key=?""", key).fetchone()
-    require(0 < summary["n"] <= MAX_FILES and summary["complete"] == summary["n"] == summary["archived"],
-            "没有正式成片、超过文件上限、片段异常或归档时间不全")
-    deadline = max(summary["latest"], session["ended_at"]) + session["grace_sec"]
+    has_jobs = db.execute(f"""SELECT 1 FROM jobs j WHERE target_id=? AND session_key=?
+        AND NOT {baidu_ledger.EMPTY_CANCEL} LIMIT 1""", key).fetchone()
+    pure = not (session["first_job_id"] or has_jobs or summary["n"])
+    clips = []
+    if not pure:
+        require(0 < summary["n"] == summary["archived"], "没有正式成片或归档时间不全")
+        clips, issue = session_ledger.gather_evidence(db, session, posting=False)
+        require(not issue and len(clips) == summary["n"] and clips[0]["job_id"] == session["first_job_id"] and all(
+            c["session_index"] == i for i, c in enumerate(clips, 1)), issue or "本场片号或归档不完整")
+    require(published or any(c["phase"] == "archived" for c in clips), "本场没有选中的合格视频（no_media）")
+    deadline = max(summary["latest"] or 0, published or 0, session["ended_at"]) + session["grace_sec"]
     if now < deadline:
         exc = BridgeError("baidu_wait", "等待下播静默期", 503)
         exc.retry_at = deadline
@@ -125,99 +165,185 @@ def gate(db, row, now):
         AND recording_directory=? AND (target_id<>? OR session_key<>?) LIMIT 1""",
         (*key, session["anchor_uid"], session["room_id"], session["recording_root"],
          session["recording_directory"], *key)).fetchone(), baidu_ledger.SPLIT)
-    companion = None
-    if row["companion"] or json.loads(row["binding"])["include_companion"]:
-        companion = _companion(db, key, session)
-    return dict(root=session["recording_directory"], recording_root=session["recording_root"],
+    companion = _companion(db, key, session)
+    rounds, history = baidu_rounds.collect(db, key, session, clips, origin)
+    return dict(root=session["recording_directory"], recording_root=session["recording_root"], started=session["started_at"],
                 uid=session["anchor_uid"], room=session["room_id"], ended=session["ended_at"], deadline=deadline,
                 latest=summary["latest"], count=summary["n"], check=session_ledger.check_version(db, key),
-                companion=companion)
+                companion=companion, origin=origin, pure=pure, clips=clips, rounds=rounds, history=history)
 
 
-def gaps(db, key, gate_info, meta, clips):
-    values = meta.get("gaps")
-    require(isinstance(values, list) and len(values) == gate_info["companion"]["gap_count"], "伴随缺口计数不符")
-    reopened = db.execute("SELECT reopened_count FROM session_reopens WHERE target_id=? AND session_key=?", key).fetchone()
-    history = db.execute("SELECT * FROM baidu_reopen_history WHERE target_id=? AND session_key=? ORDER BY seq", key).fetchall()
-    require(len(values) == len(history) == (reopened[0] if reopened else 0), "复播与伴随空档次数不符")
-    jobs = {}
-    for clip in clips:
-        jobs.setdefault(clip["job_id"], clip["started_at"])
-    require(len(jobs) == len(history) + 1, "录制分段缺少对应的自然下播证据")
-    ordered = list(jobs)
-    previous = 0
-    for index, (gap, h) in enumerate(zip(values, history)):
-        require(isinstance(gap, dict) and gap.get("reason") == "session_reopened" and h["finished"]
-                and h["seq"] == index + 1 and h["room_id"] == gate_info["room"] and h["anchor_uid"] == gate_info["uid"]
-                and h["job_id"] == ordered[index] and h["reason"] == "anchor_offline", "伴随存在失采或复播归属不明")
-        start, end = gap.get("started_at"), gap.get("ended_at")
-        require(all(type(t) in (int, float) and t > 0 for t in (start, end, h["first_end"], h["ended_at"],
-                h["confirmed"], h["reopened_at"], h["scan"], h["ended_interval"]))
-                and previous <= h["first_end"] <= h["ended_at"] <= h["confirmed"] <= start == h["previous_at"]
-                and start <= h["reopened_at"] <= end == h["resumed_at"] and end <= jobs[ordered[index + 1]]
-                and h["confirmed"] - h["first_end"] <= rank_health.interval_limit(h["scan"], h["ended_interval"])
-                and start - h["confirmed"] <= h["scan"] + 10 and end - h["reopened_at"] <= h["scan"],
-                "复播起止时间无法与下播、收尾和续录一一对应")
-        previous = end
+def _check_playlist(db, key, info, meta):
+    from .playback import room_segments
+    clips = info["clips"]
+    expected = room_segments(db, key[0], info["room"], info["uid"])
+    listed = meta.get("segments")
+    require(isinstance(listed, list) and len(listed) == len(clips) == len(expected), "伴随片单数量或场次不符")
+    for entry, actual, clip in zip(listed, expected, clips):
+        kind = "review" if clip["phase"] == "held" else "aborted" if clip["status"] == "aborted" else "normal"
+        require(isinstance(entry, dict) and entry.get("session_index") == clip["session_index"]
+                and entry.get("segment_kind") == kind and entry.get("file_name") == Path(clip["archive_path"]).name
+                and all(k in entry and entry[k] == actual[k] for k in
+                        ("session_index", "segment_kind", "file_name", "started_at", "duration_sec", "ended_at")),
+                "伴随片单编号、名称或时段与本场不符")
+        if kind != "review":
+            require(entry.get("position_unavailable_reason", True) is None and not actual["position_unavailable_reason"]
+                    and positive(entry["started_at"]) and positive(entry["duration_sec"]), "入选录像缺少伴随定位")
+        else:
+            require(entry.get("position_unavailable_reason"), "伴随片单未标记待核对原件")
 
 
-def companion_files(db, key, info, root, clips):
+def _sealed_files(directory, before, row, meta):
+    sources = meta.get("visitor_sources")
+    if not isinstance(sources, dict):
+        sources = {}
+    require(set(sources) <= set(SOURCES + LATEST), "游客档案存在未知来源")
+    files = {META_FILE: before}
+    complete = (meta.get("visitors_sealed") is True and meta.get("visitor_pending") is False
+                and meta.get("visitor_incomplete") is False and not row["fault"]
+                and all(meta.get(k) == row[k] for k in ("message_count", "thousand_changes", "audience34_changes")))
+    counters = ("message_count", "thousand_changes", "audience34_changes", "thousand_checks",
+                "audience34_checks", "milestone_count", "visitor_count")
+    for name, counter in zip(SOURCES + LATEST + (MILESTONES, VISITORS), counters, strict=True):
+        count = meta.get(counter)
+        actual = source_id(directory / name)
+        stamp = actual[1:] if actual else [0, 0, 0]
+        expected = sources.get(name, [0, 0, 0])
+        if name == MILESTONES:
+            expected = meta.get("milestone_stamp")
+            complete &= meta.get("milestone_length") == stamp[1]
+        if name == VISITORS:
+            expected = meta.get("visitor_stamp")
+            complete &= actual is not None
+        if actual:
+            require(isinstance(expected, list) and len(expected) == 3 and expected[0] == stamp[0],
+                    "伴随文件身份已变化或存在外来文件")
+        complete &= type(count) is int and count >= 0 and expected == stamp and bool(count) == bool(stamp[1])
+        if count and actual:
+            files[name] = actual
+    return files if complete else {}
+
+
+def _capture(info, meta):
+    from .baidu_rounds import check_gaps
+    row = info["companion"]
+    require(all(meta.get(k) == row[k] for k in ("anchor_uid", "room_id", "session_key"))
+            and meta.get("visitor_generation") == row["visitor_generation"]
+            and re.fullmatch("[0-9a-f]{32}", meta.get("visitor_generation") or ""), "伴随摘要归属或代次不符")
+    end, reason = meta.get("ended_at"), meta.get("capture_end_reason")
+    require(meta.get("state") == row["state"] and positive(end) and positive(meta.get("started_at"))
+            and meta["started_at"] <= end <= row["updated_at"], "伴随结束状态或时序不符")
+    manual = (reason == "manual_disabled" and row["state"] == "stopped" and positive(row["stopped_at"])
+              and meta["started_at"] <= row["stopped_at"] <= end)
+    credential = (reason == "credential_invalid" and row["state"] == "finished"
+                  and row["last_error_code"] == "credential_invalid")
+    require((manual or credential) and end >= info["started"] or (row["state"] == "finished" and reason == "anchor_offline"
+            and end >= info["ended"]), "伴随未正常收尾或主控已中断")
+    warnings = check_gaps(info, meta)
+    if manual or credential:
+        when = datetime.fromtimestamp(end, timezone(timedelta(hours=8))).strftime("%m-%d %H:%M:%S")
+        warnings.append(("仅停伴随" if manual else "伴随凭据失效") + f"，采集截至 {when}（北京时间）")
+    elif row["last_error_code"] == "credential_invalid":
+        warnings.append("伴随采集凭据曾失效，可能缺部分互动")
+    elif row["last_error_code"] in ("network_error", "http_error", "ws_disconnected", "rate_limited") and not warnings:
+        warnings.append("伴随收尾有网络异常，可能缺部分互动")
+    return warnings
+
+
+def _rank_warnings(meta, warnings):
+    health = meta.get("rank_health")
+    if not isinstance(health, dict):
+        return False
+    for rank, title in (("thousand", "千钻榜"), ("audience34", "34 榜")):
+        entry = health.get(rank)
+        if not isinstance(entry, dict) or "pending" in entry:
+            return False
+        failures, code = entry.get("failures", 0), entry.get("error")
+        if type(failures) is not int or failures < 0:
+            return False
+        if code:
+            if code not in ("network_error", "http_error", "rate_limited", rank + "_timeout", rank + "_parse_failed"):
+                return False
+            if not failures or not positive(entry.get("at")) or entry["at"] > meta["ended_at"]:
+                return False
+            warnings.append(f"{title} 请求失败 {failures} 次，末次未取到（{code}）")
+        elif failures:
+            warnings.append(f"{title} 曾请求失败 {failures} 次，已恢复")
+    return True
+
+
+def companion_files(db, key, info, root):
     directory = root / COMPANION_SUBDIR
-    checked(directory, directory=True)
+    row = info["companion"]
+    if not row or not row["directory"]:
+        require(not any(h["finished"] or h["resumed_at"] for h in info["history"]),
+                "缺少已覆盖的伴随复播记录")
+        require(not row or not row["visitor_generation"], "伴随封口目录登记缺失")
+        try:
+            checked(directory, directory=True)
+        except FileNotFoundError:
+            checked(root, directory=True)
+        else:
+            require(source_id(directory / META_FILE) is None, "伴随目录有未登记的摘要")
+        return {}, ["整套伴随未备份，未采集或没有档案"]
     path = directory / META_FILE
-    before = identity(checked(path))
-    # 摘要只含计数、来源和最多千片的定位信息。异常膨胀时禁止无界读取。
+    try:
+        checked(directory, directory=True)
+        before = identity(checked(path))
+    except FileNotFoundError:
+        checked(root, directory=True)
+        require(not any(h["finished"] for h in info["history"]), "缺少已覆盖的伴随复播记录")
+        return {}, ["整套伴随未备份，档案缺失"]
     with path.open("rb") as stream:
         require(identity(os.fstat(stream.fileno())) == before, "伴随摘要已替换")
         content = stream.read(min(before[2], 2 * 1024**2) + 1)
         require(len(content) <= 2 * 1024**2, "伴随摘要超过 2 MiB，请核对")
+    try:
         meta = json.loads(content.decode("utf8"))
-    row = info["companion"]
-    require(isinstance(meta, dict) and meta.get("state") == "finished"
-            and type(meta.get("ended_at")) in (float, int) and meta["ended_at"] >= info["ended"]
-            and all(meta.get(k) == row[k] for k in ("anchor_uid", "room_id", "session_key", "message_count",
-                                                    "thousand_changes", "audience34_changes")), "伴随摘要与场次不符")
-    segments = meta.get("segments")
-    require(isinstance(segments, list) and len(segments) == len(clips), "伴随片单数量不符")
-    for entry, clip in zip(segments, clips):
-        require(isinstance(entry, dict) and entry.get("session_index") == clip["session_index"]
-                and entry.get("segment_kind") == "normal" and entry.get("file_name") == Path(clip["file_path"]).name
-                and "position_unavailable_reason" in entry and entry["position_unavailable_reason"] is None
-                and entry.get("started_at") and entry.get("duration_sec", 0) > 0, "伴随片单不可定位或混有其他场次")
-    for rank in ("thousand", "audience34"):
-        health = meta["rank_health"][rank]
-        require(isinstance(health, dict) and "pending" not in health and not health.get("error"), "榜单仍有待核对错误")
-    gaps(db, key, info, meta, clips)
-    require(meta.get("visitor_generation") == row["visitor_generation"]
-            and re.fullmatch("[0-9a-f]{32}", meta.get("visitor_generation") or "")
-            and meta.get("visitors_sealed") is True and meta.get("visitor_pending") is False
-            and meta.get("visitor_incomplete") is False, "游客档案未完整封口")
-    sources = meta["visitor_sources"]
-    require(isinstance(sources, dict) and set(sources) <= set(SOURCES + LATEST), "游客档案来源不符")
-    files = {META_FILE: before}
-    counters = ("message_count", "thousand_changes", "audience34_changes", "thousand_checks", "audience34_checks")
-    for name, counter in zip(SOURCES + LATEST + (MILESTONES, VISITORS), counters + ("milestone_count", "visitor_count")):
-        count = meta[counter]
-        actual = source_id(directory / name)
-        if actual is None and (count or name == VISITORS):
-            checked(Path(info["recording_root"]), directory=True)
-        stamp = actual[1:] if actual else [0, 0, 0]
-        expected = sources.get(name, [0, 0, 0])
-        if name == MILESTONES:
-            expected = meta["milestone_stamp"]
-            require(meta["milestone_length"] == stamp[1], "千钻达标副档长度不符")
-        if name == VISITORS:
-            expected = meta["visitor_stamp"]
-            require(actual, "本代游客档案缺失")
-        require(type(count) is int and count >= 0 and expected == stamp and bool(count) == bool(stamp[1]),
-                f"伴随文件缺失、未完整提交或已变化：{name}")
-        if count:
-            files[name] = actual
+    except (ValueError, RecursionError):
+        meta = None
     require(identity(checked(path)) == before, "伴随摘要已换代")
-    return files
+    if not isinstance(meta, dict) or not meta:
+        require(not any(h["finished"] for h in info["history"]), "缺少已覆盖的伴随复播记录")
+        return {}, ["整套伴随未备份，摘要损坏"]
+    warnings = _capture(info, meta)
+    _check_playlist(db, key, info, meta)
+    files = _sealed_files(directory, before, row, meta)
+    require(identity(checked(path)) == before, "伴随摘要已换代")
+    if not files or not _rank_warnings(meta, warnings):
+        return {}, ["整套伴随未备份，" + (row["fault"] or "封口、计数或来源核对不完整")]
+    return files, warnings
+
+
+def _videos(root, clips, warnings):
+    videos = {}
+    for clip in clips:
+        index = clip["session_index"]
+        review = clip["phase"] == "held"
+        suffix = "-中断" if clip["status"] == "aborted" else ""
+        path = recording_review.destination(root, index) if review else root / f"{index:03d}{suffix}.mp4"
+        require(clip["archive_path"] == str(path), "片号与登记归档路径不符")
+        if review:
+            checked(path.parent, directory=True)
+            require(not any(source_id(root / f"{index:03d}{end}.mp4") for end in ("", "-中断")),
+                    "排除片的正式位置有异物")
+        checked(path)
+        snap = file_snapshot(path, root)
+        recorded = json.loads(clip["archive_identity"])
+        require(recorded == [snap[k] for k in ("device", "file_id", "size", "mtime_ns")], "录像归档身份已变化")
+        if review:
+            warnings.append(f"模拟器缺 {index:03d}，媒体不合格，已保留原片（{clip['media_step']}）")
+            continue
+        if suffix:
+            warnings.append(f"模拟器 {index:03d} 为已核实的中断片")
+        if not clip["audio"]:
+            warnings.append(f"模拟器 {index:03d} 缺音轨")
+        videos[path.name] = recorded
+    return videos
 
 
 def inspect(store, row, now):
+    from . import baidu_origin
     key = row["target_id"], row["session_key"]
     with store.read_snapshot() as db:
         info = gate(db, row, now)
@@ -225,23 +351,22 @@ def inspect(store, row, now):
         require(root.parent.parent == Path(info["recording_root"]) and root.parent.name.casefold() != "_录制中",
                 "录像根与正式目录不符")
         local_root(root)
-        session = db.execute("SELECT * FROM recording_sessions WHERE target_id=? AND session_key=?", key).fetchone()
-        clips, issue = session_ledger.gather_evidence(db, session, posting=False)
-        require(not issue and len(clips) == info["count"], issue or "片单不完整")
-        videos = {}
-        for index, clip in enumerate(clips, 1):
-            name = f"{index:03d}.mp4"
-            path = root / name
-            require(clip["session_index"] == index and clip["file_path"] == str(path)
-                    and clip["status"] == "finished" and clip["archive_state"] == "archived", "非连续正式片单")
-            checked(path)
-            snap = file_snapshot(path, root)
-            recorded = json.loads(clip["archive_identity"])
-            require(recorded == [snap[k] for k in ("device", "file_id", "size", "mtime_ns")], "录像归档身份已变化")
-            videos[name] = recorded
-        files = companion_files(db, key, info, root, clips) if info["companion"] else {}
-    if not json.loads(row["binding"])["include_companion"]:
-        files = {}
-    require(len(files) + len(videos) <= MAX_FILES and sum(v[2] for v in files.values()) <= MAX_BYTES,
+        warnings = []
+        for i, entry in enumerate(info["rounds"], 1):
+            if not entry["usable"]:
+                reason = "排队时自然下播" if entry["queued"] else "该轮媒体未能交付"
+                warnings.append(f"第 {i} 轮无可用录像，{reason}")
+        videos = _videos(root, info["clips"], warnings)
+        origin = baidu_origin.inspect(info["origin"], root)
+        if info["origin"]:
+            warnings.extend(info["origin"]["warnings"])
+        files, notes = companion_files(db, key, info, root)
+        if json.loads(row["binding"])["include_companion"]:
+            warnings.extend(notes)
+        else:
+            files = {}
+    require(videos or origin, "未选中合格视频")
+    require(len(files) + len(videos) + len(origin) <= MAX_FILES and sum(v[2] for v in files.values()) <= MAX_BYTES,
             "网盘交付超过 1,000 个文件或伴随快照超过 1 GiB，请人工核对")
-    return dict(gate=info, videos=videos, files=files)
+    summary = f"共 {len(warnings)} 项提示，" + "。".join(warnings[:10]) if warnings else None
+    return dict(gate=info, videos=videos, files=files, origin=origin, warnings=warnings, backup_warning=summary)

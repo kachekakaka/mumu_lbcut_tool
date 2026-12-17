@@ -179,18 +179,22 @@ def create_app(config, runtime=None, *, platform=None, companion_transport=None)
     async def lifespan(app):
         deliveries = None
         companion = None
+        origin = None
         stop_deliveries = asyncio.Event()
         stop_companion = asyncio.Event()
+        stop_origin = asyncio.Event()
         try:
             await asyncio.to_thread(runtime.start)
             deliveries = asyncio.create_task(app.state.session_deliveries.run(stop_deliveries))
             companion = asyncio.create_task(app.state.companion_manager.run(stop_companion))
+            origin = asyncio.create_task(app.state.origin_manager.run(stop_origin))
             yield
         finally:
             stop_deliveries.set()
             stop_companion.set()
+            stop_origin.set()
             try:
-                tasks = [t for t in (deliveries, companion) if t is not None]
+                tasks = [t for t in (deliveries, companion, origin) if t is not None]
                 if tasks:
                     await asyncio.gather(*tasks, return_exceptions=True)
             finally:
@@ -202,6 +206,8 @@ def create_app(config, runtime=None, *, platform=None, companion_transport=None)
     from src.orchestrator.companion_api import install_companion_api
     from src.orchestrator.companion_rooms_api import install_companion_rooms_api
     app.state.companion_manager = CompanionManager(runtime, transport=companion_transport)
+    from src.origin_stream.manager import OriginStreamManager
+    app.state.origin_manager = OriginStreamManager(runtime, app.state.companion_manager.gate)
     install_api(app, runtime)
     install_companion_api(app, config, app.state.companion_manager)
     install_companion_rooms_api(app, runtime)

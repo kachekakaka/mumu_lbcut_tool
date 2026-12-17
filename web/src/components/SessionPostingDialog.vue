@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { originState } from '../labels'
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { request } from '../api/segmentUploads'
@@ -23,6 +24,7 @@ interface BaiduDelivery {
   batch_id: string | null
   reason: string | null
   notice: string | null
+  backup_warning: string | null
   logical: number | null
   copied: number | null
   cleanup_error: string | null
@@ -42,6 +44,9 @@ interface Session {
   observed?: string
   merge_grace_until?: number | null
   can_choose?: boolean
+  origin_only: boolean
+  origin_state: string | null
+  origin_volumes: number
   excluded?: {number: number; reason: string}[]
   retry_at?: number | null
   first_at?: number | null
@@ -255,6 +260,9 @@ onUnmounted(() => { clearInterval(timer); generation++ })
             {{ settings.preview.cancelled ? '原单已取消，未发出，请人工核对。' : '本场原单已冻结，保留原账号与片单。' }}
             同场补录片请人工核对，新设置从下一场生效。
           </p>
+          <p v-else-if="enabled && settings.preview?.session_key && !settings.preview.clip_count">
+            本场还没有模拟器录像。纯原始流场次不会投稿到 B 站。
+          </p>
           <p v-else-if="enabled && selectedAccount && settings.preview?.session_key">
             本场将使用账号 {{ selectedAccount.display_name }} 投稿，包含此前已录的片段和后续录像。
             本场已开始录制 {{ settings.preview.clip_count }} 片，交付前还会核对完整性。
@@ -281,12 +289,14 @@ onUnmounted(() => { clearInterval(timer); generation++ })
     <el-table :data="sessions" size="small" empty-text="暂无场次记录">
       <el-table-column label="开录时间 / 标题" min-width="120">
         <template #default="{ row }">{{ fmtTime(row.started_at) }}<div>{{ row.title }}</div>
-          <el-button v-if="row.can_choose" link type="primary" @click="choosing = row.session_key">选择录像</el-button>
+          <div v-if="row.origin_state" class="muted">原始流 {{ originState[row.origin_state] }} · {{ row.origin_volumes }} 卷</div>
+          <el-button v-if="!row.origin_only && row.can_choose" link type="primary" @click="choosing = row.session_key">选择录像</el-button>
         </template>
       </el-table-column>
       <el-table-column label="B 站交付结果" min-width="150">
         <template #default="{ row }">
-          <div>{{ sessionStatusLabel(row) }}<template v-if="row.observed === 'UNCERTAIN'"> · 平台待核验</template></div>
+          <div v-if="row.origin_only">纯原始流，不投稿</div>
+          <div v-else>{{ sessionStatusLabel(row) }}<template v-if="row.observed === 'UNCERTAIN'"> · 平台待核验</template></div>
           <router-link v-if="row.task_id" :to="'/uploads/tasks/' + row.task_id">查看任务</router-link>
           <div v-if="row.problem" class="muted">{{ row.problem }}</div>
           <div v-if="row.can_choose && row.status === 'review'">等待选择录像</div>
@@ -301,10 +311,12 @@ onUnmounted(() => { clearInterval(timer); generation++ })
       <el-table-column label="百度网盘" min-width="200">
         <template #default="{ row }">
           <template v-if="row.baidu">
-            <strong>{{ cloudStates[row.baidu.phase] || row.baidu.phase }}</strong>
+            <strong>{{ row.baidu.phase === 'succeeded' && row.baidu.backup_warning
+              ? '可用文件已备份，有缺口' : cloudStates[row.baidu.phase] || row.baidu.phase }}</strong>
             <router-link v-if="row.baidu.batch_id" :to="'/uploads/batches/' + row.baidu.batch_id"> 查看批次</router-link>
             <div class="muted">{{ row.baidu.reason }}</div>
             <div class="warn-text">{{ row.baidu.notice }}</div>
+            <div v-if="row.baidu.backup_warning" class="warn-text">{{ row.baidu.backup_warning }}</div>
             <div v-if="row.baidu.logical">快照 {{ row.baidu.logical.toLocaleString() }} 字节，
               实际复制 {{ (row.baidu.copied ?? 0).toLocaleString() }} 字节</div>
             <div class="warn-text">{{ row.baidu.cleanup_error }}</div>

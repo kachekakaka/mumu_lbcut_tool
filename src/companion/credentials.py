@@ -229,7 +229,7 @@ class CredentialStore:
             text = self.path.read_text(encoding="utf-8-sig")
         except FileNotFoundError:
             return None
-        except OSError:
+        except (OSError, UnicodeError):
             return None
         try:
             data = yaml.safe_load(text)
@@ -288,6 +288,26 @@ class CredentialStore:
     def load_active(self) -> LoadedCredential | None:
         with self._lock:
             return self._load_active()
+
+    def peek_active_readonly(self) -> tuple[int, str] | None:
+        """旁路按需借用，不更新凭据状态或覆盖配置。"""
+        with self._lock:
+            try:
+                raw = self._read_raw()
+                if not raw or raw.get("state") != "valid":
+                    return None
+                if raw.get("mode") == "external_yaml":
+                    path = raw.get("source_path")
+                    if not isinstance(path, str) or not path.strip():
+                        return None
+                    cookie, _ = extract_cookie_from_yaml(path)
+                elif raw.get("mode") in ("inline", "import_yaml"):
+                    cookie = sanitize_cookie(raw.get("cookie"))
+                else:
+                    return None
+                return self.version, cookie
+            except (ValueError, OSError, RecursionError, yaml.YAMLError):
+                return None
 
     def _load_active(self) -> LoadedCredential | None:
         raw = self._read_raw()

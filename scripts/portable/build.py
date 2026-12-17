@@ -89,7 +89,8 @@ def runtime(stage, work, embed, wheelhouse):
 def is_portable_app_file(file):
     directory = file.parent.as_posix()
     return (
-        (directory in {"src/orchestrator", "src/worker", "src/companion"} and file.suffix == ".py")
+        (directory in {"src/orchestrator", "src/worker", "src/companion", "src/origin_stream"}
+         and file.suffix == ".py")
         or file.as_posix() == "src/temp_cleanup.py"
         or (directory == "src/mvp" and file.suffix == ".py" and file.stem in MVP)
         or (directory == "src/mvp/vendor" and file.name in {

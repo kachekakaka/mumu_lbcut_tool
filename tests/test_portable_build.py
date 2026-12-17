@@ -125,3 +125,13 @@ def test_portable_lock_and_whitelist_include_companion_assets():
 
     assert not is_portable_app_file(Path("src/companion/scratch.txt"))
     assert not is_portable_app_file(Path("src/mvp/vendor/unexpected.bin"))
+
+
+def test_origin_package_and_lock():
+    for path in (ROOT / "requirements.txt", TEMPLATES / "requirements-win311.lock"):
+        assert "av==13.1.0" in path.read_text(encoding="utf-8").splitlines()
+    modules = list((ROOT / "src/origin_stream").glob("*.py"))
+    assert {"manager", "finalizer_process", "timeline"} <= {m.stem for m in modules}
+    assert all(is_portable_app_file(m.relative_to(ROOT)) for m in modules)
+    assert not is_portable_app_file(Path("src/origin_stream/sample.flv"))
+    assert not is_portable_app_file(Path("src/origin_stream/work/example.py"))

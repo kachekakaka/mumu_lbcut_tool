@@ -1,0 +1,138 @@
+"""抖音查房回包的五档候选。只在查房管道和拉流任务内存中传递地址。"""
+import json
+import re
+from urllib.parse import urlsplit
+
+
+LABELS = ("", "标清", "高清", "超清", "蓝光", "原画")
+TIERS = {key: tier for tier, names in enumerate((
+    (), ("ld", "sd1", "标清"), ("sd", "sd2", "高清", "540p"),
+    ("hd", "hd1", "超清", "720p"), ("uhd", "full_hd1", "蓝光", "1080p"),
+    ("origin", "original", "原画"),
+)) for key in names}
+CODECS = {"", "none", "264", "h264", "h.264", "avc", "avc1"}
+PROTOCOLS = ("flv", "hls")
+
+
+def _object(value):
+    if isinstance(value, str):
+        try:
+            value = json.loads(value or "{}")
+        except ValueError:
+            return {}
+    return value if isinstance(value, dict) else {}
+
+
+def media_url(value):
+    if not isinstance(value, str) or not value or any(ord(ch) <= 32 for ch in value):
+        return False
+    try:
+        parsed = urlsplit(value)
+        return (parsed.scheme in ("https", "http") and bool(parsed.hostname)
+                and parsed.username is None and parsed.password is None and "\\" not in parsed.netloc)
+    except ValueError:
+        return False
+
+
+def _blocked(*values):
+    for obj in values:
+        for k, v in obj.items():
+            k = k.lower()
+            if k in ("disable", "enableencryption", "audio_only") and str(v).lower() not in ("false", "0", "", "none"):
+                return True
+            if k in ("vcodec", "v_codec", "video_codec", "videocodec", "codec") and str(v).lower() not in CODECS:
+                return True
+    return False
+
+
+def _number(n):
+    return min(int(n), 2**31 - 1) if str(n).isdecimal() and len(str(n)) <= 12 else 0
+
+
+def _lines(group):
+    if isinstance(group, list):
+        for item in group:
+            yield from _lines(item)
+    elif isinstance(group, dict):
+        if group.keys() & set(PROTOCOLS):
+            yield group
+        else:
+            for value in group.values():
+                if isinstance(value, (list, dict)):
+                    yield from _lines(value)
+
+
+def extract_candidates(stream):
+    stream = _object(stream)
+    pull = _object(_object(stream.get("live_core_sdk_data")).get("pull_data"))
+    qualities = {str(q.get("sdk_key", "")).lower(): q
+                 for q in _object(pull.get("options")).get("qualities") or [] if isinstance(q, dict)}
+    blocked, seen, best = set(), set(), {}
+    records = []
+
+    def collect(name, proto, url, meta, params, rejected):
+        if not media_url(url):
+            return
+        if rejected or name in ("ao", "audio_only"):
+            blocked.add(url)
+            return
+        tier = TIERS.get(name) or TIERS.get(str(meta.get("name", "")).lower())
+        if tier:
+            resolution = params.get("resolution") or meta.get("resolution") or ""
+            records.append(dict(tier=tier, protocol=proto, url=url, level=_number(meta.get("level")),
+                                bitrate=_number(params.get("vbitrate") or params.get("v_bit_rate")
+                                                or meta.get("v_bit_rate") or meta.get("bitrate")),
+                                resolution=resolution if isinstance(resolution, str) and re.fullmatch(
+                                    r"[0-9]{1,5}(?:[xX×*][0-9]{1,5}|[pP])", resolution) else ""))
+
+    data = _object(_object(pull.get("stream_data")).get("data"))
+    for name, group in data.items():
+        name = name.lower()
+        meta = qualities.get(name, {})
+        for line in _lines(group):
+            params = _object(line.get("sdk_params"))
+            rejected = _blocked(meta, _object(group), line, params)
+            for proto in PROTOCOLS:
+                collect(name, proto, line.get(proto), meta, params, rejected)
+
+    # 先收齐全局禁用名单，旧字段不能把 SDK 已禁用的地址加回来。
+    for proto, field in (("flv", "flv_pull_url"), ("hls", "hls_pull_url_map"),
+                         ("hls", "m3u8_pull_url"), ("hls", "hls_pull_url")):
+        mapping = stream.get(field)
+        if isinstance(mapping, str):
+            mapping = {stream.get("default_resolution") or "": mapping}
+        for name, url in _object(mapping).items():
+            name = name.lower()
+            meta = qualities.get(name, {})
+            collect(name, proto, url, meta, {}, _blocked(meta))
+
+    for row in sorted(records, key=lambda x: (x["level"], x["bitrate"]), reverse=True):
+        bucket = row["tier"], row["protocol"]
+        if bucket not in best and row["url"] not in blocked and row["url"] not in seen:
+            best[bucket] = row
+            seen.add(row["url"])
+    return ordered(best.values(), 1, 5)
+
+
+def ordered(candidates, min_tier, max_tier):
+    if not 1 <= min_tier <= max_tier <= 5:
+        raise ValueError("清晰度区间无效")
+
+    def rank(row):
+        tier = row["tier"]
+        group = 1 if tier > max_tier else 2 if tier < min_tier else 0
+        return group, tier if group == 1 else -tier, PROTOCOLS.index(row["protocol"])
+
+    return sorted((item for item in candidates if item.get("tier") in range(1, 6)
+                   and item.get("protocol") in PROTOCOLS and media_url(item.get("url"))), key=rank)
+
+
+def response_bytes(response, budget=49152):
+    """把整个响应连换行计入预算，保留基础房态。"""
+    room = dict(response["room"])
+    rows = room["stream_candidates"] = list(room.get("stream_candidates") or [])
+    while True:
+        line = json.dumps({**response, "room": room}, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
+        if len(line) <= budget or not rows:
+            return line
+        rows.pop()

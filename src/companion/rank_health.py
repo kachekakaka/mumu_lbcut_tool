@@ -45,7 +45,8 @@ def interval_limit(scan, ended):
 
 def snapshot(store, spec):
     row = store.row("""SELECT o.*, t.enabled AND s.enabled AND t.suppressed_session IS NOT t.session_key
-        AND (t.auto_record OR t.record_session_key=t.session_key)
+        AND (t.auto_record OR t.record_session_key=t.session_key OR EXISTS (
+            SELECT 1 FROM origin_stream_settings WHERE target_id=t.id AND enabled=1))
         AND t.trusted_status='ended' AND t.observed_status='ended'
         AND o.confirmed IS NOT NULL AND NOT EXISTS(SELECT 1 FROM isolated_test WHERE ended IS NOT NULL)
         AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.target_id=t.id AND j.session_key=t.session_key

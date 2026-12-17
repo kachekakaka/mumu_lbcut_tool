@@ -51,8 +51,33 @@ def fault(h):
     return h.store.row("SELECT * FROM companion_repair_faults WHERE target_id=? AND room_id=?", h.key)
 
 
+def test_history_busy_backoff_survives_restart(history, monkeypatch):
+    h = history
+    visitor(h)
+    h.path.write_text(json.dumps(dict(h.meta, visitors_sealed=False)), encoding="utf8")
+    calls = []
+    def locked(*args, **kwargs):
+        calls.append(h.now)
+        exc = sqlite3.OperationalError("private")
+        exc.sqlite_errorcode = sqlite3.SQLITE_LOCKED
+        exc.visitor_stage = "commit"
+        raise exc
+    monkeypatch.setattr(capture, "advance", locked)
+    for i, delay in enumerate((5, 15, 60, 60), 1):
+        h.manager = capture.CompanionManager(h.manager.runtime, clock=lambda: h.now)
+        h.manager._refresh_archives(set())
+        assert len(calls) == i
+        assert h.store.row("SELECT retry_at FROM companion_visitor_work")["retry_at"] == h.now + delay
+        h.now += delay - 1
+        h.manager._refresh_archives(set())
+        assert len(calls) == i
+        h.now += 1
+
+
 def test_missing_silent_for_an_hour_and_recovers_once(history, monkeypatch, caplog):
     h = history
+    version = h.store.row("PRAGMA user_version")["user_version"]
+    assert version == 9
     caplog.set_level(logging.INFO)
     visitor(h)
     h.path.unlink()
@@ -65,7 +90,7 @@ def test_missing_silent_for_an_hour_and_recovers_once(history, monkeypatch, capl
     for table in ("companion_refresh", "companion_visitor_work"):
         assert h.store.row(f"SELECT retry_at FROM {table}")["retry_at"] == 22600
     assert "room:11" in caplog.text and META_FILE in caplog.text and str(h.root) not in caplog.text
-    assert h.store.row("PRAGMA user_version")["user_version"] == 7
+    assert h.store.row("PRAGMA user_version")["user_version"] == version
     for i in range(60):
         h.now += 60
         if i == 10:

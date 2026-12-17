@@ -14,6 +14,11 @@ from .playback import finite_time, interrupted_playback
 
 ACTIVE_SQL = "('pending','starting','running','stopping','needs_reconcile')"
 TARGET_SQL = f"""SELECT t.*, COALESCE(cs.enabled,0) companion_enabled, j.id active_job_id,j.status active_job_status,
+ COALESCE(os.enabled,0) origin_stream_enabled, COALESCE(os.min_tier,5) origin_stream_min_tier,
+ COALESCE(os.max_tier,5) origin_stream_max_tier, o.state,o.actual_label,o.actual_resolution,
+ o.reconnect_count,o.estimated_gap_sec,
+ (SELECT count(*) FROM origin_stream_volumes v WHERE v.target_id=t.id AND v.session_key=t.session_key
+  AND v.state='published') volume_count,
  (SELECT error_reason FROM jobs f WHERE f.target_id=t.id AND f.session_key=t.session_key
   AND (f.status IN ('failed','needs_reconcile') OR (f.status IN ('finished','finished_with_warnings') AND f.stop_reason IS NULL)) ORDER BY ended_at DESC,id DESC LIMIT 1) last_failure_reason,
  (SELECT ended_at FROM jobs f WHERE f.target_id=t.id AND f.session_key=t.session_key
@@ -24,7 +29,10 @@ TARGET_SQL = f"""SELECT t.*, COALESCE(cs.enabled,0) companion_enabled, j.id acti
  CASE WHEN t.note LIKE 'needs_fix: %' THEN substr(t.note,12)
       WHEN t.trusted_status='live' AND t.suppressed_session IS NOT t.session_key
       THEN (SELECT reason FROM recording_blocks WHERE target_id=t.id) END needs_fix_reason
- FROM targets t LEFT JOIN companion_settings cs ON cs.target_id=t.id LEFT JOIN jobs j ON j.target_id=t.id AND j.status IN {ACTIVE_SQL}"""
+ FROM targets t LEFT JOIN companion_settings cs ON cs.target_id=t.id
+ LEFT JOIN origin_stream_settings os ON os.target_id=t.id
+ LEFT JOIN origin_stream_sessions o ON o.target_id=t.id AND o.session_key=t.session_key
+ LEFT JOIN jobs j ON j.target_id=t.id AND j.status IN {ACTIVE_SQL}"""
 TARGET_VIEW = f"""WITH base AS ({TARGET_SQL}), targets_view AS (SELECT *,
  (recording_intent AND attempts>0 AND failure_at IS NOT NULL AND NOT suppressed AND needs_fix_reason IS NULL
   AND COALESCE(active_job_status,'') NOT IN ('running','stopping','needs_reconcile')) is_retrying FROM base)
@@ -97,7 +105,9 @@ def fields(row, names):
 
 def target_object(row):
     data = fields(row, "id,raw,nickname,created_at,updated_at,trusted_status,observed_status,observed_at,confirmed_at,auto_record,companion_enabled,room_id,anchor_uid,session_key,recording_intent,suppressed,needs_fix_reason,note,attempts,retry_at,is_retrying,last_failure_reason,active_job_id,active_job_status")
-    for key in ("auto_record", "companion_enabled", "recording_intent", "suppressed", "is_retrying"):
+    data.update(fields(row, "origin_stream_enabled,origin_stream_min_tier,origin_stream_max_tier"))
+    data["origin_stream"] = fields(row, "state,actual_label,actual_resolution,volume_count,reconnect_count,estimated_gap_sec") if row["state"] else None
+    for key in ("auto_record", "companion_enabled", "origin_stream_enabled", "recording_intent", "suppressed", "is_retrying"):
         data[key] = bool(data[key])
     for key in ("observed_at", "confirmed_at"):
         data[key] = data[key] or None

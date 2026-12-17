@@ -160,6 +160,7 @@ class Scheduler:
             raise ValueError("实例索引不能为负数")
         self.store, self.clock = store, clock
         self.output_dir = Path(output_dir).resolve()
+        self.store.recording_root = self.output_dir
         self.preset = set(instance_indices) if instance_indices is not None else None
         self.scan_interval = max(.1, scan_interval_sec)
         self.store.scan_interval = self.scan_interval
@@ -256,8 +257,10 @@ class Scheduler:
                 self.store.request_stop(job, "test_yielded")
             # 即使没有活跃 Worker，也可能在等旧片复验或下一次派发。
             sessions = list(db.execute("""SELECT target_id,session_key FROM recording_sessions
-                WHERE status IN ('recording','waiting_archive') AND arrangement_id IS NULL"""))
+                WHERE status IN ('recording','waiting_archive') AND arrangement_id IS NULL
+                UNION SELECT target_id,session_key FROM origin_stream_sessions WHERE state IN ('recording','queued')"""))
             for target, session in sessions:
+                self.store.origin_cache.clear(target)
                 session_ledger.close_session(db, target, session, "test_yielded", now=now)
         self.test_ended = True
         self.test_ready = False
@@ -662,6 +665,9 @@ class Scheduler:
         if self.auto_scan and not self._scan_requested and now >= self._next_scan and not self._shutdown:
             self._scan_requested = [t["id"] for t in self.store.rows("SELECT id FROM targets WHERE enabled=1 ORDER BY created_at,id")]
             self._next_scan = now + self.scan_interval
+        for target_id in self.store.origin_cache.take_requests():
+            if target_id not in self._scan_requested and not any(k[1] == target_id for k in self.observations.pending):
+                self._scan_requested.append(target_id)
         for target_id in list(self._scan_requested):
             target = self.store.row("SELECT * FROM targets WHERE id=? AND enabled=1", (target_id,))
             if ("login", target_id) in self.observations.pending or ("verify", target_id) in self.observations.pending:

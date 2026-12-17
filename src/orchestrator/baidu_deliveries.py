@@ -33,6 +33,8 @@ def due_work(store, now):
 
 def save(store, row, *, unaccepted=False, **values):
     with store.transaction() as db:
+        if values.get("phase") == "review" and not row["request_key"]:
+            values.update(proof=None, request=None, work_id=None)
         if not ledger.update(db, row, **values):
             return False
         if values.get("receipt"):
@@ -43,6 +45,28 @@ def save(store, row, *, unaccepted=False, **values):
                 values.get("phase") == "review" and not row["request_key"]):
             ledger.release(db, row)
         return True
+
+
+def recovered(store, row, proof, fresh, now):
+    """发单前只在原有文件全部未变、排除项有确定恢复依据时重新准备。"""
+    if row["request_key"]:
+        return False
+    prior, current = proof["gate"], fresh["gate"]
+    if any(prior[k] != current[k] for k in ("uid", "room", "root", "recording_root", "ended", "history")):
+        return False
+    if any(fresh[group].get(k) != v for group in ("videos", "origin", "files") for k, v in proof[group].items()):
+        return False
+    # 同代次补导有独立的事务撤销入口。未登记的摘要替换不能借其它恢复绕过核对。
+    if proof["files"] and proof["files"] != fresh["files"]:
+        return False
+    growth = any(len(fresh[k]) > len(proof[k]) for k in ("videos", "origin", "files"))
+    if not growth:
+        return False
+    snapshots.verify(store, row, proof)
+    with store.transaction() as db:
+        evidence.require(evidence.gate(db, row, now) == current, "准备后的场次已变化")
+        ledger.withdraw(db, row, "waiting", "可用文件已恢复，重新准备", due=current["deadline"])
+    return True
 
 
 def commit_intent(uploads, row, proof, now):
@@ -96,6 +120,7 @@ class BaiduDeliveries:
         proof = await asyncio.to_thread(evidence.inspect, self.store, row, self.clock())
         request = await asyncio.to_thread(snapshots.prepare, self.store, row, proof, self.clock(), stop)
         await asyncio.to_thread(save, self.store, row, phase="prepared", proof=ledger.encode(proof),
+                                backup_warning=proof["backup_warning"],
                                 request=ledger.encode(request), due=self.clock(), attempts=0, reason="已准备，等待发单")
 
     async def lookup(self, row):
@@ -120,7 +145,11 @@ class BaiduDeliveries:
         fresh = await asyncio.to_thread(evidence.inspect, self.store, row, self.clock())
         # B 站开关也会推进 session_checks，完整重验已通过时采用最新检查号。
         proof["gate"]["check"] = fresh["gate"]["check"]
-        evidence.require(all(proof[k] == value for k, value in fresh.items()), "准备后场次或文件已变化")
+        if not all(proof[k] == value for k, value in fresh.items()):
+            if await asyncio.to_thread(recovered, self.store, row, proof, fresh, self.clock()):
+                return
+            raise BridgeError("baidu_review", "准备后场次或文件已变化")
+        self.check_writer(row)
         if stop.is_set() or not await asyncio.to_thread(commit_intent, self.uploads, row, proof, self.clock()):
             return
         if stop.is_set():

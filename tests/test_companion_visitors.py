@@ -3,6 +3,7 @@ from contextlib import closing
 import asyncio
 import json
 import os
+import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -217,6 +218,51 @@ def test_cross_bucket_combo_and_fractional_range(rank_room):
     assert sum(row["gift_diamonds"] for row in summary["buckets"]) == 9
     assert summary["top_gifters"][0]["estimated_diamonds"] == 9
     assert [r["bucket_start"] for r in summary["buckets"] if r["gift_count"]] == [1020]
+
+
+def test_real_visitor_busy_releases_both_locks_and_recovers(tmp_path, caplog):
+    from src.companion.visitor_archive import WRITE_BATCH
+    manager, _, _ = _capture_env(tmp_path)
+    now = [1000]
+    manager.clock = lambda: now[0]
+    runner = _SessionRunner(manager, next(iter(manager._discover_active_targets().values())))
+    try:
+        runner.writer.append_messages([dict(_msg("chat", 999, uid="101", nick="测试"), room_id="1200")])
+        with closing(connect(book_path(tmp_path, runner.token))) as blocker:
+            blocker.execute("BEGIN EXCLUSIVE")
+            for attempt, delay in enumerate((5, 15, 60, 60), 1):
+                runner._persist_summary()
+                assert runner._visitor_retry == now[0] + delay and runner._visitor_locks == attempt
+                assert not WRITE_BATCH.locked() and not runner.writer.serial._is_owned()
+                assert manager.store.row("SELECT retry_at FROM companion_visitor_work")["retry_at"] == now[0]+delay
+                now[0] += delay-1
+                runner._catch_up()
+                assert runner._visitor_locks == attempt
+                now[0] += 1
+                if attempt == 1:
+                    other = tmp_path / "other"
+                    other.mkdir()
+                    assert advance(other, tmp_path, "c"*32, "10", "20", final=True)["visitors_sealed"]
+            assert "主码=5" in caplog.text and "SQLITE_BUSY" in caplog.text
+            assert str(tmp_path) not in caplog.text
+            blocker.rollback()
+        runner._persist_summary()
+        assert not runner._visitor_locks and not runner.visitor_error and not runner._visitor_retry
+        runner._persist_summary(now[0])
+        assert runner.writer.extra_meta["visitors_sealed"] and runner.writer.extra_meta["visitor_count"] == 1
+        assert len((runner.writer.directory / VISITORS).read_bytes().splitlines()) == 1
+    finally:
+        manager.store.close()
+
+
+@pytest.mark.parametrize("code,expected", [(sqlite3.SQLITE_LOCKED_SHAREDCACHE, True),
+                                           (sqlite3.SQLITE_BUSY_SNAPSHOT, True),
+                                           (sqlite3.SQLITE_FULL, False), (sqlite3.SQLITE_CORRUPT, False), (None, False)])
+def test_visitor_lock_requires_exact_primary_code(code, expected):
+    from src.companion.visitor_archive import lock_conflict
+    exc = sqlite3.OperationalError("locked")
+    exc.sqlite_errorcode = code
+    assert lock_conflict(exc) is expected
 
 
 def test_two_rank_errors_are_independent_even_when_snapshot_does_not_change(tmp_path):

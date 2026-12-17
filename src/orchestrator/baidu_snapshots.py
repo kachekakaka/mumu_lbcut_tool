@@ -3,7 +3,7 @@ import errno
 import json
 import os
 from pathlib import Path
-import shutil
+import re
 from uuid import uuid4
 
 from src.companion.archive_writer import COMPANION_SUBDIR
@@ -15,12 +15,8 @@ from .upload_platform import BridgeError, identifier
 
 
 def check_space(store, root, remaining):
-    # 与 media_queue.check 的同卷副本口径一致。只读在途验片凭据，不遍历录像盘。
-    for item in store.rows("""SELECT c.source_id,j.recording_root FROM segment_checks c JOIN jobs j ON j.id=c.job_id
-            WHERE c.phase IN ('ready','running','retry') AND c.source_id IS NOT NULL"""):
-        if Path(item["recording_root"] or "").drive.casefold() == root.drive.casefold():
-            remaining += json.loads(item["source_id"])[2] * 2 + 64 * 1024**2
-    if shutil.disk_usage(root).free < remaining:
+    from src.origin_stream.space import available, FLOOR
+    if available(store, root) - remaining < FLOOR:
         raise BridgeError("disk_space", "录像盘可用空间不足，优先保留录制和验片空间", 503)
 
 
@@ -37,11 +33,10 @@ def check_folder(snapshot):
     return folder
 
 
-def register(store, row, info, now):
+def register(store, row, info, now, work_id):
     with store.transaction() as db:
         require(gate(db, row, now) == info, "场次已变化，停止准备")
         if not row["work_id"]:
-            work_id = str(uuid4())
             require(db.execute("""UPDATE baidu_deliveries SET work_id=? WHERE id=? AND version=?
                 AND work_id IS NULL""", (work_id, row["id"], row["version"])).rowcount, "已有准备任务")
             db.execute("INSERT INTO baidu_snapshots(work_id,delivery_id,root) VALUES(?,?,?)",
@@ -161,19 +156,22 @@ def cleanup_files(store, snapshot, *, incomplete=False):
 def prepare(store, row, proof, now, stop):
     info, files = proof["gate"], proof["files"]
     root = Path(info["root"])
-    snapshot = register(store, row, info, now)
-    folder = check_folder(snapshot)
+    work_id = row["work_id"] or str(uuid4())
     binding = json.loads(row["binding"])
-    content, paths = baidu_manifest(root, row["work_id"], binding, proof["videos"], files)
+    content, paths = baidu_manifest(root, work_id, binding, proof["videos"], files, proof["origin"])
+    if not row["work_id"]:
+        check_space(store, root, len(content) + sum(s[2] for n, s in files.items() if n in APPEND))
+    snapshot = register(store, row, info, now, work_id)
+    folder = check_folder(snapshot)
     entries = json.loads(snapshot["entries"])
     require(set(entries) <= set(files), "已登记快照与本场封口不一致")
+    remaining = len(content) + sum(s[2] for n, s in files.items()
+                                   if n in APPEND and not entries.get(n, {}).get("complete"))
+    check_space(store, root, remaining)
     dest_dir = folder / COMPANION_SUBDIR
     if files:
         dest_dir.mkdir(exist_ok=True)
         checked(dest_dir, directory=True)
-    remaining = len(content) + sum(s[2] for n, s in files.items()
-                                   if n in APPEND and not entries.get(n, {}).get("complete"))
-    check_space(store, root, remaining)
     buffer = None
     for name, expected in files.items():
         if stop.is_set():
@@ -213,9 +211,10 @@ def prepare(store, row, proof, now, stop):
             remaining -= expected[2]
         save_entries(store, snapshot, entries)
         require(source_id(source) == expected, "伴随归属或内容已变化")
+    check_space(store, root, len(content))
     path = write_manifest(store, snapshot, content)
     proof.update(manifest_id=identity(checked(path)), yaml_version=version(content),
-                 file_count=len(proof["videos"]) + len(files), directories=paths)
+                 file_count=len(proof["videos"]) + len(proof["origin"]) + len(files), directories=paths)
     request = dict(manifest_path=str(path), asset_root=str(root), expected_version=proof["yaml_version"],
                    execution=dict(type="immediate"), source=dict(application="mumu", kind="baidu_session",
                                                                external_reference=row["id"]))
@@ -229,11 +228,21 @@ def verify(store, row, proof):
     folder = check_folder(snapshot)
     entries = json.loads(snapshot["entries"])
     require(set(entries) == set(proof["files"]), "伴随快照不完整")
+    for name, expected in proof["videos"].items():
+        require(re.fullmatch(r"[0-9]{3,}(?:-中断)?\.mp4", name)
+                and identity(checked(Path(snapshot["root"]) / name)) == expected, "发单前模拟器成片已变化")
+    if proof["origin"]:
+        directory = Path(snapshot["root"]) / "原始流"
+        checked(directory, directory=True)
+        for name, expected in proof["origin"].items():
+            require(re.fullmatch(r"[0-9]{3,}\.mp4", name)
+                    and identity(checked(directory / name)) == expected, "发单前原始流已变化")
     if entries:
         checked(folder / COMPANION_SUBDIR, directory=True)
     for name, entry in entries.items():
         require(name in APPEND + ATOMIC and entry["complete"] and entry["source"] == proof["files"][name]
                 and check_entry(folder / COMPANION_SUBDIR / name, entry), "伴随快照已变化")
     path = folder / "upload.yaml"
-    require(identity(checked(path)) == proof["manifest_id"] and version(read_yaml(path)) == proof["yaml_version"],
+    require(identity(checked(path)) == proof["manifest_id"] == json.loads(snapshot["manifest"] or "null")
+            and version(read_yaml(path)) == proof["yaml_version"],
             "发单前清单发生变化")

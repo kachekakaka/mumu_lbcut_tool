@@ -275,13 +275,13 @@ def test_new_session_directory_includes_room_id_and_reuses_same_room_with_contin
         store.close()
 
 
-def test_v7_legacy_database_opens_smoothly_and_preserves_legacy_directory(tmp_path):
-    db_path = tmp_path / "legacy_v7.sqlite3"
+def test_current_database_reopens_and_preserves_legacy_directory(tmp_path):
+    db_path = tmp_path / "current.sqlite3"
     root = tmp_path / "录像"
     store = Store(db_path)
     target = store.add_target("live-a")
     _record_one_clip(store, target, root, room(number="1200"), STARTED, STARTED + 10)
-    # 模拟升级前旧版 v7 数据库：删除增量表并把已有场次目录改为旧式无 _room_id 名称。
+    # 模拟同版库缺少增量表，且已有场次目录采用旧式无 _room_id 名称。
     session = current(store, target)
     old_dir = Path(session["recording_directory"])
     legacy_dir = old_dir.with_name("2026-11-20_2009")
@@ -292,9 +292,9 @@ def test_v7_legacy_database_opens_smoothly_and_preserves_legacy_directory(tmp_pa
         db.execute("DROP TABLE IF EXISTS session_merge_windows")
     store.close()
 
-    # 校验确实保持 SCHEMA_VERSION == 7，且重新打开后不报错、自动补表并保留旧目录不改名。
+    # 同版库重新打开后自动补表并保留旧目录不改名。
     raw_db = sqlite3.connect(db_path)
-    assert raw_db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 7
+    assert raw_db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 9
     raw_db.close()
 
     reopened = Store(db_path)
@@ -307,6 +307,19 @@ def test_v7_legacy_database_opens_smoothly_and_preserves_legacy_directory(tmp_pa
         assert sorted(p.name for p in legacy_dir.glob("*.mp4")) == ["001.mp4", "002.mp4"]
     finally:
         reopened.close()
+
+
+@pytest.mark.parametrize("version", [7, 8])
+def test_previous_database_is_rejected_without_modification(tmp_path, version):
+    db_path = tmp_path / f"legacy_v{version}.sqlite3"
+    with sqlite3.connect(db_path) as db:
+        db.execute("CREATE TABLE previous(value TEXT)")
+        db.execute(f"PRAGMA user_version={version}")
+    db.close()
+    before = db_path.read_bytes()
+    with pytest.raises(ValueError, match="拒绝覆盖或自动迁移"):
+        Store(db_path)
+    assert db_path.read_bytes() == before
 
 
 def test_natural_offline_waits_grace_window_and_merges_same_room_into_one_submission(tmp_path):

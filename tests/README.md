@@ -40,6 +40,7 @@ py -3.11 -m pytest tests -q -p no:cacheprovider --basetemp "$TestRoot/work" --ju
 | 控制台进程与查询隔离 | `test_console_browser.py`、`test_console_lifecycle.py`、`test_console_query_process.py`、`test_real_process_delivery.py` | 浏览器就绪打开与关闭守卫；Windows 宿主端口/锁冲突、信号回收与 11 槽查询进程 Job Object 隔离；分阶段阻塞、IPC 截断与超时回收；真实 Worker 句柄、事件回放与 SQLite 故障恢复 |
 | 切片归档与上传交接 | `test_recording_archive.py`、`test_archive_retry.py`、`test_segment_uploads.py`、`test_session_deliveries.py`、`test_room_merge_window.py` | 真实调度开停和复播、跨午夜归口、独立归档重试、连续片号与待核对说明。覆盖 0、300、600 秒、迟到核对、冻结前后合投和补录、换账号、派发与查回、分 P 顺序及原单保护 |
 | 场次伴随采集 | `test_companion_capture.py`、`test_companion_rooms_api.py` | 协议签名和解码、7 类互动、榜单差异与下播保护、凭据版本、冷却、同键及换键交接、慢写回执、摘要失败重试与重启计数。覆盖 13 片证据、半开区间与重叠、尾片补写、分页及本机目录边界 |
+| 原始流录制与交付 | `test_origin_stream_*.py`、`test_baidu_deliveries.py`、`test_baidu_partial_backup.py`、`test_portable_build.py` | 查房隔离、选流与重连、FLV/HLS 边界、真实子进程封卷与自检、跨目录锁、低空间让位、崩溃恢复、纯场与混合场逐轮证据、网盘清单和回执。新包另做[嵌入式自检](../scripts/README.md#制作-windows-录播便携包) |
 | 录制交接、后台复验与实例让位 | [test_recording_handoff.py](test_recording_handoff.py)、[test_media_queue.py](test_media_queue.py)、[test_instance_priority.py](test_instance_priority.py) | 慢片不挡后片、真实双轨素材、文件持有与进程回收、重启续办、跨进程抢锁与日常优先。实机步骤见[交接与让位回归](#录制交接后台复验与实例让位) |
 | Worker 生命周期与恢复 | `test_worker_cli.py`、`test_worker_controller.py`、`test_worker_state_machine.py`、`test_worker_lifecycle_state.py`、`test_worker_events.py`、`test_worker_cleanup.py`、`test_worker_startup_gate.py`、`test_recording_resume_tail.py`、`test_t26_recovery.py`、`test_task_diagnostics.py` | CLI 参数与合法身份校验；状态机单向迁移、有界告警队列与退出顺序；stdout 断管切日志补账；收尾强制关闭抖音边界；开录三轮窗口门禁；受调度时原任务断线续录、回房首帧失败重试、独立 Worker 恢复次数上限、60 秒下播尾片；诊断日志按分钟汇总与实时开关 |
 | 导航、身份与画面监测 | `test_room_locator.py`、`test_worker_navigator.py`、`test_navigation_budget.py`、`test_identity_stability.py`、`test_runtime_identity.py`、`test_preflight_gate_popup.py`、`test_live_surface_probe.py`、`test_worker_watchdog.py`、`test_stream_monitor.py`、`test_continuous_and_overlay.py` | 目标定位与资料页回退、共享总预算、双标识稳定复核与冲突宽限；运行期 10 秒周期只读身份核验与风险区间回标；弹窗白名单安全消解；窗口焦点/首页 1.5 秒复查与面板遮挡关闭；看门狗分级动作与录像流冻结/静止/低帧率判定 |
@@ -50,9 +51,17 @@ py -3.11 -m pytest tests -q -p no:cacheprovider --basetemp "$TestRoot/work" --ju
 
 ### 百度网盘与伴随历史核对
 
-按上文命令选 [test_baidu_deliveries.py](test_baidu_deliveries.py) 和 [test_companion_repair.py](test_companion_repair.py)。前者使用真实双轨夹具、版本 7 临时库、伴随写者、进程内 HTTP 模拟，核对首片授权、复播与拆场、八份快照、只传视频、账号等待、原键查回、批次分页、人工结案与延迟释放。后者覆盖双队列、版本变化、故障退避与恢复。前端用 [主播弹窗测试](../web/tests/session_posting.test.ts) 和 [嵌入页测试](../web/tests/upload_panel.test.ts) 核对独立授权、切主播和批次导航。
+按上文隔离命令选 [百度整单](test_baidu_deliveries.py)、[部分备份](test_baidu_partial_backup.py)、[原始流交付](test_origin_stream_delivery.py)、[生命周期](test_origin_stream_lifecycle.py) 和 [合场](test_room_merge_window.py)。使用真实双轨夹具、v9 临时库、伴随写者与进程内假平台。旧版 v7、v8 库须拒开且逐字节不变。覆盖首片授权、复播与拆场、只传视频、原号隔号、合格中断片、可信空取消、无视频拒单、10 GiB 底线、发单前换件、原键查回、结案与延迟释放。
+
+短轮用受控时钟模拟首轮 2 小时。超时和读写耗尽按已确认的终态注入，结合 [源段存储测试](test_origin_stream_storage.py) 检查进程回收与留源。确认清单、文件身份、实际目录数、批次状态和原件。已恢复的 1.677 秒断线与末段 10 秒未重连均须逐件核对封口快照。单测不连接网盘，不代替整合包实机上传。
+
+[伴随采集](test_companion_capture.py)、[游客](test_companion_visitors.py) 和 [历史修复](test_companion_repair.py) 覆盖短等锁、跨房间推进、5／15／60 秒退避、代次变更及补导。前端用 [主播弹窗](../web/tests/session_posting.test.ts)、[上传接口](../web/tests/upload.test.ts) 和 [嵌入页](../web/tests/upload_panel.test.ts) 检查备份缺口、平台结果、原单提醒和本机权限。
 
 检查闲时查询计划和写库、请求计数。交付后逐字节比较原件，确认只有四份追加文件及不支持硬链接时的副本需要复制。进程内回包只能验证录播端，不能代替随包 Worker 执行或真实账号验收。
+
+### 起播与验片
+
+[FLV 流](test_origin_stream_media.py) 和 [录制运行时](test_origin_stream_runtime.py) 用合成包覆盖 9 包 AAC 先到、首个 AVC 配置、伪关键帧、真 IDR、变头与满卷保护边界。崩溃后核对空头清理和非空孤音频留源。[原始流收尾](test_origin_stream_finalizer.py) 分别检查普通解码真实出帧和空轨拦截、参考帧修补白名单、严格全解码、时间戳及载荷一致性。[模拟器验片](test_segment_integrity.py)、[录音](test_recording_audio.py) 和 [复验队列](test_media_queue.py) 覆盖变帧率首尾、纯视频副本和身份异常。实机原包回放、真实录中合卷及自然下播另行验收。
 
 ### 重试与性能回归
 

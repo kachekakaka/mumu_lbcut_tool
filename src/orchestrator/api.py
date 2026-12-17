@@ -139,6 +139,15 @@ class InstanceResponse(StrictModel):
     nickname: str | None
 
 
+class OriginSummary(StrictModel):
+    state: str
+    actual_label: str | None
+    actual_resolution: str | None
+    volume_count: int
+    reconnect_count: int
+    estimated_gap_sec: float
+
+
 class TargetResponse(StrictModel):
     id: str
     raw: str
@@ -151,6 +160,10 @@ class TargetResponse(StrictModel):
     confirmed_at: float | None
     auto_record: bool
     companion_enabled: bool = False
+    origin_stream_enabled: bool
+    origin_stream_min_tier: int
+    origin_stream_max_tier: int
+    origin_stream: OriginSummary | None
     room_id: str | None
     anchor_uid: str | None
     session_key: str | None

@@ -76,6 +76,17 @@ export interface Target {
   confirmed_at: number | null
   auto_record: boolean
   companion_enabled?: boolean
+  origin_stream_enabled?: boolean
+  origin_stream_min_tier?: number
+  origin_stream_max_tier?: number
+  origin_stream?: {
+    state: string
+    actual_label: string | null
+    actual_resolution: string | null
+    volume_count: number
+    reconnect_count: number
+    estimated_gap_sec: number
+  } | null
   room_id: string | null
   anchor_uid: string | null
   session_key: string | null

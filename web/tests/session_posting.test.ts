@@ -24,21 +24,29 @@ it('百度只预填就绪账号的目录，默认含伴随，须显式确认且�
   select.vm.$emit('change', 'a')
   await flushPromises()
   expect(panel.text()).toContain('原样上传互动消息')
+  expect(panel.text()).toContain('按原编号备份')
+  expect(panel.text()).toContain('整套伴随不上传')
   expect(panel.get('input[placeholder="/直播回放"]').element).toHaveProperty('value', '/直播')
   const checkboxes = panel.findAll('.el-checkbox__original')
   expect(checkboxes[0]!.element).toHaveProperty('checked', true)
   await panel.get('form').trigger('submit')
   expect(request).toHaveBeenCalledTimes(1)
-  await checkboxes[1]!.setValue(true)
+  expect(checkboxes[1]!.element).toHaveProperty('checked', true)
+  await checkboxes[2]!.setValue(true)
   await checkboxes[0]!.setValue(false)
   await flushPromises()
-  expect(checkboxes[1]!.element).toHaveProperty('checked', false)
-  await checkboxes[1]!.setValue(true)
+  expect(checkboxes[2]!.element).toHaveProperty('checked', false)
+  await checkboxes[2]!.setValue(true)
+  await checkboxes[1]!.setValue(false)
+  await flushPromises()
+  expect(checkboxes[2]!.element).toHaveProperty('checked', false)
+  expect(panel.text()).toContain('纯原始流场次没有可上传的录像')
+  await checkboxes[2]!.setValue(true)
   request.mockResolvedValueOnce({ enabled: true, revision: 1 })
   await panel.get('form').trigger('submit')
   expect(request).toHaveBeenLastCalledWith('/session-uploads/t/baidu-settings', {
     enabled: true, confirmed: true, revision: 0, account_id: 'a', remote_user_id: '42',
-    include_companion: false, parent: '/直播', deployment: 'd',
+    include_companion: false, include_origin_stream: false, parent: '/直播', deployment: 'd',
   }, 55000)
 })
 
@@ -59,6 +67,7 @@ it('切换主播不采纳过期网盘设置，部署离线也能关闭', async (
 
 it('最近场次并列显示百度异常与 B 站任务，取消保留快照，确认携带原交付版本', async () => {
   const cloud = { id: 'd', version: 7, phase: 'review', counts: { FAILED: 1 }, batch_id: 'batch',
+    notice: '仅查原单', backup_warning: '原始流缺 001',
     can_close: true, issues: [{ id: 'item-1', status: 'FAILED' }], logical: 256, copied: null }
   request.mockImplementation(async (path: string) => {
     if (path.endsWith('settings')) return { enabled: false, saved: null, accounts: [], revision: 0 }
@@ -74,6 +83,9 @@ it('最近场次并列显示百度异常与 B 站任务，取消保留快照，�
     await flushPromises()
     expect(view.text()).toContain('实际复制 0 字节')
     expect(view.text()).toContain('FAILED · item-1')
+    expect(view.text()).toContain('仅查原单')
+    expect(view.text()).toContain('原始流缺 001')
+    expect(view.text()).not.toContain('可用文件已备份')
     expect(view.findAll('router-link-stub').map(link => link.attributes('to'))).toEqual([
       '/uploads/tasks/btask', '/uploads/batches/batch',
     ])
@@ -88,6 +100,21 @@ it('最近场次并列显示百度异常与 B 站任务，取消保留快照，�
   } finally {
     ask.mockRestore()
   }
+})
+
+it('只有平台成功才将缺件单显示为可用文件已备份', async () => {
+  request.mockImplementation(async (path: string) => path.endsWith('settings')
+    ? { enabled: false, saved: null, accounts: [], revision: 0 }
+    : { items: [{ session_key: 's', started_at: 1, status: 'only_record',
+      baidu: { id: 'd', phase: 'succeeded', backup_warning: '第 2 轮无可用录像', counts: {}, issues: [] } }] })
+  const view = mount(SessionPostingDialog, {
+    props: { modelValue: true, targetId: 't1', nickname: '主播' },
+    global: { plugins: [ElementPlus], stubs: { teleport: true, RouterLink: true } },
+  })
+  await flushPromises()
+  expect(view.text()).toContain('可用文件已备份，有缺口')
+  expect(view.text()).toContain('第 2 轮无可用录像')
+  view.unmount()
 })
 
 const choiceView = {

@@ -64,6 +64,15 @@ def connect(path, *, readonly=False):
     else:
         path.parent.mkdir(parents=True, exist_ok=True)
         db = sqlite3.connect(path, timeout=.5)
+    try:
+        _configure(db, readonly)
+    except BaseException:
+        db.close()
+        raise
+    return db
+
+
+def _configure(db, readonly):
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA cache_size=-1024" if readonly else "PRAGMA cache_size=-2048")
     if not readonly:
@@ -82,7 +91,6 @@ def connect(path, *, readonly=False):
         CREATE INDEX IF NOT EXISTS by_room ON visitor(substr(webcast_uid,-12)) WHERE webcast_uid IS NOT NULL;
         CREATE TABLE IF NOT EXISTS progress(id INTEGER PRIMARY KEY, state TEXT NOT NULL);
         """)
-    return db
 
 
 def _matches(db, uid, sec, wuid=None):

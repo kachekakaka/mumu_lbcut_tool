@@ -7,7 +7,7 @@ from pathlib import Path
 import stat
 
 from .archive_writer import COMPANION_SUBDIR, META_FILE, MESSAGES_FILE
-from .visitor_archive import SOURCES, LATEST
+from .visitor_archive import SOURCES, LATEST, LOCK_DELAYS, lock_conflict
 from .visitors import MILESTONES, VISITORS
 
 logger = logging.getLogger(__name__)
@@ -188,6 +188,8 @@ def failure(exc):
         return "confirmed", str(exc)
     if isinstance(exc, ChangedArchive):
         return "temporary", "archive_changed"
+    if lock_conflict(exc) and hasattr(exc, "visitor_stage"):
+        return "temporary", "visitor_lock"
     code = getattr(exc, "winerror", None) or getattr(exc, "errno", None) or getattr(exc, "sqlite_errorcode", None)
     reason = type(exc).__name__
     if code is not None:
@@ -203,7 +205,13 @@ def defer(store, work, problem, now):
         previous = db.execute("""SELECT kind,reason FROM companion_repair_faults
             WHERE target_id=? AND room_id=? AND session_key IS ? AND version IS ? AND token IS ?""",
             (*work.key, work.row.get("session_key"), work.version, work.token)).fetchone()
-        delay = 21600 if kind == "confirmed" else (300 if previous and previous["kind"] == kind else 60)
+        if reason == "visitor_lock":
+            prior = previous["reason"] if previous else None
+            index = {"visitor_lock_1": 1, "visitor_lock_2": 2, "visitor_lock_3": 2}.get(prior, 0)
+            delay = LOCK_DELAYS[index]
+            reason = f"visitor_lock_{index + 1}"
+        else:
+            delay = 21600 if kind == "confirmed" else (300 if previous and previous["kind"] == kind else 60)
         retry_at = now + delay
         if work.version is not None:
             db.execute("UPDATE companion_refresh SET retry_at=? WHERE target_id=? AND room_id=? AND version=?",
@@ -211,8 +219,11 @@ def defer(store, work, problem, now):
         if work.token is not None:
             db.execute("UPDATE companion_visitor_work SET retry_at=? WHERE target_id=? AND room_id=? AND token=?",
                        (retry_at, *work.key, work.token))
-        if previous and tuple(previous) == problem:
+        if previous and tuple(previous) == (kind, reason):
             return
         db.execute("INSERT OR REPLACE INTO companion_repair_faults VALUES(?,?,?,?,?,?,?)",
                    (*work.key, work.row.get("session_key"), work.version, work.token, kind, reason))
-    logger.warning("伴随历史核对延期 %s 原因=%s 下次=%.3f", work.describe(), reason, retry_at)
+    if problem[1] == "visitor_lock":
+        logger.warning("游客补导争锁延期 档次=%d 下次=%.3f", index + 1, retry_at)
+    else:
+        logger.warning("伴随历史核对延期 %s 原因=%s 下次=%.3f", work.describe(), reason, retry_at)

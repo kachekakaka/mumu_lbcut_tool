@@ -15,7 +15,7 @@ from typing import Any, Callable
 from src.orchestrator import baidu_ledger, recording_archive, playback
 
 from . import archive_repair, rank_health
-from .visitor_archive import advance, stamp
+from .visitor_archive import LOCK_DELAYS, advance, lock_conflict, log_sqlite, stamp
 from .visitors import VISITORS, book_path
 from .account_gate import AccountGate, GateError
 from .archive_writer import (
@@ -136,6 +136,7 @@ class _SessionRunner:
         self.spec = spec
         self.stop_event = asyncio.Event()
         self.manual_disabled = False
+        self.capture_end_reason = None
         self.shutdown_requested = False
         self.state = "connecting"
         self.last_error_code: str | None = None
@@ -169,6 +170,7 @@ class _SessionRunner:
         self.writer.extra_meta.update(visitor_generation=self.token, visitors_sealed=False)
         self.visitor_error = None
         self._visitor_retry = 0.0
+        self._visitor_locks = 0
         self._registered = False
         self._reopen_gap = None
         if resumed_gap is not None:
@@ -212,12 +214,20 @@ class _SessionRunner:
                            self.spec.room_id, final=final, current=self.current, single=not final)
             if self.current():
                 self.writer.extra_meta.update(info)
+                if self._visitor_locks:
+                    logger.info("游客工作库争锁已恢复 连续争锁=%d", self._visitor_locks)
+                self._visitor_locks = 0
                 self._visitor_retry = 0.0
                 self.visitor_error = None
         except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
             self.visitor_error = "游客档案尚未封口，将重试：" + type(exc).__name__
-            self._visitor_retry = self.manager.clock() + 60
-            logger.warning("%s", self.visitor_error)
+            self._visitor_locks = self._visitor_locks + 1 if lock_conflict(exc) else 0
+            delay = LOCK_DELAYS[min(self._visitor_locks, len(LOCK_DELAYS))-1] if self._visitor_locks else 60
+            self._visitor_retry = self.manager.clock() + delay
+            if isinstance(exc, sqlite3.Error):
+                log_sqlite(exc, self._visitor_locks)
+            else:
+                logger.warning("%s", self.visitor_error)
 
     def _commit_summary(self, ended_at):
         store = self.manager.store
@@ -230,6 +240,15 @@ class _SessionRunner:
         if not code and self.visitor_error:
             code, detail = "visitor_archive_failed", self.visitor_error
         self.writer.extra_meta["rank_health"] = {k: dict(v) for k, v in self.health.sources.items()}
+        if ended_at is not None:
+            reason = self.capture_end_reason
+            if self.shutdown_requested:
+                reason = "scheduler_shutdown"
+            elif self.natural_end and not self.manual_disabled:
+                reason = "anchor_offline"
+            elif not reason and self.last_error_code == "credential_invalid":
+                reason = "credential_invalid"
+            self.writer.extra_meta["capture_end_reason"] = reason or "interrupted"
         queue = store.row("SELECT version FROM companion_refresh WHERE target_id=? AND room_id=?",
                           (self.spec.target_id, self.spec.room_id))
         self.writer.update_segments(self._collect_segments())
@@ -304,6 +323,11 @@ class _SessionRunner:
                 if queue:
                     db.execute("DELETE FROM companion_refresh WHERE target_id=? AND room_id=? AND version=?",
                                (self.spec.target_id, self.spec.room_id, queue["version"]))
+                if ended_at is not None and directory is not None and self._visitor_locks:
+                    # 交给历史补导时保留本代退避档，重启也不能绕过到期时间。
+                    reason = f"visitor_lock_{min(self._visitor_locks, len(LOCK_DELAYS))}"
+                    db.execute("""INSERT OR REPLACE INTO companion_repair_faults
+                        VALUES(?,?,?,NULL,?,'temporary',?)""", (*visitor_key, self.spec.session_key, self.token, reason))
             self._registered = directory is not None
             self._reopen_gap = None
             self.writer.saved_revision = revision
@@ -327,7 +351,10 @@ class _SessionRunner:
     async def _summary_loop(self):
         while not self.stop_event.is_set():
             try:
-                await asyncio.wait_for(self.summary_needed.wait(), SUMMARY_INTERVAL_SEC)
+                delay = SUMMARY_INTERVAL_SEC
+                if self.visitor_error:
+                    delay = min(delay, max(.01, self._visitor_retry - self.manager.clock()))
+                await asyncio.wait_for(self.summary_needed.wait(), delay)
             except TimeoutError:
                 if self.writer.saved_revision == self.writer.revision and not self.visitor_error:
                     continue
@@ -629,7 +656,8 @@ class _SessionRunner:
                     async with self.manager.transport.ws_connect(ws_req, timeout=15.0) as ws:
                         self.manager.gate.check_version(cred.version)
                         if gap_started is not None:
-                            await _disk(self.writer.record_gap, gap_started, self.manager.clock(), gap_reason or "ws_reconnected")
+                            await _disk(self.writer.record_gap, gap_started, self.manager.clock(),
+                                        gap_reason or "ws_reconnected", True)
                             self.summary_needed.set()
                             gap_started = None
                             gap_reason = None
@@ -708,7 +736,8 @@ class _SessionRunner:
                 backoff = min(30.0, backoff * 2)
         finally:
             if gap_started is not None:
-                await _disk(self.writer.record_gap, gap_started, self.manager.clock(), gap_reason or "session_ended_during_gap")
+                await _disk(self.writer.record_gap, gap_started, self.manager.clock(),
+                            gap_reason or "session_ended_during_gap", False)
 
     async def _supervise(self, name, work, *args):
         delay = 1
@@ -719,7 +748,7 @@ class _SessionRunner:
                     return
                 raise RuntimeError("伴随子任务意外结束")
             except Exception as exc:
-                await _disk(self.writer.record_gap, self.manager.clock(), None, name)
+                await _disk(self.writer.record_gap, self.manager.clock(), None, name, False)
                 await self._set_state_async("reconnecting", name, type(exc).__name__)
                 await self._report_error(name, exc)
                 if not await self._sleep_or_stop(delay):
@@ -852,12 +881,13 @@ class CompanionManager:
             return {}
         rows = store.rows(
             """SELECT t.id AS target_id, t.session_key, t.room_id, t.anchor_uid, t.canonical, t.nickname,
-                      t.auto_record, t.record_session_key, t.suppressed_session, t.note,
+                      t.auto_record, t.record_session_key, t.suppressed_session, t.note, os.enabled AS origin_enabled,
                       (SELECT rs.recording_root FROM recording_sessions rs
                        WHERE rs.target_id=t.id AND rs.anchor_uid=t.anchor_uid AND rs.room_id=t.room_id
                        AND rs.recording_root IS NOT NULL ORDER BY rs.started_at LIMIT 1) AS session_root
                FROM targets t
                JOIN companion_settings cs ON cs.target_id=t.id
+               LEFT JOIN origin_stream_settings os ON os.target_id=t.id
                WHERE t.enabled=1 AND cs.enabled=1
                  AND NOT EXISTS (SELECT 1 FROM isolated_test WHERE ended IS NOT NULL)
                  AND t.trusted_status='live'
@@ -868,7 +898,7 @@ class CompanionManager:
         for r in rows:
             suppressed = r["suppressed_session"] == r["session_key"]
             needs_fix = (r["note"] or "").startswith("needs_fix: ")
-            if suppressed or needs_fix or not (r["auto_record"] or r["record_session_key"] == r["session_key"]):
+            if suppressed or needs_fix or not (r["auto_record"] or r["record_session_key"] == r["session_key"] or r["origin_enabled"]):
                 continue
             key = (r["target_id"], r["session_key"])
             root = Path(r["session_root"]).resolve() if r["session_root"] else default_root
@@ -923,11 +953,19 @@ class CompanionManager:
                     runner.summary_needed.set()
                 runner.natural_end = key not in desired and bool(obs.get("natural"))
             if key not in desired:
-                enabled = await asyncio.to_thread(self.store.row, """SELECT 1 FROM companion_settings
-                    WHERE target_id=? AND enabled=1
-                    AND NOT EXISTS (SELECT 1 FROM isolated_test WHERE ended IS NOT NULL)""", (key[0],))
-                if not enabled:
+                switch = await asyncio.to_thread(self.store.row, """SELECT cs.enabled,cs.updated_at,
+                    t.enabled AND t.session_key=? AND t.room_id=? AND t.anchor_uid=?
+                        AND t.suppressed_session IS NOT t.session_key AND t.trusted_status='live' AS same_live,
+                    EXISTS (SELECT 1 FROM isolated_test WHERE ended IS NOT NULL) AS yielded
+                    FROM companion_settings cs JOIN targets t ON t.id=cs.target_id WHERE t.id=?""",
+                    (key[1], runner.spec.room_id, runner.spec.anchor_uid, key[0]))
+                if not switch or not switch["enabled"] or switch["yielded"]:
                     runner.manual_disabled = True
+                    if switch and switch["yielded"]:
+                        runner.capture_end_reason = "test_yielded"
+                    elif (switch and switch["same_live"] and not switch["enabled"]
+                          and switch["updated_at"] >= runner.writer.started_at):
+                        runner.capture_end_reason = "manual_disabled"
                 runner.stop_event.set()
 
         # 同场继续使用原写者，录像首片归档无需干预伴随采集。
@@ -1036,6 +1074,8 @@ class CompanionManager:
                         except (OSError, ValueError, RuntimeError, sqlite3.Error, TypeError, LookupError,
                                 AttributeError, OverflowError) as exc:
                             problem = archive_repair.failure(exc)
+                            if hasattr(exc, "visitor_stage"):
+                                log_sqlite(exc, int(lock_conflict(exc)))
                             self._deferred_repair = work, problem
                             archive_repair.defer(store, work, problem, self.clock())
                             self._deferred_repair = None
@@ -1084,7 +1124,8 @@ class CompanionManager:
         interrupted = row["state"] not in ("finished", "stopped")
         if interrupted:
             ended_at = meta.get("ended_at") or row["updated_at"]
-            changes.update(state="stopped", ended_at=ended_at, ended_at_bj=format_bj_iso(ended_at))
+            changes.update(state="stopped", capture_end_reason="scheduler_shutdown",
+                           ended_at=ended_at, ended_at_bj=format_bj_iso(ended_at))
         health = rank_health.RankHealth(meta.get("rank_health"))
         if any("pending" in item for item in health.sources.values()):
             spec = ActiveSessionTarget(key[0], row["session_key"], key[1], row["anchor_uid"],
@@ -1096,7 +1137,8 @@ class CompanionManager:
             check_publish()
             changes.update(advance(directory, self.runtime.config.data_dir, work.token, row["anchor_uid"], key[1],
                                    final=True, current=current, before_publish=check_publish))
-        if any(meta.get(k) != v for k, v in changes.items()):
+        rewritten = any(meta.get(k) != v for k, v in changes.items())
+        if rewritten:
             check_publish()
             # 退避期间历史档案或工作版本可能改变，过期时必须抛错，不能继续清队列。
             _atomic_write_json(path, meta | changes, current=check_publish, create_parent=False)
@@ -1105,6 +1147,8 @@ class CompanionManager:
         with self.store.transaction() as db:
             if not work.matches(db):
                 return
+            if rewritten:
+                baidu_ledger.refreshed(db, (key[0], row["session_key"]))
             db.execute("""UPDATE companion_sessions SET message_count=?,
                 state=CASE WHEN ? THEN 'stopped' ELSE state END,
                 last_error_code=CASE WHEN ? THEN 'scheduler_shutdown' ELSE last_error_code END

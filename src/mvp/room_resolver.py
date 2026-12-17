@@ -1,5 +1,5 @@
 """抖音直播间解析与开播状态检测模块。"""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 import logging
 import re
@@ -40,6 +40,7 @@ class ResolvedRoom:
     nickname: str | None = None
     anchor_uid: str | None = None  # 主播稳定 UID，与场次 room_id 分开
     nickname_owner_uid: str | None = None  # 展示资料可单独返回，不用作本场录制凭据
+    stream_candidates: list[dict] = field(default_factory=list, repr=False, compare=False)
 
 
 def _user_id(user):
@@ -168,8 +169,8 @@ class RoomResolver:
                 status = (RoomStatus.LIVE if raw_status == "2"
                           else RoomStatus.ENDED if raw_status in ("4", "0") else RoomStatus.UNKNOWN)
             else:
-                logger.warning("直播间 %s 状态接口业务异常（status_code=%r，%s），按未知处理",
-                               web_rid, code, payload.get("status_msg") or data.get("prompts") or "无房间数据")
+                logger.warning("直播间 %s 状态接口业务异常（status_code=%r），按未知处理",
+                               web_rid, code if type(code) is int else None)
                 return unknown
 
             # 下播等场景接口可能省略 room.owner，同一房主改在 data.user 给出。
@@ -177,6 +178,13 @@ class RoomResolver:
             owner = room.get("owner") if isinstance(room.get("owner"), dict) else user
             nickname, nickname_owner_uid = _owner_nickname(room, user)
             room_id = room.get("id_str") or room.get("id")
+            candidates = []
+            if status == RoomStatus.LIVE:
+                try:
+                    from src.origin_stream.quality import extract_candidates
+                    candidates = extract_candidates(room.get("stream_url"))
+                except Exception as exc:
+                    logger.warning("流候选不可用，保留直播间观测（%s）", type(exc).__name__)
             return ResolvedRoom(
                 web_rid=web_rid,
                 status=status,
@@ -185,9 +193,10 @@ class RoomResolver:
                 nickname=nickname,
                 anchor_uid=_user_id(owner) if code == 0 else None,
                 nickname_owner_uid=nickname_owner_uid,
+                stream_candidates=candidates,
             )
         except Exception as e:
-            logger.error(f"查询直播间 {web_rid} 失败: {e}")
+            logger.error("查询直播间失败（%s）", type(e).__name__)
             return unknown
 
     def batch_resolve(

@@ -1,0 +1,484 @@
+"""真实进程树、独立工作区和固定 FFmpeg 媒体回归。"""
+from concurrent.futures import ThreadPoolExecutor
+import json
+import asyncio
+import os
+from pathlib import Path
+import subprocess
+import sys
+import threading
+import time
+from types import SimpleNamespace
+
+import psutil
+import pytest
+
+from src.origin_stream import GIB, VOLUME_MAX_BYTES
+from src.origin_stream import finalizer_process as child, timeline, reference_repair
+from src.origin_stream.segments import identity, checked, source_guard
+from src.origin_stream.volumes import process_volume, reserve
+from src.origin_stream.finalization import Finalization
+from src.origin_stream.manager import OriginStreamManager
+from tests.test_origin_stream_storage import setup, source, volume, raw_row
+
+
+def test_self_check_remuxes_without_loading_av_in_host(tmp_path, monkeypatch):
+    monkeypatch.setenv("MUMU_ORIGIN_LOCK_DIR", str(tmp_path))
+    stages = []
+    result = child.run_process("--self-check", progress=stages.append, idle=45, hard=60)
+    assert stages == ["waiting", "locked"]
+    assert result["version"] == "13.1.0"
+    assert result["video"] == 5 and result["audio"] > 0
+    assert "av" not in sys.modules
+
+
+def test_strict_adjacent_and_limits():
+    def part(sig, size=1, **attrs):
+        return dict(state="ready", signature=sig, size_bytes=size, discontinuity=0, hls_seq_gap=0,
+                    forced_cut_no_entry=0) | attrs
+
+    def groups(rows, live=False):
+        return [len(g) for g in timeline.buckets(rows, live)]
+
+    assert groups([part(k) for k in "ABA"]) == [1, 1, 1]
+    assert groups([part(k) for k in "AABBA"], True) == [2, 2]
+    assert groups([part("a", 2 * GIB), part("a", VOLUME_MAX_BYTES - 2 * GIB)]) == [2]
+    assert groups([part("a", VOLUME_MAX_BYTES + 1), part("a")]) == [1, 1]
+    assert groups([part("a")] * 130) == [64, 64, 2]
+    assert groups([part("a"), part("a", discontinuity=1), part("a", hls_seq_gap=3)]) == [1, 1, 1]
+    assert groups([part("a"), part("a", forced_cut_no_entry=1), part("a")]) == [1, 1, 1]
+
+
+def test_dts_and_whitelist():
+    times = [0, 30, 20, 90, 120, 150, 180, 210]
+    pts = [0, 30, 60, 90, 120, 150, 180, 210]
+    assert timeline.repair_dts(times, pts, 0, len(times))
+    assert times == pts == [0, 30, 60, 90, 120, 150, 180, 210]
+    with pytest.raises(timeline.MediaInvalid):
+        timeline.repair_dts([0, 10, 8], [0, 10, 20], 0, 3)
+    src, config = [b"\x65abcd"], [b"\x67config", b"\x68pps"]
+    timeline.compare_video_units(src, config + src, config, True)
+    for key, mutated in [(False, config + src), (True, [b"\x65abcd\0"]), (True, [b"\x67strange"] + src)]:
+        with pytest.raises(timeline.PayloadMismatch):
+            timeline.compare_video_units(src, mutated, config, key)
+    raw = bytes.fromhex("419a231893ff") + b"payload\0\0\x03\x01"
+    patch = reference_repair.patch_packet(len(raw).to_bytes(4, "big") + raw)
+    assert patch[11:] == raw[6:] and len(patch) == len(raw) + 5
+    assert reference_repair.patch_packet(b"unapproved") is None
+
+
+@pytest.fixture(scope="module")
+def media(media_tools, tmp_path_factory):
+    root = tmp_path_factory.mktemp("realmedia")
+    for name in ("base.flv", "other.flv", "segment.ts"):
+        rate = "48000" if name == "other.flv" else "44100"
+        subprocess.run([media_tools.ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x96:r=10:d=3",
+                        "-f", "lavfi", "-i", f"sine=frequency=440:duration=3:sample_rate={rate}",
+                        "-c:v", "libx264", "-g", "10", "-bf", "0", "-c:a", "aac", root / name],
+                       check=True, capture_output=True, timeout=30)
+    return root
+
+
+def manifest_for(work, paths, probe=False):
+    work.mkdir()
+    manifest = work / "manifest.json"
+    manifest.write_text(json.dumps(dict(probe=probe, sources=[
+        dict(path=str(p), identity=identity(checked(p))) for p in paths])), encoding="utf-8")
+    return manifest
+
+
+def test_vfr_tail_keeps_input_time_base(media_tools, tmp_path, monkeypatch):
+    # 末秒的第 6、7 帧位于 230 和 273 ms。默认 20 fps 的 null 输出会把两帧都舍入到 250 ms。
+    path = tmp_path / "vfr.mp4"
+    subprocess.run([
+        media_tools.ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x96:r=20:d=12",
+        "-f", "lavfi", "-i", "sine=duration=12:sample_rate=48000",
+        "-vf", "settb=1/90000,setpts='N*4500-if(eq(N,225),1800,if(eq(N,226),2430,0))'",
+        "-fps_mode:v", "passthrough", "-enc_time_base:v", "1:90000", "-video_track_timescale", "90000",
+        "-c:v", "libx264", "-bf", "0", "-c:a", "aac", path,
+    ], check=True, timeout=30, capture_output=True)
+    video = json.loads(subprocess.check_output([
+        media_tools.ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
+        "stream=r_frame_rate,time_base:packet=pts,dts", "-of", "json", path,
+    ], timeout=30))
+    assert video["streams"][0]["time_base"] == "1/90000"
+    assert video["streams"][0]["r_frame_rate"] == "20/1"
+    pts = [p["pts"] for p in video["packets"]]
+    assert pts == [p["dts"] for p in video["packets"]] == sorted(set(pts))
+    assert [t - 11 * 90000 for t in pts[225:227]] == [20700, 24570]
+    original = timeline.command([
+        media_tools.ffmpeg, "-nostdin", "-v", "error", "-threads", "1", "-xerror", "-err_detect", "explode",
+        "-ss", "11", "-i", path, "-map", "0:v:0", "-map", "0:a:0", "-t", "2",
+        "-abort_on", "empty_output_stream", "-f", "null", "-",
+    ])
+    assert original.returncode == 0 and b"5 >= 5" in original.stderr
+    assert timeline.decode(media_tools, path, 11) == 0
+    from src.worker.segment_verifier import verify_playable_mp4
+    assert verify_playable_mp4(path, media_tools.ffprobe).is_valid
+    monkeypatch.setenv("MUMU_ORIGIN_LOCK_DIR", str(tmp_path))
+    work = tmp_path / "vfr"
+    result = child.run_process(manifest_for(work, [path]))
+    assert result["kept_counts"] == timeline.packet_counts(media_tools, path)
+    assert result["kept_counts"]["video"] == 240 and result["kept_counts"]["audio"] > 0
+    assert timeline.decode(media_tools, work / "candidate.mp4", strict=True) == 0
+    assert not result["diagnostics"]
+    assert "av" not in sys.modules
+
+
+def test_strict_decode_rejects_stderr_even_on_success(media_tools, monkeypatch):
+    def warning(args):
+        assert args[args.index("-xerror"):args.index("-i")] == ["-xerror", "-err_detect", "explode"]
+        assert args[args.index("-map"):] == [
+            "-map", "0:v:0", "-map", "0:a:0", "-progress", "pipe:1",
+            "-fps_mode:v", "passthrough", "-enc_time_base:v", "demux",
+            "-abort_on", "empty_output_stream", "-f", "null", "-",
+        ]
+        return subprocess.CompletedProcess(args, 0, stderr=b"non monotonically increasing dts: 5 >= 5")
+
+    monkeypatch.setattr(timeline, "command", warning)
+    with pytest.raises(timeline.MediaInvalid, match="实际解码校验失败"):
+        timeline.decode(media_tools, "sample.mp4", strict=True)
+
+
+@pytest.mark.parametrize("output,exit_code,audio,ok", [
+    (b"frame=3\nout_time_us=10000\nprogress=end\n", 0, True, True),
+    (b"frame=3\nprogress=end\n", 0, False, True),
+    (b"frame=3\nout_time_us=10000\nprogress=end\n", 1, True, False),
+    (b"frame=3\nout_time_us=10000\nprogress=continue\nprogress=end\n", 0, True, False),
+    (b"frame=0\nout_time_us=10000\nprogress=end\n", 0, True, False),
+    (b"frame=1\nout_time_us=0\nprogress=end\n", 0, True, False),
+    (b"frame=1\nout_time_us=N/A\nprogress=end\n", 0, True, False),
+    (b"frame=1\nout_time_us=10000\n", 0, True, False),
+])
+def test_sample_requires_real_output_without_stderr_filter(media_tools, monkeypatch, output, exit_code, audio, ok):
+    def run(args):
+        assert not {"-xerror", "-err_detect", "explode"}.intersection(args)
+        assert ("0:a:0" in args) == audio and "0:v:0" in args and "empty_output_stream" in args
+        assert "pipe:1" in args and "demux" in args and "passthrough" in args
+        return subprocess.CompletedProcess(args, exit_code, output, b"recoverable bitstream\nmore diagnostics\n")
+
+    monkeypatch.setattr(timeline, "command", run)
+    if ok:
+        assert timeline.decode(media_tools, "test", 0, audio=audio) == 2
+    else:
+        with pytest.raises(timeline.MediaInvalid):
+            timeline.decode(media_tools, "test", 0, audio=audio)
+
+
+def test_diagnostic_and_probe_keep_separate_evidence(media_tools, monkeypatch):
+    errors = [reference_repair.ERROR, "additional error"]
+    def run(args, **kwargs):
+        if "-count_packets" in args:
+            return subprocess.CompletedProcess(args, 0, b'{"streams":[{"codec_type":"video","nb_read_packets":"3"}]}',
+                                               b"warning")
+        assert "0:a:0" not in args and "-xerror" not in args and "-progress" not in args
+        return subprocess.CompletedProcess(args, 0, b"", "\n".join(errors).encode())
+
+    monkeypatch.setattr(timeline, "command", run)
+    assert timeline.decode(media_tools, "input", diagnostic=True, audio=False) == errors
+    assert timeline.packet_counts(media_tools, "input") == {"video": 3}
+
+
+@pytest.mark.parametrize("fault", ["damaged", "truncated"])
+def test_decode_rejects_bad_media(media_tools, media, tmp_path, fault):
+    path = tmp_path / "bad.flv"
+    data = bytearray((media / "base.flv").read_bytes())
+    if fault == "truncated":
+        del data[len(data) // 2:]
+    else:
+        # 保留容器、音轨及关键帧长度，破坏 H.264 载荷。
+        packets = json.loads(subprocess.check_output([
+            media_tools.ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
+            "packet=pos,size", "-of", "json", media / "base.flv",
+        ], timeout=30))["packets"]
+        start = int(packets[0]["pos"]) + 16
+        size = int(packets[0]["size"])
+        data[start:start + size] = bytes(size)
+    path.write_bytes(data)
+    with pytest.raises(timeline.MediaInvalid, match="实际解码校验失败"):
+        timeline.decode(media_tools, path, strict=True)
+
+
+@pytest.mark.parametrize("jump,span,ok", [(45000, 90000, True), (45001, 90000, False),
+                                           (45000, 90001, False)])
+def test_dts_local_repair_limits(jump, span, ok):
+    # 右侧取稳定锚点，待修两包的原始 PTS 为各自改动的上界。
+    values = [0, 45000, 45000 - jump, span, span+1, span+45000, span+90000]
+    pts = [0, 30000, 45000, span, span+1, span+45000, span+90000]
+    if ok:
+        assert timeline.repair_dts(values, pts, 0, len(values))
+        assert values == sorted(set(values)) and all(d <= p for d, p in zip(values, pts))
+    else:
+        with pytest.raises(timeline.MediaInvalid):
+            timeline.repair_dts(values, pts, 0, len(values))
+
+
+def test_reference_patch_requires_one_exact_diagnostic(tmp_path):
+    from contextlib import nullcontext
+    path = tmp_path / "short.flv"
+    path.write_bytes(b"short")
+    class Packet(bytes):
+        @property
+        def size(self):
+            return len(self)
+
+    raw = bytes.fromhex("419a231893ff") + b"payload"
+    packets = [Packet(b"first"), Packet(bytes(4) + bytes.fromhex("419a2111") + bytes(70)),
+               Packet(len(raw).to_bytes(4, "big") + raw)]
+    config = SimpleNamespace(extradata=reference_repair.EXTRA)
+    source = SimpleNamespace(duration=5, streams=SimpleNamespace(video=[SimpleNamespace(codec_context=config)]),
+                             demux=lambda **kw: packets)
+    av = SimpleNamespace(time_base=1, open=lambda name: nullcontext(source))
+    error = reference_repair.ERROR
+    assert reference_repair.approved(av, path, lambda p: [error])
+    assert reference_repair.approved(av, path, lambda p: [error, "another"]) is None
+    assert reference_repair.approved(av, path, lambda p: []) is None
+
+
+def test_real_sample_rejects_empty_mapped_audio_even_when_video_advances(tmp_path, media_tools):
+    path = tmp_path / "short-audio.mp4"
+    subprocess.run([media_tools.ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=96x64:r=10:d=5",
+                    "-f", "lavfi", "-i", "sine=duration=0.2", "-c:v", "libx264", "-g", "10", "-bf", "0",
+                    "-c:a", "aac", path], timeout=30, check=True, capture_output=True)
+    assert timeline.decode(media_tools, path, 3, audio=False) == 0
+    with pytest.raises(timeline.MediaInvalid, match="实际解码校验失败"):
+        timeline.decode(media_tools, path, 3, audio=True)
+
+
+@pytest.mark.parametrize("pixel,pts,ok", [(b"abc", 1, True), (b"abd", 1, False), (b"abc", 2, False)])
+def test_repaired_frames_require_identical_pixels_and_one_tick_limit(pixel, pts, ok):
+    from contextlib import nullcontext
+    class Plane(bytes):
+        line_size = width = 3
+        height = 1
+
+    def opened(name):
+        frame = SimpleNamespace(format=SimpleNamespace(name="yuv420p"), width=3, height=1,
+                                planes=[Plane(pixel if name == "fixed" else b"abc")],
+                                pts=pts if name == "fixed" else 0, time_base=timeline.TB)
+        return nullcontext(SimpleNamespace(streams=SimpleNamespace(video=[SimpleNamespace()]),
+                                           decode=lambda **kwargs: iter([frame])))
+    av = SimpleNamespace(open=opened)
+    if ok:
+        assert reference_repair.compare_frames(av, "old", "fixed", 0) == 1
+    else:
+        with pytest.raises(ValueError):
+            reference_repair.compare_frames(av, "old", "fixed", 0)
+
+
+def test_unrepairable_source_dts_is_rejected(tmp_path, media, monkeypatch):
+    from src.origin_stream.flv_segmenter import FlvSegmenter
+    parser = FlvSegmenter()
+    tags = [bytearray(t) for t in parser._tags((media / "base.flv").read_bytes())]
+    first, second = [t for t in tags if t[0] == 9 and t[12] == 1][:2]
+    assert first[4:8] != second[4:8]
+    second[4:8] = first[4:8]
+    path = tmp_path / "same-dts.flv"
+    path.write_bytes(parser.header + b"".join(tags))
+    monkeypatch.setenv("MUMU_ORIGIN_LOCK_DIR", str(tmp_path))
+    with pytest.raises(child.ProcessFailure, match="media_invalid") as error:
+        child.run_process(manifest_for(tmp_path / "invalid", [path]))
+    assert error.value.detail == "没有可靠的左时间锚点"
+
+
+def test_cross_workspace_lock_and_import_order(tmp_path, monkeypatch, media):
+    lock = tmp_path / "common"
+    monkeypatch.setenv("MUMU_ORIGIN_LOCK_DIR", str(lock))
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1]))
+    path = media / "base.flv"
+    first, second = [manifest_for(tmp_path / str(i), [path], True) for i in range(2)]
+    # 子进程一持有全局锁时，另一工作区进程只能到达 waiting，且不能加载 av。
+    script = """import sys,time
+from src.origin_stream.finalizer_process import global_lock
+sys.stdin.readline()
+with global_lock():
+    print('{"stage":"locked"}',flush=True)
+    while not __import__('pathlib').Path('release').exists(): time.sleep(.02)
+print('{"result":{"ok":true}}',flush=True)
+"""
+    locked = threading.Event()
+    waiting = threading.Event()
+    stages = []
+
+    def record(stage):
+        stages.append(stage)
+        if stage == "waiting":
+            waiting.set()
+
+    with ThreadPoolExecutor(2) as pool:
+        a = pool.submit(child.run_process, first, command=[sys.executable, "-B", "-c", script],
+                        cwd=first.parent, progress=lambda _: locked.set(), idle=30)
+        try:
+            assert locked.wait(15)
+            b = pool.submit(child.run_process, second, cwd=second.parent, progress=record, idle=5, hard=8)
+            assert waiting.wait(15)
+            time.sleep(10.8)
+            assert not b.done() and len(stages) >= 2 and set(stages) == {"waiting"}
+            assert (lock / "origin-finalizer.lock").exists()
+            processes = [p for p in psutil.Process().children() if str(second) in p.cmdline()]
+            assert len(processes) == 1
+            assert not [m.path for m in processes[0].memory_maps() if "\\av\\" in m.path.lower()]
+        finally:
+            (first.parent / "release").touch()
+        assert a.result()["ok"] and b.result()["signatures"][0]["signature"][0] == "h264"
+    assert stages[-2:] == ["locked", "probe"] and "av" not in sys.modules
+
+
+@pytest.mark.parametrize("reason", ["timeout_killed", "shutdown", "disk_full"])
+def test_stop_reaps_ffmpeg_grandchild(tmp_path, media_tools, reason):
+    script = """import sys,subprocess,time,json,os
+sys.stdin.readline()
+p=subprocess.Popen([sys.argv[1],'-re','-f','lavfi','-i','testsrc','-f','null','-'],stderr=subprocess.DEVNULL)
+print(json.dumps({'stage': [os.getpid(), p.pid]}),flush=True)
+time.sleep(60)
+"""
+    ids = []
+    queue = Finalization(None)
+
+    def started(pids):
+        ids.extend(pids)
+        if reason == "shutdown":
+            queue.shutdown.set()
+        elif reason == "disk_full":
+            queue.space_needed.set()
+
+    with pytest.raises(child.ProcessFailure, match=reason):
+        child.run_process(tmp_path, idle=2, hard=15, progress=started, check_cancel=queue.check_cancel,
+                          command=[sys.executable, "-B", "-c", script, str(media_tools.ffmpeg)])
+    assert len(ids) == 2 and all(not psutil.pid_exists(pid) for pid in ids)
+
+
+def test_probe_signatures_and_guard(tmp_path, media, monkeypatch):
+    monkeypatch.setenv("MUMU_ORIGIN_LOCK_DIR", str(tmp_path))
+    files = [media / name for name in ("base.flv", "other.flv", "base.flv")]
+    sigs = child.run_process(manifest_for(tmp_path / "probe", files, True))["signatures"]
+    assert sigs[0] == sigs[2] and sigs[0]["signature"][7] != sigs[1]["signature"][7]
+    if os.name == "nt":
+        with source_guard(files[0], identity(checked(files[0]))):
+            with pytest.raises(PermissionError):
+                files[0].open("r+b")
+    assert "av" not in sys.modules
+
+
+@pytest.mark.parametrize("proto", ["flv", "hls", "two_ts"])
+def test_real_remux_publish_and_clean(setup, media, monkeypatch, proto):
+    store, session, key = setup
+    monkeypatch.setenv("MUMU_ORIGIN_LOCK_DIR", session["recording_root"])
+    if proto == "flv":
+        rows = [source(store, session, (media / "base.flv").read_bytes()) for _ in range(2)]
+    else:
+        from src.origin_stream.segments import SegmentWriter
+        from src.origin_stream.flv_segmenter import Block
+        for _ in range(2 if proto == "two_ts" else 1):
+            w = SegmentWriter(store, session, "hls")
+            w.write(Block((media / "segment.ts").read_bytes(), True))
+            w.close()
+        rows = store.rows("SELECT * FROM origin_stream_segments")
+    pk = reserve(store, key, rows)
+    process_volume(store, pk, Finalization(store).check_cancel)
+    row = volume(store)
+    assert row["state"] == "published" and row["sources_cleaned"], (row["error_code"], row["error_detail"])
+    assert Path(row["file_path"]).is_file() and all(not Path(r["raw_path"]).exists() for r in rows)
+    assert json.loads(row["verification"])["kept_counts"] == {"audio": len(rows) * 131, "video": len(rows) * 30}
+    assert "av" not in sys.modules
+
+
+def test_exact_retransmit_and_unknown_pts(tmp_path, media, monkeypatch):
+    monkeypatch.setenv("MUMU_ORIGIN_LOCK_DIR", str(tmp_path))
+    from src.origin_stream.flv_segmenter import FlvSegmenter
+    parser = FlvSegmenter()
+    tags = list(parser._tags((media / "base.flv").read_bytes()))
+    i = next(i for i, tag in enumerate(tags) if tag[0] == 9 and tag[12] == 1)
+    for changed in (False, True):
+        extra = bytearray(tags[i])
+        if changed:
+            extra[-5] ^= 1
+        raw = tmp_path / f"{changed}.flv"
+        data = parser.header + b"".join(tags[:i + 1] + [extra] + tags[i + 1:])
+        raw.write_bytes(data)
+        manifest = manifest_for(tmp_path / f"work{changed}", [raw])
+        if changed:
+            with pytest.raises(child.ProcessFailure, match="media_invalid"):
+                child.run_process(manifest)
+        else:
+            result = child.run_process(manifest)
+            assert result["parts"][0]["dropped"]["video"] == [1]
+            assert result["kept_counts"]["video"] == 30
+        assert raw.read_bytes() == data
+
+
+def test_live_order_and_boundary_dispatch(setup, media, monkeypatch):
+    store, session, key = setup
+    monkeypatch.setenv("MUMU_ORIGIN_LOCK_DIR", session["recording_root"])
+    rows = [source(store, session, (media / name).read_bytes())
+            for name in ("base.flv", "other.flv", "base.flv")]
+    queue = Finalization(store)
+
+    async def run():
+        assert await queue.step(key, live=True)
+        assert await queue.step(key, live=True)
+        assert not await queue.step(key, live=True)
+        assert Path(rows[-1]["raw_path"]).exists()
+        assert await queue.step(key, live=False)
+        assert not await queue.step(key, live=False)
+    asyncio.run(run())
+    result = store.rows("SELECT * FROM origin_stream_volumes ORDER BY volume_index")
+    assert [(r["volume_index"], r["source_count"], r["state"]) for r in result] == [
+        (1, 1, "published"), (2, 1, "published"), (3, 1, "published")]
+    assert not any(Path(r["raw_path"]).exists() for r in rows)
+    assert "av" not in sys.modules
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["probe", "remux"])
+async def test_manager_shutdown_and_immediate_restart(setup, media, monkeypatch, phase):
+    from src.origin_stream import finalization
+    store, session, key = setup
+    monkeypatch.setenv("MUMU_ORIGIN_LOCK_DIR", session["recording_root"])
+    part = source(store, session, (media / "base.flv").read_bytes())
+    store.db.execute("UPDATE origin_stream_sessions SET state='finalizing'")
+    if phase == "remux":
+        reserve(store, key, [part])
+        store.db.execute("UPDATE origin_stream_volumes SET io_attempts=2")
+    runtime = SimpleNamespace(store=store)
+    manager = OriginStreamManager(runtime, None)
+    stop = asyncio.Event()
+    active = threading.Event()
+    manifests = []
+
+    def hold(manifest, check_cancel, progress=None):
+        manifests.append(manifest)
+        if phase == "remux":
+            (manifest.parent / "candidate.mp4").write_bytes(b"partial")
+            progress("remux")
+        active.set()
+        assert manager.finalization.shutdown.wait(10)
+        check_cancel()
+
+    with monkeypatch.context() as m:
+        m.setattr(finalization, "run_process", hold)
+        m.setattr(finalization, "process_volume", lambda s, p, check: process_volume(s, p, check, run=hold))
+        task = asyncio.create_task(manager.run(stop))
+        try:
+            assert await asyncio.to_thread(active.wait, 10)
+        finally:
+            stop.set()
+            await asyncio.wait_for(task, 15)
+    assert len(manifests) == 1 and not manifests[0].exists()
+    assert not await manager.finalization.step(key, False)
+    assert raw_row(store)["state"] == "ready" and Path(part["raw_path"]).exists()
+    assert not store.row("SELECT permanent_error_code FROM origin_stream_sessions")["permanent_error_code"]
+    if phase == "probe":
+        assert not volume(store) and not raw_row(store)["probe_retry_at"]
+        assert raw_row(store)["probe_attempts"] == 0 and raw_row(store)["error_detail"] is None
+    else:
+        row = volume(store)
+        assert row["state"] == "deferred_space" and row["retry_at"] == 0 and row["io_attempts"] == 2
+        assert row["work_owner"] is row["candidate_identity"] is row["error_code"] is row["error_detail"] is None
+        assert not Path(row["work_dir"]).exists() and not row["work_dir_used_bytes"]
+    # 走产品启动对账及真实探测、封装和发布，不推进时钟或重置重试字段。
+    OriginStreamManager(runtime, None)._recover()
+    assert await Finalization(store).step(key, False)
+    row = volume(store)
+    assert row["state"] == "published" and row["sources_cleaned"] and Path(row["file_path"]).exists()
+    assert row["volume_index"] == 1 and not Path(part["raw_path"]).exists()

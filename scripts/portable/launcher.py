@@ -124,6 +124,24 @@ def check_tools():
             raise FileNotFoundError(f"缺少网页资源 {file}")
 
 
+def check_origin_stream():
+    from src.origin_stream.finalizer_process import ProcessFailure, run_process
+
+    try:
+        result = run_process("--self-check", idle=45, hard=60)
+    except ProcessFailure as exc:
+        raise RuntimeError(f"原始流子进程自检失败：{exc.code} {exc.detail}") from exc
+    lock = (BUNDLE / "requirements-win311.lock").read_text(encoding="utf-8").splitlines()
+    packages = (BUNDLE / "python/Lib/site-packages").resolve()
+    if (not result["isolated"] or not Path(result["location"]).resolve().is_relative_to(packages)
+            or f'av=={result["version"]}' not in lock):
+        raise ValueError("请使用随包嵌入式 Python 和锁定的 PyAV 运行自检")
+    if "av" in sys.modules:
+        raise RuntimeError("主控进程意外加载 PyAV")
+    print(f'PyAV {result["version"]} 独立子进程无损封装回读通过，'
+          f'视频 {result["video"]} 包，音频 {result["audio"]} 包，主控未加载 PyAV。')
+
+
 def atomic_settings(path, value):
     temporary = path.with_name("." + path.name + "-" + uuid.uuid4().hex)
     try:
@@ -380,6 +398,7 @@ def main():
                        "yaml", "numpy", "PIL.Image"):
             import_module(module)
         if args.action == "check":
+            check_origin_stream()
             print(f"环境自检通过。控制台 {server.SERVICE_VERSION}，采集工具和网页就绪。")
             return 0
         home = Path(os.environ["LOCALAPPDATA"]).resolve() / "MuMuLBCut"

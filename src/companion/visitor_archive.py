@@ -1,11 +1,14 @@
 """伴随摘要的后台增量批次。消息写入和 WS 回执均不进入此模块。"""
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 import json
+import logging
 import os
+import sqlite3
 import threading
 import tempfile
+import time
 from pathlib import Path
 from uuid import uuid4
 
@@ -13,10 +16,48 @@ from .message_log import parse_line
 from .visitors import MILESTONES, VISITORS, as_profile, book_path, connect, observe
 
 WRITE_BATCH = threading.Lock()
+logger = logging.getLogger(__name__)
+LOCK_DELAYS = (5, 15, 60)
 BATCH_BYTES = 512 * 1024
 BATCH_ROWS = 512
 SOURCES = ("messages.jsonl", "rank_thousand_history.jsonl", "rank_34_history.jsonl")
 LATEST = ("rank_thousand_latest.json", "rank_34_latest.json")
+
+
+def lock_conflict(exc):
+    code = getattr(exc, "sqlite_errorcode", 0) or 0
+    return isinstance(exc, sqlite3.Error) and code & 255 in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
+@contextmanager
+def _batch(stage):
+    """区分跨房间排队和操作耗时，异常离开写锁后才记录。"""
+    start = time.monotonic()
+    with WRITE_BATCH:
+        acquired = time.monotonic()
+        def mark(name):
+            nonlocal stage, since
+            stage, since = name, time.monotonic()
+        since = acquired
+        try:
+            yield mark
+        except sqlite3.Error as exc:
+            exc.visitor_stage = stage
+            exc.visitor_wait_ms = round((acquired - start) * 1000)
+            exc.visitor_elapsed_ms = round((time.monotonic() - since) * 1000)
+            raise
+    elapsed = time.monotonic() - acquired
+    if elapsed >= 1 or acquired - start >= 1:
+        logger.info("游客工作库慢批次 stage=%s 排队=%.0fms 执行=%.0fms", stage, (acquired-start)*1000, elapsed*1000)
+
+
+def log_sqlite(exc, attempts):
+    if isinstance(exc, sqlite3.Error):
+        code = getattr(exc, "sqlite_errorcode", None)
+        logger.warning("游客工作库 stage=%s 主码=%s 名称=%s 排队=%sms 执行=%sms 连续争锁=%d",
+                       getattr(exc, "visitor_stage", "unknown"), code & 255 if code is not None else None,
+                       getattr(exc, "sqlite_errorname", None), getattr(exc, "visitor_wait_ms", None),
+                       getattr(exc, "visitor_elapsed_ms", None), attempts)
 
 
 def stamp(path):
@@ -175,7 +216,7 @@ def _advance(db, root, state, anchor, room, final, current):
     return False
 
 
-def _export(db, directory, state, current, before_publish):
+def _export(db, directory, state, current, before_publish, mark):
     dest = directory / VISITORS
     if state.get("published") and stamp(dest) == state["published"]:
         return
@@ -197,6 +238,8 @@ def _export(db, directory, state, current, before_publish):
         state["published"] = stamp(tmp)
         with db:
             _save(db, state)
+            mark("export_commit")
+        mark("publish")
         if not current():
             raise ValueError("游客写入代次已变化")
         if before_publish:
@@ -215,11 +258,11 @@ def advance(directory, data_dir, token, anchor, room, *, final=False, current=la
     """每批释放写权。直播时可主动让位，封口只处理已确认归属的本场文件。"""
     path = book_path(data_dir, token)
     # 追赶积压时复用连接和已编译语句，每批事务结束归还全局写权。
-    with WRITE_BATCH:
+    with _batch("connect"):
         connection = connect(path)
     with closing(connection) as db:
         while True:
-            with WRITE_BATCH:
+            with _batch("transaction") as mark:
                 if not current():
                     raise ValueError("写者已切换")
                 raw = db.execute("SELECT state FROM progress WHERE id=1").fetchone()
@@ -231,6 +274,7 @@ def advance(directory, data_dir, token, anchor, room, *, final=False, current=la
                         raise ValueError("写者已切换")
                     if not raw or json.dumps(state) != raw[0]:
                         _save(db, state)
+                    mark("commit")
                 if again and (not single or final):
                     continue
                 if not again and state.get("rebuild"):
@@ -246,13 +290,16 @@ def advance(directory, data_dir, token, anchor, room, *, final=False, current=la
                     state.pop("rebuild")
                     state.pop("old_side")
                     state["side"] = stamp(dest)
+                    mark("milestone")
                     with db:
                         _save(db, state)
+                        mark("milestone_commit")
                 count = state["visitor_count"]
                 if final:
                     if state.get("invalid_rows"):
                         raise ValueError("伴随数据含无效行，请核对原档")
-                    _export(db, directory, state, current, before_publish)
+                    mark("export")
+                    _export(db, directory, state, current, before_publish, mark)
                 side = [0, 0, 0] if state.get("rebuild") else state["side"]
                 return dict(visitor_generation=token, visitors_sealed=final, visitor_count=count,
                             visitor_pending=bool(again), visitor_incomplete=bool(state.get("invalid_rows") or

@@ -239,6 +239,26 @@ def test_decode_rejects_empty_track_output_even_with_valid_metadata(tmp_path, va
     assert raw == path and path.read_bytes() == valid_media.read_bytes() and not saved.exists()
 
 
+def test_video_packet_warnings_still_check_every_packet(monkeypatch):
+    from types import SimpleNamespace
+    from src.worker import segment_verifier as verifier
+
+    valid = "0,0,0.1,80,K__\n0.1,0.1,0.1,40,___\n"
+    def compare(copy, expected=2):
+        outputs = iter([valid, copy])
+        monkeypatch.setattr(verifier, "_run_media", lambda *args: SimpleNamespace(
+            stdout=next(outputs), stderr="nonfatal diagnostic"))
+        verifier._same_video("probe", "a", "b", None, 1, expected, expected)
+
+    compare(valid)
+    for bad in ("", valid.splitlines()[0], valid.replace("K__", "___"), valid.replace("40", "0"),
+                valid.replace("0.1,0.1", "0.1,NaN"), valid.replace("___", "C__")):
+        with pytest.raises(ValueError):
+            compare(bad)
+    with pytest.raises(ValueError):
+        compare(valid, 3)
+
+
 def test_track_intervals_use_container_relative_time():
     from src.worker.segment_verifier import _track_bounds
     tracks = [{"codec_type": "video", "start_time": "8", "duration": "4"},

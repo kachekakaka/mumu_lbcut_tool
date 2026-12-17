@@ -349,7 +349,7 @@ class CompanionArchiveWriter:
             _atomic_write_json(latest_file, latest, current=current, before_replace=commit)
             return changed and current()
 
-    def record_gap(self, started_at: float, ended_at: float | None, reason: str) -> None:
+    def record_gap(self, started_at: float, ended_at: float | None, reason: str, recovered=None) -> None:
         with self._lock:
             self.gaps.append(
                 {
@@ -358,6 +358,7 @@ class CompanionArchiveWriter:
                     "ended_at": ended_at,
                     "ended_at_bj": format_bj_iso(ended_at) if ended_at is not None else None,
                     "reason": reason,
+                    **({"recovered": recovered} if recovered is not None else {}),
                 }
             )
             self.revision += 1
@@ -371,6 +372,7 @@ class CompanionArchiveWriter:
             self.owner = owner
             self.session_key = session_key
             self.ended_at = None
+            self.extra_meta.pop("capture_end_reason", None)
             self.state = "connecting"
             self.revision += 1
 

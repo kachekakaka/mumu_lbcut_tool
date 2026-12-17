@@ -1,4 +1,4 @@
-"""本机伴随采集设置与网页凭据管理接口（严格限定录制机本机回环访问，绝不回传 Cookie 明文）。"""
+"""本机伴随、原始流设置与网页凭据接口，共用录制机回环访问限制。"""
 
 from __future__ import annotations
 
@@ -21,16 +21,24 @@ from src.companion.credentials import (
 )
 from src.orchestrator.desktop import reveal_in_file_manager
 from src.orchestrator.storage import ControlError
+from src.origin_stream import ledger as origin
 
 logger = logging.getLogger(__name__)
 
 LOCAL_COMPANION_BASE = "/api/local/companion"
+ORIGIN_BASE = "/api/origin-stream/settings"
 CONSOLE_HOST = "127.0.0.1:8000"
 CONSOLE_ORIGIN = "http://127.0.0.1:8000"
 
 
 class _StrictDTO(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+
+class OriginSettingsPayload(_StrictDTO):
+    enabled: bool = Field(strict=True)
+    min_tier: int = Field(strict=True, ge=1, le=5)
+    max_tier: int = Field(strict=True, ge=1, le=5)
 
 
 class CompanionSettingsPayload(_StrictDTO):
@@ -84,7 +92,8 @@ def install_companion_api(app, config, manager):
 
     @app.middleware("http")
     async def protect_local_companion(req, handler):
-        if req.url.path != LOCAL_COMPANION_BASE and not req.url.path.startswith(LOCAL_COMPANION_BASE + "/"):
+        if not any(req.url.path == base or req.url.path.startswith(base + "/")
+                   for base in (LOCAL_COMPANION_BASE, ORIGIN_BASE)):
             return await handler(req)
         if not is_local_console_request(req):
             return _failure("local_only", "请在录制机打开 http://127.0.0.1:8000", 403)
@@ -95,7 +104,7 @@ def install_companion_api(app, config, manager):
         ):
             content_type = req.headers.get("content-type", "").split(";")[0].strip().lower()
             if content_type != "application/json":
-                return _failure("invalid_request", "伴随采集本机设置需要 JSON 请求", 415)
+                return _failure("invalid_request", "本机设置需要 JSON 请求", 415)
         try:
             response = await handler(req)
         except CredentialError as exc:
@@ -107,6 +116,23 @@ def install_companion_api(app, config, manager):
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
         return response
+
+    @app.get(ORIGIN_BASE + "/{target_id}")
+    def read_origin(target_id: str):
+        store = app.state.runtime.store
+        if store is None:
+            raise ControlError("service_unavailable", "控制台尚未就绪", 503)
+        with store.read_snapshot() as db:
+            if not db.execute("SELECT 1 FROM targets WHERE id=? AND enabled=1", (target_id,)).fetchone():
+                raise ControlError("target_not_found", "找不到启用的主播", 404)
+            return origin.settings(db, target_id)
+
+    @app.post(ORIGIN_BASE + "/{target_id}")
+    def save_origin(target_id: str, body: OriginSettingsPayload):
+        runtime = app.state.runtime
+        if runtime.state != "running" or runtime.store is None:
+            raise ControlError("service_unavailable", "控制台尚未就绪或正在关闭", 503)
+        return origin.configure(runtime.store, target_id, **body.model_dump())
 
     def _settings_view() -> dict:
         cfg = load_companion_config(config.data_dir)

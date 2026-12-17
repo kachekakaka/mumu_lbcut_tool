@@ -34,7 +34,7 @@ ACTIVE = ("pending", "starting", "running", "stopping", "needs_reconcile")
 NEEDS_FIX = "needs_fix: "          # 目标无效，直到显式 record 查询确认 LIVE 后解除
 RETRY_BASE_SEC, RETRY_MAX_SEC = 5, 300
 BOOT_RETRY_BASE_SEC, BOOT_RETRY_MAX_SEC = 30, 300
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 9
 # 这些停止原因已由目标状态决定后续（移除、确认下播、换场、主控正常退出），无需退避。
 SETTLED_STOPS = ("target_removed", "anchor_offline", "live_session_changed", "scheduler_shutdown", "test_yielded")
 SCHEMA = """
@@ -206,8 +206,14 @@ class Store:
         from .segment_checks import SCHEMA as CHECK_SCHEMA
         from .instance_priority import SCHEMA as PRIORITY_SCHEMA
         from src.companion.manager import SCHEMA as COMPANION_SCHEMA
+        from src.origin_stream.segments import SCHEMA as ORIGIN_SCHEMA
+        from src.origin_stream.volumes import SCHEMA as VOLUME_SCHEMA
+        from .room_scanner import OriginCache
+        self.origin_cache = OriginCache()
+        self.recording_root = self.path.parent.parent / "recordings"
         self.db.executescript(
             SCHEMA + session_ledger.SCHEMA + DELIVERY_SCHEMA + recording_archive.SCHEMA + recording_tail.SCHEMA + COMPANION_SCHEMA + CHECK_SCHEMA + PRIORITY_SCHEMA
+            + ORIGIN_SCHEMA + VOLUME_SCHEMA
         )
         self.db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
@@ -357,6 +363,7 @@ class Store:
             recording_tail.observe(db, meta, room, completed, time.monotonic(), ended_interval_sec)
             from src.companion.rank_health import record_observation
             record_observation(db, meta, room, completed, ended_interval_sec)
+            self.origin_cache.accept(db, t["id"], room, meta["observed_at"])
             return True
 
     def _observe(self, target_id: str, room: ResolvedRoom, now: float,
@@ -372,6 +379,8 @@ class Store:
             canonical = room.web_rid or t["canonical"]
             duplicate = db.execute("SELECT id FROM targets WHERE canonical=? AND id<>?", (canonical, target_id)).fetchone()
             if duplicate:
+                session_ledger.close_session(db, target_id, t["session_key"], "target_removed", now=now)
+                self.origin_cache.clear(target_id)
                 db.execute("UPDATE targets SET enabled=0,record_session_key=NULL,note=?,updated_at=?,control_revision=control_revision+1 WHERE id=?", ("duplicate_of:" + duplicate[0], now, target_id))
                 return
             db.execute("UPDATE targets SET observed_status=?,observed_at=?,canonical=?,updated_at=? WHERE id=?",
@@ -438,8 +447,17 @@ class Store:
                 if new_session:
                     db.execute("UPDATE targets SET record_session_key=NULL,suppressed_session=NULL,attempts=0,retry_at=0,control_revision=control_revision+1 WHERE id=?", (target_id,))
                     db.execute("DELETE FROM recording_blocks WHERE target_id=?", (target_id,))
-                if new_session or t["trusted_status"] != "live" or not t["room_id"] or not t["anchor_uid"]:
-                    self._accept_recording(db, target_id, now)
+                changed = new_session or t["trusted_status"] != "live"
+                # 在身份已过期时启用开关，只存意图。下一次真实在播回包才可恢复旁路。
+                missing = db.execute("""SELECT 1 FROM origin_stream_settings c
+                    LEFT JOIN origin_stream_sessions o ON o.target_id=c.target_id AND o.session_key=?
+                    LEFT JOIN recording_sessions s ON s.target_id=o.target_id AND s.session_key=o.session_key
+                    WHERE c.target_id=? AND c.enabled=1 AND (o.target_id IS NULL OR (
+                      o.state IN ('finalizing','finished') AND
+                      (o.last_error_code='stopped_by_user' OR s.close_reason='anchor_offline')))""",
+                    (session, target_id)).fetchone()
+                if changed or missing or not t["room_id"] or not t["anchor_uid"]:
+                    self._accept_recording(db, target_id, now, observation=changed, origin_request=bool(missing))
             else:
                 count = t["ended_count"] + 1
                 since = t["ended_since"] if t["ended_count"] else now
@@ -450,6 +468,7 @@ class Store:
                     db.execute("DELETE FROM recording_blocks WHERE target_id=?", (target_id,))
                     session_ledger.close_session(db, target_id, t["session_key"], "anchor_offline",
                                                  now=now, merge_grace_sec=self.merge_grace_sec())
+                    self.origin_cache.clear(target_id)
 
     def _instance_busy_or_reconcile(self, db, row, *, allow_booting: bool = False) -> bool:
         if row["job_id"] or row["status"] == "reconcile":
@@ -589,13 +608,16 @@ class Store:
                 (attempts, retry_at, now, vmindex),
             )
 
-    def _accept_recording(self, db, target_id, now):
+    def _accept_recording(self, db, target_id, now, *, observation=False, origin_request=False):
         """在同一写事务内选择未冻结的本场。接受续录时即撤销上轮核对。"""
         t = db.execute("SELECT * FROM targets WHERE id=?", (target_id,)).fetchone()
         session = t["session_key"]
-        if (not t["enabled"] or not session or t["trusted_status"] != "live"
-                or identity_admission(t, now) or t["suppressed_session"] == session
-                or not (t["auto_record"] or t["record_session_key"] == session)
+        from src.origin_stream import ledger as origin
+        simulator = t["suppressed_session"] != session and (t["auto_record"] or t["record_session_key"] == session)
+        bypass = (observation or origin_request) and origin.enabled(db, target_id)
+        if (not t["enabled"] or not session or t["trusted_status"] != "live" or identity_admission(t, now)
+                or not (simulator or bypass)
+                or db.execute("SELECT 1 FROM isolated_test WHERE ended IS NOT NULL").fetchone()
                 or (t["note"] or "").startswith(NEEDS_FIX)):
             return None
         key = (target_id, session)
@@ -607,10 +629,14 @@ class Store:
             session = "room:" + t["room_id"] + ":" + uuid.uuid4().hex
             baidu_ledger.split(db, key, (target_id, session))
             db.execute("""UPDATE targets SET session_key=?,record_session_key=?,control_revision=control_revision+1
-                WHERE id=?""", (session, session, target_id))
-        else:
+                WHERE id=?""", (session, session if simulator else None, target_id))
+        elif observation or (simulator and not origin_request) or (
+                origin_request and original and original["close_reason"] == "anchor_offline"):
             session_ledger.reopen(db, key, now, scan=getattr(self, "scan_interval", 30))
-        return session
+        if bypass:
+            current = db.execute("SELECT * FROM targets WHERE id=?", (target_id,)).fetchone()
+            origin.opened(db, current, self.recording_root, now)
+        return session if simulator else None
 
     def create_pending(self, target_id: str, now: float) -> str | None:
         with self.read_snapshot() as snapshot:
@@ -1210,6 +1236,10 @@ class Store:
                 companion_enabled=bool(row_t["companion_enabled"]),
             )
         if kind == "remove":
+            current = db.execute("SELECT session_key FROM targets WHERE id=?", (subject,)).fetchone()
+            if current and current[0]:
+                session_ledger.close_session(db, subject, current[0], "target_removed", now=now)
+            self.origin_cache.clear(subject)
             db.execute("UPDATE targets SET enabled=0,record_session_key=NULL,updated_at=?,control_revision=control_revision+1 WHERE id=?", (now, subject))
             jobs = self.rows("SELECT * FROM jobs WHERE target_id=? AND status IN ('pending','starting','running','stopping')", (subject,))
             for job in jobs:

@@ -16,9 +16,9 @@ CREATE TABLE IF NOT EXISTS recording_admissions (
 );
 CREATE TABLE IF NOT EXISTS recording_sessions (
  target_id TEXT NOT NULL REFERENCES targets(id), session_key TEXT NOT NULL,
- first_job_id TEXT NOT NULL REFERENCES jobs(id), started_at REAL NOT NULL,
+ first_job_id TEXT REFERENCES jobs(id), started_at REAL NOT NULL,
  room_id TEXT NOT NULL, anchor_uid TEXT NOT NULL, nickname TEXT, web_rid TEXT NOT NULL,
- title TEXT, title_observed_at REAL, title_step TEXT NOT NULL, title_deadline REAL,
+ title TEXT, title_observed_at REAL, title_step TEXT NOT NULL DEFAULT 'none', title_deadline REAL,
  close_reason TEXT, status TEXT NOT NULL DEFAULT 'recording', stopped INTEGER NOT NULL DEFAULT 0,
  binding TEXT, evidence TEXT, recording_root TEXT, recording_directory TEXT,
  problem TEXT, retry_at REAL NOT NULL DEFAULT 0,
@@ -97,10 +97,18 @@ def first_segment(db, job_id, stamp, now, replay):
         FROM jobs j JOIN recording_admissions a ON a.job_id=j.id JOIN targets t ON t.id=j.target_id
         LEFT JOIN job_session_endings ending ON ending.job_id=j.id
         LEFT JOIN job_control_versions v ON v.job_id=j.id
-        WHERE j.id=? RETURNING target_id,session_key""",
+        WHERE j.id=? ON CONFLICT(target_id,session_key) DO UPDATE SET
+            first_job_id=excluded.first_job_id,started_at=min(recording_sessions.started_at,excluded.started_at),
+            title_step=excluded.title_step,title_deadline=excluded.title_deadline,
+            close_reason=coalesce(recording_sessions.close_reason,excluded.close_reason),status='recording'
+        WHERE recording_sessions.first_job_id IS NULL RETURNING target_id,session_key""",
         (stamp, 'opening_done' if replay else 'opening_wait', now + 30, job_id)).fetchone()
-    if inserted and not replay:
-        baidu_ledger.opened(db, tuple(inserted))
+    if inserted:
+        if replay:
+            # 崩溃前无首片授权记录时，不能依据恢复时的设置补投。
+            db.execute("INSERT OR IGNORE INTO baidu_session_freeze VALUES(?,?,0,?)", (*inserted, stamp))
+        else:
+            baidu_ledger.opened(db, tuple(inserted))
     db.execute("DELETE FROM job_session_endings WHERE job_id=?", (job_id,))
 
 
@@ -127,6 +135,10 @@ def archived(db, row, now, grace):
     key = row["target_id"], row["session_key"]
     added = db.execute("INSERT OR IGNORE INTO archive_times VALUES(?,?,?)",
                        (row["job_id"], row["segment_index"], now)).rowcount
+    if not added and db.execute("""SELECT 1 FROM segment_checks WHERE job_id=? AND segment_index=?
+            AND phase='archived' AND origin='manual'""", (row["job_id"], row["segment_index"])).fetchone():
+        added = db.execute("""UPDATE archive_times SET completed=? WHERE job_id=? AND segment_index=?
+            AND completed<?""", (now, row["job_id"], row["segment_index"], now)).rowcount
     if added:
         invalidate_check(db, key)
     close_session(db, *key, now=now, merge_grace_sec=grace, new_archive=bool(added))
@@ -153,6 +165,37 @@ def clear_boundary(db, session):
                 and 0 < (events[-1].get("capture_stopped_at") or 0) <= change["observed"])
 
 
+def _backup_clip(db, row, review):
+    """交接与归属另由 proof_error 统一核对。仅从本次验片的结构化结果认定媒体缺口。"""
+    if not row or not row["phase"] or row["origin"] == "salvage" or row["archive_error"]:
+        return None
+    result = dict(check_version=row["version"], generation=row["generation"], run_id=row["run_id"],
+                  archive_path=row["archive_path"], duration=row["duration_sec"], phase=row["phase"],
+                  verdict=row["verdict"], source_id=row["source_id"], attempt=row["attempt"])
+    if review:
+        error = json.loads(row["last_error"] or "{}")
+        attempt = db.execute("""SELECT result FROM check_history WHERE job_id=? AND segment_index=?
+            AND attempt=?""", (row["job_id"], row["segment_index"], row["attempt"])).fetchone()
+        if (row["archive_state"] != "review_saved" or row["phase"] != "held" or row["status"] != "aborted"
+                or row["origin"] != "automatic" or row["verdict"] not in ("finished", "aborted")
+                or row["file_path"] or row["publish_path"] or row["source"] != row["raw_path"]
+                or not row["source_id"] or json.loads(row["source_id"]) != json.loads(row["archive_identity"] or "null")
+                or not json.loads(row["handoff"]).get("closed") or row["decoded"]
+                or error.get("kind") != "invalid" or not error.get("stage")
+                or error.get("media_step") not in ("media_command", "container", "tracks", "decode")
+                or not attempt or json.loads(attempt[0]).get("error") != error):
+            return None
+        result["media_step"] = error["media_step"]
+    else:
+        decoded = json.loads(row["decoded"] or "{}")
+        if (row["phase"] != "archived" or row["status"] not in ("finished", "aborted")
+                or decoded.get("format") != "mp4" or decoded.get("has_video") is not True
+                or type(decoded.get("has_audio")) is not bool or not decoded.get("duration", 0) > 0):
+            return None
+        result["audio"] = decoded["has_audio"]
+    return result
+
+
 def gather_evidence(db, session, *, selection=False, posting=True):
     """按任务首片及台账次序排列，验证完整性和 Worker 记录的身份。"""
     jobs = list(db.execute("""SELECT j.*,a.anchor_uid,a.room_id AS admitted_room
@@ -168,10 +211,12 @@ def gather_evidence(db, session, *, selection=False, posting=True):
     for job in jobs:
         job_id = job['id']
         segments = list(db.execute("SELECT * FROM segments WHERE job_id=? ORDER BY segment_index", (job_id,)))
-        if not segments and job['status'] == 'cancelled':
+        if not segments and job['status'] == 'cancelled' and (posting or db.execute(
+                f"SELECT 1 FROM jobs j WHERE id=? AND {baidu_ledger.EMPTY_CANCEL}", (job_id,)).fetchone()):
             continue
         if not posting and (job["status"] not in ("finished", "finished_with_warnings") or not job["ended_at"]
-                            or job["stop_reason"] != "anchor_offline" or not segments
+                            or job["stop_reason"] != "anchor_offline" or job["exit_code"] != 0 or not segments
+                            or job["room_id"] != session["room_id"]
                             or job["recording_root"] != session["recording_root"]):
             issues.append(f"任务 {job_id} 未核实自然下播、退出或录像归属")
         if not job['collection_complete']:
@@ -197,25 +242,22 @@ def gather_evidence(db, session, *, selection=False, posting=True):
                 previous = stamp
             issue_start = len(issues)
             review = (clip['archive_state'] or '').startswith('review')
-            if review:
+            if review and posting:
                 issues.append(f"{label} 待核对（{clip['reason'] or '原片需人工回看'}）")
-            elif not clip['file_path'] or clip['status'] not in ('finished','aborted'):
+            elif not review and (not clip['file_path'] or clip['status'] not in ('finished','aborted')):
                 issues.append(f"{label} 未正常封口（{clip['reason'] or clip['status']}）")
             risks = json.loads(clip['risk_json'] or '[]')
             endings = proof.get((index, 'segment_finished'), [])
             from . import segment_checks
             checked = segment_checks.get(db, (job_id, index))
             error = None
-            if not posting:
-                decoded = json.loads(checked["decoded"] or "{}") if checked else {}
-                if (not checked or checked["phase"] != "archived" or checked["status"] != "finished"
-                        or decoded.get("format") != "mp4" or decoded.get("has_video") is not True
-                        or "has_audio" not in decoded or decoded.get("duration", 0) <= 0):
-                    issues.append(f"{label} 缺少正式成片验片凭据")
+            backup = None if posting else _backup_clip(db, checked, review)
+            if not posting and not backup:
+                issues.append(f"{label} 缺少正式成片或本场坏片留源凭据")
             if checked and checked["phase"]:
                 # 待核对原件已经阻止交单，无需再报缺少正式成片。保留额外的归属或身份冲突。
                 error = segment_checks.proof_error(db, checked, archived=not review)
-                if error and (not review or error != clip["reason"]):
+                if error and (not posting or not review or error != clip["reason"]):
                     issues.append(f"{label} {error}")
                 endings = [json.loads(checked["handoff"])]
             if not endings and clip['is_final'] and clip['status'] == 'finished' and clip['archive_state'] == 'archived':
@@ -247,6 +289,8 @@ def gather_evidence(db, session, *, selection=False, posting=True):
             clips.append({k: clip[k] for k in ('job_id', 'segment_index', 'file_path', 'started_at', 'session_index')}
                          | {'archive_identity': clip['archive_identity'], 'status': clip['status'],
                             'archive_state':clip['archive_state'], 'blocked':blocked})
+            if backup:
+                clips[-1].update(backup)
     if not clips:
         issues.append('本场没有正式成片')
     numbers = [c["session_index"] for c in clips]
@@ -276,15 +320,17 @@ def prior_order(db, session):
 def record_reopen(db, key, now):
     # 短断只作事实记录。等待为零时投稿立即核对，短断仍以五分钟为界。
     db.execute("""INSERT INTO session_reopens
-        SELECT target_id,session_key,?,? < ended_at+COALESCE(NULLIF(grace_sec,0),300),1
-        FROM session_end_times WHERE target_id=? AND session_key=?
+        SELECT target_id,session_key,?,COALESCE(? < ended_at+COALESCE(NULLIF(grace_sec,0),300),0),1
+        FROM recording_sessions LEFT JOIN session_end_times USING(target_id,session_key)
+        WHERE target_id=? AND session_key=? AND (ended_at IS NOT NULL OR close_reason IS NOT NULL)
         ON CONFLICT(target_id,session_key) DO UPDATE SET reopened_at=excluded.reopened_at,
             short_break=excluded.short_break,reopened_count=reopened_count+1""", (now, now, *key))
 
 
 def reopen(db, key, now, *, scan=30):
     session = db.execute("SELECT * FROM recording_sessions WHERE target_id=? AND session_key=?", key).fetchone()
-    if not session or session["arrangement_id"] or (session["status"] == "recording" and not session["close_reason"]):
+    if not session or session["arrangement_id"] or (not session["close_reason"] and not db.execute(
+            "SELECT 1 FROM session_end_times WHERE target_id=? AND session_key=?", key).fetchone()):
         return
     invalidate_check(db, key)
     baidu_ledger.reopened(db, key, now, scan)
@@ -294,6 +340,10 @@ def reopen(db, key, now, *, scan=30):
     db.execute("DELETE FROM session_changes WHERE target_id=? AND session_key=?", key)
     db.execute("""UPDATE recording_sessions SET status='recording',close_reason=NULL,
         binding=NULL,evidence=NULL,retry_at=0 WHERE target_id=? AND session_key=?""", key)
+    # 手停模拟器时旁路可能仍在正常拉流。只重启确已停拉且仍启用的旁路。
+    db.execute("""UPDATE origin_stream_sessions SET epoch=epoch+1,state='recording',updated_at=?
+        WHERE target_id=? AND session_key=? AND state IN ('finalizing','finished')
+        AND EXISTS(SELECT 1 FROM origin_stream_settings WHERE target_id=? AND enabled=1)""", (now, *key, key[0]))
 
 
 def promote_merge_window(db, target_id, session_key, *, now=None):
@@ -323,6 +373,10 @@ def promote_merge_window(db, target_id, session_key, *, now=None):
 
 def close_session(db, target_id, session_key, reason=None, *, now=None, merge_grace_sec=300, new_archive=False):
     key = (target_id, session_key)
+    if reason in ("anchor_offline", "live_session_changed", "test_yielded", "target_removed"):
+        db.execute("""UPDATE origin_stream_sessions SET state='finalizing',updated_at=?
+            WHERE target_id=? AND session_key=? AND state IN ('recording','queued')""",
+            (time.time() if now is None else now, *key))
     if reason:
         saved = db.execute("""UPDATE recording_sessions SET
             close_reason=CASE WHEN ?='manual_stop' THEN ? ELSE COALESCE(close_reason,?) END,
@@ -347,6 +401,10 @@ def close_session(db, target_id, session_key, reason=None, *, now=None, merge_gr
         effective = session["close_reason"] if reason in (None, "anchor_offline") else reason
         baidu_ledger.schedule(db, key, effective or reason, new_archive=new_archive)
     if not closing:
+        return
+    if session["first_job_id"] is None:
+        db.execute("""UPDATE recording_sessions SET status='only_record',binding=NULL
+            WHERE target_id=? AND session_key=?""", key)
         return
     if db.execute("""SELECT 1 FROM jobs WHERE target_id=? AND session_key=?
         AND status IN ('pending','starting','running','stopping','needs_reconcile')""", key).fetchone():

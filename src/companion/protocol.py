@@ -334,6 +334,19 @@ class DefaultCompanionTransport:
             resp = await client.get(request.url, headers=request.headers)
         return HttpResponse(status=resp.status_code, headers=dict(resp.headers), body=resp.content)
 
+    async def stream_enter(self, request: PreparedRequest, *, timeout: float) -> HttpResponse:
+        """单次请求直接走传输层，不跟随跳转、不记录带签名的请求地址。"""
+        import httpx
+        async with httpx.AsyncHTTPTransport(verify=await shared_context(), trust_env=False) as transport:
+            req = httpx.Request("GET", request.url, headers={**request.headers, "Accept-Encoding": "identity"},
+                                extensions={"timeout": httpx.Timeout(timeout).as_dict()})
+            resp = await transport.handle_async_request(req)
+            try:
+                body = await resp.aread() if resp.status_code == 200 else b""
+                return HttpResponse(status=resp.status_code, headers=dict(resp.headers), body=body)
+            finally:
+                await resp.aclose()
+
     @asynccontextmanager
     async def ws_connect(self, request: PreparedRequest, *, timeout: float = 15.0) -> AsyncIterator[Any]:
         import websockets

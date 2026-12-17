@@ -108,7 +108,8 @@ def result(data, accepted, directories):
         ids = [identifier(item.get(field)) for item in rows]
         if len(ids) != len(set(ids)) or set(ids) != set(accepted[field + "s"]):
             raise protocol()
-        if group == "directory_operations" and (any(not isinstance(item.get("remote_path"), str) for item in rows)
+        if group == "directory_operations" and (len(rows) != len(set(directories))
+                or any(not isinstance(item.get("remote_path"), str) for item in rows)
                 or {item["remote_path"] for item in rows} != set(directories)):
             raise protocol()
         for item in rows:

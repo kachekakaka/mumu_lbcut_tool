@@ -304,3 +304,7 @@ export function reasonLabel(value: Reason | null | undefined): string {
   const label = pick({ ...INSTANCE_REASON, ...ERROR_CODE, ...WORKER_REASON, ...STOP_REASON }, value.code)
   return value.detail ? `${label}：${value.detail}` : label
 }
+
+export const originState: Record<string, string> = {
+  recording: '录制中', queued: '排队中', finalizing: '收尾中', finished: '已收尾',
+}

@@ -41,6 +41,7 @@ class BaiduSettings(DTO):
     parent: str | None = Field(default=None, max_length=4096)
     confirmed: bool = False
     include_companion: bool = True
+    include_origin_stream: bool = True
 
 
 class BaiduClose(DTO):
@@ -81,12 +82,18 @@ def review_file(row):
         return path
 
 
+def _require_simulator(session):
+    if session and session["first_job_id"] is None:
+        raise BridgeError("no_simulator_clips", "纯原始流场次没有可供 B 站投稿的模拟器录像")
+
+
 def selection(uploads,key,*,view_only=False):
     ledger = uploads.store.ledger
     with ledger.read_snapshot() as db:
         session = db.execute("SELECT * FROM recording_sessions WHERE target_id=? AND session_key=?",key).fetchone()
         if not session:
             raise BridgeError("session_not_found","找不到本场录像",404)
+        _require_simulator(session)
         locked = None
         try:
             if (session["status"] not in ("only_record","review") or session["arrangement_id"]
@@ -179,7 +186,7 @@ def install_session_uploads(router, uploads, baidu):
                 dict(id=body.account_id, remote_user_id=body.remote_user_id), automatic=False)
             account.pop("default_directory", None)
             binding = dict(deployment=body.deployment, account=account, parent=parent,
-                           include_companion=body.include_companion)
+                           include_companion=body.include_companion, include_origin_stream=body.include_origin_stream)
             await asyncio.to_thread(uploads.expected_deployment, body.deployment)
         uploads.require_writable()
         return await asyncio.to_thread(baidu_ledger.save_settings, uploads.store.ledger, target_id, body.revision, binding)
@@ -245,6 +252,8 @@ def install_session_uploads(router, uploads, baidu):
 
     def previous_choice(key, data):
         with uploads.store.ledger.read_snapshot() as db:
+            _require_simulator(db.execute("SELECT first_job_id FROM recording_sessions WHERE target_id=? AND session_key=?",
+                                          key).fetchone())
             return uploads.store.previous_choice(db, key, data)
 
     @router.post(base + "/choice")
@@ -274,10 +283,14 @@ def install_session_uploads(router, uploads, baidu):
     @router.get(base)
     def recent(target_id: TargetId, offset: int=Query(0,ge=0,le=10000000), review: bool=False):
         rows = uploads.store.ledger.rows("""SELECT s.session_key,s.started_at,s.title,s.status,s.stopped,s.problem,
+            s.first_job_id IS NULL AS origin_only,o.state AS origin_state,
+            (SELECT count(*) FROM origin_stream_volumes v WHERE v.target_id=s.target_id
+                AND v.session_key=s.session_key AND v.state='published') AS origin_volumes,
             s.arrangement_id,d.task_id,d.observed,w.grace_until AS merge_grace_until,s.retry_at,
             c.decided,c.excluded, f.first_at,f.stage,f.last_error,f.recovered,
             b.id AS baidu_id,b.version AS baidu_version,b.phase AS baidu_phase,b.reason AS baidu_reason,
-            b.notice AS baidu_notice,b.batch_id AS baidu_batch_id,b.result AS baidu_result,
+            b.notice AS baidu_notice,b.backup_warning AS baidu_backup_warning,
+            b.batch_id AS baidu_batch_id,b.result AS baidu_result,
             b.phase='review' AND b.receipt IS NOT NULL AS baidu_can_close,
             (SELECT SUM(logical) FROM baidu_snapshots WHERE delivery_id=b.id) AS baidu_logical,
             (SELECT SUM(copied) FROM baidu_snapshots WHERE delivery_id=b.id) AS baidu_copied,
@@ -285,12 +298,13 @@ def install_session_uploads(router, uploads, baidu):
             EXISTS (SELECT 1 FROM jobs j WHERE j.target_id=s.target_id AND j.session_key=s.session_key
                 AND j.status IN ('pending','starting','running','stopping','needs_reconcile')) AS active
             FROM recording_sessions s LEFT JOIN deliveries d ON d.id=s.arrangement_id
+            LEFT JOIN origin_stream_sessions o ON o.target_id=s.target_id AND o.session_key=s.session_key
             LEFT JOIN session_choices c ON c.target_id=s.target_id AND c.session_key=s.session_key
             LEFT JOIN session_failures f ON f.target_id=s.target_id AND f.session_key=s.session_key
             LEFT JOIN session_merge_windows w ON w.target_id=s.target_id AND w.session_key=s.session_key
             LEFT JOIN baidu_deliveries b ON b.target_id=s.target_id AND b.session_key=s.session_key
             WHERE s.target_id=? AND (?=0 OR s.status='review' OR b.phase IN ('review','paused')
-                OR b.notice IS NOT NULL OR EXISTS (SELECT 1 FROM baidu_snapshots
+                OR b.notice IS NOT NULL OR b.backup_warning IS NOT NULL OR EXISTS (SELECT 1 FROM baidu_snapshots
                     WHERE delivery_id=b.id AND error IS NOT NULL))
             ORDER BY s.started_at DESC,s.session_key LIMIT 31 OFFSET ?""", (target_id,review,offset))
         for row in rows:
@@ -300,12 +314,13 @@ def install_session_uploads(router, uploads, baidu):
             row["baidu"] = cloud if cloud["id"] else None
             stopped = row.pop("stopped")
             active = row.pop("active")
-            row["can_choose"] = bool(not active and not row["arrangement_id"] and row["decided"] is None
+            row["origin_only"] = bool(row["origin_only"])
+            row["can_choose"] = bool(not row["origin_only"] and not active and not row["arrangement_id"] and row["decided"] is None
                                      and row["status"] in ("review","only_record"))
             row["excluded"] = json.loads(row["excluded"] or "[]")
             if row["decided"] and not row["arrangement_id"]:
                 row["problem"] = "已决定仅保留录像"
-            if row["status"] == "recording" and not active:
+            if row["status"] == "recording" and not active and row["origin_state"] not in ("recording", "queued"):
                 row["status"] = "waiting_close"
             if row["status"] != "waiting_merge":
                 row["merge_grace_until"] = None

@@ -11,6 +11,7 @@ import time
 
 from src.mvp.room_resolver import ResolvedRoom, RoomResolver, RoomStatus
 from src.mvp.windows_job import WindowsJob, close_process_handle
+from src.origin_stream.quality import response_bytes
 
 MAX_MESSAGE = 65536
 CAPACITY = {"scan": 5, "verify": 1, "manual": 2, "login": 1, "title": 2}
@@ -226,7 +227,7 @@ def child_main():
             room, error = ResolvedRoom(raw, RoomStatus.UNKNOWN), "live_query_failed"
         payload = asdict(room)
         payload["status"] = room.status.value
-        data = json.dumps(dict(room=payload, error=error), ensure_ascii=False).encode("utf-8") + b"\n"
+        data = response_bytes(dict(room=payload, error=error))
         if len(data) > MAX_MESSAGE:
             return
         sys.stdout.buffer.write(data)

@@ -360,6 +360,60 @@ async def _until(predicate, timeout=3):
             await asyncio.sleep(.01)
 
 
+@pytest.mark.parametrize("seconds,recovered", [(1.677, True), (10, False)])
+def test_gap_endpoint_is_not_a_reconnection(tmp_path, seconds, recovered):
+    from src.companion.manager import _SessionRunner
+
+    async def run():
+        mgr, target, tx = _capture_env(tmp_path)
+        now = [STARTED]
+        mgr.clock = lambda: now[0]
+        runner = _SessionRunner(mgr, next(iter(mgr._discover_active_targets().values())))
+        tx.ws_hold_open = False
+        async def retry(delay):
+            now[0] += seconds
+            tx.ws_hold_open = True
+            if not recovered:
+                runner.stop_event.set()
+            return recovered
+        runner._sleep_or_stop = retry
+        try:
+            task = asyncio.create_task(runner._ws_loop())
+            if recovered:
+                await _until(lambda: runner.writer.gaps or task.done())
+                runner.stop_event.set()
+            await asyncio.wait_for(task, 4)
+            gap, = runner.writer.gaps
+            assert gap["reason"] == "ws_disconnected" and gap["recovered"] is recovered
+            assert gap["ended_at"] - gap["started_at"] == pytest.approx(seconds)
+        finally:
+            mgr.store.close()
+
+    asyncio.run(run())
+
+
+def test_only_companion_disabled_preserves_sealed_archive(tmp_path):
+    async def run():
+        mgr, target, tx = _capture_env(tmp_path)
+        try:
+            await mgr.sync_once()
+            runner = next(iter(mgr._runners.values()))
+            await _until(lambda: tx.sockets and tx.sockets[0].sent)
+            with mgr.store.transaction() as db:
+                db.execute("UPDATE companion_settings SET enabled=0,updated_at=?", (mgr.clock(),))
+            await mgr.sync_once()
+            await asyncio.wait_for(runner.task, 5)
+            meta = json.loads((runner.writer.directory / META_FILE).read_bytes())
+            assert meta["state"] == "stopped" and meta["capture_end_reason"] == "manual_disabled"
+            assert meta["visitors_sealed"] and meta["message_count"]
+            assert not mgr.store.row("SELECT 1 FROM companion_visitor_work")
+            assert mgr.store.row("SELECT trusted_status FROM targets")["trusted_status"] == "live"
+        finally:
+            await mgr.shutdown()
+            mgr.store.close()
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("new_key", [False, True])
 def test_resume_cancels_only_old_final_rank_and_reuses_writer(tmp_path, new_key):
     async def run():

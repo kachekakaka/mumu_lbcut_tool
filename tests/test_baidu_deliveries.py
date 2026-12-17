@@ -31,7 +31,7 @@ from upload_platform_fixture import DEPLOYMENT
 
 
 ACCOUNT = dict(id=str(uuid4()), remote_user_id="302", display_name="网盘甲")
-BIND = dict(account=ACCOUNT, deployment=DEPLOYMENT, parent="/回放", include_companion=False)
+BIND = dict(account=ACCOUNT, deployment=DEPLOYMENT, parent="/回放", include_companion=False, include_origin_stream=True)
 
 
 class Simulated:
@@ -155,6 +155,7 @@ def record(c, valid_media, *, include=False, capture_data=False, grace=0, b=Fals
     finish_worker(store, job, STARTED+61)
     assert step(store, job, 1, STARTED+62)["phase"] == "validated"
     assert step(store, job, 1, STARTED+65)["phase"] == "archived"
+    assert step(store, job, 1, STARTED+66)["cleanup_at"]
     c.folder = Path(current(store, target)["recording_directory"])
     c.job = job
     if early:
@@ -173,6 +174,7 @@ def seal_archive(c, empty):
         _rank_snapshot(runner.writer, [], source="thousand")
     _rank_snapshot(runner.writer, [], source="audience34")
     runner.state = "finished"
+    runner.natural_end = True
     runner._persist_summary(STARTED+66)
     c.archive = runner.writer.directory
     c.runner = runner
@@ -401,10 +403,14 @@ async def test_never_silently_skip_companion(case, valid_media, broken):
             db.execute("INSERT INTO companion_refresh VALUES(?,'1200',9,?)", (c.target,c.now+21600))
             db.execute("""INSERT INTO companion_repair_faults(target_id,room_id,session_key,kind,reason,version)
                 VALUES(?,'1200',?,'confirmed','meta_missing',9)""", c.key)
-    row = await advance(c, "review")
-    if broken == "fault":
-        assert "meta_missing" in row["reason"]
-    assert not c.sim.posts and not (c.folder / "网盘交付").exists()
+    if broken in ("generation", "no_directory"):
+        await advance(c, "review")
+        assert not c.sim.posts and not (c.folder / "网盘交付").exists()
+    else:
+        row = await advance(c, "prepared")
+        assert not json.loads(row["proof"])["files"]
+        assert bool(row["backup_warning"]) == (broken == "no_row")
+        await advance(c, "tracking")
 
 
 def test_cloud_names_and_indexed_idle(case):
@@ -427,9 +433,9 @@ async def test_two_natural_reopens_and_missing_or_late_evidence(case, valid_medi
     for seq in (1, 2):
         stamp = STARTED + seq*100
         with c.store.transaction() as db:
-            # 比前段任务更新的零片取消任务不属于复播片单。
-            db.execute("""INSERT INTO jobs(id,target_id,session_key,status,created_at)
-                VALUES(?,?,?,'cancelled',?)""", (uuid4().hex, *c.key, stamp-1))
+            # 自然下播时仍在排队、从未启动的零片取消任务不属于复播片单。
+            db.execute("""INSERT INTO jobs(id,target_id,session_key,status,stop_reason,created_at)
+                VALUES(?,?,?,'cancelled','anchor_offline',?)""", (uuid4().hex, *c.key, stamp-1))
             db.execute("INSERT OR REPLACE INTO companion_observations VALUES(?,?,?,'1200','9001',?,?,?,?,?)",
                        (c.target, seq, c.key[1], stamp-60, stamp-50, stamp-39, 0, 10))
             session_ledger.reopen(db, c.key, stamp)
@@ -450,10 +456,11 @@ async def test_two_natural_reopens_and_missing_or_late_evidence(case, valid_medi
             db.execute("UPDATE jobs SET stop_reason='anchor_offline' WHERE id=?", (job,))
             session_ledger.close_session(db, *c.key, "anchor_offline", now=stamp+60, merge_grace_sec=0)
         finish_worker(c.store, job, stamp+61)
-        for when in (62, 65):
+        for when in (62, 65, 66):
             step(c.store, job, 1, stamp+when)
         manager.clock = lambda: stamp+66
         runner.state = "finished"
+        runner.natural_end = True
         runner._persist_summary(stamp+66)
     c.now = STARTED+300
     with closing(Store(c.store.path)) as restarted:
@@ -696,8 +703,10 @@ async def test_early_companion_seal_and_changed_generation_reprepare(case, valid
     record(c, valid_media, include=True, capture_data=True, early=True)
     old = await advance(c, "prepared")
     assert json.loads(old["proof"])["gate"]["companion"]["visitor_generation"] == c.runner.token
+    c.runner.manager.clock = lambda: STARTED+67
     next_runner = _SessionRunner(c.runner.manager, c.runner.spec)
     next_runner.state = "finished"
+    next_runner.natural_end = True
     next_runner._persist_summary(STARTED+67)
     assert c.row()["phase"] == "waiting" and not c.row()["request"] and not c.row()["work_id"]
     assert c.store.row("SELECT cleanup_at FROM baidu_snapshots")["cleanup_at"] == 0

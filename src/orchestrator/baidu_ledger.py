@@ -9,11 +9,14 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS baidu_settings(
  target_id TEXT PRIMARY KEY REFERENCES targets(id), enabled INTEGER NOT NULL,
  revision INTEGER NOT NULL, binding TEXT);
+CREATE TABLE IF NOT EXISTS baidu_session_freeze(
+ target_id TEXT NOT NULL, session_key TEXT NOT NULL, authorized INTEGER NOT NULL, frozen_at REAL NOT NULL,
+ PRIMARY KEY(target_id,session_key));
 CREATE TABLE IF NOT EXISTS baidu_deliveries(
  id TEXT PRIMARY KEY, target_id TEXT NOT NULL, session_key TEXT NOT NULL, deployment TEXT NOT NULL,
- revision INTEGER NOT NULL, binding TEXT NOT NULL, companion INTEGER NOT NULL,
+ revision INTEGER NOT NULL, binding TEXT NOT NULL, companion INTEGER NOT NULL, origin_stream INTEGER NOT NULL DEFAULT 0,
  version INTEGER NOT NULL DEFAULT 1, phase TEXT NOT NULL, due REAL, attempts INTEGER NOT NULL DEFAULT 0,
- reason TEXT, notice TEXT, work_id TEXT, proof TEXT, request TEXT, request_key TEXT UNIQUE,
+ reason TEXT, notice TEXT, backup_warning TEXT, work_id TEXT, proof TEXT, request TEXT, request_key TEXT UNIQUE,
  receipt TEXT, batch_id TEXT, result TEXT, UNIQUE(target_id,session_key),
  FOREIGN KEY(target_id,session_key) REFERENCES recording_sessions(target_id,session_key));
 CREATE INDEX IF NOT EXISTS baidu_due ON baidu_deliveries(due,id) WHERE due IS NOT NULL;
@@ -33,8 +36,8 @@ CREATE TABLE IF NOT EXISTS baidu_companion_generations(
 CREATE TABLE IF NOT EXISTS baidu_reopen_history(
  target_id TEXT NOT NULL, session_key TEXT NOT NULL, seq INTEGER NOT NULL, room_id TEXT, anchor_uid TEXT,
  job_id TEXT, reason TEXT, ended_at REAL, reopened_at REAL NOT NULL, first_end REAL, confirmed REAL,
- scan REAL, ended_interval REAL, previous_at REAL, finished INTEGER NOT NULL, resumed_at REAL,
- PRIMARY KEY(target_id,session_key,seq));
+ scan REAL, ended_interval REAL, previous_at REAL, finished INTEGER NOT NULL, resumed_at REAL, origin_epoch INTEGER,
+ PRIMARY KEY(target_id,session_key,seq), CHECK(job_id IS NOT NULL OR origin_epoch IS NOT NULL));
 """
 
 SPLIT = "同房复播已拆分场次，请核对全目录和已上传内容后手动上传"
@@ -55,6 +58,8 @@ def settings(db, target):
 
 def update(db, row, **values):
     """旧异步结果不得盖过新的设置、复播或人工结案。"""
+    if "proof" in values and values["proof"] is None:
+        values["backup_warning"] = None
     fields = ",".join(name + "=?" for name in values)
     return db.execute(f"UPDATE baidu_deliveries SET {fields},version=version+1 WHERE id=? AND version=?",
                       (*values.values(), row["id"], row["version"])).rowcount
@@ -102,13 +107,24 @@ def save_settings(store, target, revision, binding):
             elif not enabled:
                 withdraw(db, row, "cancelled", "已关闭百度自动上传")
             else:
-                withdraw(db, row, "paused", "账号、目录或伴随授权已变更，请按原场次人工核对")
+                withdraw(db, row, "paused", "账号、目录或上传范围已变更，请按原场次人工核对")
         return dict(enabled=enabled, revision=revision, saved=saved)
 
 
-def opened(db, key):
+def opened(db, key, *, origin=False):
     setting = db.execute("SELECT revision,binding FROM baidu_settings WHERE target_id=? AND enabled=1",
                          (key[0],)).fetchone()
+    frozen = db.execute("""INSERT OR IGNORE INTO baidu_session_freeze SELECT target_id,session_key,?,started_at
+        FROM recording_sessions WHERE target_id=? AND session_key=?""", (int(bool(setting)), *key))
+    if not frozen.rowcount:
+        if origin:
+            row = delivery(db, key)
+            if row and not row["origin_stream"]:
+                if row["request_key"]:
+                    withdraw(db, row, "review", RESUMED)
+                else:
+                    update(db, row, origin_stream=1)
+        return
     if not setting:
         return
     split = db.execute("SELECT 1 FROM baidu_split WHERE target_id=? AND session_key=?", key).fetchone()
@@ -120,13 +136,13 @@ def opened(db, key):
         UNION ALL SELECT 1 FROM companion_sessions WHERE target_id=? AND session_key=? LIMIT 1""",
         (key[0], *key)).fetchone()
     db.execute("""INSERT INTO baidu_deliveries(id,target_id,session_key,deployment,revision,binding,
-        companion,phase,reason) VALUES(?,?,?,?,?,?,?,?,?)""",
+        companion,origin_stream,phase,reason) VALUES(?,?,?,?,?,?,?,?,?,?)""",
         (str(uuid4()), *key, json.loads(setting["binding"])["deployment"], *setting, int(bool(companion)),
-         "review" if problem else "recording", problem))
+         int(origin), "review" if problem else "recording", problem))
 
 
 def delivery(db, key):
-    return db.execute("""SELECT id,version,phase,work_id,request_key,notice,companion,binding,due
+    return db.execute("""SELECT id,version,phase,work_id,request_key,notice,companion,origin_stream,binding,due,reason
         FROM baidu_deliveries WHERE target_id=? AND session_key=?""", key).fetchone()
 
 
@@ -141,7 +157,10 @@ def sealed(db, spec, token):
     if not changed.rowcount:
         return
     row = delivery(db, key)
-    if not row or row["phase"] not in ("recording", "waiting", "prepared") or row["request_key"]:
+    if row and row["request_key"] and row["phase"] not in ("cancelled", "paused", "closed"):
+        withdraw(db, row, "review", RESUMED)
+        return
+    if not row or row["phase"] not in ("recording", "waiting", "prepared"):
         return
     # 在途准备也须失效。沿用原截止时间，旧版本只能回收自己的副本。
     release(db, row)
@@ -150,11 +169,28 @@ def sealed(db, spec, token):
            reason=None if row["phase"] == "recording" else "伴随已收尾，等待重新核对")
 
 
+def refreshed(db, key):
+    """同代补导或片单重写成功。撤销在途旧准备，已发单只保留变更提醒。"""
+    row = delivery(db, key)
+    if not row or row["phase"] in ("cancelled", "paused", "closed"):
+        return
+    if row["request_key"]:
+        withdraw(db, row, "review", RESUMED)
+    elif row["phase"] in ("waiting", "prepared"):
+        withdraw(db, row, "waiting", "伴随档案已刷新，重新核对", due=row["due"])
+
+
 def split(db, old, new):
     db.execute("INSERT OR IGNORE INTO baidu_split VALUES(?,?)", new)
     row = delivery(db, old)
     if row and row["phase"] not in ("cancelled", "closed"):
         withdraw(db, row, "review", SPLIT)
+
+
+EMPTY_CANCEL = """(j.status='cancelled' AND j.stop_reason IS 'anchor_offline'
+    AND j.pid IS NULL AND j.event_log_path IS NULL
+    AND NOT EXISTS (SELECT 1 FROM segments WHERE job_id=j.id)
+    AND NOT EXISTS (SELECT 1 FROM events WHERE job_id=j.id))"""
 
 
 def reopened(db, key, now, scan):
@@ -166,23 +202,49 @@ def reopened(db, key, now, scan):
         return
     if db.execute("SELECT 1 FROM baidu_split WHERE target_id=? AND session_key=?", key).fetchone():
         return
-    if row["companion"] or json.loads(row["binding"])["include_companion"]:
-        # 只在同键复播时存一行。此时上一次 confirmed 和 session_end_times 尚未被覆盖。
-        db.execute("""INSERT INTO baidu_reopen_history
-            SELECT s.target_id,s.session_key,
-                COALESCE((SELECT MAX(seq) FROM baidu_reopen_history WHERE target_id=? AND session_key=?),0)+1,
-                s.room_id,s.anchor_uid,(SELECT j.id FROM jobs j WHERE j.target_id=s.target_id
-                   AND j.session_key=s.session_key AND NOT (j.status='cancelled' AND NOT EXISTS
-                       (SELECT 1 FROM segments seg WHERE seg.job_id=j.id))
-                   ORDER BY j.created_at DESC,j.rowid DESC LIMIT 1),
-                s.close_reason,e.ended_at,?,o.first_end,o.confirmed,?,o.ended_interval,c.updated_at,
-                COALESCE(c.state='finished' AND c.last_error_code IS NULL AND c.directory IS NOT NULL,0),NULL
-            FROM recording_sessions s LEFT JOIN session_end_times e USING(target_id,session_key)
-            LEFT JOIN companion_observations o ON o.target_id=s.target_id AND o.session_key=s.session_key
-                AND o.room_id=s.room_id AND o.anchor_uid=s.anchor_uid
-            LEFT JOIN companion_sessions c ON c.target_id=s.target_id AND c.session_key=s.session_key
-                AND c.anchor_uid=s.anchor_uid AND c.room_id=s.room_id
-            WHERE s.target_id=? AND s.session_key=?""", (*key, now, scan, *key))
+    prior = db.execute("SELECT close_reason FROM recording_sessions WHERE target_id=? AND session_key=?", key).fetchone()
+    # 在复播切代前只记本轮。排队取消不能挤掉真实任务，也不能挪用上一轮的代次。
+    last = db.execute("""SELECT seq,reopened_at,room_id,anchor_uid FROM baidu_reopen_history
+        WHERE target_id=? AND session_key=? ORDER BY seq DESC LIMIT 1""", key).fetchone()
+    lower = last["reopened_at"] if last else 0
+    job = db.execute(f"""SELECT j.id FROM jobs j WHERE j.target_id=? AND j.session_key=?
+        AND j.created_at>=? AND NOT {EMPTY_CANCEL} ORDER BY j.created_at DESC,j.rowid DESC LIMIT 1""",
+        (*key, lower)).fetchone()
+    epoch = db.execute("""SELECT o.epoch FROM origin_stream_sessions o JOIN origin_stream_segments p
+        USING(target_id,session_key,epoch) WHERE target_id=? AND session_key=?
+        AND p.started_at>=? AND (p.has_media OR p.state='recording') LIMIT 1""", (*key, lower)).fetchone()
+    if not job and not epoch and last:
+        pending = list(db.execute(f"""SELECT j.id FROM jobs j JOIN job_control_versions v ON v.job_id=j.id
+            JOIN recording_sessions s USING(target_id,session_key) JOIN session_end_times e USING(target_id,session_key)
+            WHERE j.target_id=? AND j.session_key=? AND j.room_id=s.room_id AND s.room_id=? AND s.anchor_uid=?
+            AND j.created_at>=? AND j.created_at<=e.ended_at AND j.ended_at BETWEEN e.ended_at AND ?
+            AND s.close_reason='anchor_offline' AND {EMPTY_CANCEL}""",
+            (*key, last["room_id"], last["anchor_uid"], lower, now)))
+        if len(pending) == 1:
+            job = pending[0]
+    if not job and not epoch:
+        if row["phase"] != "review":
+            withdraw(db, row, "review", "缺少上一轮录制依据，未自动交付")
+        return
+    db.execute("""INSERT INTO baidu_reopen_history
+        SELECT s.target_id,s.session_key,?,s.room_id,s.anchor_uid,?,s.close_reason,e.ended_at,?,
+            o.first_end,o.confirmed,?,o.ended_interval,
+            CASE WHEN c.state='finished' AND c.updated_at>=e.ended_at THEN c.updated_at END,
+            COALESCE(c.state='finished' AND c.updated_at>=e.ended_at AND c.directory IS NOT NULL,0),NULL,?
+        FROM recording_sessions s LEFT JOIN session_end_times e USING(target_id,session_key)
+        LEFT JOIN companion_observations o ON o.target_id=s.target_id AND o.session_key=s.session_key
+            AND o.room_id=s.room_id AND o.anchor_uid=s.anchor_uid AND o.first_end>=?
+        LEFT JOIN companion_sessions c ON c.target_id=s.target_id AND c.session_key=s.session_key
+            AND c.anchor_uid=s.anchor_uid AND c.room_id=s.room_id AND c.updated_at>=?
+        WHERE s.target_id=? AND s.session_key=?""",
+        ((last["seq"] if last else 0) + 1, job[0] if job else None, now, scan,
+         epoch[0] if epoch else None, lower, lower, *key))
+
+    if row["phase"] == "review":
+        return
+    if prior and prior[0] not in (None, "anchor_offline"):
+        withdraw(db, row, "review", "本场并非自然下播，未自动交付")
+        return
     withdraw(db, row, "recording")
 
 
@@ -205,6 +267,10 @@ def schedule(db, key, reason, *, new_archive=False):
         return
     latest = db.execute("""SELECT MAX(a.completed) FROM jobs j JOIN archive_times a ON a.job_id=j.id
                          WHERE j.target_id=? AND j.session_key=?""", key).fetchone()[0]
-    due = max(end["ended_at"], latest or 0) + end["grace_sec"]
+    origin = None
+    if row["origin_stream"] and json.loads(row["binding"]).get("include_origin_stream", True):
+        origin = db.execute("""SELECT MAX(published_at) FROM origin_stream_volumes
+            WHERE target_id=? AND session_key=? AND state='published'""", key).fetchone()[0]
+    due = max(end["ended_at"], latest or 0, origin or 0) + end["grace_sec"]
     if new_archive or row["phase"] == "recording":
         withdraw(db, row, "waiting", "等待全场归档和下播静默期", due=due)

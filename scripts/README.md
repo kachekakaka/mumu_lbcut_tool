@@ -20,6 +20,8 @@ pwsh -NoProfile -File scripts/build_windows_portable.ps1 -Candidate $Candidate -
 
 构建脚本会逐文件、逐字节核对最终 ZIP 的「上传」目录与本次输入包及上一版成品的一致性：仅核对全部通过才会移入成品目录并打印「已验证沿用上一版」，失败时候选保留在构建目录。
 
+锁定的二进制依赖包括 CPython 3.11 Windows x64 的 PyAV。整合包解压后在「录播」目录执行 `.\python\python.exe -B -X utf8 launcher.py check --combined`。自检会验证固定的 FFmpeg 与 ffprobe，在独立低优先级子进程取得共享锁后，用合成双轨 FLV 在内存封装 MP4 并逐包回读，检查 PyAV 的版本、来源、解释器隔离和主控未加载情况。普通启动不重复执行合成样本测试。
+
 ## 入口与参数
 
 | 入口 | 必需参数 | 用途和执行副作用 |

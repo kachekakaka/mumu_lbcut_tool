@@ -13,6 +13,7 @@ import { useMobile } from '../mobile'
 import AddTargetsDialog from '../components/AddTargetsDialog.vue'
 import CompanionSettingsDialog from '../components/CompanionSettingsDialog.vue'
 import SessionPostingDialog from '../components/SessionPostingDialog.vue'
+import OriginStreamSettings from '../components/OriginStreamSettings.vue'
 import { onLocalConsole } from '../api/segmentUploads'
 
 const route = useRoute()
@@ -109,7 +110,7 @@ async function stopSession(t: Target) {
   if (!session) return
   try {
     await ElMessageBox.confirm(
-      `确认停止「${name(t)}」本场？本场不再续录，正在录制的可控任务会平滑停止；继续监控，自动录制开关不变。`,
+      `确认停止「${name(t)}」本场模拟器录制？本场模拟器不再续录，原始流录制和自动录制开关不受影响。`,
       '停止本场',
       { type: 'warning', confirmButtonText: '停止本场', cancelButtonText: '取消' },
     )
@@ -187,6 +188,11 @@ async function remove(t: Target) {
             aria-label="伴随采集"
             :before-change="() => toggleCompanion(row)"
           />
+        </template>
+      </el-table-column>
+      <el-table-column label="原始流录制" min-width="207">
+        <template #default="{ row }">
+          <OriginStreamSettings :target="row" :writable="canControl && onLocalConsole()" @saved="refreshNow" />
         </template>
       </el-table-column>
       <el-table-column label="当前任务" min-width="110">
