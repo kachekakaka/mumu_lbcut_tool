@@ -1,7 +1,7 @@
 # 0028 固定实例绑定、主播优先级抢占、已登录实例偏好与纯游客原始流升档
 
 ## Status
-accepted（2026-12-18 经用户确认转正；实施方案见 [T78 方案](../方案/20261218-T78固定实例绑定优先级抢占与纯游客原始流方案.md)，代码实施与本机全量自动化回归已完成，待与 T79 合包统一实机验收后同步[需求说明](../需求说明.md)。本决定演进 [ADR 0017](0017-console-control-scope-and-session-intent.md)、[ADR 0018](0018-console-instance-selection-and-cleanup.md)、[ADR 0019](0019-scheduler-on-demand-instance-boot.md) 与 [ADR 0027](0027-origin-stream-bypass-capture.md) 中的排队调度、总开关分层及原始流凭据策略，完整待办背景见 [待办 T78](../待办.md)）
+accepted（2026-12-18 经用户确认转正，已完成实施、候选 58 实机短长测与台式机日常版换版验收，现行行为已同步至[需求说明](../需求说明.md)、[设计说明](../设计说明.md)、[控制台接口契约](../控制台接口契约.md)与[运行说明](../运行说明.md)；归档方案见 [T78 方案](../../archive/docs/方案/20261218-T78固定实例绑定优先级抢占与纯游客原始流方案.md)，验收依据见[实机短长测验收](../证据/验证/20261218-T78与T79候选58实机短长测验收.md)与[台式机日常版换版验收](../证据/验证/20261218-候选58台式机日常版换版验收.md)。本决定演进 [ADR 0017](0017-console-control-scope-and-session-intent.md)、[ADR 0018](0018-console-instance-selection-and-cleanup.md)、[ADR 0019](0019-scheduler-on-demand-instance-boot.md) 与 [ADR 0027](0027-origin-stream-bypass-capture.md) 中的排队调度、总开关分层及原始流凭据策略）
 
 ## Context
 在多主播并发开播与模拟器资源有限的无人值守场景下，原有的纯 FIFO 无抢占调度、单层 `auto_record` 开关以及原始流按需借用网页凭据存在四类冲突：
