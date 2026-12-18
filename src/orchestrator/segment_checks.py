@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS check_history(
 );
 """
 
-ROW = """SELECT s.*,j.id,j.recording_root,j.worker_run_id,j.room_id,j.session_key,j.target_id,
+ROW_PREFIX = """SELECT s.*,j.id,j.recording_root,j.worker_run_id,j.room_id,j.session_key,j.target_id,
  j.status job_status,j.collection_complete,j.stop_reason,a.anchor_uid,r.recording_directory,r.recording_root session_root,
  q.ignored,q.effective_count,q.last_effective,r.room_id session_room,r.anchor_uid session_uid,c.phase,c.origin,c.version,c.source,c.source_id,c.handoff,
  c.verdict,c.detail,c.attempt,c.attempted_at,c.first_error,c.last_error,c.trace,c.process,c.work,c.work_id,
@@ -44,13 +44,31 @@ ROW = """SELECT s.*,j.id,j.recording_root,j.worker_run_id,j.room_id,j.session_ke
  LEFT JOIN segment_checks c ON c.job_id=s.job_id AND c.segment_index=s.segment_index
  LEFT JOIN segment_quality q ON q.job_id=s.job_id AND q.segment_index=s.segment_index
  LEFT JOIN media_progress m ON m.job_id=s.job_id AND m.segment_index=s.segment_index
- LEFT JOIN archive_file_errors f ON f.job_id=s.job_id AND f.segment_index=s.segment_index
- WHERE s.job_id=? AND s.segment_index=?"""
+ LEFT JOIN archive_file_errors f ON f.job_id=s.job_id AND f.segment_index=s.segment_index"""
+
+ROW = ROW_PREFIX + " WHERE s.job_id=? AND s.segment_index=?"
 
 
 def get(db, key):
     row = db.execute(ROW, key).fetchone()
     return dict(row) if row else None
+
+
+def get_many(db, keys):
+    """按任务批量读取核验投影，消除列表页逐片 N+1 查询。"""
+    wanted = set(keys)
+    if not wanted:
+        return {}
+    job_ids = list({job_id for job_id, _ in wanted})
+    result = {}
+    for start in range(0, len(job_ids), 200):
+        chunk = job_ids[start:start + 200]
+        placeholders = ",".join("?" for _ in chunk)
+        for row in db.execute(f"{ROW_PREFIX} WHERE s.job_id IN ({placeholders})", chunk):
+            key = (row["job_id"], row["segment_index"])
+            if key in wanted:
+                result[key] = dict(row)
+    return result
 
 
 def events(db, key):

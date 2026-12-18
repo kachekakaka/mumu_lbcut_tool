@@ -1,6 +1,7 @@
 """单场拉流循环。由调度器提供权威存活判断、候选刷新及磁盘让位。"""
 import asyncio
 from contextlib import asynccontextmanager
+import inspect
 import logging
 from pathlib import Path
 import time
@@ -128,14 +129,20 @@ class Recorder:
         if upgrading and self.last_media is None:
             self._upgrade_cooldowns[(item["tier"], item["protocol"])] = self.clock() + self.upgrade_cooldown_sec
 
-    def _eligible_upgrade(self, current_candidate):
+    async def _call_peek(self):
+        if self.peek is None:
+            return None
+        res = self.peek()
+        return await res if inspect.isawaitable(res) else res
+
+    async def _eligible_upgrade(self, current_candidate):
         if self.peek is None or self.last_media is None:
             return None
         now = self.clock()
         if now - self.started < self.upgrade_stable_sec or now < self._next_upgrade_check:
             return None
         self._next_upgrade_check = now + self.upgrade_check_sec
-        peeked = self.peek()
+        peeked = await self._call_peek()
         if peeked is None:
             raise SessionClosed()
         stamp, rows = peeked
@@ -151,6 +158,25 @@ class Recorder:
             return ranked
         return None
 
+    def _record_first_media(self, tier, resolution, gap_sec):
+        with self.store.transaction() as db:
+            db.execute(f"""UPDATE origin_stream_sessions SET actual_tier=?,actual_label=?,actual_resolution=?,
+                estimated_gap_sec=estimated_gap_sec+?,last_error_code=NULL,updated_at=?
+                WHERE {KEY} AND epoch=?""",
+                (tier, LABELS[tier], resolution, gap_sec, time.time(), *self.key, self.session["epoch"]))
+
+    def _record_reconnect(self, reason):
+        with self.store.transaction() as db:
+            db.execute(f"""UPDATE origin_stream_sessions SET reconnect_count=reconnect_count+1,
+                last_error_code=?,updated_at=? WHERE {KEY} AND epoch=?""",
+                (reason, time.time(), *self.key, self.session["epoch"]))
+
+    def _record_disk_stopped(self):
+        with self.store.transaction() as db:
+            if db.execute(f"""UPDATE origin_stream_sessions SET state='finalizing',disk_stopped=1
+                    WHERE {KEY} AND epoch=?""", (*self.key, self.session["epoch"])).rowcount:
+                fault(db, self.key, "disk_space_stopped")
+
     async def check_space(self):
         now = self.clock()
         if self.since_check < 64 * MIB and now < self.next_space_check:
@@ -165,13 +191,12 @@ class Recorder:
             now = self.clock()
             if self.last_media is None:
                 await self.first_media()
-                tier = candidate["tier"]
-                with self.store.transaction() as db:
-                    db.execute(f"""UPDATE origin_stream_sessions SET actual_tier=?,actual_label=?,actual_resolution=?,
-                        estimated_gap_sec=estimated_gap_sec+?,last_error_code=NULL,updated_at=?
-                        WHERE {KEY} AND epoch=?""",
-                        (tier, LABELS[tier], candidate["resolution"], max(0, now - self.gap_start),
-                         time.time(), *self.key, self.session["epoch"]))
+                await asyncio.to_thread(
+                    self._record_first_media,
+                    candidate["tier"],
+                    candidate["resolution"],
+                    max(0, now - self.gap_start),
+                )
             self.failures = 0
             self.last_media = now
         await self.check_space()
@@ -205,7 +230,7 @@ class Recorder:
                     await self.progress(candidate, writer.written - before, media)
                     if parser.closed:
                         raise NoEntry()
-                    if better := self._eligible_upgrade(candidate):
+                    if better := await self._eligible_upgrade(candidate):
                         raise UpgradeStream(better)
                     self._deadline()
                 parser.finish()
@@ -229,7 +254,7 @@ class Recorder:
                     await self.progress(candidate, len(data), block.media)
                     if block.forced:
                         raise NoEntry()
-                    if better := self._eligible_upgrade(candidate):
+                    if better := await self._eligible_upgrade(candidate):
                         raise UpgradeStream(better)
             if "#EXT-X-ENDLIST" in listing:
                 return
@@ -259,7 +284,7 @@ class Recorder:
                 reason = "no_stream"
                 upgraded = False
                 if pending_candidates is not None:
-                    if self.peek is not None and self.peek() is None:
+                    if self.peek is not None and await self._call_peek() is None:
                         return
                     ranked_items = pending_candidates
                     pending_candidates = None
@@ -314,17 +339,11 @@ class Recorder:
                 if self.last_media is not None:
                     self.gap_start = self.last_media
                     self.last_media = None
-                with self.store.transaction() as db:
-                    db.execute(f"""UPDATE origin_stream_sessions SET reconnect_count=reconnect_count+1,
-                        last_error_code=?,updated_at=? WHERE {KEY} AND epoch=?""",
-                        (reason, time.time(), *self.key, self.session["epoch"]))
+                await asyncio.to_thread(self._record_reconnect, reason)
                 delay = BACKOFF[min(self.failures, len(BACKOFF) - 1)]
                 self.failures += 1
                 await self.sleep(delay)
         except DiskStopped:
-            with self.store.transaction() as db:
-                if db.execute(f"""UPDATE origin_stream_sessions SET state='finalizing',disk_stopped=1
-                        WHERE {KEY} AND epoch=?""", (*self.key, self.session["epoch"])).rowcount:
-                    fault(db, self.key, "disk_space_stopped")
+            await asyncio.to_thread(self._record_disk_stopped)
         finally:
             await self.http.close()

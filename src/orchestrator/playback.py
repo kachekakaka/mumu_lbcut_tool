@@ -11,8 +11,8 @@ def finite_time(value):
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else None
 
 
-def interrupted_playback(row, terminal, measured):
-    """只展示已封口的同一份文件的双轨证据。查询不启动媒体工具。"""
+def interrupted_playback(row, terminal, measured, *, verify_disk=True):
+    """只展示已封口的同一份文件的双轨证据。查询不启动媒体工具；列表视图可按 verify_disk=False 跳过逐片 stat。"""
     media = measured if measured is not None else terminal
     if row['measurement_conflict']:
         return 'conflict', None
@@ -33,13 +33,14 @@ def interrupted_playback(row, terminal, measured):
     root = Path(row['recording_root'])
     if not path.is_relative_to(root) or not root.is_absolute():
         return 'changed', None
-    try:
-        if recording_archive.identity(path) != identity:
+    if verify_disk:
+        try:
+            if recording_archive.identity(path) != identity:
+                return 'changed', None
+        except FileNotFoundError:
+            return 'missing', None
+        except (OSError, ValueError, RuntimeError):
             return 'changed', None
-    except FileNotFoundError:
-        return 'missing', None
-    except (OSError, ValueError, RuntimeError):
-        return 'changed', None
     return 'verified', duration
 
 

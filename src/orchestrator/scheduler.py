@@ -88,7 +88,12 @@ def _checking_file(proc, cmd, registrations):
     return False
 
 
-def inspect_job_process(job: dict) -> str:
+def snapshot_processes() -> list:
+    """采集当前进程快照供同轮巡检多个任务复用，避免逐任务重复枚举系统进程表。"""
+    return list(psutil.process_iter(["pid", "name", "cmdline", "create_time"], ad_value=None))
+
+
+def inspect_job_process(job: dict, *, procs=None) -> str:
     """只核验归属，不接管或终止任何未知进程。返回 alive/absent/unknown。"""
     pid, born = job.get("pid"), job.get("process_created")
     key, journal = job["id"], job.get("event_log_path")
@@ -101,6 +106,7 @@ def inspect_job_process(job: dict) -> str:
                 and os.path.normcase(flags.get("--event-log", "")) == os.path.normcase(journal))
 
     uncertain = False
+    dead_pid = False
     if pid:
         try:
             p = psutil.Process(pid)
@@ -109,14 +115,20 @@ def inspect_job_process(job: dict) -> str:
                     return "alive"
                 uncertain = born is not None
         except psutil.NoSuchProcess:
-            pass
+            dead_pid = True
         except psutil.AccessDenied:
             uncertain = True
     # 覆盖启动后、持久化 PID 前主控崩溃的窗口，以及遗留 scrcpy 子进程。
     launch_at = job.get("launch_intent_at")
     python_name = Path(sys.executable).name.casefold()
-    for proc in psutil.process_iter(["pid", "name", "cmdline", "create_time"], ad_value=None):
+    proc_iter = procs() if callable(procs) else (procs if procs is not None else psutil.process_iter(["pid", "name", "cmdline", "create_time"], ad_value=None))
+    for proc in proc_iter:
         try:
+            if dead_pid and proc.info.get("pid") == pid:
+                # 实查该 PID 已退出，跳过同轮早期快照里的过时条目避免误判存活。
+                p_created = proc.info.get("create_time")
+                if born is None or p_created is None or abs(p_created - born) < .01:
+                    continue
             cmd = proc.info.get("cmdline")
             name = (proc.info.get("name") or "").casefold()
             if cmd is None:
@@ -203,6 +215,9 @@ class Scheduler:
         self._title_queries = {}
         self._next_waiting_probe = 0.0
         self._next_recheck = clock() + 5
+        self._next_title_check = 0.0
+        self._tick_procs = None
+        self._tick_procs_active = False
         self._shutdown = False
         self._closed = False
         self.room_queries = None
@@ -321,6 +336,8 @@ class Scheduler:
                                             attempt=attempt[0] if attempt else None):
                 self._event_pending = None
                 continue
+            if event["event"] == "segment_started":
+                self._next_title_check = 0.0
             if event["event"] == "instance_lock" and self.observer:
                 self._daily_ready(force=True)
             if event["event"] in ("worker_failed", "worker_stopped") and event.get("reason") == "recording_write_failed":
@@ -512,9 +529,11 @@ class Scheduler:
 
     def _session_titles(self):
         now = self.clock()
+        progressed = False
         for key, (step, future, deadline) in list(self._title_queries.items()):
             if not future.done() and now < deadline:
                 continue
+            progressed = True
             del self._title_queries[key]
             room = None
             if future.done():
@@ -544,20 +563,24 @@ class Scheduler:
                 db.execute("""UPDATE recording_sessions SET title_step=? WHERE target_id=? AND session_key=?
                     AND title_step=?""", ("opening_done" if step == "opening_query" else "done", *key, step))
 
-        # 调度每 0.1 秒检查一次。只有等待超时或需要转入补查时才争用写锁。
+        # 降频至 1 Hz 巡检库内待补查标题；已发起的异步结果回收推进状态时立刻顺推下一阶段。
+        if not progressed and now < self._next_title_check:
+            return
+        self._next_title_check = now + 1.0
         if self.store.row("""SELECT 1 FROM recording_sessions
-                WHERE (title_step IN ('opening_wait','fallback_wait') AND title_deadline<=?)
-                   OR (status IN ('checking','only_record','review') AND title_step='opening_done')
+                WHERE title_step<>'done'
+                  AND ((title_step IN ('opening_wait','fallback_wait') AND title_deadline<=?)
+                       OR (status IN ('checking','only_record','review') AND title_step='opening_done'))
                 LIMIT 1""", (now,)):
             with self.store.transaction() as db:
                 db.execute("""UPDATE recording_sessions SET title_step='opening_done'
-                    WHERE title_step='opening_wait' AND title_deadline<=?""", (now,))
+                    WHERE title_step<>'done' AND title_step='opening_wait' AND title_deadline<=?""", (now,))
                 db.execute("""UPDATE recording_sessions SET title_step='fallback_wait',title_deadline=?
-                    WHERE status IN ('checking','only_record','review') AND title_step='opening_done'""", (now + 30,))
+                    WHERE title_step<>'done' AND status IN ('checking','only_record','review') AND title_step='opening_done'""", (now + 30,))
                 db.execute("""UPDATE recording_sessions SET title_step='done'
-                    WHERE title_step='fallback_wait' AND title_deadline<=?""", (now,))
+                    WHERE title_step<>'done' AND title_step='fallback_wait' AND title_deadline<=?""", (now,))
         for row in self.store.rows("""SELECT target_id,session_key,web_rid,title_step,title_deadline FROM recording_sessions
-            WHERE title_step IN ('opening_wait','fallback_wait') ORDER BY title_step DESC,started_at LIMIT 20"""):
+            WHERE title_step<>'done' AND title_step IN ('opening_wait','fallback_wait') ORDER BY title_step DESC,started_at LIMIT 20"""):
             if not self.room_queries.available("title"):
                 break
             key = row["target_id"], row["session_key"]
@@ -1203,10 +1226,17 @@ class Scheduler:
             # 写 PID 失败必须进入服务的存储故障收尾，句柄仍归本主控。
             self.store.mark_launched(job_id, handle, str(journal), self.clock())
 
+    def _lazy_tick_procs(self):
+        if self._tick_procs_active:
+            if self._tick_procs is None:
+                self._tick_procs = snapshot_processes()
+            return self._tick_procs
+        return snapshot_processes()
+
     def _inspect_process(self, job):
         checks = self.store.rows("""SELECT process,source,work FROM segment_checks
             WHERE job_id=? AND process IS NOT NULL AND run_id=?""", (job["id"],job["worker_run_id"]))
-        status = inspect_job_process(dict(job,checks=checks))
+        status = inspect_job_process(dict(job,checks=checks), procs=self._lazy_tick_procs)
         if status == "absent" and job["vmindex"] is not None and job["status"] != "archive_failed":
             launch = self.store.row("SELECT outcome FROM launch_attempts WHERE job_id=? AND ended IS NULL",
                                     (job["id"],))
@@ -1248,26 +1278,35 @@ class Scheduler:
             self.reconcile(key)
 
     def reconcile(self, selected_job: str | None = None):
-        sql = "SELECT * FROM jobs WHERE status IN ('starting','running','stopping','needs_reconcile','archive_failed')"
-        params = ()
-        if selected_job:
-            sql += " AND id=?"
-            params = (selected_job,)
-        for job in self.store.rows(sql, params):
-            job_id = job["id"]
-            if job_id in self._handles or job_id in self._verifying or job_id in self._replays or job_id in self._media_repairs:
-                continue
-            if job["status"] == "archive_failed":
-                retry = self.store.row("SELECT * FROM job_archive_retries WHERE job_id=?", (job_id,))
-                if retry and self.process_probe(job) == "absent":
-                    self._finish_recording(job_id, retry["process_code"], retry["context"])
-                else:
-                    self._postpone_job(job_id, "等待原任务文件处理者退出或补齐归档依据")
-                continue
-            if not job["event_log_path"] and not job["pid"] and job["status"] in ("starting", "stopping"):
-                self.store.finish_job(job_id, 0, self.clock(), True, "cancelled_before_launch")
-                continue
-            self._check_old_worker(job)
+        own_scope = not self._tick_procs_active
+        if own_scope:
+            self._tick_procs_active = True
+            self._tick_procs = None
+        try:
+            sql = "SELECT * FROM jobs WHERE status IN ('starting','running','stopping','needs_reconcile','archive_failed')"
+            params = ()
+            if selected_job:
+                sql += " AND id=?"
+                params = (selected_job,)
+            for job in self.store.rows(sql, params):
+                job_id = job["id"]
+                if job_id in self._handles or job_id in self._verifying or job_id in self._replays or job_id in self._media_repairs:
+                    continue
+                if job["status"] == "archive_failed":
+                    retry = self.store.row("SELECT * FROM job_archive_retries WHERE job_id=?", (job_id,))
+                    if retry and self.process_probe(job) == "absent":
+                        self._finish_recording(job_id, retry["process_code"], retry["context"])
+                    else:
+                        self._postpone_job(job_id, "等待原任务文件处理者退出或补齐归档依据")
+                    continue
+                if not job["event_log_path"] and not job["pid"] and job["status"] in ("starting", "stopping"):
+                    self.store.finish_job(job_id, 0, self.clock(), True, "cancelled_before_launch")
+                    continue
+                self._check_old_worker(job)
+        finally:
+            if own_scope:
+                self._tick_procs_active = False
+                self._tick_procs = None
 
     def _check_old_worker(self, job):
         job_id, now = job["id"], self.clock()
@@ -1377,6 +1416,7 @@ class Scheduler:
                         self._recover_files, job_id, self.clock()), code, context)
                     return
             self.store.finish_worker(job_id, self.clock(), code, context)
+            self._next_title_check = 0.0
         except sqlite3.Error:
             raise  # 存储故障仍由主控保护事务和事件日志。
         except Exception as exc:
@@ -1431,34 +1471,42 @@ class Scheduler:
             )
 
     def tick(self):
-        if not self._shutdown:
-            self._daily_ready()
-        self._collect()
-        self._archive_tick()
-        if self._shutdown:
-            return
-        self._commands()
-        self._query_results()
-        self._check_admissions()
-        if not self.test_ended:
-            self._check_login_status()
-        for job in self.store.rows("SELECT id FROM jobs WHERE reconcile_requested=1"):
-            self.reconcile(job["id"])
-            with self.store.transaction() as db:
-                db.execute("UPDATE jobs SET reconcile_requested=0 WHERE id=?", (job["id"],))
-        if not self.test_ended:
-            self._scan()
-        self._instances()
-        self._watch_old_workers()
-        self._retry_jobs()
-        for job_id in list(self._replays):
-            if job_id not in self._handles:
-                self._finish_orphan(self.store.row("SELECT * FROM jobs WHERE id=?", (job_id,)))
-        self._reconcile_targets()
-        self._dispatch()
-        self._collect()
-        if not self.test_ended:
-            self._session_titles()
+        self._tick_procs_active = True
+        self._tick_procs = None
+        try:
+            if not self._shutdown:
+                self._daily_ready()
+            self._collect()
+            self._archive_tick()
+            if self._shutdown:
+                return
+            self._commands()
+            self._query_results()
+            self._check_admissions()
+            if not self.test_ended:
+                self._check_login_status()
+            for job in self.store.rows("SELECT id FROM jobs WHERE reconcile_requested=1"):
+                self.reconcile(job["id"])
+                with self.store.transaction() as db:
+                    db.execute("UPDATE jobs SET reconcile_requested=0 WHERE id=?", (job["id"],))
+            if not self.test_ended:
+                self._scan()
+            self._instances()
+            self._watch_old_workers()
+            self._retry_jobs()
+            for job_id in list(self._replays):
+                if job_id not in self._handles:
+                    self._finish_orphan(self.store.row("SELECT * FROM jobs WHERE id=?", (job_id,)))
+            self._reconcile_targets()
+            self._dispatch()
+            # _collect 阶段进程状态可能刚发生变化，重置本轮快照避免复用早期进程表。
+            self._tick_procs = None
+            self._collect()
+            if not self.test_ended:
+                self._session_titles()
+        finally:
+            self._tick_procs_active = False
+            self._tick_procs = None
 
     def close(self, timeout_sec: float = 70.0, *, preserve_ledger=False):
         """即使存储故障也先收尾本主控的子进程，不碰其他任务。"""

@@ -224,18 +224,30 @@ class CredentialStore:
         if expected is not None and expected != self.version:
             raise CredentialError("credential_changed", "采集凭据已更换，请重新核验", 409)
 
-    def _read_raw(self) -> dict[str, Any] | None:
+    def _read_raw_checked(self) -> tuple[dict[str, Any] | None, bool]:
+        """返回 (数据, 是否瞬时 IO 失败)；瞬时失败不得写入状态缓存。"""
         try:
             text = self.path.read_text(encoding="utf-8-sig")
         except FileNotFoundError:
-            return None
-        except (OSError, UnicodeError):
-            return None
+            return None, False
+        except UnicodeError:
+            return None, False
+        except OSError:
+            return None, True
         try:
             data = yaml.safe_load(text)
         except yaml.YAMLError:
-            return None
-        return data if isinstance(data, dict) else None
+            return None, False
+        return (data if isinstance(data, dict) else None), False
+
+    def _read_raw(self) -> dict[str, Any] | None:
+        data, _ = self._read_raw_checked()
+        return data
+
+    def _invalidate_status_cache(self) -> None:
+        resolved = self.path.resolve()
+        with self._STATUS_CACHE_LOCK:
+            self._STATUS_CACHE.pop(resolved, None)
 
     def _write_raw(self, payload: dict[str, Any]) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -252,6 +264,7 @@ class CredentialStore:
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(tmp_path, self.path)
+            self._invalidate_status_cache()
             try:
                 os.chmod(self.path, 0o600)
             except OSError:
@@ -259,11 +272,29 @@ class CredentialStore:
         finally:
             discard_temp(tmp_path)
 
+    _STATUS_CACHE: dict[Path, tuple[tuple[int, int, int] | None, dict[str, Any]]] = {}
+    _STATUS_CACHE_LOCK = threading.Lock()
+
     def public_status(self) -> dict[str, Any]:
-        """脱敏状态摘要，绝不返回 Cookie 原文。"""
-        raw = self._read_raw()
+        """脱敏状态摘要，绝不返回 Cookie 原文；按文件印记缓存免重复读盘。"""
+        resolved = self.path.resolve()
+        transient_stat_err = False
+        try:
+            st = resolved.stat()
+            stamp: tuple[int, int, int] | None = (st.st_ino, st.st_mtime_ns, st.st_size)
+        except FileNotFoundError:
+            stamp = None
+        except OSError:
+            stamp = None
+            transient_stat_err = True
+        if not transient_stat_err:
+            with self._STATUS_CACHE_LOCK:
+                cached = self._STATUS_CACHE.get(resolved)
+                if cached is not None and cached[0] == stamp:
+                    return dict(cached[1])
+        raw, transient_read_err = self._read_raw_checked()
         if not raw:
-            return {
+            status = {
                 "mode": None,
                 "state": "unconfigured",
                 "collector_uid": None,
@@ -272,18 +303,25 @@ class CredentialStore:
                 "verified_at": None,
                 "last_error": None,
             }
-        state = raw.get("state")
-        if state not in ("valid", "invalid"):
-            state = "invalid"
-        return {
-            "mode": raw.get("mode"),
-            "state": state,
-            "collector_uid": raw.get("collector_uid"),
-            "nickname": raw.get("nickname"),
-            "source_path": raw.get("source_path"),
-            "verified_at": raw.get("verified_at"),
-            "last_error": raw.get("last_error"),
-        }
+        else:
+            state = raw.get("state")
+            if state not in ("valid", "invalid"):
+                state = "invalid"
+            status = {
+                "mode": raw.get("mode"),
+                "state": state,
+                "collector_uid": raw.get("collector_uid"),
+                "nickname": raw.get("nickname"),
+                "source_path": raw.get("source_path"),
+                "verified_at": raw.get("verified_at"),
+                "last_error": raw.get("last_error"),
+            }
+        if not transient_stat_err and not transient_read_err:
+            with self._STATUS_CACHE_LOCK:
+                if len(self._STATUS_CACHE) > 64:
+                    self._STATUS_CACHE.clear()
+                self._STATUS_CACHE[resolved] = (stamp, dict(status))
+        return status
 
     def load_active(self) -> LoadedCredential | None:
         with self._lock:
@@ -375,5 +413,6 @@ class CredentialStore:
         with self._lock:
             self._check(expected_version)
             self.path.unlink(missing_ok=True)
+            self._invalidate_status_cache()
             self.version += 1
             return self.public_status()

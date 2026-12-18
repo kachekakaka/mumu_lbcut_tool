@@ -26,10 +26,8 @@ TARGET_SQL = f"""SELECT t.*, COALESCE(cs.enabled,0) companion_enabled,
  o.reconnect_count,o.estimated_gap_sec,
  (SELECT count(*) FROM origin_stream_volumes v WHERE v.target_id=t.id AND v.session_key=t.session_key
   AND v.state='published') volume_count,
- (SELECT error_reason FROM jobs f WHERE f.target_id=t.id AND f.session_key=t.session_key
-  AND (f.status IN ('failed','needs_reconcile') OR (f.status IN ('finished','finished_with_warnings') AND f.stop_reason IS NULL)) ORDER BY ended_at DESC,id DESC LIMIT 1) last_failure_reason,
- (SELECT ended_at FROM jobs f WHERE f.target_id=t.id AND f.session_key=t.session_key
-  AND (f.status IN ('failed','needs_reconcile') OR (f.status IN ('finished','finished_with_warnings') AND f.stop_reason IS NULL)) ORDER BY ended_at DESC,id DESC LIMIT 1) failure_at,
+ (SELECT f.id FROM jobs f WHERE f.target_id=t.id AND f.session_key=t.session_key
+  AND (f.status IN ('failed','needs_reconcile') OR (f.status IN ('finished','finished_with_warnings') AND f.stop_reason IS NULL)) ORDER BY f.ended_at DESC,f.id DESC LIMIT 1) last_failure_job_id,
  (SELECT COALESCE(ended_at,created_at) FROM jobs f WHERE f.target_id=t.id AND f.exit_code=9 ORDER BY ended_at DESC,id DESC LIMIT 1) fix_at,
  (t.record_session_key IS NOT NULL AND t.record_session_key=t.session_key) recording_intent,
  (t.suppressed_session IS NOT NULL AND t.suppressed_session=t.session_key) suppressed,
@@ -41,9 +39,11 @@ TARGET_SQL = f"""SELECT t.*, COALESCE(cs.enabled,0) companion_enabled,
  LEFT JOIN origin_stream_settings os ON os.target_id=t.id
  LEFT JOIN origin_stream_sessions o ON o.target_id=t.id AND o.session_key=t.session_key
  LEFT JOIN jobs j ON j.target_id=t.id AND j.status IN {ACTIVE_SQL}"""
-TARGET_VIEW = f"""WITH base AS ({TARGET_SQL}), targets_view AS (SELECT *,
- (recording_intent AND attempts>0 AND failure_at IS NOT NULL AND NOT suppressed AND needs_fix_reason IS NULL
-  AND COALESCE(active_job_status,'') NOT IN ('running','stopping','needs_reconcile')) is_retrying FROM base)
+TARGET_VIEW = f"""WITH base AS ({TARGET_SQL}), targets_view AS (SELECT base.*,
+ lf.error_reason last_failure_reason, lf.ended_at failure_at,
+ (base.recording_intent AND base.attempts>0 AND lf.ended_at IS NOT NULL AND NOT base.suppressed AND base.needs_fix_reason IS NULL
+  AND COALESCE(base.active_job_status,'') NOT IN ('running','stopping','needs_reconcile')) is_retrying
+ FROM base LEFT JOIN jobs lf ON lf.id=base.last_failure_job_id)
  SELECT * FROM targets_view"""
 JOB_SQL = """SELECT j.*,t.nickname,t.raw target_raw,
  (SELECT '第 '||f.segment_index||' 片归档失败：'||f.detail FROM archive_file_errors f
@@ -207,7 +207,7 @@ def quality_flags(risks, origin=None, duration=None, approximate=False):
     return result
 
 
-def segment_object(row, db=None):
+def segment_object(row, db=None, *, verify_disk=True, check=None, preloaded_check=False):
     data = fields(row, "job_id,target_id,nickname,target_raw,segment_index,status,file_path,duration_sec,file_size_mb,is_final,reason,created_at,started_at,ended_at,updated_at")
     data["is_final"] = bool(data["is_final"])
     data["saved_offline_tail"] = bool(row["saved_offline_tail"])
@@ -237,7 +237,7 @@ def segment_object(row, db=None):
         terminal = json.loads(row['terminal_event'] or '{}')
         measured = json.loads(row['measured_event'] or 'null')
         data['interruption_reason'] = reason_object(terminal.get('interruption_reason') or terminal.get('reason'))
-        data['playback_state'], data['playable_duration_sec'] = interrupted_playback(row, terminal, measured)
+        data['playback_state'], data['playable_duration_sec'] = interrupted_playback(row, terminal, measured, verify_disk=verify_disk)
         if data['playback_state'] == 'failed':
             data['playback_error'] = (measured or {}).get('validation_error') or terminal.get('reason')
         generation = terminal.get('generation_id')
@@ -251,7 +251,10 @@ def segment_object(row, db=None):
         data['resumed_index'] = row['resumed_index']
     if db is not None:
         from . import segment_checks, media_queue
-        check = segment_checks.get(db, (row["job_id"], row["segment_index"]))
+        if not preloaded_check:
+            check = segment_checks.get(db, (row["job_id"], row["segment_index"]))
+        if check is None:
+            return data
         history = segment_checks.history(db, check)
         phase = check["phase"]
         if history or phase:
@@ -259,28 +262,33 @@ def segment_object(row, db=None):
             issue = None
             if history:
                 check = segment_checks.historical_source(check, history)
-                issue = media_queue.available(check)
-                if not issue:
+                if verify_disk:
+                    issue = media_queue.available(check)
+                    if not issue:
+                        actions.append("recheck")
+                elif check.get("source") and check.get("source_id"):
                     actions.append("recheck")
             if phase in ("ready","running","retry","validated"):
                 actions.append("mark-review")
                 if check["origin"] == "automatic":
                     data["file_path"] = check["source"]
             if phase == "archived":
-                issue = segment_checks.proof_error(db, check, archived=True)
+                if verify_disk:
+                    issue = segment_checks.proof_error(db, check, archived=True)
                 if row["status"] == "aborted":
                     terminal = json.loads(check["handoff"])
                     result = json.loads(check["decoded"])
                     state, duration = interrupted_playback(row, {},
-                        dict(decoded_file=result["identity"],duration_sec=result["duration"]))
+                        dict(decoded_file=result["identity"],duration_sec=result["duration"]), verify_disk=verify_disk)
                     data.update(playback_state=state, playable_duration_sec=duration,
                                 interruption_reason=reason_object(terminal.get("interruption_reason")))
             elif phase and data.get("playback_state") == "failed":
                 data.update(playback_error=None,playback_state="pending")
-            if phase in ("ready","running","retry","validated","publishing","review"):
+            if verify_disk and phase in ("ready","running","retry","validated","publishing","review"):
                 issue = media_queue.available(check)
             if phase == "held" and not history and check["origin"] == "manual":
-                issue = media_queue.available(check)
+                if verify_disk:
+                    issue = media_queue.available(check)
                 if not issue:
                     data["file_path"] = check["source"]
             label = {"ready":"等待校验","running":"正在校验","retry":"等待复验",
@@ -335,15 +343,33 @@ def segment_group_page(db, where, values, limit, offset, now):
     def group(row):
         return dict(fields(row, "job_id,status,started_at,target_id,nickname,target_raw"), segments=[])
 
-    result = page(db, summary + where + " GROUP BY s.job_id", values, "latest DESC,s.job_id DESC",
-                  group, limit, offset, now)
+    if not where:
+        total = db.execute("SELECT count(DISTINCT job_id) FROM segments").fetchone()[0]
+    else:
+        total = db.execute(
+            """SELECT count(DISTINCT s.job_id) FROM segments s JOIN jobs j ON j.id=s.job_id
+               LEFT JOIN targets t ON t.id=j.target_id
+               LEFT JOIN segment_quality q ON q.job_id=s.job_id AND q.segment_index=s.segment_index""" + where,
+            values,
+        ).fetchone()[0]
+    items = [group(r) for r in db.execute(
+        summary + where + " GROUP BY s.job_id ORDER BY latest DESC,s.job_id DESC LIMIT ? OFFSET ?",
+        (*values, limit, offset),
+    )]
+    result = dict(items=items, total=total, limit=limit, offset=offset, generated_at=now)
     groups = {item["job_id"]: item for item in result["items"]}
     if groups:
+        from . import segment_checks
         placeholders = ",".join("?" for _ in groups)
         sql = SEGMENT_SQL + where + (" AND " if where else " WHERE ")
         sql += f"s.job_id IN ({placeholders}) ORDER BY s.job_id,s.segment_index"
-        for row in db.execute(sql, (*values, *groups)):
-            groups[row["job_id"]]["segments"].append(segment_object(row, db))
+        seg_rows = db.execute(sql, (*values, *groups)).fetchall()
+        checks = segment_checks.get_many(db, [(r["job_id"], r["segment_index"]) for r in seg_rows])
+        for row in seg_rows:
+            key = (row["job_id"], row["segment_index"])
+            groups[row["job_id"]]["segments"].append(
+                segment_object(row, db, verify_disk=False, check=checks.get(key), preloaded_check=True)
+            )
     return result
 
 
@@ -390,7 +416,8 @@ class Queries:
                 if filters.get(key) is not None:
                     condition("j." + key + "=?", filters[key])
         else:
-            sql, order, convert = SEGMENT_SQL, "sort_time DESC,s.job_id DESC,s.segment_index DESC", lambda r: segment_object(r, db)
+            sql, order = SEGMENT_SQL, "sort_time DESC,s.job_id DESC,s.segment_index DESC"
+            convert = None
             for key in ("target_id", "job_id", "status"):
                 if filters.get(key) is not None:
                     if key == "status" and filters[key] in ("finished", "aborted"):
@@ -407,6 +434,23 @@ class Queries:
         with self.store.read_snapshot() as db:
             if kind == "segment-groups":
                 return segment_group_page(db, where, values, limit, offset, self.clock())
+            if kind == "segments":
+                from . import segment_checks
+                if not where:
+                    total = db.execute("SELECT count(*) FROM segments").fetchone()[0]
+                else:
+                    total = db.execute(
+                        """SELECT count(*) FROM segments s JOIN jobs j ON j.id=s.job_id
+                           LEFT JOIN segment_quality q ON q.job_id=s.job_id AND q.segment_index=s.segment_index""" + where,
+                        values,
+                    ).fetchone()[0]
+                raw_rows = db.execute(sql + where + " ORDER BY " + order + " LIMIT ? OFFSET ?", (*values, limit, offset)).fetchall()
+                checks = segment_checks.get_many(db, [(r["job_id"], r["segment_index"]) for r in raw_rows])
+                items = [
+                    segment_object(r, db, verify_disk=False, check=checks.get((r["job_id"], r["segment_index"])), preloaded_check=True)
+                    for r in raw_rows
+                ]
+                return dict(items=items, total=total, limit=limit, offset=offset, generated_at=self.clock())
             return page(db, sql + where, values, order, convert, limit, offset, self.clock())
 
     def command(self, key):
@@ -532,20 +576,53 @@ class Queries:
             today = db.execute("""SELECT count(*) FROM segments WHERE status='finished'
                 AND COALESCE(archive_state,'') NOT GLOB 'review*' AND ended_at>=? AND ended_at<?""",
                                (midnight, midnight + 86400)).fetchone()[0]
-            # 告警先形成全部匹配项再统一分页，时间只取持久记录。
+            # 告警先形成全部匹配项再统一分页，时间只取持久记录；使用专用轻查询避免全量复用重视图。
             alerts = []
-            for t in db.execute(TARGET_VIEW + " WHERE enabled=1 AND (is_retrying OR needs_fix_reason IS NOT NULL)"):
+            for t in db.execute(f"""WITH t_fail AS (
+                    SELECT t.id, t.raw, t.nickname, t.attempts, t.retry_at, t.updated_at,
+                           j.id active_job_id, j.status active_job_status,
+                           (t.record_session_key IS NOT NULL AND t.record_session_key=t.session_key) recording_intent,
+                           (t.suppressed_session IS NOT NULL AND t.suppressed_session=t.session_key) suppressed,
+                           CASE WHEN t.note LIKE 'needs_fix: %' THEN substr(t.note,12)
+                                WHEN t.trusted_status='live' AND t.suppressed_session IS NOT t.session_key
+                                THEN (SELECT reason FROM recording_blocks WHERE target_id=t.id) END needs_fix_reason,
+                           (SELECT f.id FROM jobs f WHERE f.target_id=t.id AND f.session_key=t.session_key
+                            AND (f.status IN ('failed','needs_reconcile') OR (f.status IN ('finished','finished_with_warnings') AND f.stop_reason IS NULL))
+                            ORDER BY f.ended_at DESC,f.id DESC LIMIT 1) last_failure_job_id,
+                           (SELECT COALESCE(ended_at,created_at) FROM jobs f WHERE f.target_id=t.id AND f.exit_code=9 ORDER BY ended_at DESC,id DESC LIMIT 1) fix_at
+                    FROM targets t
+                    LEFT JOIN jobs j ON j.target_id=t.id AND j.status IN {ACTIVE_SQL}
+                    WHERE t.enabled=1
+                      AND (t.attempts>0 OR t.note LIKE 'needs_fix: %'
+                           OR EXISTS (SELECT 1 FROM recording_blocks rb WHERE rb.target_id=t.id))
+                )
+                SELECT t_fail.*, lf.error_reason last_failure_reason, lf.ended_at failure_at,
+                       (t_fail.recording_intent AND t_fail.attempts>0 AND lf.ended_at IS NOT NULL AND NOT t_fail.suppressed
+                        AND t_fail.needs_fix_reason IS NULL
+                        AND COALESCE(t_fail.active_job_status,'') NOT IN ('running','stopping','needs_reconcile')) is_retrying
+                FROM t_fail LEFT JOIN jobs lf ON lf.id=t_fail.last_failure_job_id"""):
                 for kind, message in (("retrying", t["last_failure_reason"] or "retrying"), ("needs_fix", t["needs_fix_reason"])):
                     if (kind == "retrying" and t["is_retrying"]) or (kind == "needs_fix" and message):
                         stamp = t["fix_at"] if kind == "needs_fix" else t["failure_at"]
                         alerts.append(dict(type=kind, object_type="target", target_id=t["id"], nickname=t["nickname"], target_raw=t["raw"], job_id=t["active_job_id"], segment_index=None,
                                            reason=reason_object(message, "target_invalid" if kind == "needs_fix" else "unspecified"), attempts=t["attempts"] if kind == "retrying" else None,
                                            retry_at=t["retry_at"] if kind == "retrying" else None, timestamp=stamp or t["updated_at"]))
-            for j in db.execute(JOB_SQL + " WHERE j.status IN ('needs_reconcile','archive_failed') OR publish_error IS NOT NULL"):
+            for j in db.execute("""SELECT j.id, j.target_id, j.status, j.error_reason, j.ended_at, j.created_at,
+                    t.nickname, t.raw target_raw,
+                    (SELECT '第 '||f.segment_index||' 片归档失败：'||f.detail FROM archive_file_errors f
+                     WHERE f.job_id=j.id ORDER BY f.segment_index LIMIT 1) publish_error
+                    FROM jobs j LEFT JOIN targets t ON t.id=j.target_id
+                    WHERE j.status IN ('needs_reconcile','archive_failed')
+                       OR EXISTS (SELECT 1 FROM archive_file_errors f WHERE f.job_id=j.id)"""):
                 kind = "needs_reconcile" if j["status"] == "needs_reconcile" else "archive_failed"
                 alerts.append(dict(type=kind, object_type="job", target_id=j["target_id"], nickname=j["nickname"], target_raw=j["target_raw"], job_id=j["id"], segment_index=None,
                                    reason=reason_object(j["publish_error"] or j["error_reason"] or kind), attempts=None, retry_at=None, timestamp=j["ended_at"] or j["created_at"]))
-            for s in db.execute(SEGMENT_SQL + " WHERE s.updated_at>=?", (now - 86400,)):
+            for s in db.execute("""SELECT s.job_id, s.segment_index, s.status, s.reason, s.risk_json, s.ended_at, s.updated_at,
+                    q.ignored, q.effective_count, q.last_effective,
+                    j.target_id, t.nickname, t.raw target_raw
+                    FROM segments s JOIN jobs j ON j.id=s.job_id LEFT JOIN targets t ON t.id=j.target_id
+                    LEFT JOIN segment_quality q ON q.job_id=s.job_id AND q.segment_index=s.segment_index
+                    WHERE s.updated_at>=?""", (now - 86400,)):
                 risks = s["effective_count"]
                 risk_time = s["last_effective"] or 0
                 if risks is None:

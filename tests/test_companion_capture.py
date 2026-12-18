@@ -1001,14 +1001,25 @@ def test_frame_diagnostics_exact_threshold_and_private_stage_times(tmp_path, mon
             with original_lock:
                 yield
 
-        @contextmanager
-        def slow_close(path, *args, **kwargs):
-            with original_open(path, *args, **kwargs) as stream:
-                yield stream
+        class _SlowWriteStream:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def write(self, data):
+                return self._inner.write(data)
+
+            def flush(self):
+                self._inner.flush()
                 ticks[0] += 150
 
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        def slow_open(path, *args, **kwargs):
+            return _SlowWriteStream(original_open(path, *args, **kwargs))
+
         monkeypatch.setattr(runner.writer, "_lock", lock())
-        monkeypatch.setattr(Path, "open", slow_close)
+        monkeypatch.setattr(Path, "open", slow_open)
         with caplog.at_level("WARNING", logger=capture_manager.__name__):
             assert asyncio.run(runner._prepare_ack(tx.ws_frames[0], mgr.gate.credential_version))
         assert ticks == [elapsed]
@@ -1024,6 +1035,8 @@ def test_frame_diagnostics_exact_threshold_and_private_stage_times(tmp_path, mon
                 "io_write_ms=150.000 total_ms=500.000"
             )
     finally:
+        runner.writer._lock = original_lock
+        runner.writer.close()
         mgr.store.close()
 
 

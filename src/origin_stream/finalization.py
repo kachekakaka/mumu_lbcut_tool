@@ -140,7 +140,9 @@ class Finalization:
     async def step(self, key, live):
         if self.active is not None or self.shutdown.is_set():
             return False
-        session = self.store.row(f"SELECT recording_root FROM origin_stream_sessions WHERE {KEY}", key)
+        session = await asyncio.to_thread(
+            self.store.row, f"SELECT recording_root FROM origin_stream_sessions WHERE {KEY}", key
+        )
         if not session:
             return False
         self.active = key, Path(session["recording_root"])
@@ -166,12 +168,15 @@ class Finalization:
         process_volume(self.store, pk, self.check_cancel)
         return True
 
-    async def defer(self, root):
-        if self.active and same_disk(self.active[1], root):
-            self.space_needed.set()
-            await self.done.wait()
+    def _defer_preparing(self, root):
         # 启动对账后待派发的旧卷仍计入预留，也要一起退让。
         for row in self.store.rows("""SELECT target_id,session_key,volume_index,recording_root
                 FROM origin_stream_volumes WHERE state='preparing' AND work_owner IS NULL"""):
             if same_disk(row["recording_root"], root):
                 _mark(self.store, (row["target_id"], row["session_key"], row["volume_index"]), "disk_full")
+
+    async def defer(self, root):
+        if self.active and same_disk(self.active[1], root):
+            self.space_needed.set()
+            await self.done.wait()
+        await asyncio.to_thread(self._defer_preparing, root)

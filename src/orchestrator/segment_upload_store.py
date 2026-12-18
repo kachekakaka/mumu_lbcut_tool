@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS deliveries (
  FOREIGN KEY(auto_target, auto_session) REFERENCES recording_sessions(target_id, session_key)
 );
 CREATE INDEX IF NOT EXISTS deliveries_task ON deliveries(task_id);
+CREATE INDEX IF NOT EXISTS deliveries_manual_due ON deliveries(sent,rejected,retry_at) WHERE auto_target IS NULL AND task_id IS NULL;
 CREATE TABLE IF NOT EXISTS delivery_segments (
  delivery_id TEXT NOT NULL REFERENCES deliveries(id), position INTEGER NOT NULL,
  job_id TEXT NOT NULL, segment_index INTEGER NOT NULL,

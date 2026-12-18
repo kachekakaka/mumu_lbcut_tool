@@ -90,10 +90,6 @@ def cleanup(store, row, now):
     key = key_of(row)
     try:
         if row["phase"] == "archived":
-            if row["origin"] == "automatic" and row["work"]:
-                with store.read_snapshot() as db:
-                    if checks.proof_error(db, checks.get(db,key), archived=True):
-                        raise ValueError("归档后的证据已变化，保留原件和副本")
             if archive.identity(Path(row["archive_path"])) != json.loads(row["archive_identity"]):
                 raise ValueError("已归档文件已变化，保留来源")
             if row["origin"] == "automatic" and not row["preserve_reason"]:
@@ -113,7 +109,6 @@ def cleanup(store, row, now):
                         db.execute("UPDATE segment_checks SET work_id=? WHERE job_id=? AND segment_index=?",
                                    (json.dumps(actual), *key))
                     row["work_id"] = json.dumps(actual)
-                work_identity(row)
                 Path(row["work"]).unlink()
             except FileNotFoundError:
                 pass
@@ -307,6 +302,7 @@ def publish(store, row, clock):
     expected = result["identity"]
     if not archive.stable(target):
         raise ValueError("归档路径不可信")
+    verified_snap = None
     if row["phase"] == "validated":
         if work_identity(row) != expected:
             raise ValueError("通过解码的文件已变化")
@@ -314,6 +310,7 @@ def publish(store, row, clock):
             current = checks.get(db, key)
             if current["phase"] != "validated" or current["version"] != row["version"]:
                 return
+            # 建硬链前校验，防止 AWAIT_IDENTITY 或失败片提前把未确认文件暴露到正式目录并锁死 mark-review。
             reason = checks.publication_error(db, current)
             if reason == checks.AWAIT_IDENTITY:
                 db.execute("UPDATE segment_checks SET detail=?,due=? WHERE job_id=? AND segment_index=?",
@@ -324,16 +321,26 @@ def publish(store, row, clock):
                     WHERE job_id=? AND segment_index=?""", (reason, *key))
                 quality_decisions.recompute(db, *key)
                 return
+            ev_max = db.execute("SELECT COALESCE(MAX(rowid), 0) FROM events WHERE job_id=?", (key[0],)).fetchone()[0]
+            verified_snap = (
+                current["version"] + 1,
+                ev_max,
+                current["job_status"],
+                current["collection_complete"],
+                current["stop_reason"],
+                current["risk_json"],
+                current["verdict"],
+                current["source_id"],
+                current["decoded"],
+            )
             db.execute("""UPDATE segment_checks SET phase='publishing',version=version+1,publish_path=?
                         WHERE job_id=? AND segment_index=?""", (str(target), *key))
     elif str(target) != row["publish_path"] or json.loads(row["work_id"]) != expected:
         raise ValueError("归档意图与副本不符")
+    elif not target.exists() and work_identity(row) != expected:
+        raise ValueError("副本已被替换")
     if not target.exists():
-        source_path(row)
-        if work_identity(row) != expected:
-            raise ValueError("副本已被替换")
         try:
-            Path(row["work"]).stat()
             target.hardlink_to(row["work"])
         except FileExistsError:
             pass
@@ -341,12 +348,27 @@ def publish(store, row, clock):
         raise OSError("正式位置已有其他文件，保留原件与已验副本，等待按原号发布")
     if archive.identity(target) != expected:
         raise ValueError("已发布成片身份改变，保留原件与已验副本")
-    source_path(row)
     with store.transaction() as db:
         current = checks.get(db, key)
         if current["phase"] != "publishing" or current["attempt"] != row["attempt"]:
             return
-        problem = checks.publication_error(db, current)
+        # 仅当本轮从 validated 进入且建硬链期间 events/任务/切片证据均无任何变化时，跳过第二次重复 publication_error。
+        unchanged = (
+            verified_snap is not None
+            and db.execute("SELECT COALESCE(MAX(rowid), 0) FROM events WHERE job_id=?", (key[0],)).fetchone()[0] == verified_snap[1]
+            and (
+                current["version"],
+                verified_snap[1],
+                current["job_status"],
+                current["collection_complete"],
+                current["stop_reason"],
+                current["risk_json"],
+                current["verdict"],
+                current["source_id"],
+                current["decoded"],
+            ) == verified_snap
+        )
+        problem = None if unchanged else checks.publication_error(db, current)
         if problem == checks.AWAIT_IDENTITY:
             db.execute("UPDATE segment_checks SET detail=?,due=? WHERE job_id=? AND segment_index=?",
                        (problem,clock()+30,*key))

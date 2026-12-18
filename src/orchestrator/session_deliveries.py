@@ -312,8 +312,9 @@ class SessionDeliveries:
                     sessions = await asyncio.to_thread(self.ledger.rows, """SELECT s.*,COALESCE(v.version,0) check_version
                         FROM recording_sessions s LEFT JOIN session_checks v USING(target_id,session_key)
                         LEFT JOIN deliveries d ON d.id=s.arrangement_id
-                        WHERE (s.status='pending' OR (s.status='checking' AND s.title_step='done')
-                           OR (s.status='review' AND (d.task_id IS NOT NULL OR (d.sent=1 AND d.rejected=0))))
+                        WHERE s.status IN ('pending','checking','review')
+                          AND (s.status='pending' OR (s.status='checking' AND s.title_step='done')
+                               OR (s.status='review' AND (d.task_id IS NOT NULL OR (d.sent=1 AND d.rejected=0))))
                           AND s.retry_at<=? ORDER BY s.retry_at,s.started_at LIMIT 4""", (self.clock(),))
                     results = await asyncio.gather(*(self.deliver(s) for s in sessions), return_exceptions=True)
                     for result in results:

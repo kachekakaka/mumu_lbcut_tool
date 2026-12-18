@@ -16,7 +16,7 @@ from src.orchestrator import baidu_ledger, recording_archive, playback
 
 from . import archive_repair, rank_health
 from .visitor_archive import LOCK_DELAYS, advance, lock_conflict, log_sqlite, stamp
-from .visitors import VISITORS, book_path
+from .visitors import VISITORS, book_path, remove_book
 from .account_gate import AccountGate, GateError
 from .archive_writer import (
     META_FILE, MESSAGES_FILE, CompanionArchiveWriter, FrameTiming, _atomic_write_json, _read_json,
@@ -199,6 +199,9 @@ class _SessionRunner:
         with self.writer.serial:
             if not self.current():
                 return
+            self.writer.flush_messages()
+            if ended_at is not None:
+                self.writer.flush_ranks(current=self.current)
             if self.writer.has_data:
                 if not self._registered:
                     self._commit_summary(None)
@@ -802,7 +805,11 @@ class _SessionRunner:
         if self.shutdown_requested:
             self.last_error_code = "scheduler_shutdown"
             self.last_error_detail = "主控服务关闭中断伴随采集"
-        await _disk(self._persist_summary, self.manager.clock())
+        try:
+            await _disk(self._persist_summary, self.manager.clock())
+        finally:
+            if self.current():
+                await _disk(self.writer.close)
 
 
 class CompanionManager:
@@ -1031,7 +1038,7 @@ class CompanionManager:
             if reader:
                 reader.retire_book(key, path)
             else:
-                path.unlink(missing_ok=True)
+                remove_book(path)
         except (OSError, ValueError):
             logger.info("游客工作库仍在使用，稍后回收")
 

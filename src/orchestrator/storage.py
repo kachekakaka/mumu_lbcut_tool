@@ -8,8 +8,9 @@ import sqlite3
 import threading
 import time
 import uuid
+import weakref
 
-from src.companion.config import load_companion_config
+from src.companion.config import CONFIG_FILENAME, CompanionConfig, load_companion_config
 from src.mvp.room_resolver import ResolvedRoom
 from src.worker.room_locator import valid_identity_id
 from . import baidu_ledger, session_ledger
@@ -99,9 +100,17 @@ CREATE TABLE IF NOT EXISTS commands (
  error_code TEXT, message TEXT, created_at REAL NOT NULL, started_at REAL, finished_at REAL
 );
 CREATE INDEX IF NOT EXISTS jobs_query ON jobs(status,target_id,created_at,id);
+CREATE INDEX IF NOT EXISTS jobs_status_created ON jobs(status,created_at);
+CREATE INDEX IF NOT EXISTS jobs_reconcile_pending ON jobs(id) WHERE reconcile_requested=1;
+CREATE INDEX IF NOT EXISTS jobs_target_room ON jobs(target_id,room_id);
 CREATE INDEX IF NOT EXISTS targets_enabled ON targets(id) WHERE enabled=1;
+CREATE INDEX IF NOT EXISTS targets_bound_enabled ON targets(bound_vmindex) WHERE enabled=1 AND bound_vmindex IS NOT NULL;
+CREATE INDEX IF NOT EXISTS instances_login_expired ON instances(login_expired_at) WHERE login_expired_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS segments_time ON segments(COALESCE(started_at,created_at),job_id,segment_index);
+CREATE INDEX IF NOT EXISTS segments_updated ON segments(updated_at);
+CREATE INDEX IF NOT EXISTS segments_status_ended ON segments(status,ended_at);
 CREATE INDEX IF NOT EXISTS events_job ON events(job_id,kind,received_at);
+CREATE INDEX IF NOT EXISTS events_job_recent ON events(job_id,received_at DESC,id DESC);
 CREATE INDEX IF NOT EXISTS events_clip ON events(job_id,kind,json_extract(payload,'$.segment_index'))
  WHERE kind IN ('segment_started','segment_aborted','segment_measured','segment_tail_candidate');
 CREATE INDEX IF NOT EXISTS commands_pending ON commands(status,created_at,id);
@@ -193,22 +202,53 @@ def validate_worker_event(job_id, event):
             raise ValueError("Worker 停止原因无效")
 
 
+class _ThreadReader:
+    """线程私有只读连接包装：退出线程 GC 自动释放，Store.close() 可跨线程安全关闭。"""
+
+    def __init__(self, conn: sqlite3.Connection):
+        self.conn: sqlite3.Connection | None = conn
+        self.lock = threading.RLock()
+
+    def close(self) -> None:
+        with self.lock:
+            conn = self.conn
+            self.conn = None
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
 class Store:
     def __init__(self, path: Path):
         self.path = Path(path).resolve()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._blocked_until = {}
+        self._readers_local = threading.local()
+        self._readers_lock = threading.Lock()
+        self._readers_all: weakref.WeakSet[_ThreadReader] = weakref.WeakSet()
+        self._closed = False
+        self._merge_grace_cache: tuple[tuple[int, int, int] | None, int] | None = None
         self.db = sqlite3.connect(self.path, timeout=5, isolation_level=None, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.execute("PRAGMA busy_timeout=5000")
+        self.db.execute("PRAGMA cache_size=-16384")
         tables = {r[0] for r in self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
         if tables and version != SCHEMA_VERSION:
             self.db.close()
             raise ValueError("数据库不是当前调度器格式；拒绝覆盖或自动迁移，请使用新的独立数据目录")
         self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA wal_autocheckpoint=2000")
         self.db.execute("PRAGMA synchronous=FULL")
         from .segment_upload_store import SCHEMA as DELIVERY_SCHEMA
         from .segment_checks import SCHEMA as CHECK_SCHEMA
@@ -245,19 +285,90 @@ class Store:
                     self.db.rollback()
                 raise
 
+    def _open_reader(self) -> _ThreadReader:
+        if self._closed:
+            raise sqlite3.ProgrammingError("数据库连接已关闭")
+        # 每线程独享自己的 _ThreadReader，开启 check_same_thread=False 以便 Store.close() 跨线程安全关闭并截断 WAL。
+        db = sqlite3.connect(
+            self.path.as_uri() + "?mode=ro",
+            uri=True,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA cache_size=-4096")
+        db.execute("PRAGMA busy_timeout=5000")
+        holder = _ThreadReader(db)
+        with self._readers_lock:
+            if self._closed:
+                holder.close()
+                raise sqlite3.ProgrammingError("数据库连接已关闭")
+            self._readers_all.add(holder)
+        self._readers_local.holder = holder
+        return holder
+
+    def _get_reader(self) -> _ThreadReader:
+        if self._closed:
+            raise sqlite3.ProgrammingError("数据库连接已关闭")
+        holder = getattr(self._readers_local, "holder", None)
+        if holder is not None and holder.conn is not None:
+            return holder
+        return self._open_reader()
+
     @contextmanager
     def read_snapshot(self):
-        db = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, isolation_level=None)
-        db.row_factory = sqlite3.Row
-        try:
-            db.execute("PRAGMA query_only=ON")
-            db.execute("BEGIN")
-            yield db
-        finally:
-            db.close()
+        holder = self._get_reader()
+        with holder.lock:
+            try:
+                db = holder.conn
+                if db is None:
+                    raise sqlite3.ProgrammingError("只读连接已失效")
+                if db.in_transaction:
+                    yield db
+                    return
+                db.execute("BEGIN")
+            except sqlite3.Error:
+                holder.close()
+                self._readers_local.holder = None
+                holder = self._open_reader()
+                with holder.lock:
+                    db = holder.conn
+                    db.execute("BEGIN")
+                    try:
+                        yield db
+                    finally:
+                        if holder.conn is not None and holder.conn.in_transaction:
+                            try:
+                                holder.conn.execute("ROLLBACK")
+                            except sqlite3.Error:
+                                pass
+                return
+            try:
+                yield db
+            finally:
+                if holder.conn is not None:
+                    try:
+                        if holder.conn.in_transaction:
+                            holder.conn.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        holder.close()
+                        if getattr(self._readers_local, "holder", None) is holder:
+                            self._readers_local.holder = None
 
     def close(self):
+        with self._readers_lock:
+            self._closed = True
+            holders = list(self._readers_all)
+            self._readers_all.clear()
+        self._readers_local.holder = None
+        for holder in holders:
+            holder.close()
         with self._lock:
+            try:
+                self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
             self.db.close()
 
     def rows(self, sql: str, params=()) -> list[dict]:
@@ -269,7 +380,45 @@ class Store:
         return rows[0] if rows else None
 
     def merge_grace_sec(self) -> int:
-        return load_companion_config(self.path.parent).merge_grace_sec
+        cfg_path = self.path.parent / CONFIG_FILENAME
+        default_val = CompanionConfig().merge_grace_sec
+        try:
+            st = cfg_path.stat()
+            stamp: tuple[int, int, int] | None = (st.st_ino, st.st_mtime_ns, st.st_size)
+        except FileNotFoundError:
+            stamp = None
+        except OSError:
+            # 瞬时磁盘/权限抖动返回默认值但不写缓存，避免永久误缓存默认值。
+            return default_val
+        cached = self._merge_grace_cache
+        if cached is not None and cached[0] == stamp:
+            return cached[1]
+        if stamp is None:
+            self._merge_grace_cache = (None, default_val)
+            return default_val
+        try:
+            text = cfg_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            self._merge_grace_cache = (None, default_val)
+            return default_val
+        except OSError:
+            return default_val
+        try:
+            raw = json.loads(text)
+            if not isinstance(raw, dict):
+                value = default_val
+            else:
+                defaults = CompanionConfig()
+                value = CompanionConfig(
+                    thousand_interval_sec=raw.get("thousand_interval_sec", defaults.thousand_interval_sec),
+                    audience34_interval_sec=raw.get("audience34_interval_sec", defaults.audience34_interval_sec),
+                    http_min_interval_sec=raw.get("http_min_interval_sec", defaults.http_min_interval_sec),
+                    merge_grace_sec=raw.get("merge_grace_sec", defaults.merge_grace_sec),
+                ).validate().merge_grace_sec
+        except ValueError:
+            value = default_val
+        self._merge_grace_cache = (stamp, value)
+        return value
 
     def posting_preview(self, target_id):
         with self.read_snapshot() as db:

@@ -70,7 +70,7 @@ class OriginStreamManager:
 
     async def candidates(self, session):
         cache = self.store.origin_cache
-        if not self._current(session):
+        if not await asyncio.to_thread(self._current, session):
             return []
         stamp, rows = cache.get(session)
         if not stamp or stamp == session.get("last_query") or time.time() - stamp > 60:
@@ -81,10 +81,25 @@ class OriginStreamManager:
                 if latest > stamp:
                     stamp, rows = latest, new
                     break
-        if not self._current(session) or not stamp or time.time() - stamp > 60:
+        if not await asyncio.to_thread(self._current, session) or not stamp or time.time() - stamp > 60:
             return []
         session["last_query"] = stamp
         return list(rows)
+
+    def _release_writer(self, key, epoch):
+        with self.store.transaction() as db:
+            db.execute(
+                f"UPDATE origin_stream_sessions SET writer_epoch=NULL WHERE {KEY} AND writer_epoch=?",
+                (*key, epoch),
+            )
+
+    def _claim_writer(self, key, epoch, waiting):
+        with self.store.transaction() as db:
+            return bool(db.execute(
+                f"""UPDATE origin_stream_sessions SET state=?,writer_epoch=?
+                    WHERE {KEY} AND epoch=? AND state IN ('recording','queued') AND writer_epoch IS NULL""",
+                ("queued" if waiting else "recording", None if waiting else epoch, *key, epoch),
+            ).rowcount)
 
     async def _record(self, session):
         key = _key(session)
@@ -95,7 +110,7 @@ class OriginStreamManager:
                 await _disk_call(bind_directory, self.store, session)
 
         try:
-            while self._current(session):
+            while await asyncio.to_thread(self._current, session):
                 try:
                     await asyncio.to_thread(Path(session["recording_root"]).mkdir, parents=True, exist_ok=True)
                     task = self.recorder(
@@ -105,7 +120,7 @@ class OriginStreamManager:
                         lambda: self.candidates(session),
                         bind,
                         self.finalization.defer,
-                        peek=lambda: self.peek_candidates(session),
+                        peek=lambda: asyncio.to_thread(self.peek_candidates, session),
                     )
                     await task.run()
                     break
@@ -113,12 +128,10 @@ class OriginStreamManager:
                     log.warning("原始流将重试（%s）", type(exc).__name__)
                     await asyncio.sleep(60)
         finally:
-            with self.store.transaction() as db:
-                db.execute(f"""UPDATE origin_stream_sessions SET writer_epoch=NULL WHERE {KEY}
-                    AND writer_epoch=?""", (*key, epoch))
+            await asyncio.to_thread(self._release_writer, key, epoch)
 
     async def sync(self):
-        desired = {_key(row): row for row in self.store.rows(ACTIVE)}
+        desired = {_key(row): row for row in await asyncio.to_thread(self.store.rows, ACTIVE)}
         for key, (epoch, task) in list(self.writers.items()):
             if key not in desired or desired[key]["epoch"] != epoch:
                 if not task.done() and not task.cancelling():
@@ -127,20 +140,15 @@ class OriginStreamManager:
                 if not task.cancelled() and task.exception():
                     log.warning("原始流写者异常（%s）", type(task.exception()).__name__)
                 self.writers.pop(key)
-                with self.store.transaction() as db:
-                    db.execute(f"UPDATE origin_stream_sessions SET writer_epoch=NULL WHERE {KEY} AND writer_epoch=?",
-                               (*key, epoch))
+                await asyncio.to_thread(self._release_writer, key, epoch)
         for key, row in desired.items():
             if key in self.writers or self.closing:
                 continue
             waiting = len(self.writers) >= self.capacity
             if waiting and row["state"] == "queued":
                 continue
-            with self.store.transaction() as db:
-                if not db.execute(f"""UPDATE origin_stream_sessions SET state=?,writer_epoch=?
-                        WHERE {KEY} AND epoch=? AND state IN ('recording','queued') AND writer_epoch IS NULL""",
-                        ("queued" if waiting else "recording", None if waiting else row["epoch"], *key, row["epoch"])).rowcount:
-                    continue
+            if not await asyncio.to_thread(self._claim_writer, key, row["epoch"], waiting):
+                continue
             if not waiting:
                 self.writers[key] = row["epoch"], asyncio.create_task(self._record(row))
 
@@ -174,16 +182,19 @@ class OriginStreamManager:
             if delivery and not delivery["request_key"] and json.loads(delivery["binding"]).get("include_origin_stream", True):
                 baidu_ledger.schedule(db, key, None, new_archive=True)
 
+    def _pending_finalize(self):
+        return self.store.rows("""WITH pending AS (
+            SELECT target_id,session_key FROM origin_stream_sessions WHERE state='finalizing'
+            UNION SELECT target_id,session_key FROM origin_stream_segments WHERE state='ready'
+            UNION SELECT target_id,session_key FROM origin_stream_volumes
+                WHERE state='published' AND sources_cleaned=0 AND retry_at<=?)
+            SELECT target_id,session_key,epoch,state,writer_epoch,directory FROM pending
+            JOIN origin_stream_sessions USING(target_id,session_key) ORDER BY updated_at""",
+            (time.time(),))
+
     async def _finalize(self, stop):
         while not stop.is_set():
-            pending = self.store.rows("""WITH pending AS (
-                SELECT target_id,session_key FROM origin_stream_sessions WHERE state='finalizing'
-                UNION SELECT target_id,session_key FROM origin_stream_segments WHERE state='ready'
-                UNION SELECT target_id,session_key FROM origin_stream_volumes
-                    WHERE state='published' AND sources_cleaned=0 AND retry_at<=?)
-                SELECT target_id,session_key,epoch,state,writer_epoch,directory FROM pending
-                JOIN origin_stream_sessions USING(target_id,session_key) ORDER BY updated_at""",
-                (time.time(),))
+            pending = await asyncio.to_thread(self._pending_finalize)
             for row in pending:
                 if stop.is_set():
                     return
@@ -194,7 +205,7 @@ class OriginStreamManager:
                         await _disk_call(self._bind_pending, key)
                     await self.finalization.step(key, live)
                     if not live and row["state"] == "finalizing":
-                        self._finish(key, row["epoch"])
+                        await asyncio.to_thread(self._finish, key, row["epoch"])
                 except Exception as exc:
                     log.warning("原始流收尾将在下一轮重试（%s）", type(exc).__name__)
             try:

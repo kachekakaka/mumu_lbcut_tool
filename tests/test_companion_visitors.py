@@ -85,7 +85,7 @@ def test_dual_names_alias_rules_and_t57_keys():
 
 def test_identity_join_conflicts_and_missing_fields(tmp_path):
     with closing(connect(book_path(tmp_path, TOKEN))) as db:
-        assert db.execute("PRAGMA max_page_count").fetchone()[0] == 10240
+        assert db.execute("PRAGMA max_page_count").fetchone()[0] == 65536
         for user in (dict(uid="9001"), dict(uid="111111", webcast_uid="only"), dict(uid="x")):
             observe(db, user, 1, "9001")
         observe(db, dict(uid="100", nickname="张三", pay_grade_level=34), 10, "9001")
@@ -332,7 +332,10 @@ def test_busy_visitor_book_returns_pending_then_recovers(rank_room, tmp_path):
     persist(writer, tmp_path)
     tid = get.reader.list_rooms()["items"][0]["target_id"]
     with closing(connect(book_path(tmp_path / "data", TOKEN))) as db:
+        # WAL 模式下普通写事务不阻断读端；仅独占锁会触发 503 并随后恢复。
+        db.execute("PRAGMA locking_mode=EXCLUSIVE")
         db.execute("BEGIN EXCLUSIVE")
+        db.execute("UPDATE progress SET state=state WHERE id=1")
         with pytest.raises(ControlError) as caught:
             get.reader.get_messages(tid, "7100")
         assert (caught.value.status, caught.value.code) == (503, "room_index_pending")

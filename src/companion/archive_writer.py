@@ -144,6 +144,8 @@ class CompanionArchiveWriter:
         self._formal_session_dir = formal_session_dir
         self._resolve_session_dir = resolve_session_dir
         self._dir: Path | None = None
+        self._msg_stream = None
+        self._msg_stream_path: Path | None = None
 
         self.started_at: float = time.time() if started_at is None else started_at
         self.ended_at: float | None = None
@@ -160,6 +162,9 @@ class CompanionArchiveWriter:
 
         self._prev_thousand_entries: list[dict[str, Any]] | None = None
         self._prev_audience34_entries: list[dict[str, Any]] | None = None
+        self._latest_written: dict[str, bool] = {"thousand": False, "audience34": False}
+        self._last_changed_at: dict[str, float] = {}
+        self._dirty_latest: dict[str, dict[str, Any]] = {}
         self._has_written_data: bool = False
 
         self.extra_meta = {}
@@ -190,14 +195,18 @@ class CompanionArchiveWriter:
             if meta.get("room_id") != self.room_id or (meta.get("anchor_uid") and meta["anchor_uid"] != self.anchor_uid):
                 raise ValueError("伴随档案归属不符")
             self.extra_meta = {k: v for k, v in meta.items()
-                               if k.startswith(("visitor", "milestone_", "rank_health"))}
+                               if k.startswith(("visitor", "milestone_", "rank_health")) or k == "invalid_rows"}
             if isinstance(meta.get("started_at"), (int, float)):
                 self.started_at = float(meta["started_at"])
             self.message_count = int(meta.get("message_count") or 0)
             self.thousand_checks = int(meta.get("thousand_checks") or 0)
             self.thousand_changes = int(meta.get("thousand_changes") or 0)
+            if isinstance(meta.get("thousand_updated_at"), (int, float)):
+                self.thousand_updated_at = float(meta["thousand_updated_at"])
             self.audience34_checks = int(meta.get("audience34_checks") or 0)
             self.audience34_changes = int(meta.get("audience34_changes") or 0)
+            if isinstance(meta.get("audience34_updated_at"), (int, float)):
+                self.audience34_updated_at = float(meta["audience34_updated_at"])
             if isinstance(meta.get("gaps"), list):
                 self.gaps = [g for g in meta["gaps"] if isinstance(g, dict)]
             if isinstance(meta.get("segments"), list):
@@ -208,8 +217,12 @@ class CompanionArchiveWriter:
         t_latest = _read_json(self._dir / THOUSAND_LATEST_FILE)
         if t_latest and isinstance(t_latest.get("entries"), list):
             self._prev_thousand_entries = t_latest["entries"]
+            self._latest_written["thousand"] = True
+            if isinstance(t_latest.get("last_changed_at"), (int, float)):
+                self._last_changed_at["thousand"] = float(t_latest["last_changed_at"])
             if isinstance(t_latest.get("last_checked_at"), (int, float)):
-                self.thousand_updated_at = float(t_latest["last_checked_at"])
+                ts = float(t_latest["last_checked_at"])
+                self.thousand_updated_at = max(self.thousand_updated_at, ts) if self.thousand_updated_at is not None else ts
             t_hist = _count_jsonl_lines(self._dir / THOUSAND_HISTORY_FILE)
             if t_hist > self.thousand_changes:
                 self.thousand_changes = t_hist
@@ -217,8 +230,12 @@ class CompanionArchiveWriter:
         a_latest = _read_json(self._dir / AUDIENCE34_LATEST_FILE)
         if a_latest and isinstance(a_latest.get("entries"), list):
             self._prev_audience34_entries = a_latest["entries"]
+            self._latest_written["audience34"] = True
+            if isinstance(a_latest.get("last_changed_at"), (int, float)):
+                self._last_changed_at["audience34"] = float(a_latest["last_changed_at"])
             if isinstance(a_latest.get("last_checked_at"), (int, float)):
-                self.audience34_updated_at = float(a_latest["last_checked_at"])
+                ts = float(a_latest["last_checked_at"])
+                self.audience34_updated_at = max(self.audience34_updated_at, ts) if self.audience34_updated_at is not None else ts
             a_hist = _count_jsonl_lines(self._dir / AUDIENCE34_HISTORY_FILE)
             if a_hist > self.audience34_changes:
                 self.audience34_changes = a_hist
@@ -246,6 +263,64 @@ class CompanionArchiveWriter:
             self._dir = directory
         return self._dir
 
+    def _close_message_stream_locked(self) -> None:
+        stream = self._msg_stream
+        self._msg_stream = None
+        self._msg_stream_path = None
+        if stream is not None:
+            try:
+                stream.flush()
+            except OSError:
+                pass
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    def _ensure_message_stream_locked(self, directory: Path):
+        path = directory / MESSAGES_FILE
+        if self._msg_stream is not None and not self._msg_stream.closed and self._msg_stream_path == path:
+            return self._msg_stream
+        self._close_message_stream_locked()
+        try:
+            stream = path.open("a+b")
+        except FileNotFoundError:
+            self._checked_directory(directory.parent).mkdir(parents=True, exist_ok=True)
+            stream = path.open("a+b")
+        try:
+            separate_partial_line(stream)
+        except BaseException:
+            stream.close()
+            raise
+        self._msg_stream = stream
+        self._msg_stream_path = path
+        return stream
+
+    def flush_messages(self) -> None:
+        with self._lock:
+            if self._msg_stream is not None and not self._msg_stream.closed:
+                try:
+                    self._msg_stream.flush()
+                except OSError:
+                    self._close_message_stream_locked()
+                    raise
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_message_stream_locked()
+
+    def __del__(self) -> None:
+        try:
+            stream = getattr(self, "_msg_stream", None)
+            if stream is not None and not stream.closed:
+                try:
+                    stream.flush()
+                except OSError:
+                    pass
+                stream.close()
+        except Exception:
+            pass
+
     def append_messages(self, records: list[dict[str, Any]], *, timing: FrameTiming | None = None) -> int:
         if not records:
             return 0
@@ -266,19 +341,16 @@ class CompanionArchiveWriter:
                     resolved = time.perf_counter()
                     timing.resolve = resolved - opened
                     opened = resolved
-            path = directory / MESSAGES_FILE
             writing = None
             try:
-                try:
-                    output = path.open("a+b")
-                except FileNotFoundError:
-                    self._checked_directory(directory.parent).mkdir(parents=True, exist_ok=True)
-                    output = path.open("a+b")
-                with output as stream:
-                    separate_partial_line(stream)
-                    writing = time.perf_counter()
-                    stream.write(lines)
-                    stream.flush()
+                stream = self._ensure_message_stream_locked(directory)
+                writing = time.perf_counter()
+                stream.write(lines)
+                # 立刻刷到 OS 页缓存（非 fsync），兼顾 1 次打开的吞吐与 ACK 后断进程不丢消息、读模型即时可见。
+                stream.flush()
+            except OSError:
+                self._close_message_stream_locked()
+                raise
             finally:
                 finished = time.perf_counter()
                 timing.io_open = (finished if writing is None else writing) - opened
@@ -289,8 +361,28 @@ class CompanionArchiveWriter:
             self._has_written_data = True
             return len(records)
 
+    def flush_ranks(self, *, current=lambda: True) -> None:
+        """封口前将仅停留在内存中的无变化榜单检查时间补刷到 latest.json。"""
+        with self.serial:
+            if not current() or self._dir is None or not self._dirty_latest:
+                return
+            for source in list(self._dirty_latest):
+                if not current():
+                    return
+                latest = self._dirty_latest[source]
+                latest_file = self._dir / (THOUSAND_LATEST_FILE if source == "thousand" else AUDIENCE34_LATEST_FILE)
+                replaced = [False]
+                _atomic_write_json(
+                    latest_file,
+                    latest,
+                    current=current,
+                    before_replace=lambda: replaced.__setitem__(0, True),
+                )
+                if replaced[0]:
+                    self._dirty_latest.pop(source, None)
+
     def record_rank(self, rank: ParsedRank, *, current=lambda: True) -> bool:
-        """榜单与摘要共用串行锁，慢速文件同步不持有消息锁。"""
+        """榜单与摘要共用串行锁，慢速文件同步不持有消息锁。内容未变时跳过 latest.json 空刷。"""
         with self.serial:
             if not current():
                 return False
@@ -316,15 +408,28 @@ class CompanionArchiveWriter:
             changes = self.thousand_changes if is_thousand else self.audience34_changes
             history_file = self._dir / (THOUSAND_HISTORY_FILE if is_thousand else AUDIENCE34_HISTORY_FILE)
             latest_file = self._dir / (THOUSAND_LATEST_FILE if is_thousand else AUDIENCE34_LATEST_FILE)
-            existing = None if changed else _read_json(latest_file)
             common = dict(capture_phase=rank.capture_phase, change_seq=changes+int(changed), entries=rank.entries)
             if is_thousand:
                 common.update(groups=rank.groups or [])
             else:
                 common.update(platform_total=rank.platform_total, has_more=rank.has_more)
+            last_changed = rank.observed_at if changed else self._last_changed_at.get(rank.source, rank.observed_at)
             latest = dict(common, source=rank.source, last_checked_at=rank.observed_at,
                           last_checked_at_bj=rank.observed_at_bj,
-                          last_changed_at=(existing or {}).get("last_changed_at", rank.observed_at))
+                          last_changed_at=last_changed)
+
+            # 榜单条目未变且 latest.json 已存在：跳过 tmp + fsync + replace，仅更新内存与检查时间，封口再补齐。
+            if not changed and self._latest_written[rank.source]:
+                if is_thousand:
+                    self.thousand_checks += 1
+                    self.thousand_updated_at = rank.observed_at
+                else:
+                    self.audience34_checks += 1
+                    self.audience34_updated_at = rank.observed_at
+                self._dirty_latest[rank.source] = latest
+                self.revision += 1
+                self._has_written_data = True
+                return False
 
             def commit():
                 # 慢同步结束且来源仍然有效时才提交历史和序号。
@@ -343,6 +448,9 @@ class CompanionArchiveWriter:
                     self.audience34_updated_at = rank.observed_at
                     self.audience34_changes = common["change_seq"]
                     self._prev_audience34_entries = rank.entries
+                self._latest_written[rank.source] = True
+                self._last_changed_at[rank.source] = latest["last_changed_at"]
+                self._dirty_latest.pop(rank.source, None)
                 self.revision += 1
                 self._has_written_data = True
 
@@ -369,6 +477,7 @@ class CompanionArchiveWriter:
 
     def take_over(self, owner, session_key):
         with self._lock:
+            self._close_message_stream_locked()
             self.owner = owner
             self.session_key = session_key
             self.ended_at = None
@@ -378,7 +487,17 @@ class CompanionArchiveWriter:
 
     def write_meta(self, *, state=None, ended_at=None, current=lambda: True):
         with self.serial:
-            return self._write_snapshot(state, ended_at, current)
+            if not current():
+                return None
+            self.flush_messages()
+            closing = state in ("finished", "stopped")
+            if closing:
+                self.flush_ranks(current=current)
+            try:
+                return self._write_snapshot(state, ended_at, current)
+            finally:
+                if closing and current():
+                    self.close()
 
     def _write_snapshot(self, state, ended_at, current):
         with self._lock:

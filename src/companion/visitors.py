@@ -58,6 +58,17 @@ def book_path(data_dir, token):
     return Path(data_dir) / "companion_visitors" / (token + ".sqlite3")
 
 
+def remove_book(path: Path) -> None:
+    """删除可重建的游客库及其 WAL/SHM 伴随文件，避免孤儿 WAL 残留或重建损坏。"""
+    p = Path(path)
+    p.unlink(missing_ok=True)
+    for suffix in ("-wal", "-shm"):
+        try:
+            p.with_name(p.name + suffix).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def connect(path, *, readonly=False):
     if readonly:
         db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.2)
@@ -75,10 +86,12 @@ def connect(path, *, readonly=False):
 def _configure(db, readonly):
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA cache_size=-1024" if readonly else "PRAGMA cache_size=-2048")
+    db.execute("PRAGMA busy_timeout=1000" if readonly else "PRAGMA busy_timeout=5000")
     if not readonly:
         db.execute("PRAGMA page_size=4096")
-        db.execute("PRAGMA max_page_count=10240")
-        db.execute("PRAGMA journal_mode=DELETE")
+        db.execute("PRAGMA max_page_count=65536")
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA synchronous=NORMAL")
         db.executescript("""
         CREATE TABLE IF NOT EXISTS visitor(
          id INTEGER PRIMARY KEY, uid TEXT, sec_uid TEXT, webcast_uid TEXT,
@@ -133,6 +146,103 @@ def profile_for(db, user):
     if row["conflict"] or (uid and row["uid"] not in (None, uid)) or (sec and row["sec_uid"] not in (None, sec)):
         return {"conflict": True}
     return as_profile(row)
+
+
+_BATCH_KEYS = 200
+
+
+def profiles_for_batch(db, users):
+    """按去重后的账号键分批 IN 查询，语义与逐条 profile_for 完全等价。"""
+    if not users:
+        return []
+    parsed = []
+    unique_keys = []
+    seen_keys = set()
+    uids = set()
+    secs = set()
+    for user in users:
+        if not isinstance(user, dict):
+            parsed.append(None)
+            continue
+        key = (account(user.get("uid"), True), account(user.get("sec_uid")), account(user.get("webcast_uid")))
+        parsed.append(key)
+        if key not in seen_keys:
+            seen_keys.add(key)
+            unique_keys.append(key)
+            if key[0]:
+                uids.add(key[0])
+            if key[1]:
+                secs.add(key[1])
+
+    by_uid: dict[str, list[sqlite3.Row]] = {}
+    uid_list = list(uids)
+    for start in range(0, len(uid_list), _BATCH_KEYS):
+        chunk = uid_list[start : start + _BATCH_KEYS]
+        marks = ",".join("?" for _ in chunk)
+        for row in db.execute(f"SELECT * FROM visitor WHERE uid IN ({marks})", chunk):
+            by_uid.setdefault(row["uid"], []).append(row)
+
+    by_sec: dict[str, list[sqlite3.Row]] = {}
+    sec_suffixes = list({s[-12:] for s in secs})
+    for start in range(0, len(sec_suffixes), _BATCH_KEYS):
+        chunk = sec_suffixes[start : start + _BATCH_KEYS]
+        marks = ",".join("?" for _ in chunk)
+        for row in db.execute(
+            f"SELECT * FROM visitor WHERE sec_uid IS NOT NULL AND substr(sec_uid,-12) IN ({marks})",
+            chunk,
+        ):
+            sec_val = row["sec_uid"]
+            if sec_val in secs:
+                by_sec.setdefault(sec_val, []).append(row)
+
+    primary_matches: dict[tuple[str | None, str | None, str | None], list[sqlite3.Row]] = {}
+    needed_wuids = set()
+    for key in unique_keys:
+        uid, sec, wuid = key
+        matched: dict[int, sqlite3.Row] = {}
+        if uid:
+            for row in by_uid.get(uid, ()):
+                matched[row["id"]] = row
+        if sec:
+            for row in by_sec.get(sec, ()):
+                matched[row["id"]] = row
+        rows = list(matched.values())
+        primary_matches[key] = rows
+        if not rows and wuid:
+            needed_wuids.add(wuid)
+
+    by_wuid: dict[str, list[sqlite3.Row]] = {}
+    wuid_suffixes = list({w[-12:] for w in needed_wuids})
+    for start in range(0, len(wuid_suffixes), _BATCH_KEYS):
+        chunk = wuid_suffixes[start : start + _BATCH_KEYS]
+        marks = ",".join("?" for _ in chunk)
+        for row in db.execute(
+            f"SELECT * FROM visitor WHERE webcast_uid IS NOT NULL AND substr(webcast_uid,-12) IN ({marks})",
+            chunk,
+        ):
+            w_val = row["webcast_uid"]
+            if w_val in needed_wuids:
+                by_wuid.setdefault(w_val, []).append(row)
+
+    resolved: dict[tuple[str | None, str | None, str | None], dict | None] = {}
+    for key in unique_keys:
+        uid, sec, wuid = key
+        rows = primary_matches[key]
+        if not rows and wuid:
+            rows = by_wuid.get(wuid, ())
+            if any(r["wconflict"] for r in rows):
+                resolved[key] = {"wconflict": True}
+                continue
+        if len(rows) != 1:
+            resolved[key] = {"conflict": True} if rows else None
+            continue
+        row = rows[0]
+        if row["conflict"] or (uid and row["uid"] not in (None, uid)) or (sec and row["sec_uid"] not in (None, sec)):
+            resolved[key] = {"conflict": True}
+            continue
+        resolved[key] = as_profile(row)
+
+    return [None if key is None else resolved[key] for key in parsed]
 
 
 _COLUMNS = ("uid", "sec_uid", "webcast_uid", "display_name", "nickname", "hidden", "mystery_man",

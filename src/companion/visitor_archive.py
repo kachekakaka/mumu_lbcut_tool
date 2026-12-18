@@ -22,6 +22,16 @@ BATCH_BYTES = 512 * 1024
 BATCH_ROWS = 512
 SOURCES = ("messages.jsonl", "rank_thousand_history.jsonl", "rank_34_history.jsonl")
 LATEST = ("rank_thousand_latest.json", "rank_34_latest.json")
+MAX_ALLOWED_INVALID_ROWS = 5
+MAX_ALLOWED_INVALID_RATIO = 0.001
+
+
+def invalid_rows_allowed(invalid_rows: int, valid_rows: int) -> bool:
+    """偶发断电残缺或极少量损坏行允许带告警封口；超标仍拦下核对。"""
+    if invalid_rows <= 0 or invalid_rows <= MAX_ALLOWED_INVALID_ROWS:
+        return True
+    total = valid_rows + invalid_rows
+    return total > 0 and (invalid_rows / total) < MAX_ALLOWED_INVALID_RATIO
 
 
 def lock_conflict(exc):
@@ -157,6 +167,10 @@ def _advance(db, root, state, anchor, room, final, current):
                     raise ValueError("伴随单行过大，尚未封口")
                 if not line.endswith(b"\n"):
                     if final:
+                        if name == SOURCES[0]:
+                            # 异常断电留下的半截尾行按 1 条无效行纳入阈值，不无条件阻断封口。
+                            state["invalid_rows"] = state.get("invalid_rows", 0) + 1
+                            break
                         raise ValueError("伴随源文件尾行不完整")
                     stream.seek(start)
                     break
@@ -168,6 +182,7 @@ def _advance(db, root, state, anchor, room, final, current):
                     if not record or record.get("room_id") not in (None, room):
                         state["invalid_rows"] = state.get("invalid_rows", 0) + 1
                         continue
+                    state["valid_rows"] = state.get("valid_rows", 0) + 1
                     user = record.get("sender")
                     if isinstance(user, dict):
                         if record["event_type"] == "thousand_milestone":
@@ -295,15 +310,19 @@ def advance(directory, data_dir, token, anchor, room, *, final=False, current=la
                         _save(db, state)
                         mark("milestone_commit")
                 count = state["visitor_count"]
+                invalid = int(state.get("invalid_rows") or 0)
+                valid = int(state.get("valid_rows") or 0)
+                allowed_invalid = invalid_rows_allowed(invalid, valid)
                 if final:
-                    if state.get("invalid_rows"):
-                        raise ValueError("伴随数据含无效行，请核对原档")
+                    if not allowed_invalid:
+                        raise ValueError(f"伴随数据无效行过多（跳过 {invalid} 行），请核对原档")
                     mark("export")
                     _export(db, directory, state, current, before_publish, mark)
                 side = [0, 0, 0] if state.get("rebuild") else state["side"]
                 return dict(visitor_generation=token, visitors_sealed=final, visitor_count=count,
-                            visitor_pending=bool(again), visitor_incomplete=bool(state.get("invalid_rows") or
+                            visitor_pending=bool(again), visitor_incomplete=bool((not allowed_invalid) or
                                 (not again and any(state["sources"].get(n, [0, 0, 0]) != v for n, v in sources.items()))),
                             visitor_sources=state["sources"],
+                            invalid_rows=invalid,
                             milestone_count=state.get("milestone_count", 0) if side[1] else 0,
                             milestone_length=side[1], milestone_stamp=side, visitor_stamp=state.get("published"))

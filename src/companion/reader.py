@@ -33,7 +33,7 @@ from .archive_writer import (
 
 from .message_log import ALL_EVENT_TYPES, TYPE_CODE, count_messages, message_key, parse_line
 from .visitors import (MILESTONES, VISITORS, account, as_profile, book_path, connect, profile_for,
-                       public_user, restore)
+                       profiles_for_batch, public_user, remove_book, restore)
 from .parser import _clean_id
 
 LIVE_STATES = frozenset({"connecting", "collecting", "reconnecting", "rate_limited", "credential_invalid"})
@@ -428,6 +428,7 @@ class RoomIdentity:
     segment_count: int
     last_error: dict[str, Any] | None
     archive_meta: dict[str, Any] | None = field(default=None, repr=False)
+    has_directory: bool | None = field(default=None, repr=False)
 
 
 @dataclass(slots=True)
@@ -481,7 +482,7 @@ class _Full(Exception):
 
 BLOCK = 512
 MAX_LINE = 512 * 1024
-READ_SCRATCH = 10 * 1024 * 1024  # 两个读批共享 20 MiB 临时空间
+READ_SCRATCH = 10 * 1024 * 1024  # 单请求临时计算上限（轻槽 4 并发 + 重槽 1 并发）
 
 
 class _ParsedRoomCache:
@@ -500,6 +501,7 @@ class _ParsedRoomCache:
         self.profile_version = self.visitor_page = None
         self.retired = set()
         self.profiles = {}
+        self.profile_sizes = {}
         self.enriched = {}
         self.profile_bytes = self.visitor_bytes = self.projecting = 0
         self._reset(directory, None)
@@ -545,6 +547,7 @@ class _ParsedRoomCache:
         self.page_bytes = self.visitor_bytes = self.profile_bytes = 0
         self.cached_trend.clear()
         self.profiles.clear()
+        self.profile_sizes.clear()
         self.enriched.clear()
         for source, rank in self.ranks.items():
             rank.selected = None
@@ -1209,26 +1212,33 @@ class _RankIndex:
                 snap = self.selected
         return snap
 
-def _read_batch(method):
-    @wraps(method)
-    def read(self, *args, **kwargs):
-        with self._readers:
-            self._request.pinned = []
-            try:
-                return method(self, *args, **kwargs)
-            except (sqlite3.Error, _Full):
-                raise ControlError("room_index_pending", "房间索引资源暂不足，已保留进度", 503) from None
-            finally:
-                with self._lock:
-                    for item in self._request.pinned:
-                        item.busy -= 1
-                        item.last_use = self.clock()
-                        if not item.busy:
-                            item.reserved = item.size()
-                            item.allowance = 0
-                            self._release_books(item)
-                    self._request.pinned = []
-    return read
+def _is_heavy_message_query(self, target_id, room_id, *, q=None, user_key=None, **_kwargs):
+    return bool((q and str(q).strip()) or (user_key and str(user_key).strip()))
+
+
+def _read_batch(method=None, *, is_heavy=None):
+    def decorate(fn):
+        @wraps(fn)
+        def read(self, *args, **kwargs):
+            sem = self._heavy_readers if (is_heavy and is_heavy(self, *args, **kwargs)) else self._light_readers
+            with sem:
+                self._request.pinned = []
+                try:
+                    return fn(self, *args, **kwargs)
+                except (sqlite3.Error, _Full):
+                    raise ControlError("room_index_pending", "房间索引资源暂不足，已保留进度", 503) from None
+                finally:
+                    with self._lock:
+                        for item in self._request.pinned:
+                            item.busy -= 1
+                            item.last_use = self.clock()
+                            if not item.busy:
+                                item.reserved = item.size()
+                                item.allowance = 0
+                                self._release_books(item)
+                        self._request.pinned = []
+        return read
+    return decorate(method) if method is not None else decorate
 
 
 class CompanionRoomReader:
@@ -1242,9 +1252,11 @@ class CompanionRoomReader:
         self._cache: OrderedDict[tuple[str, str], _ParsedRoomCache] = OrderedDict()
         self._history = OrderedDict()
         self._last_list = 0
-        self._readers = threading.BoundedSemaphore(2)
+        # 拆分为轻查询槽（4 并发）与重扫描槽（1 并发），隔离关键词/按人全文搜索，不饿死摘要/榜单/普通分页。
+        self._light_readers = threading.BoundedSemaphore(4)
+        self._heavy_readers = threading.BoundedSemaphore(1)
         self._request = threading.local()
-        # 另给列表与完整行计数缓存留 1 MiB，SQLite 写端 2 MiB、读端合计 2 MiB。
+        # 另给列表与完整行计数缓存留 1 MiB，SQLite 写端 2 MiB、只读读端合计约 4 MiB（4 轻 + 1 重并发）。
         self.budget = 43 * 1024 * 1024
 
     def _require_store(self):
@@ -1470,13 +1482,13 @@ class CompanionRoomReader:
             if item and item.busy:
                 item.retired.add(path)
                 return
-            path.unlink(missing_ok=True)
+            remove_book(path)
 
     @staticmethod
     def _release_books(entry):
         for path in tuple(entry.retired):
             try:
-                path.unlink(missing_ok=True)
+                remove_book(path)
                 entry.retired.remove(path)
             except OSError:
                 pass
@@ -1569,16 +1581,16 @@ class CompanionRoomReader:
             path = path.with_suffix(".read.sqlite3")
             if entry.derived_path != path or entry.derived_stamp != meta.get("visitor_stamp"):
                 if entry.derived_path:
-                    entry.derived_path.unlink(missing_ok=True)
+                    remove_book(entry.derived_path)
                     entry.derived_path = None
-                path.unlink(missing_ok=True)
+                remove_book(path)
                 try:
                     with closing(connect(path)) as db:
                         restore(db, source)
                     if list(_stamp(source)) != meta["visitor_stamp"]:
                         raise _Full
                 except (OSError, ValueError, sqlite3.Error, _Full):
-                    path.unlink(missing_ok=True)
+                    remove_book(path)
                     raise _Full from None
                 entry.derived_path, entry.derived_stamp = path, meta["visitor_stamp"]
         if not path.is_file():
@@ -1597,7 +1609,9 @@ class CompanionRoomReader:
         version = (meta.get("visitor_generation"), meta.get("visitor_sources"), meta.get("visitor_stamp"),
                    meta.get("visitors_sealed"), meta.get("visitor_pending"), meta.get("visitor_incomplete"))
         if version != entry.profile_version:
+            # 游客源进度变化时清空单页资料缓存（现由 profiles_for_batch 一次批量回源），确保直播中实名/等级升级与冲突检测即时生效。
             entry.profiles.clear()
+            entry.profile_sizes.clear()
             entry.enriched.clear()
             entry.visitor_page = None
             entry.profile_bytes = entry.visitor_bytes = 0
@@ -1608,23 +1622,57 @@ class CompanionRoomReader:
         self._profile_version(entry, meta)
         with ExitStack() as stack:
             database = []
+            batch_cache: dict[tuple[Any, Any, Any], Any] = {}
+
+            def ensure_db():
+                if not database:
+                    database.append(stack.enter_context(self._profiles(entry, meta)))
+                return database[0]
+
+            def remember(key, user):
+                batch_cache[key] = user
+                if key not in entry.profiles and len(entry.profiles) < 256:
+                    size = 768 + sum(map(sys.getsizeof, key)) + sum(map(sys.getsizeof, (user or {}).values()))
+                    entry._charge(size)
+                    entry.profile_bytes += size
+                    entry.profile_sizes[key] = size
+                    entry.profiles[key] = user
+
+            def prefetch(raws):
+                missing_keys = []
+                missing_raws = []
+                seen = set()
+                for raw in raws:
+                    if not isinstance(raw, dict):
+                        continue
+                    key = tuple(raw.get(k) for k in ("uid", "sec_uid", "webcast_uid"))
+                    if key in entry.profiles or key in batch_cache or key in seen:
+                        continue
+                    seen.add(key)
+                    missing_keys.append(key)
+                    missing_raws.append(raw)
+                if not missing_raws:
+                    return
+                db = ensure_db()
+                if not db:
+                    return
+                for key, user in zip(missing_keys, profiles_for_batch(db, missing_raws)):
+                    remember(key, user)
 
             def find(raw):
                 key = tuple(raw.get(k) for k in ("uid", "sec_uid", "webcast_uid"))
                 if key in entry.profiles:
                     return entry.profiles[key]
-                if not database:
-                    database.append(stack.enter_context(self._profiles(entry, meta)))
-                if not database[0]:
+                if key in batch_cache:
+                    return batch_cache[key]
+                db = ensure_db()
+                if not db:
                     return None
-                user = profile_for(database[0], raw)
-                if len(entry.profiles) < 256:
-                    size = 768 + sum(map(sys.getsizeof, key)) + sum(map(sys.getsizeof, (user or {}).values()))
-                    entry._charge(size)
-                    entry.profile_bytes += size
-                    entry.profiles[key] = user
+                user = profile_for(db, raw)
+                remember(key, user)
                 return user
 
+            find.prefetch = prefetch
             yield find
 
     @staticmethod
@@ -1644,6 +1692,7 @@ class CompanionRoomReader:
                 if cached and cached[0] is items:
                     return cached[1]
                 entry.enriched.pop(view, None)
+            find.prefetch(items)
             output = []
             try:
                 for raw in items:
@@ -1727,6 +1776,146 @@ class CompanionRoomReader:
         ident, segments = self._resolve_room(target_id, room_id)
         return ident, segments, None
 
+    @staticmethod
+    def _lexical_safe_dir(raw_dir: str | None, roots: list[Path]) -> tuple[Path | None, Path | None]:
+        """纯字符串路径归属校验（不触发磁盘 stat），供已封口历史房间列表快速判定目录归属。"""
+        if not raw_dir:
+            return None, None
+        candidate = Path(raw_dir)
+        if candidate.name != COMPANION_SUBDIR or candidate.parent.parent.name.casefold() == "_录制中":
+            return None, None
+        for root in roots:
+            if candidate.parent.parent.parent == root:
+                return candidate, root
+        return None, None
+
+    def _aggregate_rooms_local(self, db, keys: list[tuple[str, str, str | None]]) -> dict[tuple[str, str], tuple[Any, ...]]:
+        """仅对候选 (target_id, room_id) 集合分批局部聚合，走 jobs(target_id, room_id) 索引避免全库三表 GROUP BY。"""
+        result: dict[tuple[str, str], tuple[Any, ...]] = {}
+        if not keys:
+            return result
+        saved_cond = f"(a.anchor_uid IS NULL OR a.anchor_uid=k.anchor_uid) AND {playback.SAVED}"
+        for start in range(0, len(keys), 80):
+            chunk = keys[start : start + 80]
+            placeholders = ",".join("(?,?,?)" for _ in chunk)
+            params: list[Any] = []
+            for tid, rid, uid in chunk:
+                params.extend((tid, rid, uid))
+            rows = db.execute(
+                f"""WITH keys(target_id, room_id, anchor_uid) AS (VALUES {placeholders})
+                    SELECT k.target_id, k.room_id,
+                           count(*), max(j.rowid), max(j.ended_at), max(s.updated_at),
+                           sum(s.archive_state='archived'),
+                           sum(s.archive_state IN ('review_saved','review_published')),
+                           sum(j.status IN ('pending','starting','running','stopping','archive_failed','needs_reconcile')),
+                           sum(s.archive_state IN ('pending','preparing','published','review_pending','review_preparing',
+                               'review_published','checking','checked')
+                               OR c.phase IN ('ready','running','retry','validated','publishing','review')),
+                           count(c.job_id), sum(c.version), sum(c.attempt), sum(c.phase IN ('held','archived')),
+                           sum(CASE WHEN {saved_cond} THEN 1 ELSE 0 END),
+                           min(CASE WHEN {saved_cond} THEN s.started_at END),
+                           max(CASE WHEN {saved_cond} THEN s.ended_at END),
+                           sum(CASE WHEN a.anchor_uid=k.anchor_uid AND s.archive_state IN ('review_saved','review') THEN 1 ELSE 0 END),
+                           max(j.recording_root)
+                    FROM keys k
+                    JOIN jobs j ON j.target_id=k.target_id AND j.room_id=k.room_id
+                    LEFT JOIN segments s ON s.job_id=j.id
+                    LEFT JOIN segment_checks c ON c.job_id=j.id AND c.segment_index=s.segment_index
+                    LEFT JOIN recording_admissions a ON a.job_id=j.id
+                    GROUP BY k.target_id, k.room_id""",
+                params,
+            ).fetchall()
+            for r in rows:
+                result[(r[0], r[1])] = tuple(r)[2:]
+        return result
+
+    def _build_finished_room_from_db(
+        self,
+        db,
+        rows: list[Any],
+        latest: Any,
+        anchor_uid: str | None,
+        agg: tuple[Any, ...] | None,
+        default_root: Path,
+    ) -> RoomIdentity:
+        """已结束且无收尾任务的历史房间：列表页直接信任库内台账与局部聚合，不触碰磁盘 stat。"""
+        target_id, room_id = latest["target_id"], latest["room_id"]
+        roots: list[Path] = [default_root]
+        agg_root = agg[16] if agg else None
+        if agg_root:
+            p = Path(agg_root)
+            if p not in roots:
+                roots.append(p)
+        chosen_dir: Path | None = None
+        chosen_root = default_root
+        raw_dirs = [r["directory"] for r in rows if r["directory"]]
+        for raw_dir in raw_dirs:
+            d, r = self._lexical_safe_dir(raw_dir, roots)
+            if d is not None:
+                chosen_dir, chosen_root = d, r
+                break
+        if chosen_dir is None and raw_dirs:
+            # 仅当目录不在默认/任务根下时查库内历史 recording_sessions 根（纯 DB，不触盘）。
+            extra_roots = db.execute(
+                "SELECT DISTINCT recording_root FROM recording_sessions WHERE target_id=? AND room_id=? AND recording_root IS NOT NULL",
+                (target_id, room_id),
+            ).fetchall()
+            for er in extra_roots:
+                p = Path(er["recording_root"])
+                if p not in roots:
+                    roots.append(p)
+            for raw_dir in raw_dirs:
+                d, r = self._lexical_safe_dir(raw_dir, roots)
+                if d is not None:
+                    chosen_dir, chosen_root = d, r
+                    break
+
+        segment_count = int(agg[12] or 0) if agg else 0
+        min_start = agg[13] if agg else None
+        max_end = agg[14] if agg else None
+        review_cnt = int(agg[15] or 0) if agg else 0
+        pending_reason = None
+        if review_cnt > 0 and anchor_uid:
+            review = db.execute(
+                """SELECT s.session_index,COALESCE(c.detail,s.reason) reason
+                   FROM segments s JOIN jobs j ON j.id=s.job_id JOIN recording_admissions a ON a.job_id=j.id
+                   LEFT JOIN segment_checks c ON c.job_id=j.id AND c.segment_index=s.segment_index
+                   WHERE j.target_id=? AND j.room_id=? AND a.anchor_uid=? AND s.archive_state IN ('review_saved','review')
+                   ORDER BY s.session_index LIMIT 1""",
+                (target_id, room_id, anchor_uid),
+            ).fetchone()
+            if review:
+                pending_reason = f"第 {review['session_index']} 片待核对，{review['reason'] or '请检查原片'}"
+
+        started_at = float(min_start) if min_start is not None else (min(float(r["updated_at"] or 0) for r in rows) or None)
+        ended_at = float(max_end) if max_end is not None else (float(latest["updated_at"] or 0) or None)
+        return RoomIdentity(
+            target_id=target_id,
+            room_id=room_id,
+            nickname=latest["nickname"],
+            web_rid=latest["web_rid"] or latest["target_canonical"],
+            is_live=False,
+            finalizing=False,
+            pending_segments=0,
+            pending_reason=pending_reason,
+            state=latest["state"],
+            directory=chosen_dir,
+            recording_root=chosen_root,
+            started_at=started_at,
+            ended_at=ended_at,
+            updated_at=float(latest["updated_at"] or 0),
+            message_count=int(latest["message_count"] or 0),
+            message_read_error=False,
+            thousand_updated_at=max((float(r["thousand_updated_at"]) for r in rows if r["thousand_updated_at"] is not None), default=None),
+            thousand_changes=max((int(r["thousand_changes"] or 0) for r in rows), default=0),
+            audience34_updated_at=max((float(r["audience34_updated_at"]) for r in rows if r["audience34_updated_at"] is not None), default=None),
+            audience34_changes=max((int(r["audience34_changes"] or 0) for r in rows), default=0),
+            gap_count=max((int(r["gap_count"] or 0) for r in rows), default=0),
+            segment_count=segment_count,
+            last_error=_combine_error(latest["last_error_code"], latest["last_error_detail"]),
+            has_directory=chosen_dir is not None,
+        )
+
     def list_rooms(
         self,
         *,
@@ -1738,6 +1927,7 @@ class CompanionRoomReader:
     ) -> dict[str, Any]:
         store = self._require_store()
         now = self.clock()
+        default_root = self._default_output_root()
         with store.read_snapshot() as db:
             sql = _COMPANION_ROOM_SELECT
             params: list[Any] = []
@@ -1752,23 +1942,56 @@ class CompanionRoomReader:
                 key = (row["target_id"], row["room_id"])
                 grouped.setdefault(key, []).append(row)
 
-            items: list[RoomIdentity] = []
             needle = q.strip().lower() if q and q.strip() else None
-            # 只复用已结束且磁盘与台账都没有变化的历史场次。活动场次始终重新取数。
-            changes = {(r[0], r[1]): tuple(r)[2:] for r in db.execute("""SELECT j.target_id,j.room_id,
-                count(*),max(j.rowid),max(j.ended_at),max(s.updated_at),sum(s.archive_state='archived'),
-                sum(s.archive_state IN ('review_saved','review_published')),
-                sum(j.status IN ('pending','starting','running','stopping','archive_failed','needs_reconcile')),
-                count(c.job_id),sum(c.version),sum(c.attempt),sum(c.phase IN ('held','archived'))
-                FROM jobs j LEFT JOIN segments s ON s.job_id=j.id LEFT JOIN segment_checks c
-                ON c.job_id=j.id AND c.segment_index=s.segment_index GROUP BY j.target_id,j.room_id""")}
-            self._last_list = self.clock()
+            candidates: list[tuple[tuple[str, str], list[Any], Any, bool, str | None]] = []
             for key, rows in grouped.items():
-                stamp = (tuple(map(tuple, rows)), changes.get(key))
+                latest = next((r for r in rows if r["session_key"] == r["target_session"]), rows[0])
+                is_live = bool(
+                    latest["target_enabled"]
+                    and latest["target_trusted_status"] == "live"
+                    and latest["target_room_id"] == key[1]
+                    and latest["session_key"] == latest["target_session"]
+                    and latest["state"] in LIVE_STATES
+                )
+                if live_only is True and not is_live:
+                    continue
+                if live_only is False and is_live:
+                    continue
+                if needle is not None and not is_live and latest["state"] == "finished" and latest["nickname"]:
+                    haystack = " ".join(
+                        part.lower()
+                        for part in (latest["nickname"] or "", key[1], latest["web_rid"] or latest["target_canonical"] or "", rows[0]["target_raw"] or "")
+                        if part
+                    )
+                    if needle not in haystack:
+                        continue
+                anchor_uid = next((r["anchor_uid"] for r in rows if r["anchor_uid"]), latest["target_anchor_uid"])
+                candidates.append((key, rows, latest, is_live, anchor_uid))
+
+            changes = self._aggregate_rooms_local(
+                db,
+                [(key[0], key[1], anchor_uid) for key, _, _, _, anchor_uid in candidates],
+            )
+            self._last_list = self.clock()
+            items: list[RoomIdentity] = []
+            for key, rows, latest, is_live, anchor_uid in candidates:
+                agg = changes.get(key)
+                stamp = (tuple(map(tuple, rows)), agg)
+                is_clean_finished = (
+                    not is_live
+                    and latest["state"] == "finished"
+                    and (agg is None or (int(agg[6] or 0) == 0 and int(agg[7] or 0) == 0))
+                )
                 with self._lock:
                     cached = self._history.get(key)
-                if cached and cached[0] == stamp and cached[1] == _file_stamp(cached[2].directory):
+                if cached and cached[0] == stamp and (cached[1] is None or cached[1] == _file_stamp(cached[2].directory)):
                     ident = cached[2]
+                elif is_clean_finished:
+                    ident = self._build_finished_room_from_db(db, rows, latest, anchor_uid, agg, default_root)
+                    with self._lock:
+                        self._history[key] = (stamp, None, ident)
+                        if len(self._history) > 128:
+                            self._history.popitem(last=False)
                 else:
                     ident = self._build_room_identity(db, rows)
                     if not ident.is_live and not ident.finalizing and not ident.message_read_error and ident.directory is not None:
@@ -1823,7 +2046,7 @@ class CompanionRoomReader:
                     "audience34_changes": it.audience34_changes,
                     "gap_count": it.gap_count,
                     "segment_count": it.segment_count,
-                    "has_directory": bool(it.directory and it.directory.is_dir()),
+                    "has_directory": it.has_directory if it.has_directory is not None else bool(it.directory and it.directory.is_dir()),
                     "last_error": it.last_error,
                 }
                 for it in sliced
@@ -1957,7 +2180,7 @@ class CompanionRoomReader:
             "generated_at": now,
         }
 
-    @_read_batch
+    @_read_batch(is_heavy=_is_heavy_message_query)
     def get_messages(
         self,
         target_id: str,
@@ -2000,6 +2223,7 @@ class CompanionRoomReader:
                 items, total = parsed.messages(segments, types, collapse_gifts, needle, ukey, from_time, to_time,
                                                order, limit, offset)
                 if meta.get("visitor_generation"):
+                    find.prefetch([raw for item in items for field in ("sender", "recipient") if (raw := item.get(field))])
                     for item in items:
                         for field in ("sender", "recipient"):
                             raw = item.get(field)
@@ -2032,8 +2256,11 @@ class CompanionRoomReader:
                     if change_seq is None and index.supplements:
                         result["supplements"] = self._enrich(entry, meta, index.supplements, "milestones")
                     latest = index.latest_data
+                    meta_checked = (meta or {}).get("thousand_updated_at" if source == "thousand" else "audience34_updated_at")
+                    file_checked = latest.get("last_checked_at", (index.last or {}).get("observed_at"))
+                    checked_at = max((v for v in (meta_checked, file_checked) if isinstance(v, (int, float))), default=None)
                     return dict(result, timeline=index.timeline, supplement_pending=change_seq is None and index.pending,
-                                latest_checked_at=latest.get("last_checked_at", (index.last or {}).get("observed_at")),
+                                latest_checked_at=checked_at,
                                 latest_changed_at=latest.get("last_changed_at", (index.last or {}).get("observed_at")))
             except FileNotFoundError:
                 if attempt:

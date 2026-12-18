@@ -26,6 +26,9 @@ CREATE TABLE IF NOT EXISTS recording_sessions (
  PRIMARY KEY(target_id, session_key)
 );
 CREATE INDEX IF NOT EXISTS recording_sessions_status ON recording_sessions(status, started_at);
+CREATE INDEX IF NOT EXISTS recording_sessions_target_room ON recording_sessions(target_id, room_id);
+CREATE INDEX IF NOT EXISTS recording_sessions_title ON recording_sessions(title_step, title_deadline) WHERE title_step<>'done';
+CREATE INDEX IF NOT EXISTS recording_sessions_deliver ON recording_sessions(status, retry_at) WHERE status IN ('pending','checking','review');
 CREATE INDEX IF NOT EXISTS jobs_session ON jobs(target_id, session_key);
 CREATE TABLE IF NOT EXISTS job_session_endings (
  job_id TEXT PRIMARY KEY REFERENCES jobs(id), reason TEXT NOT NULL

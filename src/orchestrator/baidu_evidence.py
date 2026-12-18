@@ -247,6 +247,9 @@ def _capture(info, meta):
         warnings.append("伴随采集凭据曾失效，可能缺部分互动")
     elif row["last_error_code"] in ("network_error", "http_error", "ws_disconnected", "rate_limited") and not warnings:
         warnings.append("伴随收尾有网络异常，可能缺部分互动")
+    invalid_rows = meta.get("invalid_rows")
+    if type(invalid_rows) is int and invalid_rows > 0:
+        warnings.append(f"伴随消息跳过 {invalid_rows} 条无效行")
     return warnings
 
 

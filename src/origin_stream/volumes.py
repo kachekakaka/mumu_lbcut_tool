@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS origin_stream_volumes(
  FOREIGN KEY(target_id,session_key) REFERENCES origin_stream_sessions(target_id,session_key)
 );
 CREATE INDEX IF NOT EXISTS origin_due ON origin_stream_volumes(state,retry_at);
+CREATE INDEX IF NOT EXISTS origin_volumes_session_state ON origin_stream_volumes(target_id,session_key,state);
 """
 VOL = KEY + " AND volume_index=?"
 

@@ -3,8 +3,10 @@ import asyncio
 import json
 from pathlib import Path
 import sqlite3
+import time
 from uuid import uuid4
 
+from src.companion.archive_writer import COMPANION_SUBDIR
 from . import baidu_evidence as evidence, baidu_ledger as ledger
 from . import baidu_platform as platform, baidu_snapshots as snapshots
 from .upload_platform import BridgeError, DEFINITE_REJECTIONS
@@ -85,9 +87,64 @@ def commit_intent(uploads, row, proof, now):
 
 
 class BaiduDeliveries:
+    PREPARED_CACHE_TTL_SEC = 30.0
+    PREPARED_CACHE_MAX = 64
+
     def __init__(self, uploads, clock, companion=None):
         self.uploads, self.clock, self.companion = uploads, clock, companion
         self.busy = set()
+        self._prepared_cache: dict[tuple[str, int], tuple[float, float, dict]] = {}
+
+    def _remember_prepared(self, delivery_id: str, version: int, now_clock: float, account: dict) -> None:
+        now_mono = time.monotonic()
+        expired = [
+            key for key, (cached_mono, cached_clock, _) in self._prepared_cache.items()
+            if not (0.0 <= now_mono - cached_mono <= self.PREPARED_CACHE_TTL_SEC
+                    and 0.0 <= now_clock - cached_clock <= self.PREPARED_CACHE_TTL_SEC)
+        ]
+        for key in expired:
+            self._prepared_cache.pop(key, None)
+        while len(self._prepared_cache) >= self.PREPARED_CACHE_MAX:
+            self._prepared_cache.pop(next(iter(self._prepared_cache)))
+        self._prepared_cache[(delivery_id, version)] = (now_mono, now_clock, dict(account))
+
+    def _consume_prepared(self, row, proof, now_clock: float) -> dict | None:
+        """30 秒内同版本首次发单且无排除项、库内检查号与快照/meta 未变时，复用 prepare() 结论。"""
+        entry = self._prepared_cache.pop((row["id"], row["version"]), None)
+        if entry is None or row["request_key"] or proof.get("backup_warning"):
+            return None
+        cached_mono, cached_clock, account = entry
+        now_mono = time.monotonic()
+        if not (0.0 <= now_mono - cached_mono <= self.PREPARED_CACHE_TTL_SEC
+                and 0.0 <= now_clock - cached_clock <= self.PREPARED_CACHE_TTL_SEC):
+            return None
+        with self.store.read_snapshot() as db:
+            chk = db.execute(
+                "SELECT version FROM session_checks WHERE target_id=? AND session_key=?",
+                (row["target_id"], row["session_key"]),
+            ).fetchone()
+            if (chk["version"] if chk else 0) != proof["gate"]["check"]:
+                return None
+            snap = db.execute(
+                "SELECT root, work_id FROM baidu_snapshots WHERE work_id=? AND delivery_id=? AND cleanup_at IS NULL",
+                (row["work_id"], row["id"]),
+            ).fetchone()
+            if not snap:
+                return None
+        try:
+            snap_folder = snapshots.folder_of(snap)
+        except (BridgeError, OSError, ValueError):
+            return None
+        if not Path(snap["root"]).is_dir() or not snap_folder.is_dir():
+            return None
+        files = proof.get("files") or {}
+        if "meta.json" in files:
+            try:
+                if evidence.source_id(Path(proof["gate"]["root"]) / COMPANION_SUBDIR / "meta.json") != files["meta.json"]:
+                    return None
+            except OSError:
+                return None
+        return account
 
     @property
     def store(self):
@@ -116,12 +173,15 @@ class BaiduDeliveries:
             with self.store.read_snapshot() as db:
                 evidence.gate(db, row, self.clock())
         await asyncio.to_thread(eligible)
-        await self.check(row)
+        account = await self.check(row)
         proof = await asyncio.to_thread(evidence.inspect, self.store, row, self.clock())
         request = await asyncio.to_thread(snapshots.prepare, self.store, row, proof, self.clock(), stop)
-        await asyncio.to_thread(save, self.store, row, phase="prepared", proof=ledger.encode(proof),
-                                backup_warning=proof["backup_warning"],
-                                request=ledger.encode(request), due=self.clock(), attempts=0, reason="已准备，等待发单")
+        now = self.clock()
+        saved = await asyncio.to_thread(save, self.store, row, phase="prepared", proof=ledger.encode(proof),
+                                        backup_warning=proof["backup_warning"],
+                                        request=ledger.encode(request), due=now, attempts=0, reason="已准备，等待发单")
+        if saved:
+            self._remember_prepared(row["id"], row["version"] + 1, now, account)
 
     async def lookup(self, row):
         try:
@@ -141,14 +201,18 @@ class BaiduDeliveries:
                 return
             row["unaccepted"] = True
             evidence.require(not row["notice"], "原请求查无且发单条件已改变，停止重放")
-        account = await self.check(row)
-        fresh = await asyncio.to_thread(evidence.inspect, self.store, row, self.clock())
-        # B 站开关也会推进 session_checks，完整重验已通过时采用最新检查号。
-        proof["gate"]["check"] = fresh["gate"]["check"]
-        if not all(proof[k] == value for k, value in fresh.items()):
-            if await asyncio.to_thread(recovered, self.store, row, proof, fresh, self.clock()):
-                return
-            raise BridgeError("baidu_review", "准备后场次或文件已变化")
+        account = None
+        if not row["request_key"]:
+            account = await asyncio.to_thread(self._consume_prepared, row, proof, self.clock())
+        if account is None:
+            account = await self.check(row)
+            fresh = await asyncio.to_thread(evidence.inspect, self.store, row, self.clock())
+            # B 站开关也会推进 session_checks，完整重验已通过时采用最新检查号。
+            proof["gate"]["check"] = fresh["gate"]["check"]
+            if not all(proof[k] == value for k, value in fresh.items()):
+                if await asyncio.to_thread(recovered, self.store, row, proof, fresh, self.clock()):
+                    return
+                raise BridgeError("baidu_review", "准备后场次或文件已变化")
         self.check_writer(row)
         if stop.is_set() or not await asyncio.to_thread(commit_intent, self.uploads, row, proof, self.clock()):
             return
