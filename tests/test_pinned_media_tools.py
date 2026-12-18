@@ -78,3 +78,16 @@ def test_missing_fixed_ffprobe_stops_at_real_dependency_gate(monkeypatch, tmp_pa
     stopped = json.loads(stream.getvalue().splitlines()[-1])
     assert stopped['event'] == 'worker_stopped'
     assert '固定媒体工具' in stopped['reason'] and 'ffprobe.exe' in stopped['reason']
+
+
+def test_get_media_tools_caches_within_process_and_invalidates_on_file_change(monkeypatch, tmp_path):
+    directory = installed(tmp_path)
+    run = Mock(side_effect=version_result)
+    monkeypatch.setattr('src.mvp.dep_manager.run_client', run)
+    first = DependencyManager(ffmpeg_dir=directory).get_media_tools()
+    second = DependencyManager(ffmpeg_dir=directory).get_media_tools()
+    assert first == second
+    assert run.call_count == 2
+    (directory / 'bin' / 'ffprobe.exe').unlink()
+    with pytest.raises(FileNotFoundError):
+        DependencyManager(ffmpeg_dir=directory).get_media_tools()

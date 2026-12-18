@@ -20,3 +20,25 @@ def test_mumu_executables_resolved_from_mumu_home(tmp_path, monkeypatch):
 
     assert get_mumu_manager_exe() == fake_manager.resolve()
     assert get_adb_exe() == fake_adb.resolve()
+
+
+def test_get_mumu_install_path_caches_registry_lookup(monkeypatch, tmp_path):
+    from src.mvp import config
+    monkeypatch.delenv("MUMU_HOME", raising=False)
+    calls = 0
+    fake_dir = tmp_path / "mumu"
+    fake_dir.mkdir()
+
+    def fake_open_key(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        raise OSError("no registry")
+
+    monkeypatch.setattr(config.winreg, "OpenKey", fake_open_key)
+    monkeypatch.setattr(config, "_MUMU_INSTALL_CACHE", None, raising=False)
+    monkeypatch.setenv("MUMU_HOME", str(fake_dir))
+    assert config.get_mumu_install_path() == fake_dir.resolve()
+    monkeypatch.delenv("MUMU_HOME")
+    config.get_mumu_install_path()
+    config.get_mumu_install_path()
+    assert calls <= 4  # 仅首次未命中环境变量时查询一次注册表（最多 4 个根键）

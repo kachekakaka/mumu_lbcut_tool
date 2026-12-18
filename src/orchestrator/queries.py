@@ -696,6 +696,35 @@ class Queries:
                     retry_at=None,
                     timestamp=inst["login_expired_at"],
                 ))
+            for v in db.execute("""SELECT v.target_id, v.session_key, v.volume_index, v.state, v.error_code,
+                    v.error_detail, v.io_attempts, v.retry_at, v.published_at,
+                    t.nickname, t.raw target_raw, s.updated_at session_updated_at
+                    FROM origin_stream_volumes v
+                    LEFT JOIN targets t ON t.id=v.target_id
+                    LEFT JOIN origin_stream_sessions s ON s.target_id=v.target_id AND s.session_key=v.session_key
+                    WHERE v.state='failed'
+                       OR v.error_code='sources_cleanup_anomaly'
+                       OR COALESCE(v.error_detail,'') LIKE '%work_cleanup_pending%'"""):
+                has_cleanup_issue = (
+                    v["error_code"] == "sources_cleanup_anomaly"
+                    or "work_cleanup_pending" in (v["error_detail"] or "")
+                )
+                alert_type = "origin_volume_failed" if v["state"] == "failed" else "origin_volume_cleanup"
+                code_text = v["error_code"] or ("work_cleanup_pending" if has_cleanup_issue else "origin_volume_failed")
+                err_text = f"{code_text}: {v['error_detail']}" if v["error_detail"] else code_text
+                alerts.append(dict(
+                    type=alert_type,
+                    object_type="origin_volume",
+                    target_id=v["target_id"],
+                    nickname=v["nickname"],
+                    target_raw=v["target_raw"],
+                    job_id=None,
+                    segment_index=v["volume_index"],
+                    reason=reason_object(err_text, alert_type),
+                    attempts=v["io_attempts"] if v["state"] == "retry_io" else None,
+                    retry_at=v["retry_at"] if v["state"] == "retry_io" else None,
+                    timestamp=v["published_at"] or v["session_updated_at"] or now,
+                ))
             alerts.sort(key=lambda a: (a["timestamp"], a["type"], a["target_id"] or "", a["job_id"] or "", a["segment_index"] or 0), reverse=True)
             return dict(instance_counts=instances, job_counts=jobs, recording_count=jobs["running"], pending_count=jobs["pending"], today_finished_segments=today,
                         statistics_timezone="Asia/Shanghai", generated_at=now,

@@ -3,6 +3,7 @@ from array import array
 from collections import Counter, OrderedDict, deque
 from dataclasses import dataclass, field
 from fractions import Fraction
+import io
 from itertools import zip_longest
 import json
 from pathlib import Path
@@ -141,13 +142,19 @@ def _media(container, pulse):
             yield packet
 
 
-def analyze(av, source, counts, pulse):
-    tracks = {kind: Track() for kind in counts}
+def analyze(av, source, has_audio, pulse):
+    track_kinds = ("video", "audio") if has_audio else ("video",)
+    tracks = {kind: Track() for kind in track_kinds}
     caches = {kind: Recent() for kind in tracks}
+    max_pos = -1
     with av.open(str(source)) as container:
         for p in _media(container, pulse):
             kind = p.stream.type
+            if kind not in tracks:
+                continue
             track = tracks[kind]
+            if p.pos is not None and p.pos >= 0 and p.pos > max_pos:
+                max_pos = p.pos
             scale = p.time_base / TB
             dts, pts = round(p.dts * scale), round(p.pts * scale)
             index = track.count
@@ -164,7 +171,11 @@ def analyze(av, source, counts, pulse):
             track.dts.append(dts)
             track.pts.append(pts)
             track.durations.append(round((p.duration or 0) * scale))
-    check({k: v.count for k, v in tracks.items()} == counts, "源包数与独立探测不一致")
+    if max_pos >= 0 and Path(source).suffix.lower() in (".flv", ".ts"):
+        # FLV/TS 无尾部大 moov：校验最大读取包偏移接近文件末尾，防止 PyAV 静默提前 EOF 截断。
+        file_size = Path(source).stat().st_size
+        tail_margin = max(2 * MIB, file_size // 100)
+        check(file_size - max_pos <= tail_margin, "源段解复用提前截断")
     check("video" in tracks and all(t.kept for t in tracks.values()), "缺少有效音视频包")
     starts = {k: [0] for k in tracks}
     for vi, pos, dts, jump in tracks["video"].resets:
@@ -266,9 +277,15 @@ def _selected(av, source, tracks, replacement, pulse):
     check(all(kept[k] == len(t.kept) for k, t in tracks.items()), "保留包缺失")
 
 
-def _mux(av, sources, output, pulse):
-    with av.open(str(sources[0][0])) as first, av.open(str(output), "w", options={
-            "movflags": "+faststart", "movie_timescale": "90000", "use_editlist": "1"}) as dest:
+def _mux(av, sources, output, pulse, *, faststart=True):
+    written = Counter()
+    options = {"movie_timescale": "90000", "use_editlist": "1"}
+    if faststart:
+        options["movflags"] = "+faststart"
+    is_memory = hasattr(output, "write")
+    open_kwargs = {"format": "mp4", "options": options} if is_memory else {"options": options}
+    target = output if is_memory else str(output)
+    with av.open(str(sources[0][0])) as first, av.open(target, "w", **open_kwargs) as dest:
         targets = {s.type: dest.add_stream(template=s) for s in first.streams if s.type in ("video", "audio")}
         if len(sources) > 1:
             targets["video"].codec_context.codec_tag = "avc3"
@@ -279,6 +296,32 @@ def _mux(av, sources, output, pulse):
                 pkt.dts, pkt.pts = dts + offset, pts + offset
                 pkt.duration = duration
                 dest.mux(pkt)
+                written[kind] += 1
+    return written
+
+
+def sample_repair_seeks(times, *, window_sec=2.0, limit=6):
+    """将相邻 <= window_sec 的 DTS 修复点合并为一个抽检窗，并限制单卷抽检上限。"""
+    ordered = sorted(max(0.0, float(t)) for t in times)
+    if not ordered:
+        return []
+    merged = [ordered[0]]
+    for stamp in ordered[1:]:
+        if stamp - merged[-1] > window_sec:
+            merged.append(stamp)
+    if len(merged) <= limit:
+        return merged
+    if limit <= 1:
+        return [merged[0]]
+    indices = [round(i * (len(merged) - 1) / (limit - 1)) for i in range(limit)]
+    return [merged[idx] for idx in dict.fromkeys(indices)]
+
+
+def _check_moov_counts(av, path, expected):
+    """O(1) 仅读取 MP4 moov 索引头中的轨道帧数，免全盘重读核对写入包数。"""
+    with av.open(str(path)) as dest:
+        actual = {s.type: s.frames for s in dest.streams if s.type in ("video", "audio")}
+    check(actual == dict(expected), "成品索引包数与写入计数不一致")
 
 
 def compare_payloads(av, sources, output, pulse):
@@ -358,7 +401,7 @@ def packet_counts(tools, path, diagnostics=None):
     return counts
 
 
-def decode(tools, path, seek=None, *, strict=False, audio=True, diagnostic=False):
+def decode(tools, path, seek=None, *, strict=False, audio=True, diagnostic=False, duration=2):
     args = [tools.ffmpeg, "-nostdin", "-v", "error", "-threads", "1"]
     if strict:
         args += ["-xerror", "-err_detect", "explode"]
@@ -368,7 +411,7 @@ def decode(tools, path, seek=None, *, strict=False, audio=True, diagnostic=False
     if audio:
         args += ["-map", "0:a:0"]
     if seek is not None:
-        args += ["-t", "2"]
+        args += ["-t", str(duration)]
     if not diagnostic:
         args += ["-progress", "pipe:1"]
     # 变帧率的相邻帧可能落在同一个标称帧周期。校验输出保留原视频时间基，避免舍入出重复 DTS。
@@ -392,64 +435,58 @@ def decode(tools, path, seek=None, *, strict=False, audio=True, diagnostic=False
 
 
 def finalize(av, tools, paths, work, pulse):
-    """单段直出，多段先核验各段，再对相邻段逐包合卷。"""
+    """单趟分析各源段，直接合流写入 candidate.mp4（零中间分段落盘、免全盘重复扫描）。"""
     check(0 < len(paths) <= MAX_PARTS, "源段数量超过预算")
     check(len(paths) == 1 or sum(p.stat().st_size for p in paths) <= VOLUME_MAX_BYTES, "合卷超过预算")
     candidate = work / "candidate.mp4"
-    parts, records, seeks = [], [], [0]
+    items, records, base_seeks, repair_seeks, patched_windows = [], [], [0.0], [], []
     offset, first = 0, None
     total, diagnostics = Counter(), Counter()
     for index, path in enumerate(paths):
         if index:
-            seeks.append(max(0, offset / 90000 - .5))
+            base_seeks.append(max(0.0, offset / 90000 - .5))
         pulse("scan")
         with av.open(str(path)) as container:
             sig = signature(container)
         if first is None:
             first = sig
         check(sig == first, "卷内编码签名不一致")
-        counts = packet_counts(tools, path, diagnostics)
-        check(("audio" in counts) == sig[5], "独立探测音轨不一致")
-        tracks, edits, duration = analyze(av, path, counts, pulse)
+        tracks, edits, duration = analyze(av, path, sig[5], pulse)
         patch = reference_repair.approved(
             av, path, lambda p: decode(tools, p, strict=False, audio=False, diagnostic=True))
-        output = candidate if len(paths) == 1 else work / f"part{index:03d}.mp4"
-        items = [(path, tracks, patch, 0)]
-        pulse("remux")
-        _mux(av, items, output, pulse)
-        pulse("verify")
         kept = {k: len(t.kept) for k, t in tracks.items()}
         total.update(kept)
-        if packet_counts(tools, output, diagnostics) != kept:
-            raise PayloadMismatch("成品包数变化")
-        compare_payloads(av, items, output, pulse)
         frames = 0
         if patch:
+            # 命中短过渡段参考帧修补（<=16 MiB）时，仅在内存 BytesIO 封装做逐帧像素核对，不二次落盘。
+            buf = io.BytesIO()
+            _mux(av, [(path, tracks, patch, 0)], buf, pulse, faststart=False)
+            buf.seek(0)
             with av.open(str(path)) as original:
                 first_packet = next(p for p in original.demux(video=0) if p.size)
                 shift = tracks["video"].pts[0] * TB - first_packet.pts * first_packet.time_base
-            frames = reference_repair.compare_frames(av, path, output, shift)
-            decode(tools, output, strict=True, audio=sig[5])
+            frames = reference_repair.compare_frames(av, path, buf, shift)
+            patched_windows.append((max(0.0, offset / 90000), max(2.0, duration / 90000 + 1.0)))
+        items.append((path, tracks, patch, offset))
         records.append(dict(kept_counts=kept, dropped={k: t.dropped for k, t in tracks.items()},
                             dts_repairs=edits, reference_frames=frames))
-        seeks.extend((offset + t) / 90000 for t in edits)
-        if len(paths) > 1:
-            part_tracks, _, duration = analyze(av, output, kept, pulse)
-            parts.append((output, part_tracks, None, offset))
+        repair_seeks.extend((offset + t) / 90000 for t in edits)
         # 尾部两轨可能错开。回退到两轨仍有包的位置，解码窗口覆盖较长一轨的尾端。
         last_common = min(max(t.pts) for t in tracks.values())
-        seeks.append(max(0, (offset + min(duration - 90000, last_common - 9000)) / 90000))
+        base_seeks.append(max(0.0, (offset + min(duration - 90000, last_common - 9000)) / 90000))
         offset += duration
-    if parts:
-        pulse("join")
-        _mux(av, parts, candidate, pulse)
-        if packet_counts(tools, candidate, diagnostics) != total:
-            raise PayloadMismatch("拼接后包数变化")
-        compare_payloads(av, parts, candidate, pulse)
-        for part, *_ in parts:
-            part.unlink()
+    pulse("remux" if len(items) == 1 else "join")
+    written = _mux(av, items, candidate, pulse, faststart=True)
+    pulse("verify")
+    if dict(written) != dict(total):
+        raise PayloadMismatch("写入包计数不一致")
     check_mp4_index(candidate)
-    for t in sorted(set(seeks)):
+    _check_moov_counts(av, candidate, total)
+    for t, span in patched_windows:
+        pulse("decode")
+        decode(tools, candidate, t, strict=True, audio=first[5], duration=span)
+    seeks = sorted(set(base_seeks) | set(sample_repair_seeks(repair_seeks, window_sec=2.0, limit=6)))
+    for t in seeks:
         pulse("decode")
         diagnostics["decode"] += decode(tools, candidate, t, strict=False, audio=first[5])
     return dict(duration_sec=offset / 90000, has_audio=first[5], resolution=f"{first[1]}x{first[2]}",

@@ -220,7 +220,7 @@ def test_first_thread_sample_precedes_interval_wait():
         assert sampled.wait(1), '首轮采样不能等待常规轮询间隔'
     finally:
         dog.stop()
-    nav.get_current_focus_activity.assert_called_once()
+    nav.get_current_focus_activity.assert_not_called()
 
 
 def test_white_gallery_loading_is_not_a_confirmed_login():

@@ -35,6 +35,7 @@ function objectName(a: Alert): string {
   if (a.object_type === 'companion') return a.nickname ? `网页采集账号 · ${a.nickname}` : '网页采集凭据'
   const name = a.nickname || a.target_raw || (a.target_id ? `主播 ${shortId(a.target_id)}` : '')
   if (a.object_type === 'segment') return `${name} · 任务 ${shortId(a.job_id)} 第 ${a.segment_index} 片`
+  if (a.object_type === 'origin_volume') return `${name} · 原始流第 ${a.segment_index} 卷`
   if (a.object_type === 'job') return `${name} · 任务 ${shortId(a.job_id)}`
   return name || '—'
 }
@@ -50,7 +51,7 @@ function detail(a: Alert): string {
 function open(a: Alert) {
   if (a.object_type === 'companion' || a.type === 'companion_credential_invalid') {
     if (onLocalConsole()) companionSettingsOpen.value = true
-  } else if (a.type === 'retrying' || a.type === 'needs_fix') {
+  } else if (a.type === 'retrying' || a.type === 'needs_fix' || a.object_type === 'origin_volume') {
     router.push({ path: '/targets', query: { notice: 'true', focus: a.target_id ?? '' } })
   } else if (a.object_type === 'segment' && a.job_id) {
     router.push({ path: '/segments', query: { job_id: a.job_id, focus: String(a.segment_index ?? '') } })

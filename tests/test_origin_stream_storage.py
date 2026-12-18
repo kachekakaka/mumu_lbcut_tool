@@ -209,7 +209,7 @@ def test_defer_then_stop_only_below_floor(setup, monkeypatch):
     pk, paths = prepared(setup, 2)
     root = Path(session["recording_root"])
     plan = space.planned_peak([GIB, GIB * 2])
-    assert plan == (66 * GIB + 9) // 10 + 256 * MIB
+    assert plan == (36 * GIB + 9) // 10 + 256 * MIB
     store.db.execute("UPDATE origin_stream_volumes SET planned_peak_bytes=?", (plan,))
     free = [17 * GIB]
     monkeypatch.setattr(space.shutil, "disk_usage", lambda _: SimpleNamespace(free=free[0]))
@@ -223,7 +223,7 @@ def test_defer_then_stop_only_below_floor(setup, monkeypatch):
         calls.append(root)
         volumes._mark(store, pk, "disk_full")
     assert asyncio.run(space.can_record(store, root, defer)) and not calls
-    free[0] = 14 * GIB
+    free[0] = 12 * GIB
     assert asyncio.run(space.can_record(store, root, defer)) and calls == [root]
     assert volume(store)["state"] == "deferred_space" and volume(store)["io_attempts"] == 0
     free[0] = 10 * GIB - 1
@@ -740,3 +740,65 @@ def test_unconfirmed_reaping_never_consumes_budget(setup, monkeypatch):
     assert space.error_code(ValueError()) == "finalizer_error"
     assert space.error_code(timeline.MediaInvalid()) == "media_invalid"
     assert space.error_code(timeline.PayloadMismatch()) == "payload_mismatch"
+
+
+def test_timeout_killed_retries_twice_preserves_code_on_cleanup_oserror_and_surfaces_overview_alert(setup, monkeypatch):
+    from src.orchestrator.queries import Queries
+    store, session, key = setup
+    part = source(store, session)
+    pk = reserve(store, key, [part])
+    real_cleanup = volumes._cleanup_work
+    fail_cleanup = [True]
+
+    def flaky_cleanup(row):
+        if fail_cleanup[0]:
+            raise PermissionError("Windows 文件句柄占用")
+        return real_cleanup(row)
+
+    def timed_out(manifest, progress=None, check_cancel=None):
+        (manifest.parent / "candidate.mp4").write_bytes(b"half")
+        raise ProcessFailure("timeout_killed")
+
+    monkeypatch.setattr(volumes, "_cleanup_work", flaky_cleanup)
+    # 第 1 次超时 + 清目录被占用：必须保留 timeout_killed 进 retry_io，绝不误改写为 foreign_file_conflict。
+    process_volume(store, pk, lambda: None, run=timed_out)
+    row = volume(store)
+    assert row["state"] == "retry_io" and row["io_attempts"] == 1
+    assert row["error_code"] == "timeout_killed"
+    assert "work_cleanup_pending:PermissionError" in (row["error_detail"] or "")
+    assert row["work_owner"] is not None
+    alerts = Queries(store).overview()["alerts"]["items"]
+    origin_alerts = [a for a in alerts if a["object_type"] == "origin_volume"]
+    assert len(origin_alerts) == 1 and origin_alerts[0]["type"] == "origin_volume_cleanup"
+    assert origin_alerts[0]["reason"]["code"] == "timeout_killed"
+
+    # 第 2 次重试（句柄已释放，先复清残留目录再重试），仍然超时 -> retry_io (attempts=2)
+    fail_cleanup[0] = False
+    store.db.execute("UPDATE origin_stream_volumes SET retry_at=0")
+    process_volume(store, pk, lambda: None, run=timed_out)
+    row = volume(store)
+    assert row["state"] == "retry_io" and row["io_attempts"] == 2
+    assert row["error_code"] == "timeout_killed"
+
+    # 第 3 次（2 次重试耗尽）-> failed，仍保持 error_code='timeout_killed' 兼容网盘交付，且总览可见失败告警。
+    store.db.execute("UPDATE origin_stream_volumes SET retry_at=0")
+    process_volume(store, pk, lambda: None, run=timed_out)
+    row = volume(store)
+    assert row["state"] == "failed" and row["io_attempts"] == 2
+    assert row["error_code"] == "timeout_killed"
+    alerts = Queries(store).overview()["alerts"]["items"]
+    origin_alerts = [a for a in alerts if a["object_type"] == "origin_volume"]
+    assert len(origin_alerts) == 1 and origin_alerts[0]["type"] == "origin_volume_failed"
+    assert origin_alerts[0]["reason"]["code"] == "timeout_killed"
+
+    # 若 failed 卷仍残留未清理的工作目录，重启对账 recover() 应自动清掉目录并剥离 work_cleanup_pending 标记。
+    from src.origin_stream import finalization
+    work_dir = Path(row["work_dir"])
+    work_dir.mkdir(exist_ok=True)
+    owner = segments.identity(segments.checked(work_dir, directory=True))[:2]
+    store.db.execute("UPDATE origin_stream_volumes SET work_owner=?, error_detail='work_cleanup_pending:PermissionError'",
+                     (json.dumps(owner),))
+    finalization.recover(store, key)
+    row = volume(store)
+    assert row["work_owner"] is None and not work_dir.exists()
+    assert row["error_detail"] is None and row["error_code"] == "timeout_killed"

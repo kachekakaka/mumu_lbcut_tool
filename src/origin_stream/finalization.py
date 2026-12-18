@@ -18,7 +18,9 @@ from .volumes import reserve, recover_volume, process_volume, _mark
 def recover(store, key):
     recover_segments(store, key)
     for row in store.rows(f"""SELECT volume_index FROM origin_stream_volumes WHERE {KEY} AND
-            (state IN ('preparing','deferred_space','retry_io') OR (state='published' AND sources_cleaned=0))
+            (state IN ('preparing','deferred_space','retry_io')
+             OR (state='published' AND sources_cleaned=0)
+             OR (state='failed' AND work_owner IS NOT NULL))
             ORDER BY volume_index""", key):
         recover_volume(store, (*key, row["volume_index"]))
 

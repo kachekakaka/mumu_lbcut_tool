@@ -229,7 +229,9 @@ def test_decode_rejects_empty_track_output_even_with_valid_metadata(tmp_path, va
     def empty_audio(cmd, **kwargs):
         output = original(cmd, **kwargs)
         if "0:a:0" in cmd and "-progress" in cmd:
-            output.stdout = "out_time_us=N/A\nprogress=end\n"
+            lines = ["out_time_us=N/A" if line.startswith("out_time_us=") else line
+                     for line in output.stdout.splitlines()]
+            output.stdout = "\n".join(lines) + "\n"
         return output
     monkeypatch.setattr(verifier, "run_command", empty_audio)
     raw, saved = tmp_path / "原片.mp4", tmp_path / "成片.mp4"
@@ -301,3 +303,45 @@ def test_real_stop_during_tail_remux(tmp_path, valid_media, media_tools):
     media = verify_segment_file(tmp_path / "saved.mp4", ffprobe_exe=media_tools.ffprobe, require_mp4=True)
     assert media.is_valid and set(media.track_bounds) == {"video", "audio"}
     assert all(end > 5 for _, end in media.track_bounds.values())
+
+
+def test_decode_track_edges_merges_aligned_dual_tracks(tmp_path, media_tools, monkeypatch):
+    from src.worker import segment_verifier as verifier
+
+    raw, saved = tmp_path / "原片.mp4", tmp_path / "归档.mp4"
+    subprocess.run([media_tools.ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc=s=96x64:r=8:d=5",
+                    "-f", "lavfi", "-i", "sine=duration=5", "-c:v", "libx264", "-g", "8",
+                    "-c:a", "aac", "-movflags", "+empty_moov+frag_keyframe", raw], check=True, timeout=15)
+    decode_calls = []
+    original = verifier.run_command
+
+    def spy(cmd, **kwargs):
+        if Path(cmd[0]).name == Path(media_tools.ffmpeg).name and "-progress" in cmd:
+            decode_calls.append(cmd)
+        return original(cmd, **kwargs)
+
+    monkeypatch.setattr(verifier, "run_command", spy)
+    ok, path, result = finalize_segment(raw, saved, media_tools.ffprobe, fragmented=True)
+    assert ok, result.reject_reason
+    assert len(decode_calls) == 2
+    assert all("0:v:0" in cmd and "0:a:0" in cmd for cmd in decode_calls)
+
+
+def test_aligned_corrupt_audio_falls_back_to_single_track_and_repairs(tmp_path, media_tools):
+    from src.worker.segment_verifier import prepare_recorded_mp4
+    raw, work = tmp_path / "原片.mp4", tmp_path / "work.mp4"
+    subprocess.run([media_tools.ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc=s=96x64:r=8:d=5",
+                    "-f", "lavfi", "-i", "sine=duration=5", "-c:v", "libx264", "-g", "8",
+                    "-c:a", "aac", raw], check=True, timeout=15)
+    packets = subprocess.check_output([media_tools.ffprobe, "-v", "error", "-select_streams", "a:0",
+        "-show_packets", "-show_entries", "packet=pos,size", "-of", "json", raw], timeout=8)
+    packet = json.loads(packets)["packets"][-2]
+    with raw.open("r+b") as stream:
+        stream.seek(int(packet["pos"]))
+        stream.write(b"\xff" * int(packet["size"]))
+    # 不经过 _managed_copy 时，对齐双轨破坏音频包仍须精确定位为「音频轨」错误。
+    ok, _, failed = finalize_segment(raw, tmp_path / "直接归档.mp4", media_tools.ffprobe, fragmented=True)
+    assert not ok and "音频轨" in failed.reject_reason and "末尾" in failed.reject_reason
+    # 经过 _managed_copy 时，精确定位「音频轨」从而触发音频修复或纯视频降级，而不是整片判死刑。
+    repaired = prepare_recorded_mp4(raw, media_tools.ffprobe, work_path=work)
+    assert repaired.is_valid and repaired.audio_action

@@ -482,3 +482,62 @@ async def test_manager_shutdown_and_immediate_restart(setup, media, monkeypatch,
     row = volume(store)
     assert row["state"] == "published" and row["sources_cleaned"] and Path(row["file_path"]).exists()
     assert row["volume_index"] == 1 and not Path(part["raw_path"]).exists()
+
+
+def test_dts_repairs_window_merge_and_cap():
+    assert timeline.sample_repair_seeks([]) == []
+    # 相邻 <= 2 秒的修复点合并为同一窗口；超过 6 个窗口均匀抽样恰好 6 个且必含首尾。
+    clustered = [1.0, 1.8, 2.5, 10.0, 11.5, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0]
+    sampled = timeline.sample_repair_seeks(clustered, window_sec=2.0, limit=6)
+    assert len(sampled) == 6
+    assert sampled[0] == 1.0 and sampled[-1] == 80.0
+    assert sampled == sorted(set(sampled))
+
+
+def test_single_pass_join_skips_part_files_and_ffprobe_packet_counts(tmp_path, media, media_tools, monkeypatch):
+    # 在独立子进程内验证多段直出不产生中间 partXXX.mp4、不调用 ffprobe -count_packets，且主进程不加载 av。
+    script = """import json, sys
+from pathlib import Path
+import av
+from src.mvp.dep_manager import DependencyManager
+from src.origin_stream import timeline
+
+work = Path(sys.argv[1])
+paths = [Path(p) for p in sys.argv[2:]]
+tools = DependencyManager().get_media_tools()
+created_parts, called_ffprobe = [], []
+orig = timeline.command
+def spy(args, **kw):
+    if '-count_packets' in args:
+        called_ffprobe.append(args)
+    return orig(args, **kw)
+timeline.command = spy
+def pulse(stage=None):
+    created_parts.extend(p.name for p in work.glob('part*.mp4'))
+res = timeline.finalize(av, tools, paths, work, pulse)
+print(json.dumps(dict(called_ffprobe=called_ffprobe, created_parts=created_parts,
+                      kept=res['kept_counts'], part_count=len(res['parts']),
+                      has_candidate=(work / 'candidate.mp4').is_file())))
+"""
+    work = tmp_path / "singlepass"
+    work.mkdir()
+    out = subprocess.check_output(
+        [sys.executable, "-B", "-c", script, str(work), str(media / "base.flv"), str(media / "base.flv")],
+        cwd=Path(__file__).resolve().parents[1], timeout=60, text=True,
+    )
+    info = json.loads(out.splitlines()[-1])
+    assert info["called_ffprobe"] == []
+    assert info["created_parts"] == [] and list(work.glob("part*.mp4")) == []
+    assert info["has_candidate"] and info["kept"] == {"video": 60, "audio": 262} and info["part_count"] == 2
+    assert "av" not in sys.modules
+
+
+def test_analyze_rejects_early_truncated_source_pos(tmp_path, media, monkeypatch):
+    # 在有效 FLV 尾部追加 4 MiB 垃圾字节，通过独立收尾子进程验证 PyAV 半途截断被拦截且主进程不加载 av。
+    monkeypatch.setenv("MUMU_ORIGIN_LOCK_DIR", str(tmp_path))
+    padded = tmp_path / "padded.flv"
+    padded.write_bytes((media / "base.flv").read_bytes() + b"\x00" * (4 * 1024 * 1024))
+    with pytest.raises(child.ProcessFailure, match="media_invalid") as exc:
+        child.run_process(manifest_for(tmp_path / "truncated", [padded]))
+    assert "提前截断" in exc.value.detail
+    assert "av" not in sys.modules

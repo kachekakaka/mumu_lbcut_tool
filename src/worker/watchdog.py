@@ -59,7 +59,6 @@ class StallWatchdog:
         self._lock = threading.Lock()
         self._thread = None
         self._snapshot = None
-        self._focus_thread = None
         self._reset()
 
     def _reset(self):
@@ -85,8 +84,6 @@ class StallWatchdog:
         if self._thread and self._thread.is_alive():
             raise RuntimeError("旧看门狗未退出，禁止创建重复监控线程")
         self._stop.clear()
-        self._focus_thread = threading.Thread(target=self._focus_loop, daemon=True, name="recording-focus")
-        self._focus_thread.start()
         self._thread = threading.Thread(target=self._run_loop, daemon=True, name="recording-watchdog")
         self._thread.start()
 
@@ -181,21 +178,6 @@ class StallWatchdog:
                 self._post(ActionType.IN_PLACE_HEAL, "login_prompt_detected")
             elif count == 2:
                 self._post(ActionType.FATAL_STOP, "login_blocked")
-
-    def _focus_loop(self):
-        failures = 0
-        while self._is_current():
-            try:
-                self.check_focus_once()
-                failures = 0
-            except Exception:
-                failures += 1
-                logger.exception("焦点查询异常")
-                if failures >= 3:
-                    self._post(ActionType.FATAL_STOP, "watchdog_probe_failed")
-                    return
-            if self._stop.wait(self.visual_probe_interval_sec):
-                return
 
     def _sample(self, now):
         """看门狗与主线程共用。锁内只读内存，不做 ADB、磁盘查询或队列等待。"""

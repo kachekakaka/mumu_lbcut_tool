@@ -90,6 +90,9 @@ def _work(row, create=False):
             and all(c in "0123456789abcdef" for c in work.name), "未登记的工作目录")
     folder(root, "_录制中", "origin_work", create=create)
     if create:
+        if work.exists() and row.get("work_owner"):
+            # 上次失败清理遇文件占用残留的工作目录：先核实归属并复清，再重新创建。
+            _cleanup_work(row)
         work.mkdir()
     else:
         info = identity(checked(work, directory=True))
@@ -206,10 +209,26 @@ def _target_info(row):
         return None
 
 
+def _strip_cleanup_pending(detail):
+    if not detail:
+        return None
+    parts = [part.strip() for part in str(detail).split(";") if part.strip() and not part.strip().startswith("work_cleanup_pending:")]
+    return "; ".join(parts) or None
+
+
 def recover_volume(store, pk):
     """旧进程确认退出后执行。目标身份优先，绝不覆盖同名异物。"""
     row = _volume(store, pk)
     if row["state"] == "failed":
+        if row["work_owner"]:
+            try:
+                _cleanup_work(row)
+            except (BridgeError, OSError):
+                return
+            with store.transaction() as db:
+                db.execute(f"""UPDATE origin_stream_volumes SET work_owner=NULL,work_dir_used_bytes=0,
+                    error_detail=? WHERE {VOL} AND state='failed'""",
+                    (_strip_cleanup_pending(row["error_detail"]), *pk))
         return
     try:
         info = _target_info(row)
@@ -244,10 +263,15 @@ def process_volume(store, pk, check_cancel, *, run=run_process):
         if row["state"] != "preparing":
             with store.transaction() as db:
                 state, when, code = _admission(db, store, root, row["planned_peak_bytes"])
-                db.execute(f"""UPDATE origin_stream_volumes SET state=?,retry_at=?,error_code=?,error_detail=NULL,
-                    work_owner=NULL,candidate_identity=NULL WHERE {VOL}""", (state, when, code, *pk))
+                # 若暂未获准进入 preparing 且上次清理残留标记仍在，保留待清理标记不抹除总览告警。
+                kept_detail = None if state == "preparing" else (
+                    row["error_detail"] if "work_cleanup_pending:" in (row["error_detail"] or "") else None
+                )
+                db.execute(f"""UPDATE origin_stream_volumes SET state=?,retry_at=?,error_code=?,error_detail=?,
+                    candidate_identity=NULL WHERE {VOL}""", (state, when, code, kept_detail, *pk))
                 if state != "preparing":
                     return
+            row = _volume(store, pk)
         if available(store, root) < FLOOR:
             raise ProcessFailure("disk_full")
         check_cancel()
@@ -284,6 +308,7 @@ def process_volume(store, pk, check_cancel, *, run=run_process):
         if isinstance(exc, BridgeError):
             code = "foreign_file_conflict"
         row = _volume(store, pk)
+        detail = getattr(exc, "detail", "")
         if row["state"] == "published" or row["candidate_identity"]:
             recover_volume(store, pk)
             if _volume(store, pk)["state"] in ("published", "failed"):
@@ -291,6 +316,12 @@ def process_volume(store, pk, check_cancel, *, run=run_process):
         elif code != "foreign_file_conflict":
             try:
                 _cleanup_work(row)
-            except (BridgeError, OSError):
+                with store.transaction() as db:
+                    db.execute(f"UPDATE origin_stream_volumes SET work_owner=NULL WHERE {VOL}", pk)
+            except BridgeError:
                 code = "foreign_file_conflict"
-        _mark(store, pk, code, getattr(exc, "detail", ""))
+            except OSError as cleanup_exc:
+                # 清理临时目录遇 Windows 文件占用时保留真实失败码，只在 detail 记待清理告警。
+                tag = f"work_cleanup_pending:{type(cleanup_exc).__name__}"
+                detail = f"{detail}; {tag}" if detail else tag
+        _mark(store, pk, code, detail)

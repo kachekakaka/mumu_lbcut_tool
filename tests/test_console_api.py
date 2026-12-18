@@ -666,3 +666,23 @@ def test_open_segment_folder_launch_failure(api, monkeypatch, caplog, exception_
     assert '模拟资源管理器启动失败' in caplog.text
     assert '模拟资源管理器启动失败' not in response.text
     assert any(record.exc_info and record.exc_info[0] is exception_type for record in caplog.records)
+
+
+def test_job_detail_includes_instance_wait(api):
+    client, store, _, _ = api
+    _, job = seed(store)
+    with store.transaction() as db:
+        db.execute(
+            "INSERT INTO instance_waits(job_id, requested, acquired, first_media) VALUES(?, ?, ?, ?)",
+            (job, 100.0, 105.0, 112.5),
+        )
+    response = client.get(f"/api/jobs/{job}")
+    assert response.status_code == 200, response.text
+    wait = response.json()["instance_wait"]
+    assert wait == {
+        "job_id": job,
+        "requested": 100.0,
+        "acquired": 105.0,
+        "first_media": 112.5,
+        "seconds": 12.5,
+    }

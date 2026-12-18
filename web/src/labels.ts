@@ -94,11 +94,13 @@ export const ALERT_TYPE: Record<string, string> = {
   segment_quality: '切片质量标记', segment_aborted: '切片中止',
   instance_login_expired: '模拟器账号掉线',
   companion_credential_invalid: '伴随凭据失效', companion_rate_limited: '伴随采集限流', companion_disconnected: '伴随弹幕断连',
+  origin_volume_failed: '原始流合卷失败', origin_volume_cleanup: '原始流清理告警',
 }
 const ALERT_TAG: Record<string, TagType> = {
   retrying: 'warning', needs_fix: 'danger', needs_reconcile: 'danger', archive_failed: 'danger', segment_quality: 'warning', segment_aborted: 'danger',
   instance_login_expired: 'warning',
   companion_credential_invalid: 'danger', companion_rate_limited: 'warning', companion_disconnected: 'warning',
+  origin_volume_failed: 'danger', origin_volume_cleanup: 'warning',
 }
 
 export const COMPANION_STATE: Record<string, string> = {
@@ -312,6 +314,12 @@ export const WORKER_REASON: Record<string, string> = {
   credential_unconfigured: '未配置本机网页采集凭据',
   rate_limited: '触发抖音接口限流',
   ws_disconnected: '弹幕连接断开',
+  timeout_killed: '原始流处理超时',
+  foreign_file_conflict: '目录存在外来文件或身份冲突',
+  sources_cleanup_anomaly: '原始流源段清理异常',
+  work_cleanup_pending: '原始流临时目录待清理',
+  media_invalid: '原始流媒体校验未通过',
+  io_retry_exhausted: '原始流磁盘读写重试耗尽',
   unspecified: '其他原因',
 }
 

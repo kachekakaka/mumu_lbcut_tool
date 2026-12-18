@@ -265,6 +265,8 @@ class ContinuousPipeline:
                                 previous = self.progress.get(key, '0')
                                 if previous.lstrip('-').isdigit() and int(value) > int(previous):
                                     self.last_mux_advance = time.monotonic()
+                            elif key == 'frame' and value.isdigit() and self.monitor:
+                                self.monitor.record_mux_frame(int(value))
                             self.progress[key] = value
                 finally:
                     self._mux.stdout.close()

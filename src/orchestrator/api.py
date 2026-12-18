@@ -278,12 +278,21 @@ class CompanionSummaryResponse(StrictModel):
     last_error: ReasonResponse | None
 
 
+class InstanceWaitResponse(StrictModel):
+    job_id: str
+    requested: float | None = None
+    acquired: float | None = None
+    first_media: float | None = None
+    seconds: float | None = None
+
+
 class JobDetailResponse(JobResponse):
     session_key: str | None = None
     automatic_retry: dict | None = None
     posting_decision: str | None = None
     file_progress: dict | None = None
     account_expired: bool = False
+    instance_wait: InstanceWaitResponse | None = None
     diagnostics: dict | None = None
     companion: CompanionSummaryResponse | None = None
     recent_events: list[EventResponse]

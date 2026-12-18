@@ -10,10 +10,13 @@ from .timeline import MediaInvalid, PayloadMismatch
 
 FLOOR = 10 * GIB
 IO_DELAYS = (15, 30, 60, 120, 300)
+TIMEOUT_MAX_RETRIES = 2
+TIMEOUT_RETRY_DELAY = 300
 
 
 def planned_peak(sizes):
-    return (sum(sizes) * (12 if len(sizes) == 1 else 22) + 9) // 10 + 256 * MIB
+    # 多段改单趟直出后不再落盘中间 part*.mp4，峰值空间与单段一致（1.2x + 256 MiB）。
+    return (sum(sizes) * 12 + 9) // 10 + 256 * MIB
 
 
 def used_bytes(work):
@@ -72,6 +75,10 @@ def error_code(exc):
 def retry(code, attempts, now):
     if code == "disk_full":
         return "deferred_space", attempts, now + 300, code
+    if code == "timeout_killed":
+        if attempts < TIMEOUT_MAX_RETRIES:
+            return "retry_io", attempts + 1, now + TIMEOUT_RETRY_DELAY, code
+        return "failed", attempts, None, code
     if code == "io_error":
         if attempts < len(IO_DELAYS):
             return "retry_io", attempts + 1, now + IO_DELAYS[attempts], code

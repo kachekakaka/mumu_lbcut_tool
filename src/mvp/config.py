@@ -14,12 +14,23 @@ FFMPEG_BUILD = "9.0.2-full_build-www.gyan.dev"
 FFMPEG_DIR = (TOOLS_DIR / "ffmpeg-9.0.2-full_build").resolve()
 
 
+_MUMU_INSTALL_CACHE: tuple[str | None, Path | None] | None = None
+
+
 def get_mumu_install_path() -> Path | None:
     """自动获取或探测 MuMu 模拟器安装路径，保证返回绝对路径。"""
-    # 1. 优先读取环境变量
+    global _MUMU_INSTALL_CACHE
     env_path = os.environ.get("MUMU_HOME")
+    if _MUMU_INSTALL_CACHE is not None and _MUMU_INSTALL_CACHE[0] == env_path:
+        cached = _MUMU_INSTALL_CACHE[1]
+        if cached is None or cached.exists():
+            return cached
+
+    # 1. 优先读取环境变量
     if env_path and Path(env_path).exists():
-        return Path(env_path).resolve()
+        resolved = Path(env_path).resolve()
+        _MUMU_INSTALL_CACHE = (env_path, resolved)
+        return resolved
 
     # 2. 查询 Windows 注册表
     reg_keys = [
@@ -38,7 +49,9 @@ def get_mumu_install_path() -> Path | None:
                                 if "mumu" in str(display_name).lower():
                                     install_loc, _ = winreg.QueryValueEx(app_key, "InstallLocation")
                                     if install_loc and Path(install_loc).exists():
-                                        return Path(install_loc).resolve()
+                                        resolved = Path(install_loc).resolve()
+                                        _MUMU_INSTALL_CACHE = (env_path, resolved)
+                                        return resolved
                         except OSError:
                             continue
             except OSError:
@@ -52,8 +65,11 @@ def get_mumu_install_path() -> Path | None:
     ]
     for path in common_paths:
         if path.exists():
-            return path.resolve()
+            resolved = path.resolve()
+            _MUMU_INSTALL_CACHE = (env_path, resolved)
+            return resolved
 
+    _MUMU_INSTALL_CACHE = (env_path, None)
     return None
 
 

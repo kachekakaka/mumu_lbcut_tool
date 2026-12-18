@@ -60,7 +60,7 @@ def _run_media(cmd, stage, timeout):
             message = output.stderr.strip()
             detail = message if len(message)<=400 else message[:240]+" … "+message[-155:]
             error = InvalidMedia(f"{stage}失败（退出码 {output.exit_code}）：{detail}", "media_command")
-            audio_damage = (stage.startswith(("音频轨","修复音频")) and
+            audio_damage = (stage.startswith(("音频轨", "音视频轨", "修复音频")) and
                             ("error decoding aac frame header" in message.lower()
                              or "error submitting packet to decoder" in message.lower()
                              and output.exit_code in (-50531338,4244435958,-1094995529,3199971767)))
@@ -214,30 +214,82 @@ def _fragment_end(path: Path, salvage: bool) -> int | None:
     return end
 
 
+def _decode_window(ffmpeg, path, offset, edge_label, tracks, timeout, *, duration=2.0):
+    """在单一解码窗口内校验一个或多个轨道（正常双轨合并为一次进程）。"""
+    maps = []
+    timing = []
+    for _, selector, _label, _metric in tracks:
+        maps += ["-map", f"0:{selector}:0"]
+        if selector == "v":
+            timing = list(VIDEO_TIMING)
+    desc = "音视频" if len(tracks) > 1 else tracks[0][2]
+    stage = f"{desc}轨{edge_label}解码（{offset:.3f} 秒）"
+    output = _run_media([ffmpeg, "-nostdin", "-v", "error", "-xerror", "-ss", str(offset),
+                         "-i", str(path), "-t", f"{duration:g}", *maps, *timing,
+                         "-abort_on", "empty_output_stream", "-progress", "pipe:1",
+                         "-f", "null", "-"], stage, timeout)
+    for _, _, label, metric in tracks:
+        values = (line.partition("=")[2].strip() for line in output.stdout.splitlines()
+                  if line.startswith(metric + "="))
+        if not any(v.isdecimal() and int(v) > 0 for v in values):
+            track_stage = f"{label}轨{edge_label}解码（{offset:.3f} 秒）"
+            error = InvalidMedia(f"{track_stage}没有有效输出", "decode")
+            error.failure = problem(error, track_stage)
+            raise error
+
+
+def _decode_dual_with_fallback(ffmpeg, path, offset, v_offset, a_offset, edge_label,
+                               video_spec, audio_spec, timeout, *, duration=2.0):
+    """健康切片一次音画合一解码；遇媒体损坏时自动回退单轨复验以精确定位损坏轨。"""
+    try:
+        _decode_window(ffmpeg, path, offset, edge_label, (video_spec, audio_spec), timeout, duration=duration)
+    except InvalidMedia:
+        _decode_window(ffmpeg, path, v_offset, edge_label, (video_spec,), timeout)
+        _decode_window(ffmpeg, path, a_offset, edge_label, (audio_spec,), timeout)
+        raise
+
+
 def _decode_track_edges(ffmpeg, path, result, timeout):
     bounds = result.track_bounds
     if len(bounds) == 2:
         video, audio = bounds["video"], bounds["audio"]
         if min(video[1], audio[1]) <= max(video[0], audio[0]):
             raise InvalidMedia("音视频两轨没有共同的播放区间", "tracks")
-    for kind, selector, label, metric in (("video", "v", "视频", "frame"), ("audio", "a", "音频", "out_time_us")):
-        if kind == "audio" and not result.has_audio:
-            continue
-        # 缺少轨道时间戳时仍须在容器首尾取得真实解码输出。
-        start, end = bounds.get(kind, (0.0, result.duration))
-        for offset in dict.fromkeys((start, max(start, end - 2))):
-            stage = f"{label}轨{'起点' if offset == start else '末尾'}解码（{offset:.3f} 秒）"
-            output = _run_media([ffmpeg, "-nostdin", "-v", "error", "-xerror", "-ss", str(offset),
-                                 "-i", str(path), "-t", "2", "-map", f"0:{selector}:0",
-                                 *(VIDEO_TIMING if kind == "video" else ()),
-                                 "-abort_on", "empty_output_stream", "-progress", "pipe:1",
-                                 "-f", "null", "-"], stage, timeout)
-            values = (line.partition("=")[2].strip() for line in output.stdout.splitlines()
-                      if line.startswith(metric + "="))
-            if not any(v.isdecimal() and int(v) > 0 for v in values):
-                error = InvalidMedia(f"{stage}没有有效输出", "decode")
-                error.failure = problem(error, stage)
-                raise error
+    video_spec = ("video", "v", "视频", "frame")
+    audio_spec = ("audio", "a", "音频", "out_time_us")
+    v_start, v_end = bounds.get("video", (0.0, result.duration))
+    v_tail = max(v_start, v_end - 2)
+    if not result.has_audio:
+        edges = [(v_start, "起点")]
+        if v_tail != v_start:
+            edges.append((v_tail, "末尾"))
+        for offset, label in edges:
+            _decode_window(ffmpeg, path, offset, label, (video_spec,), timeout)
+        return
+
+    a_start, a_end = bounds.get("audio", (0.0, result.duration))
+    a_tail = max(a_start, a_end - 2)
+    # 起点与末尾分别在两轨窗口基本对齐（<=0.5s）时合并为单次双轨解码，失败时回退单轨定位；错开时各自独立核验。
+    if abs(v_start - a_start) <= 0.5:
+        start_offset = min(v_start, a_start)
+        start_span = max(2.0, max(v_start, a_start) - start_offset + 2.0)
+        _decode_dual_with_fallback(ffmpeg, path, start_offset, v_start, a_start,
+                                   "起点", video_spec, audio_spec, timeout, duration=start_span)
+    else:
+        _decode_window(ffmpeg, path, v_start, "起点", (video_spec,), timeout)
+        _decode_window(ffmpeg, path, a_start, "起点", (audio_spec,), timeout)
+
+    if abs(v_tail - a_tail) <= 0.5:
+        tail = min(v_tail, a_tail)
+        tail_span = max(2.0, max(v_end, a_end) - tail + 0.1)
+        if abs(tail - min(v_start, a_start)) > 0.05 or abs(v_start - a_start) > 0.5:
+            _decode_dual_with_fallback(ffmpeg, path, tail, v_tail, a_tail,
+                                       "末尾", video_spec, audio_spec, timeout, duration=tail_span)
+    else:
+        if v_tail != v_start:
+            _decode_window(ffmpeg, path, v_tail, "末尾", (video_spec,), timeout)
+        if a_tail != a_start:
+            _decode_window(ffmpeg, path, a_tail, "末尾", (audio_spec,), timeout)
 
 
 def media_file_identity(path):

@@ -358,3 +358,49 @@ def test_visual_check_unavailable_flags_segments_until_recovered():
         assert {'unavailable', 'recovered'} <= {e['action'] for e in monitor_events}
     finally:
         session.close()
+
+
+def test_build_command_decodes_only_keyframes():
+    from src.worker.stream_monitor import build_command
+
+    cmd = build_command('ffmpeg.exe')
+    assert '-skip_frame' in cmd
+    idx = cmd.index('-skip_frame')
+    assert cmd[idx + 1] == 'nokey'
+    assert idx < cmd.index('-i')
+
+
+def test_mux_frame_progress_overrides_keyframe_only_fps():
+    rig = Rig()
+    for step in range(25):
+        rig.run(.5, fps=2 if step % 4 == 0 else 0)
+        rig.monitor.record_mux_frame(step * 15, rig.now)
+    assert rig.monitor.fps(10, rig.now) == pytest.approx(30.0, abs=1.0)
+
+
+def test_mux_frame_advance_prevents_false_freeze_when_keyframes_pause():
+    rig = Rig()
+    rig.run(2, fps=2)
+    frames = 60
+    rig.monitor.record_mux_frame(frames, rig.now)
+    # 模拟直播画面长时间静止：20 秒内没有新关键帧到达分析进程，字节流因音频仍在涨，但分装器持续有新视频帧。
+    for _ in range(40):
+        rig.run(.5, frames=False, bytes_flow=True)
+        frames += 15
+        rig.monitor.record_mux_frame(frames, rig.now)
+    assert rig.monitor.view().frozen_since is None
+    assert not any(e['action'] == 'verify_no_frames' for e in rig.monitor.drain_events())
+    # 当分装器也停止出帧而字节流仍涨时，应正常触发冻结核实并置位 frozen_since。
+    for _ in range(36):
+        rig.run(.5, frames=False, bytes_flow=True)
+    assert rig.monitor.view().frozen_since is not None
+
+
+def test_mux_connected_never_falls_back_to_keyframe_fps():
+    rig = Rig()
+    rig.run(15, fps=1)
+    # 接入分装器后即使样本窗口不足 10 秒或暂未推进，也不得回退关键帧计数（否则误报低帧率）。
+    rig.monitor.record_mux_frame(30, rig.now)
+    assert rig.monitor.fps(10, rig.now) is None
+    rig.now += 6.0
+    assert rig.monitor.fps(10, rig.now) is None

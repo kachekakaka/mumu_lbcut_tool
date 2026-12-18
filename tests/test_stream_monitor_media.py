@@ -55,20 +55,19 @@ def wait_for(predicate, timeout):
 def test_still_picture_with_real_frames_is_static_not_frozen():
     data = make_mkv(30, 10, vf='tpad=stop_mode=clone:stop_duration=30', total=40)
     monitor = StreamMonitor(FFMPEG)
-    per_second = {}
+    per_keyframe = {}
     original = monitor._on_frame
     def keep(analyzer, frame):
         original(analyzer, frame)
-        if (monitor.frame_seq - 1) % 30 == 0:
-            per_second[(monitor.frame_seq - 1) // 30] = monitor.latest_frame
+        per_keyframe[monitor.frame_seq - 1] = monitor.latest_frame
     monitor._on_frame = keep
     monitor.start()
     try:
         feed_paced(monitor, data, 4)
-        # 每一帧都解出，且不补帧：静止段仍是编码器输出的真实帧。
-        assert wait_for(lambda: monitor.frame_seq >= 1200, 20)
+        # 仅解关键帧（2 秒 1 帧，共 20 帧），且不补帧：静止段仍是编码器输出的真实关键帧。
+        assert wait_for(lambda: monitor.frame_seq >= 20, 20)
         time.sleep(.3)
-        assert monitor.frame_seq == 1200
+        assert monitor.frame_seq == 20
         assert [e['action'] for e in monitor.drain_events()] == ['analyzer_started']
     finally:
         monitor.stop()
@@ -76,7 +75,8 @@ def test_still_picture_with_real_frames_is_static_not_frozen():
     class Replay:
         second = 0
         def view(self):
-            return MonitorView(True, self.second + 1, per_second[self.second], None, None)
+            idx = min(self.second // 2, len(per_keyframe) - 1)
+            return MonitorView(True, idx + 1, per_keyframe[idx], None, None)
     pipe = SimpleNamespace(is_recording=lambda: True, monitor=Replay(), size=0)
     pipe.get_current_file_size_mb = lambda: pipe.size
     nav = SimpleNamespace(get_current_focus_activity=lambda: 'LivePlayActivity')
@@ -116,7 +116,7 @@ def test_killed_analyzer_rejoins_from_next_cluster_without_counting_decode_noise
     assert actions.count('analyzer_failed') == 1
     assert actions.count('analyzer_started') == 2
     assert monitor.restarts == 1 and not monitor.unavailable
-    assert monitor.frame_seq - killed['frames'] > 200
+    assert monitor.frame_seq - killed['frames'] >= 3
     assert monitor.analyzer_pid == 0 and killed['pid']
 
 
@@ -142,7 +142,7 @@ class QualitySession:
 
 
 def test_decoded_frame_rate_drives_low_frame_rate_flag():
-    # 时间压缩 10 倍：70 秒低帧率录像 7 秒送完，验证真实解码帧率触发低帧率标记（正常阈值见 test_stream_monitor）。
+    # 时间压缩 10 倍：70 秒低帧率录像 7 秒送完，验证分装器帧数统计触发低帧率标记（正常阈值见 test_stream_monitor）。
     rate = 8
     data = make_mkv(rate, 70)
     start = time.monotonic()
@@ -150,6 +150,7 @@ def test_decoded_frame_rate_drives_low_frame_rate_flag():
     quality = QualitySession(monitor)
     measured = []
     def step(elapsed):
+        monitor.record_mux_frame(int(elapsed * 10 * rate))
         quality.session.check_stream_quality()
         fps = monitor.fps(60)
         if fps is not None:

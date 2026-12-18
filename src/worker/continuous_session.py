@@ -16,7 +16,7 @@ from src.worker.events import (BaseWorkerEvent, SegmentStartedEvent, SegmentFini
     SegmentAbortedEvent, SegmentQualityWarningEvent, HeartbeatEvent, StallDetectedEvent, StallHealedEvent,
     TailCandidateEvent, RecoveryAttemptFailedEvent, SegmentMeasuredEvent, SegmentHandedOffEvent)
 from src.worker.segment_verifier import finalize_segment, media_file_identity
-from src.worker.state_machine import WorkerState, ActionType
+from src.worker.state_machine import WorkerState, ActionType, PipelineAction
 from src.worker.watchdog import StallWatchdog
 from src.worker.runtime_identity import RuntimeIdentity, OBSERVATION_BUDGET, SAMPLE_INTERVAL, MAX_AGE
 from src.worker import diagnostics
@@ -28,8 +28,9 @@ log=logging.getLogger(__name__)
 STATIC_MARK_SEC=10.0
 STATIC_RELOCATE_SEC=120.0
 EXIT_DEVICE_UNAVAILABLE=20
-SURFACE_INTERVAL = 10.0
+SURFACE_INTERVAL = 20.0
 HOME_RECHECK_INTERVAL = 1.5
+ADB_PROBE_TRANSIENT_REASONS = frozenset({'identity_probe_timeout', 'identity_probe_failed'})
 
 
 def recording_page(observation):
@@ -158,6 +159,8 @@ class ContinuousSession:
         self.low_frame_rate=False
         self.frame_rate_ok_since=None
         self.on_live_page=False
+        self.login_prompt_count=0
+        self._health_probe_warned=False
         self.next_static_probe = 0.0
         self.static_samples = []
         self.static_future = None
@@ -371,6 +374,17 @@ class ContinuousSession:
         c._fatal_error=True;c.request_stop(c._failure_reason)
         return False
 
+    def _stream_is_healthy(self):
+        if not self.on_live_page:
+            return False
+        pipe = self.pipe
+        if not pipe or not getattr(pipe, 'is_recording', lambda: False)():
+            return False
+        snap = self.watchdog_snapshot()
+        if snap is not None and (snap.video_frozen_sec > 0 or snap.file_stall_sec > 0):
+            return False
+        return True
+
     def poll_identity(self, stopping=False):
         c=self.c
         if self.identity_future and self.identity_future.done():
@@ -382,25 +396,50 @@ class ContinuousSession:
                 log.info("身份采样 任务=%s 代次=%s 请求=%s 线程排队毫秒=%.1f 结果年龄毫秒=%.1f",
                          c.config.job_id,request[1],request[0],max(0,observation.started-request[3])*1000,
                          max(0,self.clock()-observation.started)*1000)
+            in_exempt = self._health_probe_warned and self._stream_is_healthy() and self.identity.conflict_since is None
             if (observation and request[0]==self.identity_token and request[1]==self.epoch
-                    and observation.finished <= self.identity.deadline()
+                    and (in_exempt or observation.finished <= self.identity.deadline())
                     and self.clock()-observation.started < MAX_AGE and not c.stop_requested):
                 self.accept_identity(observation,request[2])
-            elif observation:self.emit_identity_observation(observation,'discarded',False,request)
+                if self.identity.status == IdentityStatus.VERIFIED:
+                    self._health_probe_warned = False
+                elif in_exempt and self.identity.matches == 0:
+                    self.identity.next_at = max(self.identity.next_at, self.clock() + 5.0)
+            elif observation:
+                if (request[0]==self.identity_token and request[1]==self.epoch
+                        and observation.reason in ADB_PROBE_TRANSIENT_REASONS
+                        and self.identity.conflict_since is None):
+                    self.identity.suspect(self.clock(), observation.reason)
+                if in_exempt:
+                    self.identity.next_at = max(self.identity.next_at, self.clock() + 5.0)
+                self.emit_identity_observation(observation,'discarded',False,request)
         reason=self.identity.recovery_reason(self.clock())
+        last_cause = self.identity.reason
         if reason:
-            if reason!='runtime_identity_mismatch':self.identity.suspect(self.clock(),reason)
+            if reason!='runtime_identity_mismatch':
+                self.identity.suspect(self.clock(), last_cause if last_cause in ADB_PROBE_TRANSIENT_REASONS else reason)
             self.mark_identity_risk(reason=='runtime_identity_mismatch')
         self.identity_context()
         if stopping or c.stop_requested:return False
+        exempt = False
         if reason:
-            self.recover(reason,True);return True
+            if (reason == 'runtime_identity_unavailable' and self._stream_is_healthy()
+                    and self.identity.conflict_since is None
+                    and last_cause in ADB_PROBE_TRANSIENT_REASONS):
+                exempt = True
+                if not self._health_probe_warned:
+                    self._health_probe_warned = True
+                    log.warning("视频流健康且仍在直播页，ADB 身份探针异常仅告警不掐录: reason=%s detail=%s",
+                                reason, last_cause)
+            else:
+                self.recover(reason,True);return True
         if (self.identity_future is None and self.clock()>=self.identity.next_at
-                and (self.surface_future is None or self.identity.deadline()-self.clock()<=OBSERVATION_BUDGET)):
+                and (self.surface_future is None or exempt or self.identity.deadline()-self.clock()<=OBSERVATION_BUDGET)):
             self.identity_token+=1
             token=self.identity_token
             self.identity_request=(token,self.epoch,self.identity_media_position(),self.clock())
-            deadline=min(self.clock()+OBSERVATION_BUDGET,self.identity.deadline())
+            deadline=(self.clock()+OBSERVATION_BUDGET if exempt
+                      else min(self.clock()+OBSERVATION_BUDGET,self.identity.deadline()))
             self.identity_future=self.identity_probes.submit(c._navigator.inspect_live_identity,
                 deadline,lambda:c.stop_requested or token!=self.identity_token)
         return False
@@ -563,6 +602,8 @@ class ContinuousSession:
         self.low_frame_rate=False
         self.frame_rate_ok_since=None
         self.on_live_page=False
+        self.login_prompt_count=0
+        self._health_probe_warned=False
         c.current_generation_id = c.action_dispatcher.advance_generation()
         if hasattr(c._navigator, 'begin_capture'):
             c._navigator.begin_capture(c.current_generation_id)
@@ -1191,86 +1232,105 @@ class ContinuousSession:
             self.surface_future=None
             if self.surface_gen!=c.current_generation_id:return
             page = recording_page(observation)
-            if page != 'home':
+            act = str(observation.get('activity') or '')
+            if 'login' in act.lower():
                 self.home_admission = None
-            if page is None:
-                # 失读只影响窗口提示；媒体停滞和身份失证由各自的检查处理。
-                self.probe_failures+=1
-            elif page != 'live':
-                # 独立 Worker 没有调度器核对在播场次，沿用普通非直播页的复查。
-                if page == 'home' and not c.config.session_key:
-                    page = 'other'
-                consecutive = self.last_readable_page == page and self.probe_failures == 0
-                self.last_readable_page = page
-                self.on_live_page=False
-                self.probe_failures=0
-                if consecutive:
-                    if page != 'home' or self.surface_admitted:
-                        self.recover('runtime_left_live_page',True)
-                        return
-                    if self.home_admission is None:
-                        # 在播回执到达之前正常录制、核验、响应下播和保存尾片。
-                        self.home_admission = c.request_live_admission()
-                elif page == 'home':
-                    # 从第一次明确读到首页起算，ADB 查询本身也可能耗时。
+                self.on_live_page = False
+                self.probe_failures = 0
+                self.login_prompt_count += 1
+                if self.login_prompt_count == 1:
                     self.last_surface = now
+                    c.action_dispatcher.post_action(PipelineAction(
+                        action_type=ActionType.IN_PLACE_HEAL, generation_id=c.current_generation_id,
+                        reason='login_prompt_detected'))
+                elif self.login_prompt_count >= 2:
+                    c.action_dispatcher.post_action(PipelineAction(
+                        action_type=ActionType.FATAL_STOP, generation_id=c.current_generation_id,
+                        reason='login_blocked'))
+                    return
             else:
-                self.on_live_page=True
-                self.last_readable_page = 'live'
-                self.probe_failures=0
-                kind=observation.get('overlay')
-                if kind:
-                    self.invalidate_identity_probe()
-                    self.sync()
-                    affected=[idx for idx,row in self.ledger.items()
-                              if row['epoch']==self.epoch and (not row['terminal'] or row['wall']>=self.last_clear_wall)]
-                    for idx in affected:
-                        c.emitter.emit(SegmentQualityWarningEvent(segment_index=idx,flag='overlay_'+kind,
+                if page is not None:
+                    self.login_prompt_count = 0
+                if page != 'home':
+                    self.home_admission = None
+                if page is None:
+                    # 失读只影响窗口提示；媒体停滞和身份失证由各自的检查处理。
+                    self.probe_failures+=1
+                elif page != 'live':
+                    # 独立 Worker 没有调度器核对在播场次，沿用普通非直播页的复查。
+                    if page == 'home' and not c.config.session_key:
+                        page = 'other'
+                    consecutive = self.last_readable_page == page and self.probe_failures == 0
+                    self.last_readable_page = page
+                    self.on_live_page=False
+                    self.probe_failures=0
+                    if consecutive:
+                        if page != 'home' or self.surface_admitted:
+                            self.recover('runtime_left_live_page',True)
+                            return
+                        if self.home_admission is None:
+                            # 在播回执到达之前正常录制、核验、响应下播和保存尾片。
+                            self.home_admission = c.request_live_admission()
+                    elif page == 'home':
+                        # 从第一次明确读到首页起算，ADB 查询本身也可能耗时。
+                        self.last_surface = now
+                else:
+                    self.on_live_page=True
+                    self.last_readable_page = 'live'
+                    self.probe_failures=0
+                    kind=observation.get('overlay')
+                    if kind:
+                        self.invalidate_identity_probe()
+                        self.sync()
+                        affected=[idx for idx,row in self.ledger.items()
+                                  if row['epoch']==self.epoch and (not row['terminal'] or row['wall']>=self.last_clear_wall)]
+                        for idx in affected:
+                            c.emitter.emit(SegmentQualityWarningEvent(segment_index=idx,flag='overlay_'+kind,
+                                suspected_start_time=self.last_clear_wall))
+                        c.emitter.emit(OverlayRecoveryEvent(action='detected',overlay_kind=kind,
                             suspected_start_time=self.last_clear_wall))
-                    c.emitter.emit(OverlayRecoveryEvent(action='detected',overlay_kind=kind,
-                        suspected_start_time=self.last_clear_wall))
-                    c.state_machine.transition_to(WorkerState.RECOVERING)
-                    if c._watchdog:c._watchdog.stop()
-                    # 遮挡关闭不停止采集；持续保留原始媒体，风险区间通过事件说明。
-                    recovery_deadline=min(time.monotonic()+30,self.identity.deadline())
-                    def interrupted():
-                        return c.stop_requested or self.clock()>=self.identity.deadline()
-                    ok=c._navigator.dismiss_live_overlay(min(recovery_deadline,time.monotonic()+18),
-                        interrupted,require_observed_clear=True)
-                    if ok and not c.stop_requested:
-                        # 上一步已确认面板消失，画面检查不再重复遮挡检查。
-                        ok=c._navigator.wait_live_picture(recovery_deadline,interrupted,
-                                                         check_overlay=False)
-                    self.sync()
-                    # 确认关闭期间采集仍在轮转；新发现的片段也必须保守标记，不能只标检测时那一片。
-                    if affected:
-                        for idx,row in self.ledger.items():
-                            if row['epoch']==self.epoch and idx>=min(affected) and idx not in affected:
-                                c.emitter.emit(SegmentQualityWarningEvent(segment_index=idx,flag='overlay_'+kind,
-                                    suspected_start_time=self.last_clear_wall))
-                    c.emitter.emit(OverlayRecoveryEvent(action='closed' if ok else 'failed',overlay_kind=kind,success=ok,
-                        suspected_start_time=self.last_clear_wall))
-                    if not c.stop_requested:
-                        reason=self.identity.recovery_reason(self.clock())
-                        if reason:
-                            self.identity.suspect(self.clock(),reason)
-                            self.mark_identity_risk();self.identity_context()
-                            self.recover(reason,True)
-                        elif ok:
-                            c.state_machine.transition_to(WorkerState.RECORDING)
-                            c._watchdog=self.watchdog_factory(pipeline=self.pipe,navigator=c._navigator,
-                                room_id=c.target_room_id,stall_threshold_sec=c.config.stall_timeout_sec,
-                                generation_provider=lambda:c.current_generation_id,on_post_action=c.action_dispatcher.post_action)
-                            c._watchdog.start();self.last_clear_wall=time.time()
-                        else:self.recover('overlay_not_recovered',True)
-                elif observation.get('ui_available'):
-                    self.last_clear_wall=observation.get('observed_at',time.time())
+                        c.state_machine.transition_to(WorkerState.RECOVERING)
+                        if c._watchdog:c._watchdog.stop()
+                        # 遮挡关闭不停止采集；持续保留原始媒体，风险区间通过事件说明。
+                        recovery_deadline=min(time.monotonic()+30,self.identity.deadline())
+                        def interrupted():
+                            return c.stop_requested or self.clock()>=self.identity.deadline()
+                        ok=c._navigator.dismiss_live_overlay(min(recovery_deadline,time.monotonic()+18),
+                            interrupted,require_observed_clear=True)
+                        if ok and not c.stop_requested:
+                            # 上一步已确认面板消失，画面检查不再重复遮挡检查。
+                            ok=c._navigator.wait_live_picture(recovery_deadline,interrupted,
+                                                             check_overlay=False)
+                        self.sync()
+                        # 确认关闭期间采集仍在轮转；新发现的片段也必须保守标记，不能只标检测时那一片。
+                        if affected:
+                            for idx,row in self.ledger.items():
+                                if row['epoch']==self.epoch and idx>=min(affected) and idx not in affected:
+                                    c.emitter.emit(SegmentQualityWarningEvent(segment_index=idx,flag='overlay_'+kind,
+                                        suspected_start_time=self.last_clear_wall))
+                        c.emitter.emit(OverlayRecoveryEvent(action='closed' if ok else 'failed',overlay_kind=kind,success=ok,
+                            suspected_start_time=self.last_clear_wall))
+                        if not c.stop_requested:
+                            reason=self.identity.recovery_reason(self.clock())
+                            if reason:
+                                self.identity.suspect(self.clock(),reason)
+                                self.mark_identity_risk();self.identity_context()
+                                self.recover(reason,True)
+                            elif ok:
+                                c.state_machine.transition_to(WorkerState.RECORDING)
+                                c._watchdog=self.watchdog_factory(pipeline=self.pipe,navigator=c._navigator,
+                                    room_id=c.target_room_id,stall_threshold_sec=c.config.stall_timeout_sec,
+                                    generation_provider=lambda:c.current_generation_id,on_post_action=c.action_dispatcher.post_action)
+                                c._watchdog.start();self.last_clear_wall=time.time()
+                            else:self.recover('overlay_not_recovered',True)
+                    elif observation.get('ui_available'):
+                        self.last_clear_wall=observation.get('observed_at',time.time())
         if c.stop_requested or self.surface_future is not None:
             return
         self.surface_admitted = bool(self.home_admission and c.take_live_admission(self.home_admission))
         if c.stop_requested:
             return
-        fast_check = self.last_readable_page == 'home' and not self.probe_failures and not self.home_admission
+        fast_check = ((self.last_readable_page == 'home' and not self.probe_failures) or self.login_prompt_count > 0) and not self.home_admission
         interval = HOME_RECHECK_INTERVAL if fast_check else SURFACE_INTERVAL
         if self.surface_admitted or (now-self.last_surface>=interval and self.identity_future is None):
             if self.surface_admitted:

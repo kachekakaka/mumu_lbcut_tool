@@ -183,7 +183,8 @@ def test_actual_surface_classification_controls_tail_and_recovery(monkeypatch, t
     states = {'?': ('', ''), 'L': (displays('515af50'), CLEAN),
               'O': (home, CLEAN.replace('live.LivePlayActivity', 'main.MainActivity'))}
     probe = navigator([states[name] for name in observations])
-    total = 10 * len(observations) + 12
+    from src.worker.continuous_session import SURFACE_INTERVAL
+    total = int(SURFACE_INTERVAL) * len(observations) + 12
     holder = {}
     harness = build_worker(monkeypatch, tmp_path, valid_media, total=total, segment=total+1,
                            watchdog_factory=tick_watchdog(holder, lambda h: FakeStreamMonitor()))
@@ -252,7 +253,7 @@ def test_console_rechecks_home_before_reentering(monkeypatch, tmp_path, valid_me
     from src.worker.state_machine import WorkerState
     from worker_harness import build_worker, assert_paired
 
-    h = build_worker(monkeypatch, tmp_path, valid_media, total=35, segment=60)
+    h = build_worker(monkeypatch, tmp_path, valid_media, total=65, segment=90)
     c = h.controller
     c.config.job_id = c.run_id
     c.config.session_key = '本场直播'
@@ -386,7 +387,7 @@ def test_expired_identity_after_unreadable_home_recheck_waits_without_navigating
     from src.worker.state_machine import WorkerState
     from worker_harness import build_worker, assert_paired
 
-    h = build_worker(monkeypatch, tmp_path, valid_media, total=80, segment=90)
+    h = build_worker(monkeypatch, tmp_path, valid_media, total=130, segment=140)
     c = h.controller
     c.config.session_key = '本场直播'
     c._admission_replies = Queue()
@@ -424,8 +425,38 @@ def test_expired_identity_after_unreadable_home_recheck_waits_without_navigating
     assert c.run() == 0
     events = h.events()
     assert [e['reason'] for e in events if e['event'] == 'stall_detected'] == ['runtime_identity_unavailable']
-    assert waited[1] - waited[0] >= 9.9
+    assert waited[1] - waited[0] >= 19.9
     assert len(h.pipelines) == 1
     assert len([e for e in events if e.get('action') == 'navigate']) == 1
     assert events[-1]['reason'] == 'anchor_offline'
     assert_paired(events)
+
+
+def test_login_activity_takes_priority_over_left_live_page():
+    from concurrent.futures import Future
+    from src.worker.continuous_session import ContinuousSession
+    from src.worker.state_machine import ActionType
+    from worker_harness import FakeClock
+
+    clock = FakeClock()
+    actions = []
+    recoveries = []
+    login = {'activity': 'com.ss.android.ugc.aweme.login.LoginActivity', 'douyin_home': False, 'ui_available': True}
+    c = SimpleNamespace(
+        current_generation_id=1, stop_requested=False, target_room_id='123',
+        config=SimpleNamespace(session_key='本场直播'),
+        action_dispatcher=SimpleNamespace(post_action=actions.append),
+        _navigator=SimpleNamespace(inspect_live_surface=lambda: login),
+    )
+    session = ContinuousSession(c, 'serial', None, None, None, clock=clock.monotonic)
+    session.recover = lambda reason, relocate: recoveries.append((reason, relocate))
+    with session.probes, session.identity_probes, session.pool:
+        for _ in range(2):
+            session.surface_gen = 1
+            session.surface_future = Future()
+            session.surface_future.set_result(login)
+            session.poll_surface()
+            clock.sleep(1.6)
+        assert [a.action_type for a in actions] == [ActionType.IN_PLACE_HEAL, ActionType.FATAL_STOP]
+        assert [a.reason for a in actions] == ['login_prompt_detected', 'login_blocked']
+        assert recoveries == []

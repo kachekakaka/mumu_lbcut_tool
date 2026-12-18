@@ -23,11 +23,11 @@ def verified():
 
 
 def test_periodic_matching_requires_independent_pair_and_updates_conservative_time():
+    from src.worker.runtime_identity import CHECK_INTERVAL
     state=verified()
-    assert state.accept(observation(10))=='sample'
-    assert state.confirmed_mono==0
-    assert state.accept(observation(11.2))=='confirmed'
-    assert state.confirmed_mono==11.2 and state.next_at==20
+    # 稳态已确认且无失证／冲突时，单次复合探针命中即可刷新确认，按稳态间隔推进。
+    assert state.accept(observation(30))=='confirmed'
+    assert state.confirmed_mono==30 and state.next_at==30 + CHECK_INTERVAL
 
 
 def test_conflict_grace_then_two_equal_samples():
@@ -65,13 +65,14 @@ def test_recovery_needs_two_matches_and_does_not_accept_single_match():
 
 
 def test_starved_probe_expires_without_future_and_override_remains_unconfirmed():
+    from src.worker.runtime_identity import CHECK_INTERVAL, MAX_AGE
     state=verified()
-    assert state.recovery_reason(30)=='runtime_identity_unavailable'
+    assert state.recovery_reason(MAX_AGE)=='runtime_identity_unavailable'
     state=RuntimeIdentity(A,UID,True)
     state.accept(observation(0,None))
-    state.accept(observation(31,None))
-    assert state.next_at==41.1 and not state.recovery_reason(100)
-    assert state.context(100)['room_identity_stale']
+    state.accept(observation(MAX_AGE + 1,None))
+    assert state.next_at==pytest.approx(MAX_AGE + 1.1 + CHECK_INTERVAL) and not state.recovery_reason(MAX_AGE + 100)
+    assert state.context(MAX_AGE + 100)['room_identity_stale']
 
 
 def test_readonly_probe_checks_context_and_never_touches_navigation_state():
@@ -82,16 +83,24 @@ def test_readonly_probe_checks_context_and_never_touches_navigation_state():
     fragment = (f' mFragmentId=#abc\n mState=7 mBackStackNesting=0\n mAdded=true mRemoving=false mFromLayout=false\n'
                 f' mHidden=false mDetached=false mMenuVisible=true\n mArguments=Bundle[{{live_backend_roomid={A}, is_LiveRoomFragment=true, live.intent.extra.USER_ID={UID}}}]')
     dump=f'TASK app id=9\n  ACTIVITY com.ss.android.ugc.aweme/.live.LivePlayActivity aa userId=0 displayId=0(type=INTERNAL)\n'+fragment
-    replies=iter([live,dump,live])
+    combo = f"{live}\n__MUMU_ID_SPLIT_1__\n{dump}\n__MUMU_ID_SPLIT_2__\n{live}"
     calls=[]
+    def run_combo(*args,**kw):
+        calls.append((args,kw))
+        return SimpleNamespace(exit_code=0,stdout=combo)
+    nav.adb_client=SimpleNamespace(run_adb=run_combo)
+    result=nav.inspect_live_identity(time.monotonic()+3)
+    assert result.evidence.room_id==A and nav._operation_deadline==123
+    assert len(calls)==1 and calls[0][0][0]=='shell' and '__MUMU_ID_SPLIT_1__' in calls[0][0][1]
+
+    replies=iter([live,dump,live])
+    calls.clear()
     def run(*args,**kw):
         calls.append((args,kw))
         return SimpleNamespace(exit_code=0,stdout=next(replies))
     nav.adb_client=SimpleNamespace(run_adb=run)
     result=nav.inspect_live_identity(time.monotonic()+3)
     assert result.evidence.room_id==A and nav._operation_deadline==123
-    assert [args[2:] for args,kw in calls]==[
-        ('input',),('activity','com.ss.android.ugc.aweme/.live.LivePlayActivity'),('input',)]
     replies=iter([live,dump,live.replace('aa u0','bb u0')])
     assert nav.inspect_live_identity(time.monotonic()+3).evidence is None
     for stale in (dump.replace('displayId=0','displayId=1'), dump.replace('mState=7','mState=5'),
@@ -110,7 +119,7 @@ def test_readonly_probe_checks_context_and_never_touches_navigation_state():
         calls.clear()
         replies=iter([display])
         assert nav.inspect_live_identity(time.monotonic()+3).evidence is None
-        assert [args[2:] for args,kw in calls]==[('input',)]
+        assert len(calls) == 1
 
 
 def test_failed_window_query_logs_start_and_end(monkeypatch, tmp_path):
@@ -196,7 +205,7 @@ def test_short_missing_then_matches_keeps_recording_and_limits_flagged_clips(mon
 
 def test_persistent_loss_waits_from_first_missing_observation(monkeypatch,tmp_path,valid_media):
     from worker_harness import build_worker, assert_paired
-    h=build_worker(monkeypatch,tmp_path,valid_media,total=65,segment=10)
+    h=build_worker(monkeypatch,tmp_path,valid_media,total=115,segment=10)
     inspect=h.navigator_type.inspect_live_identity
     def missing(self,*args):
         o=inspect(self,*args)
@@ -209,19 +218,54 @@ def test_persistent_loss_waits_from_first_missing_observation(monkeypatch,tmp_pa
     assert_paired(events)
     suspect=next(e for e in events if e['event']=='room_identity_check' and e['action']=='suspect')
     recoveries=[e for e in events if e['event']=='stall_detected']
+    # 视频流健康时探针超时仅告警与标记风险，不再强行掐断健康录制重进房。
+    assert recoveries==[]
+    assert len(h.pipelines)==1
+    assert suspect['reason']=='identity_probe_timeout'
+
+
+def test_healthy_stream_still_recovers_when_room_evidence_unavailable(monkeypatch,tmp_path,valid_media):
+    from worker_harness import build_worker, assert_paired
+    h=build_worker(monkeypatch,tmp_path,valid_media,total=120,segment=10)
+    inspect=h.navigator_type.inspect_live_identity
+    def missing_evidence(self,*args):
+        o=inspect(self,*args)
+        if len(h.pipelines)==1 and not h.pipelines[0].stopped and h.pipelines[0].span()>10:
+            return IdentityObservation(None,'room_evidence_unavailable',o.started,o.finished,o.wall_started)
+        return o
+    monkeypatch.setattr(h.navigator_type,'inspect_live_identity',missing_evidence)
+    assert h.controller.run()==0
+    events=h.events()
+    assert_paired(events)
+    recoveries=[e for e in events if e['event']=='stall_detected']
     assert len(recoveries)==1 and recoveries[0]['reason']=='runtime_identity_unavailable'
-    assert recoveries[0]['action']=='relocate_target'
-    capture=h.pipelines[0]
-    stopped_at=capture.capture_launch_at+capture.span()
-    assert 30<=stopped_at-suspect['sample_finished_at']<32
+
+
+def test_healthy_exempt_probe_recovers_to_verified_after_adb_returns(monkeypatch,tmp_path,valid_media):
+    from worker_harness import build_worker, assert_paired
+    h=build_worker(monkeypatch,tmp_path,valid_media,total=130,segment=10)
+    inspect=h.navigator_type.inspect_live_identity
+    def flaky(self,*args):
+        o=inspect(self,*args)
+        # 在 10s～105s（远超 MAX_AGE=75s）期间 ADB 持续超时；105s 后 ADB 恢复正常。
+        if len(h.pipelines)==1 and not h.pipelines[0].stopped and 10 < h.pipelines[0].span() < 105:
+            return IdentityObservation(None,'identity_probe_timeout',o.started,o.finished,o.wall_started)
+        return o
+    monkeypatch.setattr(h.navigator_type,'inspect_live_identity',flaky)
+    assert h.controller.run()==0
+    events=h.events()
+    terminals=assert_paired(events)
+    assert [e for e in events if e['event']=='stall_detected']==[]
+    recovered=[e for e in events if e['event']=='room_identity_check' and e['action']=='recovered']
+    assert len(recovered)>=1 and terminals[-1]['room_identity_status']=='verified'
 
 
 def test_two_timeouts_do_not_mark_healthy_gap_or_tail_with_lagging_mux(monkeypatch,tmp_path,valid_media):
     from dataclasses import replace
     from worker_harness import build_worker, assert_paired
-    h=build_worker(monkeypatch,tmp_path,valid_media,total=92,segment=5)
+    h=build_worker(monkeypatch,tmp_path,valid_media,total=140,segment=5)
     inspect=h.navigator_type.inspect_live_identity
-    periods=iter((16,61))
+    periods=iter((25,95))
     next_timeout=[next(periods)]
     failed_at=[]
     def sometimes_missing(self,*args):
@@ -244,14 +288,15 @@ def test_two_timeouts_do_not_mark_healthy_gap_or_tail_with_lagging_mux(monkeypat
     assert all(e['event']=='segment_finished' for e in terminals)
     flagged={e['segment_index'] for e in events if e['event']=='segment_quality_warning' and e['flag']=='identity_unconfirmed'}
     assert all(int(t//5)+1 in flagged for t in failed_at)
-    assert 8 not in flagged and terminals[-1]['segment_index'] not in flagged
+    assert 12 not in flagged and terminals[-1]['segment_index'] not in flagged
 
 
 def test_aged_landing_rechecks_before_first_recording_event(monkeypatch,tmp_path,valid_media):
+    from src.worker.runtime_identity import MAX_AGE
     from worker_harness import build_worker
     h=build_worker(monkeypatch,tmp_path,valid_media,total=6)
     def slow_picture(self,**kwargs):
-        h.clock.sleep(31)
+        h.clock.sleep(MAX_AGE + 1)
         return True
     monkeypatch.setattr(h.navigator_type,'wait_live_picture',slow_picture)
     assert h.controller.run()==0
@@ -262,7 +307,7 @@ def test_aged_landing_rechecks_before_first_recording_event(monkeypatch,tmp_path
     assert len(h.pipelines)==1
 
 
-@pytest.mark.parametrize('delay,epochs',[(20,1),(31,2)])
+@pytest.mark.parametrize('delay,epochs',[(20,1),(76,2)])
 def test_slow_capture_start_marks_preparation_media_and_rebuilds_once(monkeypatch,tmp_path,valid_media,delay,epochs):
     from dataclasses import replace
     from worker_harness import build_worker,assert_paired
@@ -290,11 +335,11 @@ def test_slow_capture_start_marks_preparation_media_and_rebuilds_once(monkeypatc
 
 def test_conflict_then_capture_crash_upgrades_to_single_relocation(monkeypatch,tmp_path,valid_media):
     from worker_harness import build_worker,assert_paired
-    h=build_worker(monkeypatch,tmp_path,valid_media,total=28,segment=2)
+    h=build_worker(monkeypatch,tmp_path,valid_media,total=65,segment=2)
     inspect=h.navigator_type.inspect_live_identity
     def wrong(self,*args):
         o=inspect(self,*args)
-        if h.pipelines and len(h.pipelines)==1 and not h.pipelines[0].stopped and h.pipelines[0].span()>10:
+        if h.pipelines and len(h.pipelines)==1 and not h.pipelines[0].stopped and h.pipelines[0].span()>25:
             return IdentityObservation(RoomEvidence(B,'900002',source='live_fragment_arguments'),'',o.started,o.finished,o.wall_started)
         return o
     monkeypatch.setattr(h.navigator_type,'inspect_live_identity',wrong)
@@ -339,7 +384,7 @@ def test_overlay_at_age_29_exits_at_identity_deadline_without_nested_recovery(tm
     from src.worker.state_machine import WorkerStateMachine,WorkerState
     from src.worker.events import WorkerEventEmitter
     import io
-    now=[29.0]
+    now=[74.0]
     c=WorkerController(WorkerConfig(vmindex=999,target=A,target_kind='room_id',expected_anchor_uid=UID,
         output_dir=tmp_path),WorkerEventEmitter(io.StringIO()))
     c.target_room_id,c.target_uid=A,UID;c.current_generation_id=1
@@ -349,13 +394,13 @@ def test_overlay_at_age_29_exits_at_identity_deadline_without_nested_recovery(tm
     inside=[False]
     def dismiss(deadline,cancel,**kw):
         inside[0]=True
-        assert deadline==30
-        now[0]=30
+        assert deadline==75
+        now[0]=75
         assert cancel()
         inside[0]=False
         return False
     c._navigator=SimpleNamespace(dismiss_live_overlay=dismiss)
-    s.pipe=SimpleNamespace(media_time=lambda:29);s.epoch=1;s.last_surface=29
+    s.pipe=SimpleNamespace(media_time=lambda:74);s.epoch=1;s.last_surface=74
     s.sync=lambda **kw:None
     recoveries=[]
     def recover(reason,relocate):

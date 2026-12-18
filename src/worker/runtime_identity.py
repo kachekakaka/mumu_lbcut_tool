@@ -5,11 +5,11 @@ from math import inf
 from src.worker.identity_verifier import IdentityStatus
 from src.worker.room_locator import RoomEvidence, compare_evidence
 
-CHECK_INTERVAL = 10.0
+CHECK_INTERVAL = 30.0
 OBSERVATION_BUDGET = 5.0
 SAMPLE_INTERVAL = 1.0
 CONFLICT_GRACE = 5.0
-MAX_AGE = 30.0
+MAX_AGE = 75.0
 
 
 @dataclass(frozen=True)
@@ -106,7 +106,10 @@ class RuntimeIdentity:
             self.matches += 1
             self.conflicts = 0
             self.conflict_key = None
-            if self.matches >= 2:
+            # 稳态已确认且无失证／冲突时，单次复合探针命中即可刷新确认；首次入房、失证恢复或冲突后仍需连续 2 次确认防抖。
+            required = 1 if (self.status == IdentityStatus.VERIFIED
+                             and self.issue_since is None and self.conflict_since is None) else 2
+            if self.matches >= required:
                 had_issue = self.issue_since is not None
                 self.status = IdentityStatus.VERIFIED
                 self.confirmed_mono, self.confirmed_at = o.started, o.wall_started

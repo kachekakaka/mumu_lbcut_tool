@@ -18,6 +18,8 @@ logger = logging.getLogger(__name__)
 
 DOUYIN_PACKAGE = "com.ss.android.ugc.aweme"
 LIVE_COMPONENT = DOUYIN_PACKAGE + "/.live.LivePlayActivity"
+IDENTITY_SPLIT_1 = "__MUMU_ID_SPLIT_1__"
+IDENTITY_SPLIT_2 = "__MUMU_ID_SPLIT_2__"
 FAST_IDENTITY_TRIES = 6
 FAST_IDENTITY_INTERVAL_SEC = 1.0
 
@@ -659,33 +661,52 @@ class WorkerNavigator:
         from src.worker.runtime_identity import IdentityObservation
         started, wall = time.monotonic(), time.time()
         revision = getattr(self, '_focus_revision', 0)
+        generation = getattr(self, 'capture_generation', 0)
+
         def read(*target):
             remaining = deadline - time.monotonic()
             if stop_requested() or remaining <= 0:
                 raise TimeoutError('identity_probe_deadline')
-            result = self.adb_client.run_adb('shell', 'dumpsys', *target, timeout=max(.001,remaining-.2),
-                observer='身份', generation=getattr(self,'capture_generation',0))
+            result = self.adb_client.run_adb('shell', *target, timeout=max(.001, remaining - .2),
+                observer='身份', generation=generation)
             if result.exit_code:
                 raise RuntimeError('identity_probe_failed')
             return result.stdout or ''
+
         evidence, reason = None, 'room_evidence_unavailable'
         parse_ms = 0.
         try:
-            before = parse_focus(read('input'))
-            if (before and before.component.split('/',1)[0] == DOUYIN_PACKAGE
+            # 合并 dumpsys input + activity + input 为单条复合 shell 命令，减少 ADB 进程启停与锁争抢。
+            combo = read(
+                f"dumpsys input; echo {IDENTITY_SPLIT_1}; "
+                f"dumpsys activity {LIVE_COMPONENT}; echo {IDENTITY_SPLIT_2}; dumpsys input"
+            )
+            if IDENTITY_SPLIT_1 in combo and IDENTITY_SPLIT_2 in combo:
+                raw_before, rest = combo.split(IDENTITY_SPLIT_1, 1)
+                top, raw_after = rest.split(IDENTITY_SPLIT_2, 1)
+                before = parse_focus(raw_before)
+                after = parse_focus(raw_after)
+                need_top_fallback = bool(before and before.component != LIVE_COMPONENT)
+            else:
+                # 兼容旧测试替身按单条 dumpsys 输出依次返回的情况。
+                before = parse_focus(combo)
+                top, after, need_top_fallback = '', None, True
+
+            if not (before and before.component.split('/', 1)[0] == DOUYIN_PACKAGE
                     and before.activity.endswith('.LivePlayActivity') and before.owns_component_window):
-                # 仅查询前台直播组件，前后两次窗口、Activity 实例及任务必须相同。
-                top = read('activity', before.component)
-                after = parse_focus(read('input'))
-                if before == after:
+                reason = 'page_probe_unavailable'
+            else:
+                if need_top_fallback:
+                    top = read('dumpsys', 'activity', before.component)
+                if after is None:
+                    after = parse_focus(read('dumpsys', 'input'))
+                if before != after:
+                    reason = 'page_changed'
+                else:
                     parse_start = time.monotonic()
                     evidence = focused_room_evidence(top, before)
-                    parse_ms = (time.monotonic()-parse_start)*1000
+                    parse_ms = (time.monotonic() - parse_start) * 1000
                     reason = '' if evidence else 'room_evidence_unavailable'
-                else:
-                    reason = 'page_changed'
-            else:
-                reason = 'page_probe_unavailable'
         except Exception as exc:
             reason = 'identity_probe_timeout' if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)) else 'identity_probe_failed'
         finished = time.monotonic()

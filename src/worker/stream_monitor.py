@@ -116,7 +116,7 @@ def build_command(ffmpeg_exe):
     return [str(ffmpeg_exe), '-hide_banner', '-loglevel', 'error', '-nostdin',
             # 低延迟解码：默认探测与帧线程会让输出滞后输入约半秒以上。
             # 不用 nobuffer：它会丢弃探测期缓存的包，接入后首个 GOP 全部丢失。
-            '-fflags', '+discardcorrupt', '-flags', 'low_delay',
+            '-fflags', '+discardcorrupt', '-flags', 'low_delay', '-skip_frame', 'nokey',
             '-probesize', '32768', '-analyzeduration', '0', '-f', 'matroska', '-i', 'pipe:0',
             '-map', '0:v:0', '-an', '-sn', '-dn', '-threads', '1',
             '-vf', f'scale={FRAME_W}:{FRAME_H}:flags=fast_bilinear,format=gray',
@@ -270,6 +270,8 @@ class StreamMonitor:
         self._no_frame_floor = None
         self._need_join = True
         self._frame_times = deque()
+        self._mux_frames = deque()
+        self._last_mux_advance_at = None
         self.first_video_at = None
         self._events = deque(maxlen=200)
         self._lock = threading.RLock()
@@ -466,7 +468,7 @@ class StreamMonitor:
                 self.restarts = 0
             if self.frozen_since is not None or analyzer.fed_at is None:
                 return
-            ref = max(t for t in (analyzer.fed_at, self.last_frame_at, self._no_frame_floor) if t is not None)
+            ref = max(t for t in (analyzer.fed_at, self.last_frame_at, self._last_mux_advance_at, self._no_frame_floor) if t is not None)
             if now - ref >= self.no_frame_sec:
                 # 先换一个分析进程核实，分清是分析卡住还是录像本身没有新画面。
                 self._verify = {'origin': ref, 'started': now}
@@ -516,10 +518,44 @@ class StreamMonitor:
             return MonitorView(not self.unavailable, self.frame_seq, self.latest_frame,
                                self.last_frame_at, self.frozen_since)
 
-    def fps(self, window_sec, now=None):
-        """窗口内实际帧率；分析未连续覆盖整个窗口时为 None。"""
+    def record_mux_frame(self, frame_count, now=None):
+        """记录存盘分装器上报的累计已写入视频帧数，供 fps() 与防误判冻结复用。"""
         now = self.clock() if now is None else now
         with self._lock:
+            advanced = False
+            if self._mux_frames and frame_count < self._mux_frames[-1][1]:
+                self._mux_frames.clear()
+                advanced = frame_count > 0
+            elif not self._mux_frames:
+                advanced = frame_count > 0
+            else:
+                advanced = frame_count > self._mux_frames[-1][1]
+            self._mux_frames.append((now, frame_count))
+            if advanced:
+                self._last_mux_advance_at = now
+                self.frozen_since = None
+            while len(self._mux_frames) > 2 and self._mux_frames[1][0] < now - 65:
+                self._mux_frames.popleft()
+
+    def fps(self, window_sec, now=None):
+        """窗口内实际帧率；分装器已接入时仅以分装器帧数为准，不回退关键帧计数误报低帧率。"""
+        now = self.clock() if now is None else now
+        with self._lock:
+            if self._mux_frames:
+                if len(self._mux_frames) < 2:
+                    return None
+                last_t, last_count = self._mux_frames[-1]
+                if now - last_t > 5.0 or last_t - self._mux_frames[0][0] < window_sec - 1.0:
+                    return None
+                target = last_t - window_sec
+                base_t, base_count = self._mux_frames[0]
+                for sample_t, sample_count in self._mux_frames:
+                    if sample_t <= target:
+                        base_t, base_count = sample_t, sample_count
+                    else:
+                        break
+                dt = last_t - base_t
+                return max(0.0, (last_count - base_count) / dt) if dt > 0 else None
             if self.unavailable or self.available_since is None or now - self.available_since < window_sec:
                 return None
             count = sum(1 for t in self._frame_times if t > now - window_sec)

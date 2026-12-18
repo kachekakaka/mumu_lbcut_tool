@@ -70,7 +70,8 @@ def _pixels(frame):
 
 
 def compare_frames(av, original, fixed, offset):
-    with av.open(str(original)) as left, av.open(str(fixed)) as right:
+    right_target = str(fixed) if not hasattr(fixed, "read") else fixed
+    with av.open(str(original)) as left, av.open(right_target) as right:
         left.streams.video[0].thread_count = right.streams.video[0].thread_count = 1
         count = 0
         for a, b in zip_longest(left.decode(video=0), right.decode(video=0)):

@@ -52,6 +52,9 @@ class MediaTools:
     ffprobe: Path
 
 
+_MEDIA_TOOLS_CACHE: dict[Path, tuple[tuple[int, int, int, int], MediaTools]] = {}
+
+
 class DependencyManager:
     """管理 scrcpy 及 ADB 等外部工具的检查与获取。"""
 
@@ -64,10 +67,23 @@ class DependencyManager:
     def get_media_tools(self) -> MediaTools:
         """开机前校验成套固定工具；部署包负责携带文件，运行期不下载或升级。"""
         paths = [self.ffmpeg_dir / "bin" / (name + ".exe") for name in ("ffmpeg", "ffprobe")]
+        try:
+            stats = [path.stat() for path in paths]
+        except OSError:
+            stats = None
+        if stats is not None and all(path.is_file() for path in paths):
+            stamp = (stats[0].st_mtime_ns, stats[0].st_size, stats[1].st_mtime_ns, stats[1].st_size)
+            cached = _MEDIA_TOOLS_CACHE.get(self.ffmpeg_dir)
+            if cached is not None and cached[0] == stamp:
+                return cached[1]
+        else:
+            stamp = None
+
         configurations = []
         compilers = []
         for name, path in zip(("ffmpeg", "ffprobe"), paths):
             if not path.is_file():
+                _MEDIA_TOOLS_CACHE.pop(self.ffmpeg_dir, None)
                 raise FileNotFoundError(f"缺少固定媒体工具：{path}；请部署 Gyan {FFMPEG_BUILD} 的 ffmpeg/ffprobe 配套文件")
             try:
                 result = run_client([str(path), "-version"], timeout=8)
@@ -87,7 +103,10 @@ class DependencyManager:
         if compilers[0] != compilers[1] or configurations[0] != configurations[1]:
             raise RuntimeError("ffmpeg 与 ffprobe 的构建配置不一致，必须部署同一 Gyan 发行包中的配套文件")
         logger.info("固定媒体工具构建配置：%s", configurations[0])
-        return MediaTools(*paths)
+        tools = MediaTools(*paths)
+        if stamp is not None:
+            _MEDIA_TOOLS_CACHE[self.ffmpeg_dir] = (stamp, tools)
+        return tools
 
     def get_adb_path(self) -> Path:
         """获取并校验 ADB 执行路径。"""

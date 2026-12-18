@@ -51,6 +51,8 @@ class AdbDeviceClient:
             return "ui_xml_read"
         if "screencap" in joined:
             return "screenshot"
+        if len(args) == 2 and args[0] == 'shell' and 'dumpsys input' in args[1] and 'dumpsys activity' in args[1]:
+            return "identity_probe"
         if args == ("shell", "dumpsys", "input"):
             return "focus_probe"
         if args[:3] == ("shell", "dumpsys", "activity"):
