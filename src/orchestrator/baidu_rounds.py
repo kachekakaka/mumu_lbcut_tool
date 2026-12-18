@@ -25,25 +25,40 @@ def collect(db, key, session, clips, stream):
     ends.append(session["ended_at"])
     rounds = [dict(ended=end, job=None, epoch=None, start=None, queued=None, usable=False) for end in ends]
     jobs = {}
+    job_by_id = {}
     cancelled = [[] for _ in ends]
-    for job in db.execute(f"""SELECT j.id,j.room_id,j.created_at,j.ended_at,j.status,j.exit_code,
+    for job in db.execute(f"""SELECT j.id,j.room_id,j.created_at,j.ended_at,j.status,j.exit_code,j.stop_reason,
             v.revision,{baidu_ledger.EMPTY_CANCEL} empty FROM jobs j LEFT JOIN job_control_versions v
             ON v.job_id=j.id WHERE j.target_id=? AND j.session_key=? ORDER BY j.created_at,j.rowid""", key):
         i = bisect_right(boundaries, job["created_at"])
         if job["empty"]:
             cancelled[i].append(dict(job))
         else:
-            require(rounds[i]["job"] is None and positive(job["created_at"]) and positive(job["ended_at"])
+            prev = rounds[i]["job"]
+            handoff_ok = (
+                prev is not None
+                and prev["stop_reason"] in ("preempted", "rebind_switch")
+                and prev["exit_code"] == 0
+                and prev["status"] in ("finished", "finished_with_warnings")
+                and prev["ended_at"] <= job["created_at"]
+            )
+            require((prev is None or handoff_ok) and positive(job["created_at"]) and positive(job["ended_at"])
                     and job["created_at"] <= ends[i] and (i == len(history) or job["ended_at"] <= boundaries[i]),
                     "复播任务冲突或跨轮")
-            rounds[i]["job"] = dict(job)
+            item = dict(job)
+            rounds[i]["job"] = item
             jobs[job["id"]] = i
+            job_by_id[job["id"]] = item
+    for entry in rounds:
+        if entry["job"] is not None and entry["job"]["stop_reason"] in ("preempted", "rebind_switch"):
+            require(False, "本场因抢占或换机中断后未续录至自然下播，请人工核对")
     for clip in clips:
         i = jobs[clip["job_id"]]
         entry = rounds[i]
+        owner = job_by_id[clip["job_id"]]
         stamp = clip["started_at"]
-        require(positive(stamp) and entry["job"]["created_at"] <= stamp <= entry["ended"]
-                and stamp <= entry["job"]["ended_at"], "模拟器片号与该轮起录时间冲突")
+        require(positive(stamp) and owner["created_at"] <= stamp <= entry["ended"]
+                and stamp <= owner["ended_at"], "模拟器片号与该轮起录时间冲突")
         entry["start"] = entry["start"] or stamp
         entry["usable"] |= clip["phase"] == "archived"
     previous_epoch = 0

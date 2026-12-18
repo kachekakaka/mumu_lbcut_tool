@@ -52,8 +52,17 @@ export const EXIT_CODE: Record<string, string> = {
   '21': '实例已占用', '22': '无法打开实例锁', '30': '录制失败',
 }
 
+export const PRIORITY_LABELS: Record<string, string> = {
+  '0': '特等',
+  '1': '一等',
+  '2': '二等',
+}
+
 export const STOP_REASON: Record<string, string> = {
   manual_stop: '手动停止',
+  preempted: '已让位给更高优先或绑定主播',
+  rebind_switch: '已切换至新绑定实例',
+  simulator_disabled: '已关闭模拟器录制',
   test_yielded: '隔离测试已让位',
   target_removed: '主播已删除',
   anchor_offline: '主播下播',
@@ -83,10 +92,12 @@ const OVERLAY_KIND: Record<string, string> = { live_panel_window: '直播面板'
 export const ALERT_TYPE: Record<string, string> = {
   retrying: '失败重试中', needs_fix: '需要修正', needs_reconcile: '需要对账', archive_failed: '录像归档失败',
   segment_quality: '切片质量标记', segment_aborted: '切片中止',
+  instance_login_expired: '模拟器账号掉线',
   companion_credential_invalid: '伴随凭据失效', companion_rate_limited: '伴随采集限流', companion_disconnected: '伴随弹幕断连',
 }
 const ALERT_TAG: Record<string, TagType> = {
   retrying: 'warning', needs_fix: 'danger', needs_reconcile: 'danger', archive_failed: 'danger', segment_quality: 'warning', segment_aborted: 'danger',
+  instance_login_expired: 'warning',
   companion_credential_invalid: 'danger', companion_rate_limited: 'warning', companion_disconnected: 'warning',
 }
 
@@ -132,7 +143,7 @@ const COMMAND_TAG: Record<string, TagType> = {
 
 export const COMMAND_KIND: Record<string, string> = {
   add: '新增主播', update: '主播设置', remove: '删除主播', record: '立即开录',
-  stop_target: '停止本场', stop: '平滑停止任务', reconcile: '对账', instance: '实例录播开关',
+  stop_target: '停止本场', stop: '平滑停止任务', reconcile: '对账', instance: '实例设置',
   recheck: '重新校验', 'mark-review': '转为待核对',
 }
 
@@ -149,6 +160,11 @@ export const STOP_JOB_OUTCOME: Record<string, string> = {
 }
 
 export const ERROR_CODE: Record<string, string> = {
+  no_capture_channel_enabled: '请至少开启一个录制或采集通道',
+  bound_instance_not_found: '绑定的实例未发现',
+  bound_instance_disabled: '绑定的实例未启用',
+  bound_instance_reconcile: '绑定的实例待对账',
+  bound_instance_busy: '绑定的实例正忙，排队等待',
   target_not_live: '主播未开播',
   live_status_unknown: '暂时无法确认开播状态',
   live_query_timeout: '开播查询超时',
@@ -198,6 +214,7 @@ export const commandKindLabel = (v: unknown) => pick(COMMAND_KIND, v)
 export const addOutcomeLabel = (v: unknown) => pick(ADD_OUTCOME, v)
 export const addOutcomeType = (v: unknown) => tag(ADD_TAG, v)
 export const errorCodeLabel = (v: unknown) => pick(ERROR_CODE, v)
+export const priorityLabel = (v: unknown) => pick(PRIORITY_LABELS, v)
 
 /** 后端以小写给出身份状态；大小写不同也按同一状态显示。 */
 export function identityLabel(v: unknown): string {

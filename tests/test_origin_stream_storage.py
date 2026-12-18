@@ -309,7 +309,7 @@ def test_audio_only_deadline_then_same_tier_alternative(setup, caplog):
         async def close(self):
             pass
 
-    async def refresh(_):
+    async def refresh():
         return [candidate(3), dict(candidate(3), url="https://cdn.example/fallback")]
 
     async def bind():
@@ -327,7 +327,7 @@ def test_audio_only_deadline_then_same_tier_alternative(setup, caplog):
 
 def test_recorder_long_outage_headers_and_recovery(setup):
     store, session, key = setup
-    waits, binds, borrowed, requests = [], [], [], []
+    waits, binds, refreshes, requests = [], [], [], []
     now = [0]
 
     class HTTP:
@@ -342,8 +342,8 @@ def test_recorder_long_outage_headers_and_recovery(setup):
         async def close(self):
             pass
 
-    async def refresh(borrow):
-        borrowed.append(borrow)
+    async def refresh():
+        refreshes.append(now[0])
         return [] if len(waits) < 2 else [candidate(3)]
 
     async def bind():
@@ -359,7 +359,7 @@ def test_recorder_long_outage_headers_and_recovery(setup):
                              http=HTTP(), sleep=sleep, clock=lambda: now[0])
     asyncio.run(task.run())
     assert waits == [3, 6, 12, 24, 30, 60, 60, 60, 60, 3]
-    assert binds == [9] and not borrowed[7]
+    assert binds == [9] and len(refreshes) == 10
     assert len(store.rows("SELECT * FROM origin_stream_segments")) == 1
     row = store.row("SELECT * FROM origin_stream_sessions")
     assert row["reconnect_count"] == 10 and row["estimated_gap_sec"] == sum(waits[:-1])
@@ -421,7 +421,7 @@ def test_transport_fallback_renewal_and_faults(setup, ts, mode, monkeypatch):
         async def close(self):
             pass
 
-    async def refresh(borrow):
+    async def refresh():
         return [candidate(2), candidate(3, "hls"), candidate(3)]
 
     async def bind():
@@ -684,7 +684,7 @@ def test_reset_permission_full_then_recover(setup):
         async def close(self):
             pass
 
-    async def refresh(_):
+    async def refresh():
         return [candidate(3)]
 
     async def bind():

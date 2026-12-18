@@ -294,7 +294,7 @@ def test_current_database_reopens_and_preserves_legacy_directory(tmp_path):
 
     # 同版库重新打开后自动补表并保留旧目录不改名。
     raw_db = sqlite3.connect(db_path)
-    assert raw_db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 9
+    assert raw_db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 10
     raw_db.close()
 
     reopened = Store(db_path)
@@ -309,7 +309,7 @@ def test_current_database_reopens_and_preserves_legacy_directory(tmp_path):
         reopened.close()
 
 
-@pytest.mark.parametrize("version", [7, 8])
+@pytest.mark.parametrize("version", [7, 8, 9])
 def test_previous_database_is_rejected_without_modification(tmp_path, version):
     db_path = tmp_path / f"legacy_v{version}.sqlite3"
     with sqlite3.connect(db_path) as db:

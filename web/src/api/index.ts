@@ -35,10 +35,21 @@ export const api = {
   removeTarget: (targetId: string, requestId: string) => write('DELETE', `/api/targets/${id(targetId)}`, requestId),
   setAutoRecord: (targetId: string, autoRecord: boolean, requestId: string) =>
     write('PATCH', `/api/targets/${id(targetId)}`, requestId, { auto_record: autoRecord }),
+  setSimulatorEnabled: (targetId: string, simulatorEnabled: boolean, requestId: string) =>
+    write('PATCH', `/api/targets/${id(targetId)}`, requestId, { simulator_enabled: simulatorEnabled }),
+  setPriority: (targetId: string, priority: number, requestId: string) =>
+    write('PATCH', `/api/targets/${id(targetId)}`, requestId, { priority }),
+  setBoundVmindex: (targetId: string, boundVmindex: number | null, interruptCurrent: boolean, requestId: string) =>
+    write('PATCH', `/api/targets/${id(targetId)}`, requestId, {
+      bound_vmindex: boundVmindex,
+      ...(interruptCurrent ? { interrupt_current: true } : {}),
+    }),
   setCompanionEnabled: (targetId: string, companionEnabled: boolean, requestId: string) =>
     write('PATCH', `/api/targets/${id(targetId)}`, requestId, { companion_enabled: companionEnabled }),
   setInstanceEnabled: (vmindex: number, enabled: boolean, requestId: string) =>
     write('PATCH', `/api/instances/${vmindex}`, requestId, { enabled }),
+  setInstanceLoggedIn: (vmindex: number, douyinLoggedIn: boolean, requestId: string) =>
+    write('PATCH', `/api/instances/${vmindex}`, requestId, { douyin_logged_in: douyinLoggedIn }),
   record: (targetId: string, requestId: string) => write('POST', `/api/targets/${id(targetId)}/record`, requestId, {}),
   stopTarget: (targetId: string, sessionKey: string, requestId: string) =>
     write('POST', `/api/targets/${id(targetId)}/stop`, requestId, { session_key: sessionKey }),

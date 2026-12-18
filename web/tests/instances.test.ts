@@ -4,7 +4,7 @@ import { nextTick } from 'vue'
 import ElementPlus from 'element-plus'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { api } from '../src/api'
-import { refreshNow } from '../src/poller'
+import { connection, refreshNow } from '../src/poller'
 import type { Instance } from '../src/api/types'
 import {
   disableInstanceReason, disabledInstanceCount, hostPowerHint, visibleOverviewInstances,
@@ -110,5 +110,43 @@ describe('实例界面规则', () => {
     await new Promise((r) => setTimeout(r, 0))
     expect(instancesSpy).toHaveBeenCalledWith(expect.objectContaining({ status: 'booting' }))
     view.unmount()
+  })
+
+  it('实例页展示已登录抖音开关（忙碌时也可切换）及掉线自动取消提示', async () => {
+    connection.ok = true
+    connection.system = {
+      scheduler_running: true, discovered_instance_count: 1, service_state: 'running', last_tick_at: 1, server_time: 200,
+      service_version: 'test', api_version: 1, statistics_timezone: 'Asia/Shanghai', frontend_available: true,
+    }
+    vi.spyOn(api, 'system').mockResolvedValue(connection.system)
+    const busyLogged = inst({
+      vmindex: 7,
+      name: 'MuMu-7',
+      status: 'busy',
+      enabled: true,
+      job_id: 'j7',
+      douyin_logged_in: false,
+      login_expired_at: 200,
+      login_expired_reason: { code: 'emulator_account_expired', detail: null },
+    })
+    vi.spyOn(api, 'instances').mockResolvedValue({
+      items: [busyLogged], total: 1, limit: 50, offset: 0, generated_at: 200,
+    })
+    const toggleSpy = vi.spyOn(api, 'setInstanceLoggedIn').mockResolvedValue({ command_id: 'c7', status: 'succeeded' })
+    vi.spyOn(api, 'command').mockResolvedValue({
+      id: 'c7', request_id: 'r7', kind: 'instance', subject: '7', status: 'succeeded',
+      result: {}, error_code: null, message: null, created_at: 1, started_at: 1, finished_at: 1,
+    })
+    const view = mount(InstancesView, { global: { plugins: [ElementPlus], stubs: { RouterLink: true } } })
+    try {
+      await flushPromises()
+      expect(view.text()).toContain('抖音登录已失效，自动取消登录标记，请核查后重新开启')
+      const switches = view.findAll('.el-switch')
+      await switches[switches.length - 1].trigger('click')
+      await flushPromises()
+      expect(toggleSpy).toHaveBeenCalledWith(7, true, expect.any(String))
+    } finally {
+      view.unmount()
+    }
   })
 })

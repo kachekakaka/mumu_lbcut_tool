@@ -441,7 +441,7 @@ async def test_manager_shutdown_and_immediate_restart(setup, media, monkeypatch,
         reserve(store, key, [part])
         store.db.execute("UPDATE origin_stream_volumes SET io_attempts=2")
     runtime = SimpleNamespace(store=store)
-    manager = OriginStreamManager(runtime, None)
+    manager = OriginStreamManager(runtime)
     stop = asyncio.Event()
     active = threading.Event()
     manifests = []
@@ -477,7 +477,7 @@ async def test_manager_shutdown_and_immediate_restart(setup, media, monkeypatch,
         assert row["work_owner"] is row["candidate_identity"] is row["error_code"] is row["error_detail"] is None
         assert not Path(row["work_dir"]).exists() and not row["work_dir_used_bytes"]
     # 走产品启动对账及真实探测、封装和发布，不推进时钟或重置重试字段。
-    OriginStreamManager(runtime, None)._recover()
+    OriginStreamManager(runtime)._recover()
     assert await Finalization(store).step(key, False)
     row = volume(store)
     assert row["state"] == "published" and row["sources_cleaned"] and Path(row["file_path"]).exists()

@@ -24,15 +24,17 @@ async def test_four_writers_then_queue_and_promote(case):
     c.store.recording_root = c.root
     for i in range(5):
         rid = f"live-{i}"
-        target = c.store.add_target(rid, auto_record=False)
+        target = c.store.add_target(rid, auto_record=True)
+        with c.store.transaction() as db:
+            db.execute("UPDATE targets SET simulator_enabled=0 WHERE id=?", (target,))
         ledger.configure(c.store, target, enabled=True, min_tier=3, max_tier=3)
         observe_room(c.store, target, replace(room(number=str(1200+i)), web_rid=rid, anchor_uid=str(9001+i)), time.time())
     class Hold:
-        def __init__(self, *args):
+        def __init__(self, *args, **kwargs):
             pass
         async def run(self):
             await asyncio.Future()
-    manager = OriginStreamManager(c.runtime, None, recorder=Hold)
+    manager = OriginStreamManager(c.runtime, recorder=Hold)
     manager.finalization = Finalization(c.store)
     try:
         await manager.sync()
@@ -76,11 +78,11 @@ async def test_managed_reconnect_publish_and_dispatch(case, media, monkeypatch):
         if len(delays) < 8:
             return httpx.Response(503)
         return httpx.Response(200, stream=httpx.ByteStream(block))
-    def build(*args):
+    def build(*args, **kwargs):
         http = MediaHTTP()
         http.transport = httpx.MockTransport(response)
-        return Recorder(*args, http=http, sleep=retry, clock=lambda: clock[0])
-    manager = OriginStreamManager(c.runtime, None, recorder=build)
+        return Recorder(*args, **kwargs, http=http, sleep=retry, clock=lambda: clock[0])
+    manager = OriginStreamManager(c.runtime, recorder=build)
     task = asyncio.create_task(manager.run(c.stop))
     try:
         await asyncio.wait_for(recorded.wait(), 30)

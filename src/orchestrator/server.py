@@ -207,7 +207,7 @@ def create_app(config, runtime=None, *, platform=None, companion_transport=None)
     from src.orchestrator.companion_rooms_api import install_companion_rooms_api
     app.state.companion_manager = CompanionManager(runtime, transport=companion_transport)
     from src.origin_stream.manager import OriginStreamManager
-    app.state.origin_manager = OriginStreamManager(runtime, app.state.companion_manager.gate)
+    app.state.origin_manager = OriginStreamManager(runtime)
     install_api(app, runtime)
     install_companion_api(app, config, app.state.companion_manager)
     install_companion_rooms_api(app, runtime)

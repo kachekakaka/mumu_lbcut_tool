@@ -196,6 +196,7 @@ class Scheduler:
         self._force_refresh = False
         self._boots = {}
         self._boot_stop = threading.Event()
+        self._preempt_claims = {}
         self._waiting_exit = {}
         self._login_checks = {}
         self._admissions = {}
@@ -643,15 +644,19 @@ class Scheduler:
                         message=('主播在播，但身份标识未齐，等待重新查询后开录' if admission == 'target_identity_incomplete'
                                  else '身份信息已过期，等待重新查询后开录'), now=self.clock())
                     return
+                if not self.store._has_any_channel(db, t["id"]):
+                    self.store.complete_command(command_id, error_code="no_capture_channel_enabled",
+                        message="请至少开启模拟器录制、原始流录制或伴随采集中的一项后再开录", now=self.clock())
+                    return
                 db.execute("UPDATE targets SET record_session_key=session_key,suppressed_session=NULL,note=CASE WHEN note LIKE ? THEN NULL ELSE note END,attempts=0,retry_at=0,updated_at=?,control_revision=control_revision+1 WHERE id=?", (NEEDS_FIX + "%", self.clock(), t["id"]))
-                self.store._accept_recording(db, t["id"], self.clock())
+                self.store._accept_recording(db, t["id"], self.clock(), origin_request=True)
                 if active and active["status"] == "pending":
                     job_id = active["id"]
                     db.execute("UPDATE job_control_versions SET revision=(SELECT control_revision FROM targets WHERE id=?) WHERE job_id=?",
                                (t["id"], job_id))
                 else:
                     job_id = None
-            if not active:
+            if not active and t["simulator_enabled"]:
                 job_id = self.store.create_pending(t["id"], self.clock())
             self.store.complete_command(command_id, dict(target_id=t["id"], job_id=job_id,
                 outcome="queued" if job_id else "waiting"), now=self.clock())
@@ -754,16 +759,212 @@ class Scheduler:
                 elif (target["session_key"] != target["active_session"] or
                       (target["room_id"] and target["active_room"] and target["room_id"] != target["active_room"])):
                     self._stop_job(active, "live_session_changed")
+                elif not target["simulator_enabled"]:
+                    self._stop_job(active, "simulator_disabled")
                 continue
             if self._shutdown or self.test_ended or not target["enabled"]:
                 continue
             ready = (target["trusted_status"] == "live" and target["observed_status"] == "live"
+                     and bool(target["simulator_enabled"])
                      and self._identity_reason(target) is None
                      and (target["auto_record"] or (target["record_session_key"] and target["record_session_key"] == target["session_key"]))
                      and not (target["suppressed_session"] and target["suppressed_session"] == target["session_key"])
                      and not (target["note"] or "").startswith(NEEDS_FIX) and now >= target["retry_at"])
             if ready:
                 self.store.create_pending(target["id"], now)
+
+    def _set_pending_reason(self, job_id: str, reason: str | None):
+        with self.store.transaction() as db:
+            db.execute("UPDATE jobs SET error_reason=? WHERE id=? AND status='pending' AND error_reason IS NOT ?",
+                       (reason, job_id, reason))
+
+    def _claim_and_verify(self, job: dict, target: dict, vmindex: int, now: float) -> bool:
+        if not self.store.claim(job["id"], vmindex, now):
+            return False
+        if self.observations.dispatch("verify", target, job["id"]):
+            self._verifying[job["id"]] = True
+        return True
+
+    def _initiate_preempt(self, victim_job_id: str, victim_vm: int, waiter_job_id: str, now: float):
+        self._preempt_claims[victim_vm] = (waiter_job_id, now + 90.0)
+        self._stop_job(victim_job_id, "preempted")
+
+    @staticmethod
+    def _login_pref_rank(logged_in, high: bool) -> int:
+        return (0 if logged_in else 1) if high else (1 if logged_in else 0)
+
+    def _lock_busy(self, vm: int, job_id: str, now: float, unavailable: set[int]) -> bool | None:
+        if self.observer and vm != self.observer.vmindex:
+            return True
+        if vm in unavailable:
+            return True
+        try:
+            occupied = instance_priority.busy(vm)
+        except (OSError, ValueError):
+            if self.observer:
+                self._yield_test("无法核对共享实例锁")
+                return None
+            return False
+        if not occupied:
+            return False
+        if self.observer:
+            self._yield_test("共享实例已被其他进程占用")
+            return None
+        unavailable.add(vm)
+        instance_priority.demand(self.store, job_id, vm, now)
+        return True
+
+    def _first_available(self, items, vm_of, job_id: str, now: float, unavailable: set[int]):
+        """按既定顺序找第一台未被共享锁占用的候选，命中即停，避免误向无关实例写抢占需求。"""
+        for item in items:
+            busy_res = self._lock_busy(vm_of(item), job_id, now, unavailable)
+            if busy_res is None:
+                return None, True
+            if not busy_res:
+                return item, False
+        return None, False
+
+    def _dispatch_bound(self, job: dict, target: dict, bound_vm: int, priority: int, now: float, ctx: dict) -> bool:
+        """处理绑定固定实例的任务；返回 False 表示本轮需立即中止（如隔离测试让位）。"""
+        job_id = job["id"]
+        slot = ctx["inst_map"].get(bound_vm)
+        if not slot or slot["reason"] == "not_discovered":
+            self._set_pending_reason(job_id, "bound_instance_not_found")
+            return True
+        if slot["status"] == "reconcile":
+            self._set_pending_reason(job_id, "bound_instance_reconcile")
+            return True
+        if not slot["enabled"]:
+            self._set_pending_reason(job_id, "bound_instance_disabled")
+            return True
+        if bound_vm in ctx["claimed_vms"] or bound_vm in self._preempt_claims:
+            self._set_pending_reason(job_id, "bound_instance_busy")
+            return True
+        if slot["status"] == "idle" and not slot["job_id"]:
+            busy_res = self._lock_busy(bound_vm, job_id, now, ctx["unavailable"])
+            if busy_res is None:
+                return False
+            if not busy_res and self._claim_and_verify(job, target, bound_vm, now):
+                ctx["claimed_vms"].add(bound_vm)
+            return True
+        if slot["status"] == "booting":
+            self._set_pending_reason(job_id, None)
+            return True
+        if slot["status"] == "offline" and not slot["job_id"]:
+            if ctx["bootable"](bound_vm):
+                busy_res = self._lock_busy(bound_vm, job_id, now, ctx["unavailable"])
+                if busy_res is None:
+                    return False
+                if not busy_res:
+                    self._set_pending_reason(job_id, None)
+                    ctx["queue_boot"](bound_vm)
+            else:
+                # 处于开机失败冷却或外部占用等待中，不误报为绑定实例被他任务占用。
+                self._set_pending_reason(job_id, None)
+            return True
+        occ = ctx["active_by_vm"].get(bound_vm)
+        if occ and occ["status"] in ("starting", "running"):
+            occ_is_owner = occ["bound_vmindex"] is not None and int(occ["bound_vmindex"]) == bound_vm
+            if not occ_is_owner or priority < int(occ["priority"]):
+                self._initiate_preempt(occ["id"], bound_vm, job_id, now)
+                return True
+        self._set_pending_reason(job_id, "bound_instance_busy")
+        return True
+
+    def _dispatch_auto(self, job: dict, target: dict, priority: int, now: float, ctx: dict) -> bool:
+        """处理未绑定实例的自动分配任务；返回 False 表示本轮需立即中止。"""
+        job_id = job["id"]
+        high = priority in (0, 1)
+        inst_map = ctx["inst_map"]
+        bound_vms = ctx["bound_vms"]
+        pending_bound_vms = ctx["pending_bound_vms"]
+        claimed_vms = ctx["claimed_vms"]
+        unavailable = ctx["unavailable"]
+        bootable = ctx["bootable"]
+        find_victim = ctx["find_victim"]
+
+        idle_pool = [
+            slot for vm, slot in inst_map.items()
+            if slot["enabled"]
+            and slot["status"] == "idle"
+            and not slot["job_id"]
+            and vm not in claimed_vms
+            and vm not in pending_bound_vms
+            and vm not in self._preempt_claims
+            and (not self.observer or vm == self.observer.vmindex)
+        ]
+        idle_pool.sort(
+            key=lambda s: (
+                self._login_pref_rank(s["douyin_logged_in"], high),
+                1 if int(s["vmindex"]) in bound_vms else 0,
+                int(s["vmindex"]),
+            )
+        )
+
+        # 特等／一等先检查空闲已登录机，其次拉起已登录离线机或换出已登录机上的更低优非绑定任务，最后才落到非登录空机。
+        if high:
+            logged_idle = [s for s in idle_pool if s["douyin_logged_in"]]
+            best_logged, aborted = self._first_available(logged_idle, lambda s: int(s["vmindex"]), job_id, now, unavailable)
+            if aborted:
+                return False
+            if best_logged is not None:
+                chosen = int(best_logged["vmindex"])
+                if self._claim_and_verify(job, target, chosen, now):
+                    claimed_vms.add(chosen)
+                return True
+            logged_booting = any(
+                inst_map[vm]["douyin_logged_in"] and vm not in pending_bound_vms
+                for vm in ctx["booting_vms"]
+            )
+            logged_offline = sorted(
+                [vm for vm, slot in inst_map.items() if slot["douyin_logged_in"] and bootable(vm) and vm not in pending_bound_vms],
+                key=lambda vm: (1 if vm in bound_vms else 0, inst_map[vm]["boot_attempts"], vm),
+            )
+            best_logged_off, aborted = self._first_available(logged_offline, lambda vm: vm, job_id, now, unavailable)
+            if aborted:
+                return False
+            if logged_booting or best_logged_off is not None:
+                if best_logged_off is not None:
+                    ctx["queue_boot"](best_logged_off)
+                return True
+            if victim := find_victim(priority, logged_in_only=True, high_pref=True):
+                self._initiate_preempt(victim["id"], int(victim["vmindex"]), job_id, now)
+                return True
+            idle_pool = [s for s in idle_pool if not s["douyin_logged_in"]]
+
+        best_idle, aborted = self._first_available(idle_pool, lambda s: int(s["vmindex"]), job_id, now, unavailable)
+        if aborted:
+            return False
+        if best_idle is not None:
+            chosen = int(best_idle["vmindex"])
+            if self._claim_and_verify(job, target, chosen, now):
+                claimed_vms.add(chosen)
+            return True
+
+        # 无空闲可用实例时，有正在开机或可开机实例则先按需开机，不打断在录场次。
+        auto_booting = any(vm not in pending_bound_vms for vm in ctx["booting_vms"])
+        offline_pool = sorted(
+            [vm for vm in inst_map if bootable(vm) and vm not in pending_bound_vms],
+            key=lambda vm: (
+                self._login_pref_rank(inst_map[vm]["douyin_logged_in"], high),
+                1 if vm in bound_vms else 0,
+                inst_map[vm]["boot_attempts"],
+                vm,
+            ),
+        )
+        best_offline, aborted = self._first_available(offline_pool, lambda vm: vm, job_id, now, unavailable)
+        if aborted:
+            return False
+        if auto_booting or best_offline is not None:
+            if best_offline is not None:
+                ctx["queue_boot"](best_offline)
+            return True
+
+        # 全忙（无空机、无可开机且无正在开机实例），高优先级平滑抢占更低优先级非绑定任务。
+        if priority < 2:
+            if victim := find_victim(priority, logged_in_only=False, high_pref=high):
+                self._initiate_preempt(victim["id"], int(victim["vmindex"]), job_id, now)
+        return True
 
     def _dispatch(self):
         now = self.clock()
@@ -783,62 +984,145 @@ class Scheduler:
                     continue
                 if self.observations.dispatch("verify", target, job["id"]):
                     self._verifying[job["id"]] = True
-        unavailable = set()
-        for job in self.store.rows("SELECT * FROM jobs WHERE status='pending' ORDER BY created_at,rowid"):
-            target = self.store.row("SELECT * FROM targets WHERE id=?", (job["target_id"],))
-            reason = self._identity_reason(target)
+
+        # 热路径先查 pending，空闲时直接早退，避免每 0.1s 无谓扫描实例与活跃任务表。
+        pending_rows = self.store.rows(
+            """SELECT j.*, t.raw AS t_raw, t.priority, t.bound_vmindex, t.retry_at, t.enabled AS t_enabled,
+                      t.observed_status, t.observed_at, t.room_id AS t_room_id, t.anchor_uid AS t_anchor_uid,
+                      t.session_key AS t_session_key, t.simulator_enabled
+               FROM jobs j JOIN targets t ON t.id=j.target_id
+               WHERE j.status='pending'
+               ORDER BY t.priority ASC, j.created_at ASC, j.rowid ASC"""
+        )
+        if not pending_rows:
+            self._preempt_claims.clear()
+            return
+
+        ready_pending = []
+        for row in pending_rows:
+            if not row["t_enabled"] or not row["simulator_enabled"] or row["t_session_key"] != row["session_key"]:
+                continue
+            target_view = dict(
+                observed_status=row["observed_status"],
+                observed_at=row["observed_at"],
+                room_id=row["t_room_id"],
+                anchor_uid=row["t_anchor_uid"],
+            )
+            reason = self._identity_reason(target_view)
             if reason:
-                with self.store.transaction() as db:
-                    db.execute('UPDATE jobs SET error_reason=? WHERE id=?', (reason, job['id']))
+                self._set_pending_reason(row["id"], reason)
                 continue
-            if now < target["retry_at"]:
+            if now < row["retry_at"]:
                 continue
-            slots = self.store.rows("SELECT * FROM instances WHERE enabled=1 AND status='idle' AND job_id IS NULL ORDER BY vmindex")
-            for slot in slots:
-                vm = slot["vmindex"]
-                if self.observer and vm != self.observer.vmindex:
-                    continue
-                try:
-                    occupied = instance_priority.busy(vm)
-                except (OSError, ValueError):
-                    if self.observer:
-                        self._yield_test("无法核对共享实例锁")
-                        return
-                    occupied = False  # 由实际 Worker 明确上报目录权限错误。
-                if not occupied:
-                    break
-                if self.observer:
-                    self._yield_test("共享实例已被其他进程占用")
-                    return
-                unavailable.add(vm)
-                instance_priority.demand(self.store, job["id"], vm, now)
-            else:
-                break
-            if self.store.claim(job["id"], slot["vmindex"], now):
-                if self.observations.dispatch("verify", target, job["id"]):
-                    self._verifying[job["id"]] = True
-        if not self._boots:
-            pending = self.store.row("""SELECT j.id FROM jobs j JOIN targets t ON t.id=j.target_id
-                WHERE j.status='pending' AND t.retry_at<=? AND t.enabled=1 AND t.session_key=j.session_key
-                ORDER BY j.created_at,j.rowid LIMIT 1""", (now,))
-            if not pending:
+            ready_pending.append(row)
+
+        pending_ids = {r["id"] for r in pending_rows}
+        if not ready_pending:
+            for vm, (waiter_id, expires_at) in list(self._preempt_claims.items()):
+                if now >= expires_at or waiter_id not in pending_ids:
+                    self._preempt_claims.pop(vm, None)
+            return
+
+        all_instances = self.store.rows("SELECT * FROM instances ORDER BY vmindex")
+        inst_map = {int(r["vmindex"]): r for r in all_instances}
+        bound_vms = {
+            int(r["bound_vmindex"])
+            for r in self.store.rows("SELECT DISTINCT bound_vmindex FROM targets WHERE enabled=1 AND bound_vmindex IS NOT NULL")
+        }
+        active_by_vm = {
+            int(row["vmindex"]): row
+            for row in self.store.rows(
+                """SELECT j.*, t.priority, t.bound_vmindex, i.douyin_logged_in
+                   FROM jobs j JOIN targets t ON t.id=j.target_id
+                   LEFT JOIN instances i ON i.vmindex=j.vmindex
+                   WHERE j.vmindex IS NOT NULL AND j.status IN ('starting','running','stopping','needs_reconcile')"""
+            )
+        }
+
+        # 清理失效或已完成释放的抢占过渡预留。
+        for vm, (waiter_id, expires_at) in list(self._preempt_claims.items()):
+            occ = active_by_vm.get(vm)
+            if now >= expires_at or waiter_id not in pending_ids or not occ or occ["status"] != "stopping":
+                self._preempt_claims.pop(vm, None)
+
+        pending_bound_vms = {int(r["bound_vmindex"]) for r in ready_pending if r["bound_vmindex"] is not None}
+        claimed_vms: set[int] = set()
+        unavailable: set[int] = set()
+        boot_candidates: list[int] = []
+        booting_vms = {vm for vm, slot in inst_map.items() if slot["enabled"] and slot["status"] == "booting"}
+
+        def bootable_slot(vm: int) -> bool:
+            slot = inst_map.get(vm)
+            return bool(
+                slot
+                and slot["enabled"]
+                and slot["status"] == "offline"
+                and not slot["job_id"]
+                and slot["boot_retry_at"] <= now
+                and slot["reason"] in ("android_not_started", "launch_failed")
+                and vm not in unavailable
+                and (not self.observer or vm == self.observer.vmindex)
+            )
+
+        def queue_boot(vm: int):
+            if vm not in boot_candidates:
+                boot_candidates.append(vm)
+
+        def find_victim(priority: int, *, logged_in_only: bool = False, high_pref: bool = False) -> dict | None:
+            candidates = [
+                occ for vm, occ in active_by_vm.items()
+                if vm not in self._preempt_claims
+                and vm not in claimed_vms
+                and vm not in pending_bound_vms
+                and inst_map.get(vm, {}).get("enabled")
+                and (not logged_in_only or inst_map.get(vm, {}).get("douyin_logged_in"))
+                and occ["status"] in ("starting", "running")
+                and not (occ["bound_vmindex"] is not None and int(occ["bound_vmindex"]) == vm)
+                and priority < int(occ["priority"])
+            ]
+            if not candidates:
+                return None
+            return min(
+                candidates,
+                key=lambda r: (
+                    -int(r["priority"]),                                   # 优先抢最低优先级（二等先于一等）
+                    0 if int(r["vmindex"]) in bound_vms else 1,            # 同级优先让临时借用别家绑定机者退位
+                    0 if (high_pref and r["douyin_logged_in"]) else 1,     # 高等优先抢已登录机
+                    -(r["started_at"] if r["started_at"] is not None else r["created_at"]),  # 最晚开录先让位
+                    int(r["vmindex"]),
+                ),
+            )
+
+        ctx = dict(
+            inst_map=inst_map,
+            bound_vms=bound_vms,
+            active_by_vm=active_by_vm,
+            pending_bound_vms=pending_bound_vms,
+            claimed_vms=claimed_vms,
+            unavailable=unavailable,
+            booting_vms=booting_vms,
+            bootable=bootable_slot,
+            queue_boot=queue_boot,
+            find_victim=find_victim,
+        )
+
+        for job in ready_pending:
+            job_id = job["id"]
+            if any(waiter == job_id for waiter, _ in self._preempt_claims.values()):
+                continue
+            target = dict(id=job["target_id"], raw=job["t_raw"])
+            priority = int(job["priority"])
+            bound_vm = job["bound_vmindex"]
+            ok = (
+                self._dispatch_bound(job, target, int(bound_vm), priority, now, ctx)
+                if bound_vm is not None
+                else self._dispatch_auto(job, target, priority, now, ctx)
+            )
+            if not ok:
                 return
-            for slot in self.store.rows("""SELECT vmindex FROM instances WHERE enabled=1 AND status='offline'
-                    AND job_id IS NULL AND reason IN ('android_not_started','launch_failed') AND boot_retry_at<=?""",
-                    (now,)):
-                vm = slot["vmindex"]
-                try:
-                    if not instance_priority.busy(vm):
-                        continue
-                except (OSError, ValueError):
-                    unavailable.add(vm)
-                    continue
-                if self.observer:
-                    self._yield_test("共享实例已被其他进程占用")
-                    return
-                unavailable.add(vm)
-                instance_priority.demand(self.store, pending["id"], vm, now)
-            vmindex = self.store.claim_boot(now, max(60, self.scan_interval * 2), unavailable=unavailable)
+
+        if not self._boots and boot_candidates:
+            vmindex = self.store.claim_boot(now, unavailable=unavailable, preferred_vms=boot_candidates)
             if vmindex is not None:
                 if self.observer and (vmindex != self.observer.vmindex or not self._daily_ready(force=True)):
                     self.store.finish_boot(vmindex, False, now, cancelled=True)

@@ -13,7 +13,14 @@ from . import quality_decisions
 from .playback import finite_time, interrupted_playback
 
 ACTIVE_SQL = "('pending','starting','running','stopping','needs_reconcile')"
-TARGET_SQL = f"""SELECT t.*, COALESCE(cs.enabled,0) companion_enabled, j.id active_job_id,j.status active_job_status,
+TARGET_SQL = f"""SELECT t.*, COALESCE(cs.enabled,0) companion_enabled,
+ j.id active_job_id,j.status active_job_status,j.vmindex active_job_vmindex,j.error_reason active_job_error_reason,
+ bi.name bound_instance_name,
+ CASE WHEN t.bound_vmindex IS NULL THEN NULL
+      WHEN bi.vmindex IS NULL OR bi.reason='not_discovered' THEN 'not_discovered'
+      WHEN bi.status='reconcile' THEN 'reconcile'
+      WHEN bi.enabled=0 THEN 'disabled'
+      ELSE bi.status END bound_instance_status,
  COALESCE(os.enabled,0) origin_stream_enabled, COALESCE(os.min_tier,5) origin_stream_min_tier,
  COALESCE(os.max_tier,5) origin_stream_max_tier, o.state,o.actual_label,o.actual_resolution,
  o.reconnect_count,o.estimated_gap_sec,
@@ -30,6 +37,7 @@ TARGET_SQL = f"""SELECT t.*, COALESCE(cs.enabled,0) companion_enabled, j.id acti
       WHEN t.trusted_status='live' AND t.suppressed_session IS NOT t.session_key
       THEN (SELECT reason FROM recording_blocks WHERE target_id=t.id) END needs_fix_reason
  FROM targets t LEFT JOIN companion_settings cs ON cs.target_id=t.id
+ LEFT JOIN instances bi ON bi.vmindex=t.bound_vmindex
  LEFT JOIN origin_stream_settings os ON os.target_id=t.id
  LEFT JOIN origin_stream_sessions o ON o.target_id=t.id AND o.session_key=t.session_key
  LEFT JOIN jobs j ON j.target_id=t.id AND j.status IN {ACTIVE_SQL}"""
@@ -104,15 +112,17 @@ def fields(row, names):
 
 
 def target_object(row):
-    data = fields(row, "id,raw,nickname,created_at,updated_at,trusted_status,observed_status,observed_at,confirmed_at,auto_record,companion_enabled,room_id,anchor_uid,session_key,recording_intent,suppressed,needs_fix_reason,note,attempts,retry_at,is_retrying,last_failure_reason,active_job_id,active_job_status")
+    data = fields(row, "id,raw,nickname,created_at,updated_at,trusted_status,observed_status,observed_at,confirmed_at,auto_record,simulator_enabled,priority,bound_vmindex,bound_instance_name,bound_instance_status,companion_enabled,room_id,anchor_uid,session_key,recording_intent,suppressed,needs_fix_reason,note,attempts,retry_at,is_retrying,last_failure_reason,active_job_id,active_job_status,active_job_vmindex,active_job_error_reason")
     data.update(fields(row, "origin_stream_enabled,origin_stream_min_tier,origin_stream_max_tier"))
     data["origin_stream"] = fields(row, "state,actual_label,actual_resolution,volume_count,reconnect_count,estimated_gap_sec") if row["state"] else None
-    for key in ("auto_record", "companion_enabled", "origin_stream_enabled", "recording_intent", "suppressed", "is_retrying"):
+    for key in ("auto_record", "simulator_enabled", "companion_enabled", "origin_stream_enabled", "recording_intent", "suppressed", "is_retrying"):
         data[key] = bool(data[key])
+    data["priority"] = int(data["priority"])
     for key in ("observed_at", "confirmed_at"):
         data[key] = data[key] or None
     data["needs_fix_reason"] = reason_object(data["needs_fix_reason"], "target_invalid")
     data["last_failure_reason"] = reason_object(data["last_failure_reason"])
+    data["active_job_error_reason"] = reason_object(data["active_job_error_reason"])
     return data
 
 
@@ -360,8 +370,13 @@ class Queries:
         elif kind == "instances":
             sql = "SELECT i.*,j.target_id,t.nickname FROM instances i LEFT JOIN jobs j ON j.id=i.job_id LEFT JOIN targets t ON t.id=j.target_id"
             def instance_object(r):
-                data = dict(fields(r, "vmindex,name,status,enabled,job_id,updated_at,target_id,nickname"), reason=reason_object(r["reason"]))
+                data = dict(
+                    fields(r, "vmindex,name,status,enabled,douyin_logged_in,login_expired_at,job_id,updated_at,target_id,nickname"),
+                    reason=reason_object(r["reason"]),
+                    login_expired_reason=reason_object(r["login_expired_reason"]),
+                )
                 data["enabled"] = bool(data["enabled"])
+                data["douyin_logged_in"] = bool(data["douyin_logged_in"])
                 return data
             order, convert = "vmindex", instance_object
             if filters.get("status"):
@@ -588,6 +603,21 @@ class Queries:
                     attempts=None,
                     retry_at=None,
                     timestamp=c["updated_at"] or now,
+                ))
+            for inst in db.execute("SELECT vmindex,name,login_expired_at,login_expired_reason FROM instances WHERE login_expired_at IS NOT NULL"):
+                label = f"{inst['name']} (#{inst['vmindex']})" if inst["name"] else f"#{inst['vmindex']}"
+                alerts.append(dict(
+                    type="instance_login_expired",
+                    object_type="instance",
+                    target_id=None,
+                    nickname=label,
+                    target_raw=None,
+                    job_id=None,
+                    segment_index=None,
+                    reason=reason_object(inst["login_expired_reason"] or "emulator_account_expired"),
+                    attempts=None,
+                    retry_at=None,
+                    timestamp=inst["login_expired_at"],
                 ))
             alerts.sort(key=lambda a: (a["timestamp"], a["type"], a["target_id"] or "", a["job_id"] or "", a["segment_index"] or 0), reverse=True)
             return dict(instance_counts=instances, job_counts=jobs, recording_count=jobs["running"], pending_count=jobs["pending"], today_finished_segments=today,

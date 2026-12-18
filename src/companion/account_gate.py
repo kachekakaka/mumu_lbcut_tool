@@ -172,49 +172,6 @@ class AccountGate:
                 if not task.done():
                     task.cancel()
 
-    async def http_get_stream_enter(self, web_rid: str, *, budget=1.5, timeout=5.0):
-        """仅允许固定查房接口。繁忙、凭据失效或响应迟到均立退游客。"""
-        from src.mvp.room_resolver import _room_params, ROOM_ENTER_URL
-        from .protocol import signed_http
-        if self.is_credential_invalid or self.is_rate_limited or not self.credential_ready.is_set():
-            return None
-        acquired = False
-        try:
-            async with asyncio.timeout(budget):
-                value = await asyncio.to_thread(self.credential_store.peek_active_readonly)
-                if not value:
-                    return None
-                version, cookie = value
-                request = await asyncio.to_thread(signed_http, "/webcast/room/web/enter/", _room_params(web_rid), cookie)
-                if request.url.partition("?")[0] != ROOM_ENTER_URL:
-                    return None
-                interval = max(0, float(await asyncio.to_thread(self.min_interval_provider)))
-                while True:
-                    await self._lock.acquire()
-                    acquired = True
-                    if self.is_rate_limited or self.is_credential_invalid or version != self.credential_version:
-                        return None
-                    delay = 0 if self._last_request_mono is None else self._last_request_mono + interval - self.monotonic()
-                    if delay <= 0:
-                        break
-                    self._lock.release()
-                    acquired = False
-                    await self._sleep(max(delay, time.get_clock_info("monotonic").resolution))
-            self._last_request_mono = self.monotonic()
-            get = self.transport.stream_enter
-            async with asyncio.timeout(timeout):
-                response = await get(request, timeout=timeout)
-            if version != self.credential_version or self.is_credential_invalid:
-                return None
-            if response.status == 429:
-                self._cooldown_until_mono = max(self._cooldown_until_mono, self.monotonic() + parse_retry_after(response.headers))
-            return response.body if response.status == 200 else None
-        except Exception:
-            return None
-        finally:
-            if acquired:
-                self._lock.release()
-
     async def http_get(self, request: PreparedRequest, *, timeout: float = 10.0, version=None) -> HttpResponse:
         """取消在途请求时由上下文释放本房占用，保留已发请求的间隔与全局冷却。"""
         if version is None:

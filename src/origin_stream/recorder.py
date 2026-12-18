@@ -12,12 +12,15 @@ from src.mvp.room_resolver import LIVE_ORIGIN, USER_AGENT
 from . import MIB
 from .flv_segmenter import FlvSegmenter, InvalidStream, NoEntry
 from .hls_recorder import HlsSegmenter, playlist
-from .quality import media_url, ordered, LABELS
+from .quality import media_url, ordered, tier_rank, LABELS
 from .segments import KEY, SegmentWriter, fault
 from .space import can_record, error_code
 
 BACKOFF = (3, 6, 12, 24, 30, 60)
 IDLE_SECONDS = 30
+UPGRADE_CHECK_INTERVAL_SEC = 5.0
+UPGRADE_MIN_STABLE_SEC = 10.0
+UPGRADE_FAIL_COOLDOWN_SEC = 120.0
 logger = logging.getLogger(__name__)
 
 
@@ -26,6 +29,18 @@ class DiskStopped(Exception):
 
 
 class LiveIdleTimeout(TimeoutError):
+    pass
+
+
+class UpgradeStream(Exception):
+    """常规游客查房发现更优清晰度时触发平滑切段升档。"""
+    def __init__(self, candidates):
+        super().__init__("upgrade_stream")
+        self.candidates = candidates
+
+
+class SessionClosed(Exception):
+    """会话已结束、停录或关闭原始流开关，平滑退出拉流循环。"""
     pass
 
 
@@ -81,17 +96,60 @@ async def _disk_call(func, *args):
 
 
 class Recorder:
-    def __init__(self, store, session, live, refresh, first_media, defer, *, http=None,
-                 sleep=asyncio.sleep, clock=time.monotonic):
+    def __init__(self, store, session, live, refresh, first_media, defer, *, peek=None, http=None,
+                 sleep=asyncio.sleep, clock=time.monotonic,
+                 upgrade_check_sec=UPGRADE_CHECK_INTERVAL_SEC,
+                 upgrade_stable_sec=UPGRADE_MIN_STABLE_SEC,
+                 upgrade_cooldown_sec=UPGRADE_FAIL_COOLDOWN_SEC):
         self.store, self.session = store, session
         self.key = session["target_id"], session["session_key"]
         self.live, self.refresh, self.first_media, self.defer = live, refresh, first_media, defer
+        self.peek = peek
         self.http, self.sleep, self.clock = http or MediaHTTP(), sleep, clock
+        self.upgrade_check_sec = upgrade_check_sec
+        self.upgrade_stable_sec = upgrade_stable_sec
+        self.upgrade_cooldown_sec = upgrade_cooldown_sec
         self.failures = 0
         self.gap_start = self.clock()
         self.last_media = None
         self.next_space_check = 0
         self.since_check = 0
+        self._upgrade_cooldowns = {}
+        self._last_peek_key = None
+        self._next_upgrade_check = 0.0
+
+    def _filter_cooldown(self, rows, now):
+        return [
+            item for item in rows
+            if self._upgrade_cooldowns.get((item.get("tier"), item.get("protocol")), 0.0) <= now
+        ]
+
+    def _mark_upgrade_cooldown(self, item, upgrading):
+        if upgrading and self.last_media is None:
+            self._upgrade_cooldowns[(item["tier"], item["protocol"])] = self.clock() + self.upgrade_cooldown_sec
+
+    def _eligible_upgrade(self, current_candidate):
+        if self.peek is None or self.last_media is None:
+            return None
+        now = self.clock()
+        if now - self.started < self.upgrade_stable_sec or now < self._next_upgrade_check:
+            return None
+        self._next_upgrade_check = now + self.upgrade_check_sec
+        peeked = self.peek()
+        if peeked is None:
+            raise SessionClosed()
+        stamp, rows = peeked
+        min_tier = self.session["target_min_tier"]
+        max_tier = self.session["target_max_tier"]
+        peek_key = (stamp, min_tier, max_tier)
+        if not stamp or peek_key == self._last_peek_key:
+            return None
+        self._last_peek_key = peek_key
+        current_rank = tier_rank(current_candidate, min_tier, max_tier)
+        ranked = ordered(self._filter_cooldown(rows, now), min_tier, max_tier)
+        if ranked and tier_rank(ranked[0], min_tier, max_tier) < current_rank:
+            return ranked
+        return None
 
     async def check_space(self):
         now = self.clock()
@@ -147,6 +205,8 @@ class Recorder:
                     await self.progress(candidate, writer.written - before, media)
                     if parser.closed:
                         raise NoEntry()
+                    if better := self._eligible_upgrade(candidate):
+                        raise UpgradeStream(better)
                     self._deadline()
                 parser.finish()
         finally:
@@ -169,6 +229,8 @@ class Recorder:
                     await self.progress(candidate, len(data), block.media)
                     if block.forced:
                         raise NoEntry()
+                    if better := self._eligible_upgrade(candidate):
+                        raise UpgradeStream(better)
             if "#EXT-X-ENDLIST" in listing:
                 return
             await self.sleep(1)
@@ -190,25 +252,47 @@ class Recorder:
             await _disk_call(writer.close)
 
     async def run(self):
+        pending_candidates = None
         try:
             while self.live():
                 await self.check_space()
                 reason = "no_stream"
-                try:
-                    candidates = await self.refresh(self.failures < len(BACKOFF) or self.failures % 5 == 0)
-                except (httpx.HTTPError, TimeoutError, OSError, ValueError):
-                    candidates = []
-                for item in ordered(candidates, self.session["target_min_tier"], self.session["target_max_tier"]):
+                upgraded = False
+                if pending_candidates is not None:
+                    if self.peek is not None and self.peek() is None:
+                        return
+                    ranked_items = pending_candidates
+                    pending_candidates = None
+                    upgrading = True
+                else:
+                    upgrading = False
+                    try:
+                        candidates = await self.refresh()
+                    except (httpx.HTTPError, TimeoutError, OSError, ValueError):
+                        candidates = []
+                    eligible = self._filter_cooldown(candidates, self.clock())
+                    ranked_items = ordered(eligible or candidates, self.session["target_min_tier"], self.session["target_max_tier"])
+                for item in ranked_items:
                     if not self.live():
                         return
                     try:
                         await self.attempt(item)
                         reason = "eof"
+                    except SessionClosed:
+                        return
+                    except UpgradeStream as up:
+                        pending_candidates = up.candidates
+                        upgraded = True
+                        break
                     except NoEntry:
                         reason = "forced_cut_no_entry"
+                        self._mark_upgrade_cooldown(item, upgrading)
+                        if upgrading and self.last_media is None:
+                            continue
                         break
                     except (httpx.HTTPError, TimeoutError, ValueError) as exc:
                         reason = type(exc).__name__
+                        self._mark_upgrade_cooldown(item, upgrading)
                     except OSError as exc:
                         reason = type(exc).__name__
                         if error_code(exc) == "disk_full":
@@ -217,10 +301,16 @@ class Recorder:
                             self.next_space_check = 0
                             await self.check_space()
                             break
+                        self._mark_upgrade_cooldown(item, upgrading)
                     if self.last_media is not None:
                         break
                 if not self.live():
                     return
+                if upgraded:
+                    if self.last_media is not None:
+                        self.gap_start = self.last_media
+                        self.last_media = None
+                    continue
                 if self.last_media is not None:
                     self.gap_start = self.last_media
                     self.last_media = None

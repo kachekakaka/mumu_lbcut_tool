@@ -29,9 +29,9 @@ from src.origin_stream.manager import OriginStreamManager, bind_directory
 def setup_case(c, *, companion=False, include=True, auto=False, enabled=True, authorize=True):
     c.store.recording_root = c.root
     c.store.merge_grace_sec = lambda: 0
-    c.manager = OriginStreamManager(c.runtime, None)
+    c.manager = OriginStreamManager(c.runtime)
     with c.store.transaction() as db:
-        db.execute("UPDATE targets SET auto_record=?", (int(auto),))
+        db.execute("UPDATE targets SET auto_record=1,simulator_enabled=?", (int(auto),))
         if companion:
             db.execute("INSERT INTO companion_settings VALUES(?,1,?)", (c.target, STARTED))
     if authorize:
@@ -84,7 +84,7 @@ async def publish(c):
 
 def add_sim(c, valid_media, stamp=STARTED):
     with c.store.transaction() as db:
-        db.execute("UPDATE targets SET auto_record=1")
+        db.execute("UPDATE targets SET auto_record=1,simulator_enabled=1")
     job = add_job(c.store, c.target, room(), stamp)
     path = capture(c.store, job, c.root, first_media=stamp+2) / "part_000001.mp4"
     shutil.copyfile(valid_media, path)
@@ -210,7 +210,7 @@ def test_disabled_finished_origin_is_untouched_on_simulator_reopen(case):
     old = origin(c)
     assert old["state"] == "finished"
     with c.store.transaction() as db:
-        db.execute("UPDATE targets SET auto_record=1")
+        db.execute("UPDATE targets SET auto_record=1, simulator_enabled=1")
     live(c, STARTED+100)
     assert c.store.create_pending(c.target, STARTED+101)
     assert origin(c) == old
@@ -284,9 +284,11 @@ async def test_local_settings_and_sanitized_projection(case):
     body = dict(enabled=True, min_tier=2, max_tier=3)
     async with local(c) as client:
         assert (await client.get(url)).json() == dict(enabled=False, min_tier=5, max_tier=5)
-        for headers in ({"x-forwarded-for": "127.0.0.1"}, {"origin":"http://bad"}, {"host":"lan"}):
-            for response in (await client.get(url, headers=headers), await client.post(url, headers=headers, json=body)):
-                assert response.status_code == 403 and response.headers["cache-control"] == "no-store"
+        # 原始流已彻底纯游客，局域网与本机同权读写；但凭据等本机伴随接口仍严格 403
+        for headers in ({"origin": "http://192.168.1.9:8000", "host": "192.168.1.9:8000"}, {"host": "lan"}):
+            resp = await client.get(url, headers=headers)
+            assert resp.status_code == 200 and resp.headers["cache-control"] == "no-store"
+            assert (await client.get("/api/local/companion/settings", headers=headers)).status_code == 403
         for patch in (dict(enabled=1), dict(max_tier=6), dict(min_tier=0), dict(min_tier=True), dict(min_tier=4)):
             response = await client.post(url, json={**body, **patch})
             assert response.status_code == 422 and response.headers["cache-control"] == "no-store"

@@ -898,7 +898,7 @@ class CompanionManager:
         for r in rows:
             suppressed = r["suppressed_session"] == r["session_key"]
             needs_fix = (r["note"] or "").startswith("needs_fix: ")
-            if suppressed or needs_fix or not (r["auto_record"] or r["record_session_key"] == r["session_key"] or r["origin_enabled"]):
+            if suppressed or needs_fix or not (r["auto_record"] or r["record_session_key"] == r["session_key"]):
                 continue
             key = (r["target_id"], r["session_key"])
             root = Path(r["session_root"]).resolve() if r["session_root"] else default_root
@@ -956,13 +956,16 @@ class CompanionManager:
                 switch = await asyncio.to_thread(self.store.row, """SELECT cs.enabled,cs.updated_at,
                     t.enabled AND t.session_key=? AND t.room_id=? AND t.anchor_uid=?
                         AND t.suppressed_session IS NOT t.session_key AND t.trusted_status='live' AS same_live,
+                    t.suppressed_session = ? AS manual_suppressed,
                     EXISTS (SELECT 1 FROM isolated_test WHERE ended IS NOT NULL) AS yielded
                     FROM companion_settings cs JOIN targets t ON t.id=cs.target_id WHERE t.id=?""",
-                    (key[1], runner.spec.room_id, runner.spec.anchor_uid, key[0]))
-                if not switch or not switch["enabled"] or switch["yielded"]:
+                    (key[1], runner.spec.room_id, runner.spec.anchor_uid, key[1], key[0]))
+                if not switch or not switch["enabled"] or switch["yielded"] or switch["manual_suppressed"]:
                     runner.manual_disabled = True
                     if switch and switch["yielded"]:
                         runner.capture_end_reason = "test_yielded"
+                    elif switch and switch["manual_suppressed"]:
+                        runner.capture_end_reason = "manual_stop"
                     elif (switch and switch["same_live"] and not switch["enabled"]
                           and switch["updated_at"] >= runner.writer.started_at):
                         runner.capture_end_reason = "manual_disabled"

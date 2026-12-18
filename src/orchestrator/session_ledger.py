@@ -44,7 +44,8 @@ CREATE TABLE IF NOT EXISTS session_end_times (
 );
 CREATE TABLE IF NOT EXISTS session_reopens (
  target_id TEXT NOT NULL, session_key TEXT NOT NULL, reopened_at REAL NOT NULL, short_break INTEGER NOT NULL,
- reopened_count INTEGER NOT NULL, PRIMARY KEY(target_id, session_key)
+ reopened_count INTEGER NOT NULL, unresumed_preempt INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(target_id, session_key)
 );
 CREATE TABLE IF NOT EXISTS target_session_identity (
  target_id TEXT PRIMARY KEY, anchor_uid TEXT NOT NULL, room_id TEXT NOT NULL
@@ -208,14 +209,24 @@ def gather_evidence(db, session, *, selection=False, posting=True):
     if posting and not selection and not session["arrangement_id"] and (reason := manual_reason(db, session)):
         issues.append(reason)
     previous = None
+    effective_jobs = []
+    saw_preempt = False
     for job in jobs:
         job_id = job['id']
         segments = list(db.execute("SELECT * FROM segments WHERE job_id=? ORDER BY segment_index", (job_id,)))
         if not segments and job['status'] == 'cancelled' and (posting or db.execute(
                 f"SELECT 1 FROM jobs j WHERE id=? AND {baidu_ledger.EMPTY_CANCEL}", (job_id,)).fetchone()):
             continue
+        if job["stop_reason"] in ("preempted", "rebind_switch"):
+            saw_preempt = True
+            if not segments and job["exit_code"] == 0 and job["status"] in ("finished", "finished_with_warnings", "cancelled"):
+                continue
+            if job["status"] not in ("finished", "finished_with_warnings") or job["exit_code"] != 0:
+                issues.append(f"任务 {job_id} 抢占或换机停录异常退出")
+        effective_jobs.append(job)
+        allowed_stop = job["stop_reason"] in ("anchor_offline", "preempted", "rebind_switch")
         if not posting and (job["status"] not in ("finished", "finished_with_warnings") or not job["ended_at"]
-                            or job["stop_reason"] != "anchor_offline" or job["exit_code"] != 0 or not segments
+                            or not allowed_stop or job["exit_code"] != 0 or not segments
                             or job["room_id"] != session["room_id"]
                             or job["recording_root"] != session["recording_root"]):
             issues.append(f"任务 {job_id} 未核实自然下播、退出或录像归属")
@@ -291,8 +302,15 @@ def gather_evidence(db, session, *, selection=False, posting=True):
                             'archive_state':clip['archive_state'], 'blocked':blocked})
             if backup:
                 clips[-1].update(backup)
+    reopen_row = db.execute(
+        "SELECT unresumed_preempt FROM session_reopens WHERE target_id=? AND session_key=?",
+        (session["target_id"], session["session_key"]),
+    ).fetchone()
+    unresumed_prior_round = bool(reopen_row and reopen_row["unresumed_preempt"])
     if not clips:
         issues.append('本场没有正式成片')
+    elif unresumed_prior_round or (saw_preempt and (not effective_jobs or effective_jobs[-1]["stop_reason"] != "anchor_offline")):
+        issues.append("本场因抢占或换机中断后未续录至自然下播，请人工核对")
     numbers = [c["session_index"] for c in clips]
     if any(n is not None for n in numbers) and (any(type(n) is not int or n < 1 for n in numbers)
             or numbers != list(range(numbers[0],numbers[0]+len(numbers)))):
@@ -317,14 +335,17 @@ def prior_order(db, session):
         (session["target_id"], session["anchor_uid"], session["room_id"])).fetchone()
 
 
-def record_reopen(db, key, now):
+def record_reopen(db, key, now, *, unresumed_preempt=False):
     # 短断只作事实记录。等待为零时投稿立即核对，短断仍以五分钟为界。
     db.execute("""INSERT INTO session_reopens
-        SELECT target_id,session_key,?,COALESCE(? < ended_at+COALESCE(NULLIF(grace_sec,0),300),0),1
+        (target_id,session_key,reopened_at,short_break,reopened_count,unresumed_preempt)
+        SELECT target_id,session_key,?,COALESCE(? < ended_at+COALESCE(NULLIF(grace_sec,0),300),0),1,?
         FROM recording_sessions LEFT JOIN session_end_times USING(target_id,session_key)
         WHERE target_id=? AND session_key=? AND (ended_at IS NOT NULL OR close_reason IS NOT NULL)
         ON CONFLICT(target_id,session_key) DO UPDATE SET reopened_at=excluded.reopened_at,
-            short_break=excluded.short_break,reopened_count=reopened_count+1""", (now, now, *key))
+            short_break=excluded.short_break,reopened_count=reopened_count+1,
+            unresumed_preempt=MAX(session_reopens.unresumed_preempt,excluded.unresumed_preempt)""",
+        (now, now, int(unresumed_preempt), *key))
 
 
 def reopen(db, key, now, *, scan=30):
@@ -332,9 +353,12 @@ def reopen(db, key, now, *, scan=30):
     if not session or session["arrangement_id"] or (not session["close_reason"] and not db.execute(
             "SELECT 1 FROM session_end_times WHERE target_id=? AND session_key=?", key).fetchone()):
         return
+    last_job = db.execute(f"""SELECT stop_reason FROM jobs j WHERE j.target_id=? AND j.session_key=?
+        AND NOT {baidu_ledger.EMPTY_CANCEL} ORDER BY j.created_at DESC,j.rowid DESC LIMIT 1""", key).fetchone()
+    unresumed = bool(last_job and last_job["stop_reason"] in ("preempted", "rebind_switch"))
     invalidate_check(db, key)
     baidu_ledger.reopened(db, key, now, scan)
-    record_reopen(db, key, now)
+    record_reopen(db, key, now, unresumed_preempt=unresumed)
     db.execute("DELETE FROM session_end_times WHERE target_id=? AND session_key=?", key)
     db.execute("DELETE FROM session_merge_windows WHERE target_id=? AND session_key=?", key)
     db.execute("DELETE FROM session_changes WHERE target_id=? AND session_key=?", key)
@@ -373,10 +397,13 @@ def promote_merge_window(db, target_id, session_key, *, now=None):
 
 def close_session(db, target_id, session_key, reason=None, *, now=None, merge_grace_sec=300, new_archive=False):
     key = (target_id, session_key)
-    if reason in ("anchor_offline", "live_session_changed", "test_yielded", "target_removed"):
-        db.execute("""UPDATE origin_stream_sessions SET state='finalizing',updated_at=?
+    if reason in ("anchor_offline", "live_session_changed", "test_yielded", "target_removed", "manual_stop"):
+        stopped_origin = db.execute("""UPDATE origin_stream_sessions SET state='finalizing',updated_at=?
             WHERE target_id=? AND session_key=? AND state IN ('recording','queued')""",
-            (time.time() if now is None else now, *key))
+            (time.time() if now is None else now, *key)).rowcount
+        if reason == "manual_stop" and stopped_origin:
+            from src.origin_stream.segments import fault
+            fault(db, key, "stopped_by_user")
     if reason:
         saved = db.execute("""UPDATE recording_sessions SET
             close_reason=CASE WHEN ?='manual_stop' THEN ? ELSE COALESCE(close_reason,?) END,

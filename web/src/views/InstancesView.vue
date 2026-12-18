@@ -43,6 +43,17 @@ function toggleEnabled(row: Instance) {
   )
   return false
 }
+
+function toggleLoggedIn(row: Instance) {
+  const next = !row.douyin_logged_in
+  ops.start(
+    'instance',
+    String(row.vmindex),
+    `${next ? '标记已登录抖音' : '取消已登录抖音'}：#${row.vmindex} ${row.name || ''}`.trim(),
+    (key) => api.setInstanceLoggedIn(row.vmindex, next, key),
+  )
+  return false
+}
 </script>
 
 <template>
@@ -79,6 +90,17 @@ function toggleEnabled(row: Instance) {
           </el-tooltip>
         </template>
       </el-table-column>
+      <el-table-column label="已登录抖音" width="100">
+        <template #default="{ row }">
+          <el-switch
+            :model-value="Boolean(row.douyin_logged_in)"
+            :loading="ops.busy(String(row.vmindex), 'instance')"
+            :disabled="!canControl"
+            aria-label="已登录抖音"
+            :before-change="() => toggleLoggedIn(row)"
+          />
+        </template>
+      </el-table-column>
       <el-table-column label="状态" min-width="150">
         <template #default="{ row }">
           <template v-if="row.enabled || row.status === 'reconcile'">
@@ -97,8 +119,13 @@ function toggleEnabled(row: Instance) {
           <span v-else>—</span>
         </template>
       </el-table-column>
-      <el-table-column label="原因" min-width="130">
-        <template #default="{ row }">{{ instanceReasonLabel(row.reason) }}</template>
+      <el-table-column label="原因" min-width="180">
+        <template #default="{ row }">
+          <div v-if="row.login_expired_at">
+            <el-tag type="warning" size="small">抖音登录已失效，自动取消登录标记，请核查后重新开启</el-tag>
+          </div>
+          <span v-if="row.reason || !row.login_expired_at">{{ instanceReasonLabel(row.reason) }}</span>
+        </template>
       </el-table-column>
       <el-table-column label="状态更新时间" min-width="130">
         <template #default="{ row }">{{ fmtTime(row.updated_at) }}</template>

@@ -5,10 +5,8 @@ import logging
 from pathlib import Path
 import time
 
-from src.mvp.room_resolver import _user_id
 from src.orchestrator import recording_archive, baidu_ledger
 from .finalization import Finalization, recover
-from .quality import extract_candidates
 from .recorder import Recorder, _disk_call
 from .segments import KEY, fault
 
@@ -39,19 +37,9 @@ def bind_directory(store, session):
     session["directory"] = str(directory)
 
 
-def _borrowed(raw, session):
-    payload = json.loads(raw)
-    room = payload["data"]["data"][0]
-    if (payload.get("status_code") != 0 or str(room.get("status")) != "2"
-            or str(room.get("id_str") or room.get("id")) != session["room_id"]
-            or _user_id(room.get("owner") or payload["data"].get("user")) != session["anchor_uid"]):
-        return []
-    return extract_candidates(room.get("stream_url"))
-
-
 class OriginStreamManager:
-    def __init__(self, runtime, gate, *, capacity=4, recorder=Recorder):
-        self.runtime, self.gate = runtime, gate
+    def __init__(self, runtime, *, capacity=4, recorder=Recorder):
+        self.runtime = runtime
         self.capacity, self.recorder = capacity, recorder
         self.writers = {}
         self.finalization = None
@@ -74,7 +62,13 @@ class OriginStreamManager:
             session.update(target_min_tier=row["min_tier"], target_max_tier=row["max_tier"])
         return bool(row) and not self.closing
 
-    async def candidates(self, session, borrow):
+    def peek_candidates(self, session):
+        """只读内存查房缓存并同步当前清晰度配置与会话有效性，不发额外网络请求。"""
+        if not self._current(session):
+            return None
+        return self.store.origin_cache.get(session)
+
+    async def candidates(self, session):
         cache = self.store.origin_cache
         if not self._current(session):
             return []
@@ -90,21 +84,7 @@ class OriginStreamManager:
         if not self._current(session) or not stamp or time.time() - stamp > 60:
             return []
         session["last_query"] = stamp
-        if borrow and self.gate is not None and not any(r["tier"] == session["target_max_tier"] for r in rows):
-            raw = await self.gate.http_get_stream_enter(session["web_rid"])
-            if not self._current(session):
-                return []
-            latest, new = cache.get(session)
-            if stamp != latest:
-                return new
-            if raw:
-                try:
-                    extra = _borrowed(raw, session)
-                    seen = {r["url"] for r in extra}
-                    return extra + [r for r in rows if r["url"] not in seen]
-                except (ValueError, LookupError, TypeError, AttributeError):
-                    pass
-        return rows
+        return list(rows)
 
     async def _record(self, session):
         key = _key(session)
@@ -118,8 +98,15 @@ class OriginStreamManager:
             while self._current(session):
                 try:
                     await asyncio.to_thread(Path(session["recording_root"]).mkdir, parents=True, exist_ok=True)
-                    task = self.recorder(self.store, session, lambda: not self.closing,
-                                         lambda borrow: self.candidates(session, borrow), bind, self.finalization.defer)
+                    task = self.recorder(
+                        self.store,
+                        session,
+                        lambda: not self.closing,
+                        lambda: self.candidates(session),
+                        bind,
+                        self.finalization.defer,
+                        peek=lambda: self.peek_candidates(session),
+                    )
                     await task.run()
                     break
                 except Exception as exc:

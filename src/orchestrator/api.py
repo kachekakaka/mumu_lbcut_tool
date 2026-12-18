@@ -38,17 +38,35 @@ class Add(StrictModel):
 
 class Update(StrictModel):
     auto_record: StrictBool | None = None
+    simulator_enabled: StrictBool | None = None
     companion_enabled: StrictBool | None = None
+    priority: Annotated[int, Field(strict=True, ge=0, le=2)] | None = None
+    bound_vmindex: Annotated[int, Field(strict=True, ge=0)] | None = None
+    interrupt_current: StrictBool = False
 
     @model_validator(mode="after")
     def at_least_one(self):
-        if self.auto_record is None and self.companion_enabled is None:
+        has_bound = "bound_vmindex" in self.model_fields_set
+        if (
+            self.auto_record is None
+            and self.simulator_enabled is None
+            and self.companion_enabled is None
+            and self.priority is None
+            and not has_bound
+        ):
             raise ValueError("至少提供一个待更新字段")
         return self
 
 
 class InstanceUpdate(StrictModel):
-    enabled: StrictBool
+    enabled: StrictBool | None = None
+    douyin_logged_in: StrictBool | None = None
+
+    @model_validator(mode="after")
+    def at_least_one(self):
+        if self.enabled is None and self.douyin_logged_in is None:
+            raise ValueError("至少提供一个待更新字段")
+        return self
 
 
 class DiagnosticSetting(StrictModel):
@@ -132,6 +150,9 @@ class InstanceResponse(StrictModel):
     name: str
     status: str
     enabled: bool
+    douyin_logged_in: bool = False
+    login_expired_at: float | None = None
+    login_expired_reason: ReasonResponse | None = None
     job_id: str | None
     reason: ReasonResponse | None
     updated_at: float
@@ -159,6 +180,11 @@ class TargetResponse(StrictModel):
     observed_at: float | None
     confirmed_at: float | None
     auto_record: bool
+    simulator_enabled: bool = True
+    priority: int = 2
+    bound_vmindex: int | None = None
+    bound_instance_name: str | None = None
+    bound_instance_status: str | None = None
     companion_enabled: bool = False
     origin_stream_enabled: bool
     origin_stream_min_tier: int
@@ -177,6 +203,8 @@ class TargetResponse(StrictModel):
     last_failure_reason: ReasonResponse | None
     active_job_id: str | None
     active_job_status: str | None
+    active_job_vmindex: int | None = None
+    active_job_error_reason: ReasonResponse | None = None
 
 
 class RecoveryContextResponse(StrictModel):
@@ -473,17 +501,18 @@ def install_api(app: FastAPI, runtime):
     @router.patch("/targets/{key}")
     def update(key: str, body: Update, request: Request, idempotency_key: str | None = Header(default=None)):
         parameters(request, Empty)
-        payload = body.model_dump(exclude_none=True)
+        raw = body.model_dump(include=body.model_fields_set)
+        payload = {k: v for k, v in raw.items() if k == "bound_vmindex" or v is not None}
         resp = submit("update", key, payload, idempotency_key)
         manager = getattr(app.state, "companion_manager", None)
-        if manager is not None and "companion_enabled" in payload:
+        if manager is not None and ("companion_enabled" in payload or "auto_record" in payload):
             manager.wake()
         return resp
 
     @router.patch("/instances/{vmindex}")
     def update_instance(vmindex: Annotated[int, Path(ge=0)], body: InstanceUpdate, request: Request, idempotency_key: str | None = Header(default=None)):
         parameters(request, Empty)
-        return submit("instance", str(vmindex), body.model_dump(), idempotency_key)
+        return submit("instance", str(vmindex), body.model_dump(exclude_none=True), idempotency_key)
 
     @router.delete("/targets/{key}")
     def remove(key: str, request: Request, body: Empty | None = Body(default=None), idempotency_key: str | None = Header(default=None)):
@@ -493,12 +522,20 @@ def install_api(app: FastAPI, runtime):
     @router.post("/targets/{key}/record")
     def record(key: str, request: Request, body: Empty | None = Body(default=None), idempotency_key: str | None = Header(default=None)):
         parameters(request, Empty)
-        return submit("record", key, {}, idempotency_key)
+        resp = submit("record", key, {}, idempotency_key)
+        manager = getattr(app.state, "companion_manager", None)
+        if manager is not None:
+            manager.wake()
+        return resp
 
     @router.post("/targets/{key}/stop")
     def stop_target(key: str, body: StopTarget, request: Request, idempotency_key: str | None = Header(default=None)):
         parameters(request, Empty)
-        return submit("stop_target", key, body.model_dump(), idempotency_key)
+        resp = submit("stop_target", key, body.model_dump(), idempotency_key)
+        manager = getattr(app.state, "companion_manager", None)
+        if manager is not None:
+            manager.wake()
+        return resp
 
     @router.post("/jobs/{key}/stop")
     def stop(key: str, request: Request, body: Empty | None = Body(default=None), idempotency_key: str | None = Header(default=None)):

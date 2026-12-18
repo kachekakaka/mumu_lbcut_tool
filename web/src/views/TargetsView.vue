@@ -3,9 +3,9 @@ import { computed, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
-import type { Target } from '../api/types'
+import type { Instance, Target } from '../api/types'
 import { fmtClock, fmtTime } from '../format'
-import { jobStatusLabel, jobStatusType, reasonLabel, TRUSTED_STATUS, trustedStatusLabel, trustedStatusType } from '../labels'
+import { jobStatusLabel, jobStatusType, PRIORITY_LABELS, priorityLabel, reasonLabel, TRUSTED_STATUS, trustedStatusLabel, trustedStatusType } from '../labels'
 import { boolParam, PAGE_SIZES, usePager } from '../pager'
 import { canControl, connection, refreshNow, usePageLoader } from '../poller'
 import { ops } from '../operations'
@@ -27,17 +27,23 @@ const filters = reactive({
 })
 const focus = computed(() => String(route.query.focus ?? ''))
 const items = ref<Target[]>([])
+const instances = ref<Instance[]>([])
 const addOpen = ref(false)
 const companionSettingsOpen = ref(false)
 const companionCredentialState = ref<'unconfigured' | 'valid' | 'invalid'>('unconfigured')
 const postingOpen = ref(false)
 const postingTarget = ref<Target>()
+const rebindDialog = reactive<{ open: boolean; target: Target | null; nextVm: number | null }>({
+  open: false,
+  target: null,
+  nextVm: null,
+})
 const callbackOwner = Symbol('targets')
 onUnmounted(() => ops.detachOwner(callbackOwner))
 const { page, size, total, query, fit } = usePager()
 
 usePageLoader(async () => {
-  const [p, ov] = await Promise.all([
+  const [p, ov, instPage] = await Promise.all([
     api.targets({
       ...query(),
       q: filters.q.trim() || undefined,
@@ -46,10 +52,14 @@ usePageLoader(async () => {
       has_notice: boolParam(filters.has_notice),
     }),
     api.overview({ limit: 1 }).catch(() => null),
+    api.instances({ limit: 200, offset: 0 }).catch(() => null),
   ])
   items.value = p.items
   if (ov?.companion_credential_state) {
     companionCredentialState.value = ov.companion_credential_state
+  }
+  if (instPage) {
+    instances.value = instPage.items
   }
   fit(p)
 })
@@ -65,6 +75,18 @@ function notices(t: Target): { type: 'warning' | 'danger' | 'info'; text: string
   const list: { type: 'warning' | 'danger' | 'info'; text: string }[] = []
   if (t.suppressed) list.push({ type: 'info', text: '本场已抑制，不再自动开录' })
   if (t.needs_fix_reason) list.push({ type: 'danger', text: `需要修正：${reasonLabel(t.needs_fix_reason)}` })
+  if (t.bound_vmindex !== null && t.bound_vmindex !== undefined) {
+    if (t.bound_instance_status === 'not_discovered') {
+      list.push({ type: 'warning', text: `绑定实例 #${t.bound_vmindex} 未发现，已暂停分配` })
+    } else if (t.bound_instance_status === 'disabled') {
+      list.push({ type: 'warning', text: `绑定实例 #${t.bound_vmindex} 未启用，不会自动开机或换机` })
+    } else if (t.bound_instance_status === 'reconcile') {
+      list.push({ type: 'danger', text: `绑定实例 #${t.bound_vmindex} 待对账` })
+    }
+  }
+  if (t.active_job_status === 'pending' && t.active_job_error_reason?.code === 'bound_instance_busy') {
+    list.push({ type: 'info', text: reasonLabel(t.active_job_error_reason) })
+  }
   if (t.is_retrying) {
     const now = connection.system?.server_time ?? Date.now() / 1000
     const next = t.retry_at > now ? `下次 ${fmtClock(t.retry_at)}` : '等待重试'
@@ -74,7 +96,24 @@ function notices(t: Target): { type: 'warning' | 'danger' | 'info'; text: string
   return list
 }
 
+function instanceOptionsFor(t: Target): { value: string; label: string }[] {
+  const list = instances.value.map((inst) => ({
+    value: String(inst.vmindex),
+    label: `${inst.name || `模拟器-${inst.vmindex}`} (#${inst.vmindex})${inst.enabled ? '' : '（未启用）'}`,
+  }))
+  if (t.bound_vmindex !== null && t.bound_vmindex !== undefined && !instances.value.some((i) => i.vmindex === t.bound_vmindex)) {
+    const fallback = t.bound_instance_name ? `${t.bound_instance_name} (#${t.bound_vmindex}，未发现)` : `#${t.bound_vmindex}（未发现）`
+    list.push({ value: String(t.bound_vmindex), label: fallback })
+  }
+  return list
+}
+
 function record(t: Target) {
+  const sim = t.simulator_enabled ?? true
+  if (!sim && !t.origin_stream_enabled && !t.companion_enabled) {
+    ElMessage.warning('请先至少开启模拟器录制、原始流录制或伴随采集中的一项')
+    return
+  }
   const targetId = t.id
   ops.start('record', targetId, `立即开录：${name(t)}`, (key) => api.record(targetId, key), (op) => {
     const result = op.command?.result
@@ -88,8 +127,58 @@ function record(t: Target) {
 function toggleAuto(t: Target) {
   const next = !t.auto_record
   ops.start('update', t.id, `${next ? '开启' : '关闭'}自动录制：${name(t)}`, (key) => api.setAutoRecord(t.id, next, key))
-  if (!next) ElMessage.info('关闭自动录制不会停止已承接的本场；如需结束本场，请用“停止本场”或任务页平滑停止')
+  if (!next) ElMessage.info('关闭自动录制不会停止已开始的本场，下一场生效；如需结束本场，请点“停止本场”')
   return false
+}
+
+function toggleSimulator(t: Target) {
+  const next = !(t.simulator_enabled ?? true)
+  ops.start('update', t.id, `${next ? '开启' : '关闭'}模拟器录制：${name(t)}`, (key) => api.setSimulatorEnabled(t.id, next, key))
+  if (!next) ElMessage.info('已请求关闭模拟器录制，若本场正在录制模拟器将立即平滑停止，原始流和伴随不受影响')
+  return false
+}
+
+function changePriority(t: Target, value: string) {
+  const next = Number(value)
+  if (!Number.isInteger(next) || next === (t.priority ?? 2)) return
+  ops.start('update', t.id, `设置优先级为${priorityLabel(next)}：${name(t)}`, (key) => api.setPriority(t.id, next, key))
+}
+
+function submitBoundVm(t: Target, nextVm: number | null, interruptCurrent: boolean) {
+  const desc = nextVm === null ? '恢复自动分配实例' : `绑定模拟器 #${nextVm}${interruptCurrent ? '（立即切换）' : ''}`
+  ops.start('update', t.id, `${desc}：${name(t)}`, (key) => api.setBoundVmindex(t.id, nextVm, interruptCurrent, key))
+}
+
+function changeBoundVm(t: Target, event: Event) {
+  const select = event.target as HTMLSelectElement
+  const raw = select.value
+  const current = t.bound_vmindex === null || t.bound_vmindex === undefined ? '' : String(t.bound_vmindex)
+  select.value = current
+  const nextVm = raw === '' ? null : Number(raw)
+  if (nextVm === (t.bound_vmindex ?? null)) return
+
+  const isRecording = t.active_job_status === 'starting' || t.active_job_status === 'running'
+  if (isRecording && nextVm !== null && t.active_job_vmindex !== nextVm) {
+    rebindDialog.target = t
+    rebindDialog.nextVm = nextVm
+    rebindDialog.open = true
+    return
+  }
+  submitBoundVm(t, nextVm, false)
+}
+
+function closeRebindDialog() {
+  rebindDialog.open = false
+  rebindDialog.target = null
+  rebindDialog.nextVm = null
+}
+
+function confirmRebind(interruptCurrent: boolean) {
+  const target = rebindDialog.target
+  const nextVm = rebindDialog.nextVm
+  closeRebindDialog()
+  if (!target || nextVm === null) return
+  submitBoundVm(target, nextVm, interruptCurrent)
 }
 
 function toggleCompanion(t: Target) {
@@ -110,7 +199,7 @@ async function stopSession(t: Target) {
   if (!session) return
   try {
     await ElMessageBox.confirm(
-      `确认停止「${name(t)}」本场模拟器录制？本场模拟器不再续录，原始流录制和自动录制开关不受影响。`,
+      `确认停止「${name(t)}」本场录制？将平滑停止本场模拟器、原始流与伴随采集，且本场不再自动续录（长期开关不变）。`,
       '停止本场',
       { type: 'warning', confirmButtonText: '停止本场', cancelButtonText: '取消' },
     )
@@ -169,17 +258,56 @@ async function remove(t: Target) {
           <div v-else-if="row.observed_at" class="muted">最近查询 {{ fmtTime(row.observed_at) }}</div>
         </template>
       </el-table-column>
-      <el-table-column label="自动录制" width="90">
+      <el-table-column label="自动录制" width="84">
         <template #default="{ row }">
           <el-switch
             :model-value="row.auto_record"
             :loading="ops.busy(row.id, 'update')"
             :disabled="!canControl"
+            aria-label="自动录制"
             :before-change="() => toggleAuto(row)"
           />
         </template>
       </el-table-column>
-      <el-table-column label="伴随采集" width="90">
+      <el-table-column label="模拟器" width="76">
+        <template #default="{ row }">
+          <el-switch
+            :model-value="row.simulator_enabled ?? true"
+            :loading="ops.busy(row.id, 'update')"
+            :disabled="!canControl"
+            aria-label="模拟器录制"
+            :before-change="() => toggleSimulator(row)"
+          />
+        </template>
+      </el-table-column>
+      <el-table-column label="优先级" width="90">
+        <template #default="{ row }">
+          <select
+            class="compact-select"
+            aria-label="优先级"
+            :disabled="!canControl || ops.busy(row.id, 'update')"
+            :value="String(row.priority ?? 2)"
+            @change="changePriority(row, ($event.target as HTMLSelectElement).value)"
+          >
+            <option v-for="(label, key) in PRIORITY_LABELS" :key="key" :value="key">{{ label }}</option>
+          </select>
+        </template>
+      </el-table-column>
+      <el-table-column label="绑定模拟器" min-width="155">
+        <template #default="{ row }">
+          <select
+            class="compact-select wide-select"
+            aria-label="绑定模拟器"
+            :disabled="!canControl || ops.busy(row.id, 'update')"
+            :value="row.bound_vmindex === null || row.bound_vmindex === undefined ? '' : String(row.bound_vmindex)"
+            @change="changeBoundVm(row, $event)"
+          >
+            <option value="">自动分配</option>
+            <option v-for="opt in instanceOptionsFor(row)" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+          </select>
+        </template>
+      </el-table-column>
+      <el-table-column label="伴随采集" width="84">
         <template #default="{ row }">
           <el-switch
             :model-value="Boolean(row.companion_enabled)"
@@ -192,7 +320,7 @@ async function remove(t: Target) {
       </el-table-column>
       <el-table-column label="原始流录制" min-width="207">
         <template #default="{ row }">
-          <OriginStreamSettings :target="row" :writable="canControl && onLocalConsole()" @saved="refreshNow" />
+          <OriginStreamSettings :target="row" :writable="canControl" @saved="refreshNow" />
         </template>
       </el-table-column>
       <el-table-column label="当前任务" min-width="110">
@@ -239,5 +367,30 @@ async function remove(t: Target) {
       @updated="(status) => { companionCredentialState = status.state }"
     />
     <SessionPostingDialog v-if="postingTarget" v-model="postingOpen" :target-id="postingTarget.id" :nickname="name(postingTarget)" />
+    <el-dialog v-model="rebindDialog.open" title="切换绑定模拟器" width="440px" @close="closeRebindDialog">
+      <p v-if="rebindDialog.target">
+        主播「{{ name(rebindDialog.target) }}」当前正在实例 #{{ rebindDialog.target.active_job_vmindex ?? '?' }} 录制中，是否立即平滑停止当前任务并切换到实例 #{{ rebindDialog.nextVm }} 续录？
+      </p>
+      <template #footer>
+        <el-button @click="closeRebindDialog">取消</el-button>
+        <el-button @click="confirmRebind(false)">下轮生效</el-button>
+        <el-button type="primary" @click="confirmRebind(true)">立即平滑切换</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
+
+<style scoped>
+.compact-select {
+  background: var(--el-bg-color);
+  color: var(--el-text-color-regular);
+  font: inherit;
+  border: 1px solid var(--el-border-color);
+  border-radius: 4px;
+  height: 25px;
+  padding: 0 4px;
+}
+.wide-select {
+  max-width: 150px;
+}
+</style>

@@ -24,7 +24,8 @@ def test_earlier_stop_survives_late_natural_end(case, reason):
     if reason == "manual_stop":
         job = c.store.create_pending(c.target, STARTED+1)
         c.store.request_stop(job, reason)
-        assert origin(c)["state"] == "recording"
+        # 停止本场统停全部通道（含原始流），并建立本场抑制
+        assert origin(c)["state"] == "finalizing" and origin(c)["last_error_code"] == "stopped_by_user"
         live(c, STARTED+4)
         assert not c.store.row("SELECT * FROM session_reopens")
     elif reason == "live_session_changed":
@@ -49,6 +50,12 @@ def test_earlier_stop_survives_late_natural_end(case, reason):
     if reason == "manual_stop":
         end(c)
         live(c, STARTED+100)
+        # 同场手动停止后保持本场抑制，不因复播自动重开
+        assert not c.store.row("SELECT * FROM session_reopens")
+        # 人工重新发起本场录制时可重开，但早前的 manual_stop 复核结论不被覆盖
+        with c.store.transaction() as db:
+            db.execute("UPDATE targets SET suppressed_session=NULL, record_session_key=session_key WHERE id=?", (c.target,))
+        assert c.store.create_pending(c.target, STARTED+101)
         assert c.store.row("SELECT reopened_count FROM session_reopens")["reopened_count"] == 1
         assert c.row()["phase"] == "review" and c.row()["reason"] == before["reason"]
 
@@ -91,11 +98,10 @@ def test_origin_only_split_does_not_request_simulator(case, valid_media):
         db.execute("""INSERT INTO deliveries(id,work_id,deployment,account_id,frozen,request_key)
                       VALUES('order','work','deployment','a','{}','key')""")
         db.execute("UPDATE recording_sessions SET arrangement_id='order'")
-        db.execute("UPDATE targets SET auto_record=0,record_session_key=NULL")
+        db.execute("UPDATE targets SET auto_record=1,simulator_enabled=0,record_session_key=NULL")
     live(c, STARTED+100)
     assert c.key != previous and c.key[1].startswith("room:1200:")
     assert c.store.row("SELECT * FROM baidu_split")["session_key"] == c.key[1]
-    assert not c.store.row("SELECT record_session_key FROM targets")["record_session_key"]
     assert not c.store.create_pending(c.target, STARTED+101)
     assert len(c.store.rows("SELECT 1 FROM baidu_deliveries WHERE phase='review'")) == 2
     assert origin(c)["state"] == "recording"
@@ -120,7 +126,7 @@ async def test_rounds_from_real_archives(case, valid_media, media, monkeypatch, 
     seal_archive(c, False)
     assert rank_health.snapshot(c.store, c.runner.spec)["natural"]
     with c.store.transaction() as db:
-        db.execute("UPDATE targets SET auto_record=?,record_session_key=NULL", (int(last_sim),))
+        db.execute("UPDATE targets SET auto_record=1,simulator_enabled=?,record_session_key=NULL", (int(last_sim),))
         db.execute("UPDATE companion_observations SET confirmed=?", (STARTED+61,))
     stamp = STARTED+100
     live(c, stamp)
@@ -172,7 +178,7 @@ async def test_reopen_while_old_writer_seals_and_pending_volume_publishes(case, 
     setup_case(c)
     done, ready = asyncio.Event(), asyncio.Event()
     class Blocking:
-        def __init__(self, *args):
+        def __init__(self, *args, **kwargs):
             pass
         async def run(self):
             ready.set()
@@ -180,7 +186,7 @@ async def test_reopen_while_old_writer_seals_and_pending_volume_publishes(case, 
                 await asyncio.Future()
             finally:
                 await done.wait()
-    m = OriginStreamManager(c.runtime, None, recorder=Blocking)
+    m = OriginStreamManager(c.runtime, recorder=Blocking)
     m.finalization = Finalization(c.store)
     await m.sync()
     await asyncio.wait_for(ready.wait(), 10)
@@ -215,13 +221,14 @@ def test_configure_splits_frozen_key_without_reviving_prior(case, valid_media):
         db.execute("""INSERT INTO deliveries(id,work_id,deployment,account_id,frozen,request_key)
                       VALUES('order','work','deployment','a','{}','key')""")
         db.execute("UPDATE recording_sessions SET arrangement_id='order'")
-        db.execute("UPDATE targets SET auto_record=0,record_session_key=NULL")
+        db.execute("UPDATE targets SET auto_record=1,simulator_enabled=0,record_session_key=NULL")
     old = origin(c)
     live(c, STARTED+100)
     configure(c, True, 4, 5, STARTED+101)
     assert origin(c) == old
     target = c.store.row("SELECT * FROM targets")
-    assert target["session_key"] != c.key[1] and target["record_session_key"] is None
+    assert target["session_key"] != c.key[1]
+    assert not c.store.create_pending(c.target, STARTED+102)
     c.key = c.target, target["session_key"]
     row = origin(c)
     assert (row["state"], row["epoch"], row["target_min_tier"], row["target_max_tier"]) == ("recording", 1, 4, 5)
@@ -258,18 +265,18 @@ def test_explicit_simulator_resume_keeps_running_origin(case, valid_media):
     c.store.request_stop(c.job, "manual_stop")
     finish_worker(c.store, c.job, STARTED+30)
     assert current(c.store, c.target)["close_reason"] == "manual_stop"
-    old = origin(c)
+    assert origin(c)["state"] == "finalizing"
     prior = c.row()
     assert prior["phase"] == "review"
     live(c, STARTED+40)
     with c.store.transaction() as db:
         db.execute("UPDATE targets SET record_session_key=session_key,suppressed_session=NULL")
-        assert c.store._accept_recording(db, c.target, STARTED+41) == c.key[1]
+        assert c.store._accept_recording(db, c.target, STARTED+41, origin_request=True) == c.key[1]
     assert c.store.create_pending(c.target, STARTED+42)
     row = current(c.store, c.target)
     assert row["status"] == "recording" and row["close_reason"] is None
     assert c.row()["phase"] == "review" and c.row()["reason"] == prior["reason"]
-    assert origin(c) == old
+    assert origin(c)["state"] == "recording" and origin(c)["epoch"] == 2
     assert c.store.row("SELECT reopened_count FROM session_reopens")["reopened_count"] == 1
 
 

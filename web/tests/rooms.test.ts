@@ -22,6 +22,7 @@ const mockMainApi = vi.hoisted(() => ({
   system: vi.fn(),
   targets: vi.fn(),
   overview: vi.fn(),
+  instances: vi.fn(),
 }))
 const mockRoomsApi = vi.hoisted(() => ({
   list: vi.fn(),
@@ -660,6 +661,7 @@ describe('RoomsView 房间数据看板交互', () => {
       generated_at: 1000,
     })
     mockMainApi.overview.mockResolvedValue({ companion_credential_state: 'valid' })
+    mockMainApi.instances.mockResolvedValue({ items: [], total: 0, limit: 200, offset: 0, generated_at: 1000 })
 
     const router = createRouter({
       history: createMemoryHistory(),

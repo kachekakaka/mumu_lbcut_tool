@@ -92,10 +92,11 @@ def install_companion_api(app, config, manager):
 
     @app.middleware("http")
     async def protect_local_companion(req, handler):
-        if not any(req.url.path == base or req.url.path.startswith(base + "/")
-                   for base in (LOCAL_COMPANION_BASE, ORIGIN_BASE)):
+        is_local_companion = req.url.path == LOCAL_COMPANION_BASE or req.url.path.startswith(LOCAL_COMPANION_BASE + "/")
+        is_origin = req.url.path == ORIGIN_BASE or req.url.path.startswith(ORIGIN_BASE + "/")
+        if not (is_local_companion or is_origin):
             return await handler(req)
-        if not is_local_console_request(req):
+        if is_local_companion and not is_local_console_request(req):
             return _failure("local_only", "请在录制机打开 http://127.0.0.1:8000", 403)
         if (
             req.method in ("POST", "PUT")
@@ -104,7 +105,7 @@ def install_companion_api(app, config, manager):
         ):
             content_type = req.headers.get("content-type", "").split(";")[0].strip().lower()
             if content_type != "application/json":
-                return _failure("invalid_request", "本机设置需要 JSON 请求", 415)
+                return _failure("invalid_request", "设置更新需要 JSON 请求", 415)
         try:
             response = await handler(req)
         except CredentialError as exc:

@@ -57,6 +57,9 @@ export interface Instance {
   name: string
   status: string
   enabled: boolean
+  douyin_logged_in?: boolean
+  login_expired_at?: number | null
+  login_expired_reason?: Reason | null
   job_id: string | null
   reason: Reason | null
   updated_at: number
@@ -75,6 +78,11 @@ export interface Target {
   observed_at: number | null
   confirmed_at: number | null
   auto_record: boolean
+  simulator_enabled?: boolean
+  priority?: number
+  bound_vmindex?: number | null
+  bound_instance_name?: string | null
+  bound_instance_status?: string | null
   companion_enabled?: boolean
   origin_stream_enabled?: boolean
   origin_stream_min_tier?: number
@@ -100,6 +108,8 @@ export interface Target {
   last_failure_reason: Reason | null
   active_job_id: string | null
   active_job_status: string | null
+  active_job_vmindex?: number | null
+  active_job_error_reason?: Reason | null
 }
 
 export interface Job {

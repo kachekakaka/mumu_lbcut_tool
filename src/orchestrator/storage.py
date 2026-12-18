@@ -34,13 +34,19 @@ ACTIVE = ("pending", "starting", "running", "stopping", "needs_reconcile")
 NEEDS_FIX = "needs_fix: "          # 目标无效，直到显式 record 查询确认 LIVE 后解除
 RETRY_BASE_SEC, RETRY_MAX_SEC = 5, 300
 BOOT_RETRY_BASE_SEC, BOOT_RETRY_MAX_SEC = 30, 300
-SCHEMA_VERSION = 9
-# 这些停止原因已由目标状态决定后续（移除、确认下播、换场、主控正常退出），无需退避。
-SETTLED_STOPS = ("target_removed", "anchor_offline", "live_session_changed", "scheduler_shutdown", "test_yielded")
+SCHEMA_VERSION = 10
+# 这些停止原因已由目标状态或调度控制决定后续（移除、下播、换场、停服、让位、抢占、换绑、关闭模拟器），无需失败退避。
+SETTLED_STOPS = (
+    "target_removed", "anchor_offline", "live_session_changed", "scheduler_shutdown",
+    "test_yielded", "preempted", "rebind_switch", "simulator_disabled",
+)
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS targets (
  id TEXT PRIMARY KEY, raw TEXT UNIQUE NOT NULL, canonical TEXT UNIQUE NOT NULL,
  enabled INTEGER NOT NULL DEFAULT 1, auto_record INTEGER NOT NULL DEFAULT 1,
+ simulator_enabled INTEGER NOT NULL DEFAULT 1 CHECK(simulator_enabled IN (0,1)),
+ priority INTEGER NOT NULL DEFAULT 2 CHECK(priority IN (0,1,2)),
+ bound_vmindex INTEGER CHECK(bound_vmindex IS NULL OR bound_vmindex>=0),
  allow_unconfirmed INTEGER NOT NULL DEFAULT 0, record_session_key TEXT,
  control_revision INTEGER NOT NULL DEFAULT 0, latest_observation_seq INTEGER NOT NULL DEFAULT 0,
  applied_observation_seq INTEGER NOT NULL DEFAULT 0,
@@ -57,7 +63,9 @@ CREATE TABLE IF NOT EXISTS target_nickname_owners (
 CREATE INDEX IF NOT EXISTS target_original_address ON targets(rtrim(raw,'/'));
 CREATE TABLE IF NOT EXISTS instances (
  vmindex INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'idle',
- enabled INTEGER NOT NULL DEFAULT 0, job_id TEXT, reason TEXT,
+ enabled INTEGER NOT NULL DEFAULT 0, douyin_logged_in INTEGER NOT NULL DEFAULT 0 CHECK(douyin_logged_in IN (0,1)),
+ login_expired_at REAL, login_expired_reason TEXT,
+ job_id TEXT, reason TEXT,
  boot_attempts INTEGER NOT NULL DEFAULT 0, boot_retry_at REAL NOT NULL DEFAULT 0, updated_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS jobs (
@@ -548,31 +556,27 @@ class Store:
                         (observed_at, index),
                     )
 
-    def claim_boot(self, now: float, freshness_sec=60, *, unavailable=()) -> int | None:
-        """存在可派发排队任务且无可用空闲槽位时，按顺序认领 1 台未开机已启用实例进入 booting。"""
+    def claim_boot(self, now: float, *, unavailable=(), preferred_vms=()) -> int | None:
+        """按调度优先级顺序认领 1 台未开机已启用实例进入 booting。"""
+        if not preferred_vms:
+            return None
         with self.transaction() as db:
-            pending = db.execute(
-                "SELECT t.* FROM jobs j JOIN targets t ON t.id=j.target_id "
-                "WHERE j.status='pending' AND t.enabled=1 AND t.session_key=j.session_key AND t.retry_at<=?",
-                (now,),
-            ).fetchall()
-            if not any(identity_admission(t, now, freshness_sec) is None for t in pending):
-                return None
-            if any(r[0] not in unavailable for r in db.execute(
-                    "SELECT vmindex FROM instances WHERE enabled=1 AND status='idle' AND job_id IS NULL")):
-                return None
             if db.execute("SELECT 1 FROM instances WHERE status='booting' LIMIT 1").fetchone():
                 return None
-            slots = db.execute(
-                "SELECT vmindex FROM instances WHERE enabled=1 AND status='offline' AND job_id IS NULL "
-                "AND boot_retry_at<=? AND reason IN ('android_not_started','launch_failed') "
-                "ORDER BY boot_attempts ASC, vmindex ASC",
-                (now,),
-            )
-            slot = next((s for s in slots if s[0] not in unavailable), None)
-            if not slot:
+            vmindex = None
+            for candidate in preferred_vms:
+                if candidate in unavailable:
+                    continue
+                slot = db.execute(
+                    "SELECT vmindex FROM instances WHERE vmindex=? AND enabled=1 AND status='offline' "
+                    "AND job_id IS NULL AND boot_retry_at<=? AND reason IN ('android_not_started','launch_failed')",
+                    (candidate, now),
+                ).fetchone()
+                if slot:
+                    vmindex = int(slot["vmindex"])
+                    break
+            if vmindex is None:
                 return None
-            vmindex = int(slot["vmindex"])
             db.execute(
                 "UPDATE instances SET status='booting',reason='booting',updated_at=? "
                 "WHERE vmindex=? AND status='offline' AND job_id IS NULL",
@@ -608,15 +612,35 @@ class Store:
                 (attempts, retry_at, now, vmindex),
             )
 
+    @staticmethod
+    def _channel_flags(db, target_id: str, target_row=None) -> tuple[bool, bool, bool]:
+        from src.origin_stream import ledger as origin
+        t = target_row if target_row is not None else db.execute(
+            "SELECT simulator_enabled FROM targets WHERE id=?", (target_id,),
+        ).fetchone()
+        if not t:
+            return False, False, False
+        sim_on = bool(t["simulator_enabled"])
+        origin_on = origin.enabled(db, target_id)
+        comp_on = bool(db.execute("SELECT 1 FROM companion_settings WHERE target_id=? AND enabled=1", (target_id,)).fetchone())
+        return sim_on, origin_on, comp_on
+
+    @classmethod
+    def _has_any_channel(cls, db, target_id: str) -> bool:
+        return any(cls._channel_flags(db, target_id))
+
     def _accept_recording(self, db, target_id, now, *, observation=False, origin_request=False):
         """在同一写事务内选择未冻结的本场。接受续录时即撤销上轮核对。"""
         t = db.execute("SELECT * FROM targets WHERE id=?", (target_id,)).fetchone()
         session = t["session_key"]
         from src.origin_stream import ledger as origin
-        simulator = t["suppressed_session"] != session and (t["auto_record"] or t["record_session_key"] == session)
-        bypass = (observation or origin_request) and origin.enabled(db, target_id)
+        has_intent = t["suppressed_session"] != session and (t["auto_record"] or t["record_session_key"] == session)
+        sim_on, origin_on, comp_on = self._channel_flags(db, target_id, t)
+        simulator = has_intent and sim_on
+        bypass = has_intent and (observation or origin_request) and origin_on
+        any_channel = has_intent and (sim_on or origin_on or comp_on)
         if (not t["enabled"] or not session or t["trusted_status"] != "live" or identity_admission(t, now)
-                or not (simulator or bypass)
+                or not any_channel
                 or db.execute("SELECT 1 FROM isolated_test WHERE ended IS NOT NULL").fetchone()
                 or (t["note"] or "").startswith(NEEDS_FIX)):
             return None
@@ -629,10 +653,13 @@ class Store:
             session = "room:" + t["room_id"] + ":" + uuid.uuid4().hex
             baidu_ledger.split(db, key, (target_id, session))
             db.execute("""UPDATE targets SET session_key=?,record_session_key=?,control_revision=control_revision+1
-                WHERE id=?""", (session, session if simulator else None, target_id))
-        elif observation or (simulator and not origin_request) or (
-                origin_request and original and original["close_reason"] == "anchor_offline"):
-            session_ledger.reopen(db, key, now, scan=getattr(self, "scan_interval", 30))
+                WHERE id=?""", (session, session if any_channel else None, target_id))
+        else:
+            if t["record_session_key"] != session:
+                db.execute("UPDATE targets SET record_session_key=?,updated_at=? WHERE id=?", (session, now, target_id))
+            if observation or (simulator and not origin_request) or (
+                    origin_request and original and original["close_reason"] == "anchor_offline"):
+                session_ledger.reopen(db, key, now, scan=getattr(self, "scan_interval", 30))
         if bypass:
             current = db.execute("SELECT * FROM targets WHERE id=?", (target_id,)).fetchone()
             origin.opened(db, current, self.recording_root, now)
@@ -641,7 +668,7 @@ class Store:
     def create_pending(self, target_id: str, now: float) -> str | None:
         with self.read_snapshot() as snapshot:
             expected = snapshot.execute("SELECT * FROM targets WHERE id=?", (target_id,)).fetchone()
-            if not expected or not expected["session_key"]:
+            if not expected or not expected["session_key"] or not expected["simulator_enabled"]:
                 return None
             revision = expected["control_revision"]
             cached = self._blocked_until.get(target_id)
@@ -651,8 +678,8 @@ class Store:
         block = recording_archive.continuation_problem(previous, expected)
         with self.transaction() as db:
             t = db.execute("SELECT * FROM targets WHERE id=?", (target_id,)).fetchone()
-            if not t or any(t[k] != expected[k] for k in ("control_revision","session_key","anchor_uid","room_id",
-                    "trusted_status","enabled","auto_record","record_session_key","suppressed_session","retry_at")):
+            if not t or not t["simulator_enabled"] or any(t[k] != expected[k] for k in ("control_revision","session_key","anchor_uid","room_id",
+                    "trusted_status","enabled","auto_record","simulator_enabled","record_session_key","suppressed_session","retry_at")):
                 return None
             old = db.execute("SELECT id FROM jobs WHERE target_id=? AND status IN ('pending','starting','running','stopping','needs_reconcile')", (target_id,)).fetchone()
             if old:
@@ -844,6 +871,12 @@ class Store:
                     or (kind == "segment_quality_warning" and event.get("flag") in
                         ("identity_mismatch","identity_unconfirmed") and old and old["archive_state"] == "archived")):
                 self._late_identity(db,job_id,event)
+            if kind == "account_expired":
+                job_vm = db.execute("SELECT vmindex FROM jobs WHERE id=?", (job_id,)).fetchone()
+                if job_vm and job_vm["vmindex"] is not None:
+                    db.execute("""UPDATE instances SET douyin_logged_in=0,login_expired_at=?,
+                        login_expired_reason=?,updated_at=? WHERE vmindex=? AND douyin_logged_in=1""",
+                        (now, event.get("reason") or "emulator_account_expired", now, job_vm["vmindex"]))
             if kind in ('stall_healed','recovery_attempt_failed'):
                 recording_tail.record_resume(db, job_id, event, now)
             if kind in ('segment_measured', 'segment_aborted') and run_id:
@@ -1143,13 +1176,18 @@ class Store:
                 if source_problem:
                     raise ControlError("source_unavailable", source_problem)
             if kind == "record":
+                if not self._has_any_channel(db, subject):
+                    raise ControlError("no_capture_channel_enabled", "请至少开启模拟器录制、原始流录制或伴随采集中的一项后再开录")
                 self.existing_record(subject)
             elif kind == "stop" and self.row("SELECT status FROM jobs WHERE id=?", (subject,))["status"] == "needs_reconcile":
                 raise ControlError("reconcile_required", "任务需对账，不向未知进程发送信号")
             elif kind == "stop_target" and self.row("SELECT session_key FROM targets WHERE id=?", (subject,))["session_key"] != payload.get("session_key"):
                 raise ControlError("session_changed", "主播场次已经变化，请刷新后重试")
             elif kind == "instance":
-                self._check_instance_control(db, int(subject), bool(payload.get("enabled")))
+                if "enabled" not in payload and "douyin_logged_in" not in payload:
+                    raise ControlError("invalid_parameters", "至少提供一个待更新字段", 422)
+                if "enabled" in payload and payload["enabled"] is not None:
+                    self._check_instance_control(db, int(subject), bool(payload["enabled"]))
             db.execute("INSERT INTO commands(id,request_id,kind,subject,payload_json,created_at) VALUES(?,?,?,?,?,?)",
                        (key, request_id, kind, subject, json.dumps(payload, ensure_ascii=False, sort_keys=True), time.time() if now is None else now))
         return key
@@ -1219,6 +1257,39 @@ class Store:
                     WHERE t.id=? AND j.session_key=t.record_session_key AND j.session_key=t.session_key
                     AND j.status IN ('pending','starting','running') AND j.stop_reason IS NULL
                     AND job_control_versions.revision=t.control_revision-1)""", (subject,))
+                if payload["auto_record"]:
+                    self._accept_recording(db, subject, now, origin_request=True)
+            if "simulator_enabled" in payload and payload["simulator_enabled"] is not None:
+                sim_on = bool(payload["simulator_enabled"])
+                db.execute("UPDATE targets SET simulator_enabled=?,updated_at=? WHERE id=?", (int(sim_on), now, subject))
+                if not sim_on:
+                    for job in self.rows(
+                        "SELECT id FROM jobs WHERE target_id=? AND status IN ('pending','starting','running')",
+                        (subject,),
+                    ):
+                        self.request_stop(job["id"], "simulator_disabled")
+                else:
+                    self._accept_recording(db, subject, now)
+            if "priority" in payload and payload["priority"] is not None:
+                priority = payload["priority"]
+                if type(priority) is not int or priority not in (0, 1, 2):
+                    raise ControlError("invalid_parameters", "优先级必须为 0、1 或 2", 422)
+                db.execute("UPDATE targets SET priority=?,updated_at=? WHERE id=?", (priority, now, subject))
+            if "bound_vmindex" in payload:
+                bound_vm = payload["bound_vmindex"]
+                if bound_vm is not None and (type(bound_vm) is not int or bound_vm < 0):
+                    raise ControlError("invalid_parameters", "绑定实例编号必须为非负整数或空", 422)
+                db.execute("UPDATE targets SET bound_vmindex=?,updated_at=? WHERE id=?", (bound_vm, now, subject))
+                db.execute("""UPDATE jobs SET error_reason=NULL WHERE target_id=? AND status='pending'
+                    AND error_reason IN ('bound_instance_not_found','bound_instance_disabled','bound_instance_reconcile','bound_instance_busy')""",
+                    (subject,))
+                if payload.get("interrupt_current") and bound_vm is not None:
+                    for job in self.rows(
+                        "SELECT id,vmindex FROM jobs WHERE target_id=? AND status IN ('starting','running')",
+                        (subject,),
+                    ):
+                        if job["vmindex"] != bound_vm:
+                            self.request_stop(job["id"], "rebind_switch")
             if "companion_enabled" in payload and payload["companion_enabled"] is not None:
                 db.execute("""INSERT INTO companion_settings(target_id,enabled,updated_at) VALUES(?,?,?)
                     ON CONFLICT(target_id) DO UPDATE SET enabled=excluded.enabled,updated_at=excluded.updated_at""",
@@ -1227,12 +1298,17 @@ class Store:
                     db.execute("""UPDATE baidu_deliveries SET companion=1,version=version+1 WHERE target_id=?
                         AND session_key=(SELECT session_key FROM targets WHERE id=? AND trusted_status='live')
                         AND phase='recording' AND companion=0""", (subject, subject))
+                    self._accept_recording(db, subject, now)
                 db.execute("UPDATE targets SET updated_at=? WHERE id=?", (now, subject))
-            row_t = db.execute("""SELECT t.auto_record, COALESCE(cs.enabled, 0) AS companion_enabled
+            row_t = db.execute("""SELECT t.auto_record, t.simulator_enabled, t.priority, t.bound_vmindex,
+                    COALESCE(cs.enabled, 0) AS companion_enabled
                 FROM targets t LEFT JOIN companion_settings cs ON cs.target_id=t.id WHERE t.id=?""", (subject,)).fetchone()
             return dict(
                 target_id=subject,
                 auto_record=bool(row_t["auto_record"]),
+                simulator_enabled=bool(row_t["simulator_enabled"]),
+                priority=int(row_t["priority"]),
+                bound_vmindex=row_t["bound_vmindex"],
                 companion_enabled=bool(row_t["companion_enabled"]),
             )
         if kind == "remove":
@@ -1269,7 +1345,7 @@ class Store:
             for job in jobs:
                 if job["status"] != "needs_reconcile":
                     self.request_stop(job["id"], "manual_stop")
-            session_ledger.close_session(db, subject, session, "manual_stop")
+            session_ledger.close_session(db, subject, session, "manual_stop", now=now)
             return dict(target_id=subject, session_key=session, outcome="already_stopped" if already else "stop_requested" if affected else "intent_cancelled", affected_job_ids=affected, reconcile_job_ids=reconcile)
         if kind == "reconcile":
             jobs = self.rows("""SELECT id FROM jobs WHERE (status IN ('needs_reconcile','archive_failed')
@@ -1280,16 +1356,32 @@ class Store:
             return dict(job_ids=[j["id"] for j in jobs], outcome="reconcile_requested" if jobs else "not_required")
         if kind == "instance":
             vmindex = int(subject)
-            enabled = bool(payload["enabled"])
-            slot = self._check_instance_control(db, vmindex, enabled)
-            if not enabled and slot["reason"] == "not_discovered":
-                db.execute("DELETE FROM instances WHERE vmindex=?", (vmindex,))
-                return dict(vmindex=vmindex, enabled=False, cleaned=True)
-            if enabled:
-                reason = "android_not_started" if (slot["status"] == "offline" and slot["reason"] == "launch_failed") else slot["reason"]
-                db.execute("UPDATE instances SET enabled=1,boot_attempts=0,boot_retry_at=0,reason=?,updated_at=? WHERE vmindex=?",
-                           (reason, now, vmindex))
-            else:
-                db.execute("UPDATE instances SET enabled=0,updated_at=? WHERE vmindex=?", (now, vmindex))
-            return dict(vmindex=vmindex, enabled=enabled, cleaned=False)
+            has_enabled = "enabled" in payload and payload["enabled"] is not None
+            has_logged = "douyin_logged_in" in payload and payload["douyin_logged_in"] is not None
+            if not has_enabled and not has_logged:
+                raise ControlError("invalid_parameters", "至少提供一个待更新字段", 422)
+            slot = db.execute("SELECT * FROM instances WHERE vmindex=?", (vmindex,)).fetchone()
+            if not slot:
+                raise ControlError("instance_not_found", "实例不存在", 404)
+            if has_enabled:
+                enabled = bool(payload["enabled"])
+                slot = self._check_instance_control(db, vmindex, enabled)
+                if not enabled and slot["reason"] == "not_discovered":
+                    db.execute("DELETE FROM instances WHERE vmindex=?", (vmindex,))
+                    return dict(vmindex=vmindex, enabled=False, douyin_logged_in=bool(slot["douyin_logged_in"]), cleaned=True)
+                if enabled:
+                    reason = "android_not_started" if (slot["status"] == "offline" and slot["reason"] == "launch_failed") else slot["reason"]
+                    db.execute("UPDATE instances SET enabled=1,boot_attempts=0,boot_retry_at=0,reason=?,updated_at=? WHERE vmindex=?",
+                               (reason, now, vmindex))
+                else:
+                    db.execute("UPDATE instances SET enabled=0,updated_at=? WHERE vmindex=?", (now, vmindex))
+            if has_logged:
+                logged = bool(payload["douyin_logged_in"])
+                if logged:
+                    db.execute("""UPDATE instances SET douyin_logged_in=1,login_expired_at=NULL,
+                        login_expired_reason=NULL,updated_at=? WHERE vmindex=?""", (now, vmindex))
+                else:
+                    db.execute("UPDATE instances SET douyin_logged_in=0,updated_at=? WHERE vmindex=?", (now, vmindex))
+            updated = db.execute("SELECT enabled,douyin_logged_in FROM instances WHERE vmindex=?", (vmindex,)).fetchone()
+            return dict(vmindex=vmindex, enabled=bool(updated["enabled"]), douyin_logged_in=bool(updated["douyin_logged_in"]), cleaned=False)
         raise ValueError("未知同步命令")

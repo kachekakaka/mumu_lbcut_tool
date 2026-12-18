@@ -114,17 +114,22 @@ def extract_candidates(stream):
     return ordered(best.values(), 1, 5)
 
 
+def tier_rank(row, min_tier, max_tier):
+    if not 1 <= min_tier <= max_tier <= 5:
+        raise ValueError("清晰度区间无效")
+    tier = row["tier"]
+    group = 1 if tier > max_tier else 2 if tier < min_tier else 0
+    return group, tier if group == 1 else -tier, PROTOCOLS.index(row["protocol"])
+
+
 def ordered(candidates, min_tier, max_tier):
     if not 1 <= min_tier <= max_tier <= 5:
         raise ValueError("清晰度区间无效")
-
-    def rank(row):
-        tier = row["tier"]
-        group = 1 if tier > max_tier else 2 if tier < min_tier else 0
-        return group, tier if group == 1 else -tier, PROTOCOLS.index(row["protocol"])
-
-    return sorted((item for item in candidates if item.get("tier") in range(1, 6)
-                   and item.get("protocol") in PROTOCOLS and media_url(item.get("url"))), key=rank)
+    return sorted(
+        (item for item in candidates if item.get("tier") in range(1, 6)
+         and item.get("protocol") in PROTOCOLS and media_url(item.get("url"))),
+        key=lambda row: tier_rank(row, min_tier, max_tier),
+    )
 
 
 def response_bytes(response, budget=49152):
