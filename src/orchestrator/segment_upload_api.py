@@ -51,6 +51,7 @@ def failure(code, message, status):
 def install_uploads(app, config, runtime, platform=None):
     router = APIRouter(prefix=BASE)
     service = SegmentUploads(runtime, platform or UploadPlatform(), config.output_dir)
+    app.state.upload_platform = service.core
     app.state.session_deliveries = SessionDeliveries(
         runtime, service, companion=getattr(app.state, "companion_manager", None))
 

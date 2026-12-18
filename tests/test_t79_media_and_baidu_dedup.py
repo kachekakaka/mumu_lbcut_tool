@@ -11,6 +11,7 @@ from src.orchestrator import (
     baidu_deliveries,
     baidu_evidence as evidence,
     baidu_platform as platform,
+    baidu_snapshots as snapshots,
     media_queue,
     recording_archive,
     segment_checks as checks,
@@ -107,8 +108,10 @@ async def test_baidu_deliveries_30s_short_window_reuses_prepare_and_falls_back_o
 
     inspect_calls = 0
     account_calls = 0
+    verify_calls = 0
     orig_inspect = evidence.inspect
     orig_check_account = platform.check_account
+    orig_verify = snapshots.verify
 
     def counted_inspect(*args, **kwargs):
         nonlocal inspect_calls
@@ -120,15 +123,21 @@ async def test_baidu_deliveries_30s_short_window_reuses_prepare_and_falls_back_o
         account_calls += 1
         return await orig_check_account(*args, **kwargs)
 
+    def counted_verify(*args, **kwargs):
+        nonlocal verify_calls
+        verify_calls += 1
+        return orig_verify(*args, **kwargs)
+
     monkeypatch.setattr(evidence, "inspect", counted_inspect)
     monkeypatch.setattr(platform, "check_account", counted_check_account)
+    monkeypatch.setattr(snapshots, "verify", counted_verify)
 
-    # 1) 正常短窗路径（prepare -> 5s 后 send）：账号检查与全盘 inspect 各只执行 1 次
+    # 1) 正常短窗路径（prepare -> 5s 后 send）：账号检查与全盘 inspect 各只执行 1 次，且跳过二次全扫快照 verify
     await advance(c, "prepared")
-    assert inspect_calls == 1 and account_calls == 1
+    assert inspect_calls == 1 and account_calls == 1 and verify_calls == 0
     c.now += 5
     row = await advance(c, "tracking")
-    assert inspect_calls == 1 and account_calls == 1
+    assert inspect_calls == 1 and account_calls == 1 and verify_calls == 0
     assert len(c.sim.posts) == 1
     assert row["batch_id"] == c.sim.accepted["batch_id"]
 
@@ -140,8 +149,10 @@ async def test_baidu_deliveries_short_window_falls_back_after_30s(case, valid_me
 
     inspect_calls = 0
     account_calls = 0
+    verify_calls = 0
     orig_inspect = evidence.inspect
     orig_check_account = platform.check_account
+    orig_verify = snapshots.verify
 
     def counted_inspect(*args, **kwargs):
         nonlocal inspect_calls
@@ -153,15 +164,21 @@ async def test_baidu_deliveries_short_window_falls_back_after_30s(case, valid_me
         account_calls += 1
         return await orig_check_account(*args, **kwargs)
 
+    def counted_verify(*args, **kwargs):
+        nonlocal verify_calls
+        verify_calls += 1
+        return orig_verify(*args, **kwargs)
+
     monkeypatch.setattr(evidence, "inspect", counted_inspect)
     monkeypatch.setattr(platform, "check_account", counted_check_account)
+    monkeypatch.setattr(snapshots, "verify", counted_verify)
 
-    # 超 30 秒退回完整重验（prepare 1 次 + send 1 次 = 2 次）
+    # 超 30 秒退回完整重验（prepare 1 次 + send 1 次 = 2 次，且执行完整 snapshots.verify）
     await advance(c, "prepared")
-    assert inspect_calls == 1 and account_calls == 1
+    assert inspect_calls == 1 and account_calls == 1 and verify_calls == 0
     c.now += 31
     await advance(c, "tracking")
-    assert inspect_calls == 2 and account_calls == 2
+    assert inspect_calls == 2 and account_calls == 2 and verify_calls == 1
     assert len(c.sim.posts) == 1
 
 

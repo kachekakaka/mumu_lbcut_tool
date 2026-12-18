@@ -402,6 +402,15 @@ def test_probe_timeout_rechecks_whole_session_before_freeze(delivery,change):
         assert len(store.rows("SELECT * FROM deliveries"))==1
         assert len(store.rows("SELECT * FROM delivery_segments"))==3
         assert identities == [recording_archive.identity(p) for p in paths]
+    elif change=="replace":
+        # prepare() 去掉原地二次循环后，探测期间替换首片仍由发单前 preflight 拦截，绝不提交平台
+        async def deliver_replaced():
+            await service.deliver(stale)
+            await service.deliver(current(store, target))
+        asyncio.run(deliver_replaced())
+        assert current(store, target)["status"] == "review"
+        assert "已被替换" in (current(store, target)["problem"] or "")
+        assert not platform.tasks
     else:
         assert not service.prepare(stale)
         assert not store.rows("SELECT * FROM deliveries")
@@ -982,3 +991,25 @@ def test_partial_overlap_points_to_conflicting_clip(delivery):
         assert len(platform.tasks) == 1
 
     asyncio.run(scenario())
+
+
+def test_prepare_checks_each_clip_once_without_redundant_second_pass(delivery, monkeypatch):
+    store, target, root, platform, services = delivery
+    close_recording(store, target, root, multipart=True)
+    uploads, service = services()
+    calls = []
+    original = uploads.session_clip
+
+    def counted(job_id, segment_index):
+        calls.append((job_id, segment_index))
+        return original(job_id, segment_index)
+
+    monkeypatch.setattr(uploads, "session_clip", counted)
+
+    async def scenario():
+        await service.deliver(current(store, target))
+        assert len(calls) == 3
+        await service.deliver(current(store, target))
+
+    asyncio.run(scenario())
+    assert current(store, target)["status"] == "delivered" and len(platform.tasks) == 1

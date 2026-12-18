@@ -71,11 +71,12 @@ def recovered(store, row, proof, fresh, now):
     return True
 
 
-def commit_intent(uploads, row, proof, now):
+def commit_intent(uploads, row, proof, now, *, skip_snapshot_verify=False):
     uploads.require_writable()
     uploads.expected_deployment(row["deployment"])
     store = uploads.store.ledger
-    snapshots.verify(store, row, proof)
+    if not skip_snapshot_verify:
+        snapshots.verify(store, row, proof)
     key = row["request_key"] or str(uuid4())
     with store.transaction() as db:
         evidence.require(evidence.gate(db, row, now) == proof["gate"], "发单条件发生变化")
@@ -155,7 +156,7 @@ class BaiduDeliveries:
         return await self.uploads.core.bound_request(row["deployment"], path, baidu=True, **kwargs)
 
     def check_writer(self, row):
-        if self.companion:
+        if self.companion and ledger.includes_companion(row):
             runner = self.companion._runners.get((row["target_id"], row["session_key"]))
             if runner and (not runner.task or not runner.task.done()):
                 evidence.waiting("等待伴随采集及 34 榜收尾")
@@ -204,6 +205,7 @@ class BaiduDeliveries:
         account = None
         if not row["request_key"]:
             account = await asyncio.to_thread(self._consume_prepared, row, proof, self.clock())
+        short_window_hit = account is not None
         if account is None:
             account = await self.check(row)
             fresh = await asyncio.to_thread(evidence.inspect, self.store, row, self.clock())
@@ -214,7 +216,9 @@ class BaiduDeliveries:
                     return
                 raise BridgeError("baidu_review", "准备后场次或文件已变化")
         self.check_writer(row)
-        if stop.is_set() or not await asyncio.to_thread(commit_intent, self.uploads, row, proof, self.clock()):
+        if stop.is_set() or not await asyncio.to_thread(
+            commit_intent, self.uploads, row, proof, self.clock(), skip_snapshot_verify=short_window_hit
+        ):
             return
         if stop.is_set():
             return

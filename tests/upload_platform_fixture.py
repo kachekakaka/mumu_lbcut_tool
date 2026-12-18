@@ -29,9 +29,9 @@ class Platform:
         self.after_accept = None
         self.client = UploadPlatform(transport=httpx.MockTransport(self.handle))
 
-    @staticmethod
-    def error(code, status):
-        return httpx.Response(status, json={"code": code})
+    def error(self, code, status):
+        return httpx.Response(status, json={"code": code},
+                              headers={"X-Upload-Platform-Deployment": self.deployment})
 
     def read(self, paths):
         path = Path(paths["manifest_path"])
@@ -54,20 +54,23 @@ class Platform:
         key = request.headers.get("idempotency-key")
         if path.startswith("/embed/"):
             return httpx.Response(200, text="模拟内嵌页", headers={"content-type": "text/html"})
+        hdr = {"X-Upload-Platform-Deployment": self.deployment}
         if path == "/api/v1/system/health":
-            return httpx.Response(200, json={"api": "ready", "database": "ready", "deployment_id": self.deployment})
+            return httpx.Response(200, json={"api": "ready", "database": "ready", "deployment_id": self.deployment},
+                                  headers=hdr)
         if request.headers.get("X-Upload-Platform-Deployment") != self.deployment:
             return self.error("binding", 409)
         if path == "/api/v1/accounts":
             return httpx.Response(200, json={"items": [account | {
                 "platform": "bilibili", "enabled": True, "availability": "ready",
-            } for account in self.accounts]})
+            } for account in self.accounts]}, headers=hdr)
         if path.startswith("/api/v1/tasks/"):
             task = next(r for _, r in self.tasks.values() if r["task_ids"][0] == path.rsplit("/", 1)[1])
-            return httpx.Response(200, json={"id": task["task_ids"][0], "work_id": task["work_id"], "status": "QUEUED"})
+            return httpx.Response(200, json={"id": task["task_ids"][0], "work_id": task["work_id"], "status": "QUEUED"},
+                                  headers=hdr)
         if path.endswith("/result"):
             self.trace.append(("GET", key, None))
-            return httpx.Response(200, json=self.tasks[key][1]) if key in self.tasks else self.error("submission_not_found", 404)
+            return httpx.Response(200, json=self.tasks[key][1], headers=hdr) if key in self.tasks else self.error("submission_not_found", 404)
         body = json.loads(request.content)
         if path.endswith("/preview"):
             assert request.url.query == b"progress=1"
@@ -78,7 +81,7 @@ class Platform:
             self.trace.append(("POST", key, body))
             if key in self.tasks:
                 old, receipt = self.tasks[key]
-                return httpx.Response(201, json=receipt) if body == old else self.error("idempotency_conflict", 409)
+                return httpx.Response(201, json=receipt, headers=hdr) if body == old else self.error("idempotency_conflict", 409)
             if self.on_submit:
                 await self.on_submit(request)
             expected = body.get("expected_version")
@@ -113,4 +116,4 @@ class Platform:
         self.tasks[key] = body, receipt
         if self.after_accept:
             await self.after_accept(request)
-        return httpx.Response(201, json=receipt)
+        return httpx.Response(201, json=receipt, headers=hdr)

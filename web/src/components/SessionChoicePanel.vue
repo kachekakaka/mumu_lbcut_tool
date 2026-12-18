@@ -3,6 +3,8 @@ import { computed, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { request, type UploadAccount } from '../api/segmentUploads'
 import type { QualityFlag } from '../api/types'
+import { formatBiliCategory } from '../bilibiliCategories'
+import BiliCategorySelect from './BiliCategorySelect.vue'
 import QualityFlags from './QualityFlags.vue'
 
 interface Clip {
@@ -30,12 +32,13 @@ const props = defineProps<{
   sessionKey: string
   deployment?: string | null
   accounts: UploadAccount[]
+  defaultCategoryId?: number
 }>()
 const emit = defineEmits<{ close: []; refresh: [] }>()
 const view = ref<View>()
 const selected = ref<number[]>([])
 const action = ref<'keep' | 'submit'>()
-const category = ref<number>()
+const category = ref<number | undefined>(props.defaultCategoryId)
 const account = ref('')
 const busy = ref(false)
 const error = ref('')
@@ -64,7 +67,13 @@ async function load() {
     if (attempt === generation) error.value = e instanceof Error ? e.message : '读取本场录像失败'
   }
 }
-watch(() => [props.path, props.sessionKey], load, { immediate: true })
+watch(() => [props.path, props.sessionKey], () => {
+  category.value = props.defaultCategoryId
+  void load()
+}, { immediate: true })
+watch(() => props.defaultCategoryId, next => {
+  if (category.value === undefined && next !== undefined) category.value = next
+})
 
 function preview(next: 'submit' | 'keep') {
   if (next === 'submit' && !canSubmit.value) return
@@ -137,8 +146,8 @@ async function confirm() {
               <el-option v-for="a in accounts" :key="a.id" :value="a.id" :label="a.display_name + '（MID ' + a.remote_user_id + '）'" />
             </el-select>
           </el-form-item>
-          <el-form-item label="本次 B 站分区 ID">
-            <el-input-number v-model="category" :min="1" :max="65535" :precision="0" />
+          <el-form-item label="本次 B 站投稿分区">
+            <BiliCategorySelect v-model="category" />
           </el-form-item>
         </el-form>
         <p v-if="!deployment || !accounts.length" class="warn-text">本机上传服务或账号暂不可用，恢复后请刷新。</p>
@@ -153,7 +162,7 @@ async function confirm() {
       <h3>确认本场决定</h3>
       <template v-if="action === 'submit'">
         <p>原 {{ clips.length }} 片，将提交 {{ chosen.length }} 片。仅自己可见。</p>
-        <p>{{ current?.display_name }}（MID {{ current?.remote_user_id }}） · 分区 {{ category }} · 部署 {{ deployment }}</p>
+        <p>{{ current?.display_name }}（MID {{ current?.remote_user_id }}） · {{ formatBiliCategory(category) }} · 部署 {{ deployment }}</p>
         <p>分 P 顺序</p>
         <div v-for="(item, index) in chosen" :key="item.number">P{{ index + 1 }} · 录像 {{ number(item.number) }}</div>
       </template>

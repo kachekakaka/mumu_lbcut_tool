@@ -219,7 +219,7 @@ async def test_real_archive_to_full_receipt_and_cleanup(case, valid_media, inclu
     assert not c.sim.calls
     c.now += 30
     await advance(c, "succeeded")
-    assert c.sim.calls == ["/system/health", "/submissions/status", "/system/health"]
+    assert c.sim.calls == ["/submissions/status"]
     await advance(c, "succeeded")
     assert c.store.row("SELECT 1 FROM baidu_snapshots") is None
     assert path.exists() and all(not (c.folder / p).exists() for p in sources[1:])
@@ -239,9 +239,10 @@ async def test_ready_account_revision_and_offline_disable(case):
         c.sim.accounts.append(dict(c.sim.account, platform="bilibili", reference=ACCOUNT["id"]))
         response = await client.get(p)
         assert response.headers["cache-control"] == "no-store"
-        assert not response.json()["enabled"] and response.json()["accounts"] == [dict(ACCOUNT, default_directory="/回放")]
+        initial = response.json()
+        assert not initial["enabled"] and initial["accounts"] == [dict(ACCOUNT, default_directory="/回放")]
         body = dict(enabled=True, deployment=DEPLOYMENT, account_id=ACCOUNT["id"], remote_user_id="302",
-                    parent="/回放/", revision=0)
+                    parent="/回放/", revision=0, preview=initial["preview"])
         assert (await client.post(p, json=body)).status_code == 422
         body["confirmed"] = True
         assert (await client.post(p, json=body, headers={"origin": "http://other.invalid"})).status_code == 403
@@ -252,13 +253,13 @@ async def test_ready_account_revision_and_offline_disable(case):
         assert (await client.post(p, json=body)).status_code == 409
         c.sim.account.update(availability="ready", block_reasons=[])
         saved = (await client.post(p, json=body)).json()
-        assert saved == dict(enabled=True, revision=1, saved=dict(BIND, include_companion=True))
+        assert saved == dict(enabled=True, revision=1, saved=dict(BIND, include_companion=True), preview=initial["preview"])
         assert (await client.post(p, json=body)).status_code == 409
         c.sim.header.clear()
         offline = (await client.get(p)).json()
         assert offline["problem"] and offline["saved"] == saved["saved"] and not offline["accounts"]
         c.sim.calls.clear()
-        assert not (await client.post(p, json=dict(enabled=False, revision=1))).json()["enabled"]
+        assert not (await client.post(p, json=dict(enabled=False, revision=1, preview=offline["preview"]))).json()["enabled"]
         assert not c.sim.calls
 
 
@@ -304,7 +305,7 @@ async def test_restart_queries_original_before_any_retry(case, valid_media, when
         c.sim.accounts.clear()
     accepted = await advance(c, "tracking")
     assert accepted["batch_id"] == c.sim.accepted["batch_id"]
-    assert c.sim.calls[1] == "/submissions/result"
+    assert c.sim.calls[0] == "/submissions/result"
     if when == "after":
         assert len(c.sim.posts) == 1 and accepted["notice"] and "/accounts" not in c.sim.calls
     else:
@@ -385,7 +386,7 @@ async def test_account_recovery_and_changed_settings_cancel_prepared(case, valid
 @pytest.mark.parametrize("broken", ["no_row", "no_directory", "last_error", "corrupt", "generation", "fault"])
 async def test_never_silently_skip_companion(case, valid_media, broken):
     c = case
-    record(c, valid_media, include=broken == "no_row", capture_data=broken != "no_row")
+    record(c, valid_media, include=broken in ("no_row", "generation", "no_directory"), capture_data=broken != "no_row")
     with c.store.transaction() as db:
         if broken == "last_error":
             db.execute("UPDATE companion_sessions SET last_error_code='credential_invalid'")
@@ -577,7 +578,7 @@ async def test_confirmed_bad_receipt_and_nonterminal_status(case, valid_media):
 
 
 @pytest.mark.parametrize("posting,cloud", [(False, False), (False, True), (True, False), (True, True)])
-def test_switches_frozen_only_on_first_insert_and_not_on_replay(case, posting, cloud):
+def test_switches_activate_live_session_and_never_retroactively_on_replay(case, posting, cloud):
     c = case
     if posting:
         c.store.save_posting_settings(c.target, True, BINDING)
@@ -590,15 +591,15 @@ def test_switches_frozen_only_on_first_insert_and_not_on_replay(case, posting, c
                       VALUES(?,?,'1200','collecting')""", key)
         assert c.row() is None
         session_ledger.first_segment(db, job, STARTED+1, STARTED+1, False)
-        if not cloud:
-            ledger.save_settings(c.store, c.target, 0, BIND)
+    if not cloud:
+        # T80：在播首片后开启百度网盘立即激活本场
+        ledger.save_settings(c.store, c.target, 0, BIND)
+    with c.store.transaction() as db:
         session_ledger.first_segment(db, job, STARTED+2, STARTED+2, False)
         session_ledger.first_segment(db, job, STARTED+3, STARTED+3, True)
-        assert bool(c.row()) == cloud
-        if cloud:
-            assert c.row()["companion"] == 1
-            session_ledger.close_session(db, *key, "manual_stop", now=STARTED+4)
-            assert c.row()["phase"] == "review" and c.row()["due"] is None
+        assert c.row() is not None and c.row()["companion"] == 1
+        session_ledger.close_session(db, *key, "manual_stop", now=STARTED+4)
+        assert c.row()["phase"] == "review" and c.row()["due"] is None
         assert bool(c.store.row("SELECT enabled FROM posting_settings")) == posting
 
 
@@ -756,7 +757,7 @@ async def test_release_rejected_only_after_second_lookup(case, valid_media, fail
     else:
         await advance(c, "review")
         assert not copy.exists() and not c.store.row("SELECT * FROM baidu_snapshots")
-    assert c.sim.calls[-2] == "/submissions/result" and len(c.sim.posts) == 1
+    assert c.sim.calls[-1] == "/submissions/result" and len(c.sim.posts) == 1
     assert c.row()["request_key"] == row["request_key"] and manifest.exists()
     assert (c.archive / "messages.jsonl").is_file()
 

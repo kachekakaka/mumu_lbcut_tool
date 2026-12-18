@@ -217,7 +217,7 @@ def test_disabled_finished_origin_is_untouched_on_simulator_reopen(case):
 
 
 @pytest.mark.parametrize("first_origin,authorize", [(True, False), (True, True), (False, True), (False, False)])
-def test_bidirectional_first_and_freeze(case, valid_media, first_origin, authorize):
+def test_bidirectional_first_and_live_activation(case, valid_media, first_origin, authorize):
     c = case
     setup_case(c, auto=True, enabled=first_origin, authorize=authorize)
     if not authorize and first_origin:
@@ -231,11 +231,9 @@ def test_bidirectional_first_and_freeze(case, valid_media, first_origin, authori
     assert row["first_job_id"] == c.job and row["title_step"] == "opening_wait"
     assert row["started_at"] == STARTED + (0 if first_origin else 2)
     assert not c.store.row("SELECT * FROM session_reopens") and not c.store.row("SELECT * FROM baidu_reopen_history")
-    assert c.store.row("SELECT authorized FROM baidu_session_freeze")["authorized"] == int(authorize)
-    if authorize:
-        assert c.row()["origin_stream"] == 1 and c.row()["binding"] == c.store.row("SELECT binding FROM baidu_settings")["binding"]
-    else:
-        assert not c.row()
+    # T80：无论原始流先到还是模拟器首片先到，录中保存开启百度设置均立即授权并建单
+    assert c.store.row("SELECT authorized FROM baidu_session_freeze")["authorized"] == 1
+    assert c.row()["origin_stream"] == 1 and c.row()["binding"] == c.store.row("SELECT binding FROM baidu_settings")["binding"]
 
 
 @pytest.mark.asyncio

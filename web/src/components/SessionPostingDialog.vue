@@ -5,6 +5,8 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { request } from '../api/segmentUploads'
 import type { UploadAccount } from '../api/segmentUploads'
 import { fmtTime } from '../format'
+import { formatBiliCategory } from '../bilibiliCategories'
+import BiliCategorySelect from './BiliCategorySelect.vue'
 import UploadPanel from './UploadPanel.vue'
 import SessionChoicePanel from './SessionChoicePanel.vue'
 import BaiduSettings from './BaiduSettings.vue'
@@ -236,7 +238,8 @@ onUnmounted(() => { clearInterval(timer); generation++ })
   <el-dialog v-model="model" :title="(choosing ? '本场录像 · ' : '自动投稿与网盘 · ') + nickname" width="min(870px, 96vw)" destroy-on-close>
     <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon />
     <SessionChoicePanel v-if="choosing" :path="path" :session-key="choosing" :accounts="settings?.accounts ?? []"
-      :deployment="settings?.deployment" @close="returnToList" @refresh="refreshAccounts" />
+      :deployment="settings?.deployment" :default-category-id="settings?.saved?.category_id"
+      @close="returnToList" @refresh="refreshAccounts" />
     <template v-else>
     <div v-loading="loading">
       <template v-if="settings">
@@ -244,8 +247,9 @@ onUnmounted(() => { clearInterval(timer); generation++ })
           <el-form-item label="B 站自动投稿">
             <el-switch v-model="enabled" :disabled="saving" aria-label="自动投稿" />
           </el-form-item>
-          <el-form-item v-if="settings.saved" label="已保存账号">
+          <el-form-item v-if="settings.saved" label="已保存设置">
             {{ settings.saved.account.display_name }}（MID {{ settings.saved.account.remote_user_id }}）
+            · {{ formatBiliCategory(settings.saved.category_id) }}
           </el-form-item>
           <el-form-item v-if="enabled && settings.deployment" label="投稿账号">
             <el-select v-model="account" :disabled="saving" placeholder="选择当前部署的可用账号">
@@ -253,8 +257,8 @@ onUnmounted(() => { clearInterval(timer); generation++ })
                 :label="item.display_name + '（MID ' + item.remote_user_id + '）'" />
             </el-select>
           </el-form-item>
-          <el-form-item v-if="enabled && settings.deployment" label="B 站分区 ID">
-            <el-input-number v-model="category" :disabled="saving" :min="1" :max="65535" :precision="0" />
+          <el-form-item v-if="enabled && settings.deployment" label="B 站投稿分区">
+            <BiliCategorySelect v-model="category" :disabled="saving" />
           </el-form-item>
           <p v-if="settings.preview?.frozen">
             {{ settings.preview.cancelled ? '原单已取消，未发出，请人工核对。' : '本场原单已冻结，保留原账号与片单。' }}

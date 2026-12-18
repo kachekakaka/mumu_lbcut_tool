@@ -177,6 +177,7 @@ describe('上传显示', () => {
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(wrapper.text()).toContain('乙（MID 43）')
+    expect(wrapper.text()).toContain('游戏 → 电子竞技（171）')
     expect(stubs.confirm).not.toHaveBeenCalled()
     await button('确认安排').trigger('click')
     expect(stubs.confirm.mock.calls).toEqual([['b', false]])

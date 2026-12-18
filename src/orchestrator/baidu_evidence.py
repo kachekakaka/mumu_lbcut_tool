@@ -165,8 +165,9 @@ def gate(db, row, now):
         AND recording_directory=? AND (target_id<>? OR session_key<>?) LIMIT 1""",
         (*key, session["anchor_uid"], session["room_id"], session["recording_root"],
          session["recording_directory"], *key)).fetchone(), baidu_ledger.SPLIT)
-    companion = _companion(db, key, session)
-    rounds, history = baidu_rounds.collect(db, key, session, clips, origin)
+    with_companion = baidu_ledger.includes_companion(row)
+    companion = _companion(db, key, session) if with_companion else None
+    rounds, history = baidu_rounds.collect(db, key, session, clips, origin, include_companion=with_companion)
     return dict(root=session["recording_directory"], recording_root=session["recording_root"], started=session["started_at"],
                 uid=session["anchor_uid"], room=session["room_id"], ended=session["ended_at"], deadline=deadline,
                 latest=summary["latest"], count=summary["n"], check=session_ledger.check_version(db, key),
@@ -363,8 +364,8 @@ def inspect(store, row, now):
         origin = baidu_origin.inspect(info["origin"], root)
         if info["origin"]:
             warnings.extend(info["origin"]["warnings"])
-        files, notes = companion_files(db, key, info, root)
-        if json.loads(row["binding"])["include_companion"]:
+        if baidu_ledger.includes_companion(row):
+            files, notes = companion_files(db, key, info, root)
             warnings.extend(notes)
         else:
             files = {}

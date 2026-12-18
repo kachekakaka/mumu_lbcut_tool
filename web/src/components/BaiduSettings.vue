@@ -3,12 +3,24 @@ import { computed, onUnmounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { request, type UploadAccount } from '../api/segmentUploads'
 
+interface BaiduPreview {
+  session_key: string | null
+  session_started: boolean
+  delivery_phase: string | null
+  locked: boolean
+  lock_reason: 'sent' | 'review' | null
+  clip_count: number
+  origin_active: boolean
+  origin_volumes: number
+}
+
 interface Settings {
   enabled: boolean
   revision: number
   saved: { account: UploadAccount; deployment: string; parent: string; include_companion: boolean; include_origin_stream: boolean } | null
   accounts: (UploadAccount & { default_directory?: string })[]
   deployment: string | null
+  preview: BaiduPreview
   problem?: string
 }
 
@@ -26,10 +38,34 @@ const busy = ref(false)
 const error = ref('')
 let generation = 0
 
-async function refresh() {
+const previewSummary = computed(() => {
+  const p = data.value?.preview
+  if (!p) return ''
+  if (!p.session_key) {
+    return '当前无在录场次，保存后将从下一场新开播生效（不补传已下播历史场次）。'
+  }
+  if (p.locked) {
+    if (p.lock_reason === 'sent') {
+      return '当前在录场次已尝试发单，原单受保护仅查回，新设置将从下一场生效。'
+    }
+    return '当前在录场次已处于待核对，开关或修改设置均不会自动解除待核对，新设置将从下一场生效。'
+  }
+  if (!enabled.value) {
+    return '当前正在直播本场，保存关闭后将作废本场未发单的网盘安排。'
+  }
+  const parts: string[] = []
+  if (p.clip_count > 0) parts.push(`已有 ${p.clip_count} 片模拟器录像`)
+  if (p.origin_active || p.origin_volumes > 0) {
+    parts.push(p.origin_volumes > 0 ? `原始流已出 ${p.origin_volumes} 卷` : '原始流录制中')
+  }
+  const detail = parts.length ? `（${parts.join('，')}）` : ''
+  return `当前正在直播${detail}，保存后将立即作用于当前在录场次及后续新场次。`
+})
+
+async function refresh(preserveError = false) {
   const current = ++generation
   busy.value = true
-  error.value = ''
+  if (!preserveError) error.value = ''
   data.value = undefined
   confirmed.value = false
   try {
@@ -58,11 +94,11 @@ const incomplete = computed(() => enabled.value && (!account.value || !parent.va
 async function save() {
   if (!data.value || busy.value || incomplete.value) return
   const current = generation
-  const body = { revision: data.value.revision, enabled: enabled.value }
+  const body = { revision: data.value.revision, enabled: enabled.value, preview: data.value.preview }
   busy.value = true
   error.value = ''
   try {
-    const result = await request<Pick<Settings, 'revision' | 'enabled' | 'saved'>>(props.path + '/baidu-settings',
+    const result = await request<Pick<Settings, 'revision' | 'enabled' | 'saved' | 'preview'>>(props.path + '/baidu-settings',
       enabled.value ? { ...body, deployment: data.value.deployment, account_id: account.value!.id,
         remote_user_id: account.value!.remote_user_id, parent: parent.value, confirmed: true, include_companion: include.value,
         include_origin_stream: includeOrigin.value }
@@ -74,13 +110,19 @@ async function save() {
     ElMessage.success(result.enabled ? '已保存百度网盘设置' : '已关闭百度自动上传')
     emit('saved')
   } catch (cause) {
-    if (current === generation) error.value = cause instanceof Error ? cause.message : '保存网盘设置失败'
+    if (current === generation) {
+      error.value = cause instanceof Error ? cause.message : '保存网盘设置失败'
+      if (error.value.includes('重新确认')) {
+        await refresh(true)
+        emit('saved')
+      }
+    }
   } finally {
     if (current === generation) busy.value = false
   }
 }
 
-watch(() => props.path, refresh, { immediate: true })
+watch(() => props.path, () => { void refresh() }, { immediate: true })
 watch([selected, parent, include, includeOrigin, enabled], () => { confirmed.value = false })
 onUnmounted(() => { generation++ })
 </script>
@@ -111,14 +153,16 @@ onUnmounted(() => { generation++ })
         <p class="muted">自然下播后按原编号备份可用视频，缺项会在最近场次提示。身份或授权有冲突时整场待核对。</p>
         <p v-if="include" class="warn-text">会原样上传互动消息、榜单和游客标识。采集中有断线也会上传已封口的档案，
           确认缺失或损坏时整套伴随不上传。</p>
-        <p v-else class="muted">仅上传视频，不备份伴随档案。</p>
+        <p v-else class="muted">仅上传视频，不备份伴随档案，也不等待或受伴随异常阻断。</p>
+        <p v-if="previewSummary" :class="data.preview?.locked ? 'warn-text' : ''">{{ previewSummary }}</p>
         <el-checkbox v-model="confirmed" :disabled="!account || !parent">我已确认账号、父目录和上传范围</el-checkbox>
       </template>
-      <p class="muted">新场开始录原始流或收到模拟器首片时生效，以先到的为准。改设置会暂停旧场未发单，关闭会作废未发单。已尝试发送的只查原单，无法撤回。</p>
+      <p v-else-if="previewSummary" class="muted">{{ previewSummary }}</p>
+      <p class="muted">开启或修改将立即作用于当前未下播且未发单的在录场次与后续新场次，不补传已下播历史场次。非当前旧场改设置会暂停，关闭会作废未发单；已尝试发送的只查原单，无法撤回。</p>
       <el-button @click="emit('manage')">管理账号</el-button>
       <el-button type="primary" native-type="submit" :loading="busy" :disabled="incomplete">保存网盘设置</el-button>
     </el-form>
-    <el-button link type="primary" :loading="busy" @click="refresh">刷新网盘设置和账号</el-button>
+    <el-button link type="primary" :loading="busy" @click="refresh()">刷新网盘设置和账号</el-button>
   </section>
 </template>
 

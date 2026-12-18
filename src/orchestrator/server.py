@@ -197,6 +197,8 @@ def create_app(config, runtime=None, *, platform=None, companion_transport=None)
                 tasks = [t for t in (deliveries, companion, origin) if t is not None]
                 if tasks:
                     await asyncio.gather(*tasks, return_exceptions=True)
+                if hasattr(app.state, "upload_platform"):
+                    await app.state.upload_platform.aclose()
             finally:
                 await asyncio.to_thread(runtime.close)
 

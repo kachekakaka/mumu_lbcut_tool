@@ -6,8 +6,10 @@ from . import baidu_ledger
 from .baidu_evidence import positive, require
 
 
-def collect(db, key, session, clips, stream):
-    history = [dict(h) for h in db.execute("""SELECT * FROM baidu_reopen_history
+def collect(db, key, session, clips, stream, *, include_companion=True):
+    # 未勾选伴随时仅读取视频/原始流相关列，避免伴随异步补写 resumed_at 扰动纯视频交付的 gate 比较。
+    columns = "*" if include_companion else "target_id,session_key,seq,room_id,anchor_uid,job_id,reason,ended_at,reopened_at,origin_epoch"
+    history = [dict(h) for h in db.execute(f"""SELECT {columns} FROM baidu_reopen_history
         WHERE target_id=? AND session_key=? ORDER BY seq""", key)]
     reopen = db.execute("SELECT * FROM session_reopens WHERE target_id=? AND session_key=?", key).fetchone()
     require(len(history) == (reopen["reopened_count"] if reopen else 0)

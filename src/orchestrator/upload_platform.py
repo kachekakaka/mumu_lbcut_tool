@@ -123,6 +123,41 @@ async def read_preview(response, deadline, cutoff):
 class UploadPlatform:
     def __init__(self, *, transport=None):
         self.transport = transport
+        self._client = None
+        self._client_loop = None
+        self._client_transport = None
+
+    async def _get_client(self):
+        loop = asyncio.get_running_loop()
+        client = self._client
+        if (client is not None and not client.is_closed
+                and self._client_loop is loop and self._client_transport is self.transport):
+            return client
+        if client is not None and not client.is_closed and self._client_loop is loop:
+            self._client = self._client_loop = self._client_transport = None
+            await client.aclose()
+        transport = self.transport
+        verify = True if transport is not None else await shared_context()
+        existing = self._client
+        if (existing is not None and not existing.is_closed
+                and self._client_loop is loop and self._client_transport is transport):
+            return existing
+        created = httpx.AsyncClient(
+            transport=transport, trust_env=False, follow_redirects=False,
+            verify=verify, timeout=httpx.Timeout(REQUEST_TIMEOUT, connect=2),
+        )
+        self._client = created
+        self._client_loop = loop
+        self._client_transport = transport
+        return created
+
+    async def aclose(self):
+        client = self._client
+        loop = self._client_loop
+        self._client = self._client_loop = self._client_transport = None
+        if client is not None and not client.is_closed:
+            if loop is None or loop is asyncio.get_running_loop():
+                await client.aclose()
 
     async def request(self, path, *, body=None, key=None, deployment=None, html=False, preview=False, baidu=False):
         headers = {"Accept-Encoding": "identity"}
@@ -142,30 +177,27 @@ class UploadPlatform:
         client = None
         streaming = False
         try:
-            async with (
-                deadline,
-                httpx.AsyncClient(
-                    transport=self.transport, trust_env=False, follow_redirects=False,
-                    verify=True if self.transport is not None else await shared_context(),
-                    timeout=httpx.Timeout(REQUEST_TIMEOUT, connect=2, read=limit),
-                ) as client,
-            ):
+            async with deadline:
+                client = await self._get_client()
                 if preview:
                     deadline.reschedule(min(cutoff, clock() + PREVIEW_TIMEOUT))
-                async with client.stream("GET" if body is None else "POST", ORIGIN + path,
-                                         json=body, headers=headers) as response:
+                async with client.stream(
+                    "GET" if body is None else "POST", ORIGIN + path,
+                    json=body, headers=headers,
+                    timeout=httpx.Timeout(REQUEST_TIMEOUT, connect=2, read=limit),
+                ) as response:
                     mime = response.headers.get("content-type", "").split(";")[0].strip().lower()
                     if html:
                         if response.status_code != 200 or mime != "text/html":
                             raise BridgeError("panel_unavailable", "上传平台页面暂不可用", 503)
                         return None
                     reported = response.headers.get_list(DEPLOYMENT_HEADER)
-                    if deployment and (reported or baidu) and reported != [deployment]:
+                    if deployment and reported != [deployment]:
                         raise BridgeError("binding", "上传平台部署已切换，请核对原单")
                     if response.headers.get("content-encoding", "identity") != "identity":
                         raise protocol()
                     if preview and response.status_code == 200:
-                        if mime != "application/x-ndjson" or not deployment or reported != [deployment]:
+                        if mime != "application/x-ndjson" or not deployment:
                             raise protocol()
                         streaming = True
                         return await read_preview(response, deadline, cutoff)
@@ -206,12 +238,7 @@ class UploadPlatform:
         return deployment
 
     async def bound_request(self, deployment, path, **kwargs):
-        checks = {"baidu": True} if kwargs.get("baidu") else {}
-        await self.binding(deployment, **checks)
-        try:
-            return await self.request(API + path, deployment=deployment, **kwargs)
-        finally:
-            await self.binding(deployment, **checks)
+        return await self.request(API + path, deployment=deployment, **kwargs)
 
     async def accounts(self, deployment):
         data = await self.bound_request(deployment, "/accounts?view=summary")

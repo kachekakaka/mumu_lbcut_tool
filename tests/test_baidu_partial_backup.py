@@ -3,6 +3,7 @@ from contextlib import closing
 import json
 from pathlib import Path
 import shutil
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -252,9 +253,9 @@ async def test_archive_local_fault_excludes_entire_set_with_independent_warning(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("problem", ["replacement", "generation", "uid", "foreign", "restart", "yield", "playlist",
                                      "time", "no_recovery", "identity_fault", "no_cover"])
-async def test_conflicting_companion_blocks_even_when_not_selected(case, valid_media, problem):
+async def test_conflicting_companion_blocks_when_selected_and_is_skipped_when_unselected(case, valid_media, problem):
     c = case
-    record(c, valid_media, include=False, capture_data=True)
+    record(c, valid_media, include=True, capture_data=True)
     if problem == "replacement":
         replacement = c.archive / "replacement"
         shutil.copy2(c.archive / "messages.jsonl", replacement)
@@ -284,6 +285,43 @@ async def test_conflicting_companion_blocks_even_when_not_selected(case, valid_m
                 VALUES(?,'1200',?,'confirmed','owner_mismatch',7)""", c.key)
     await advance(c, "review")
     assert not c.sim.posts
+
+
+@pytest.mark.asyncio
+async def test_unselected_companion_is_fully_isolated_including_writer_refresh_and_reopen(case, valid_media):
+    c = case
+    record(c, valid_media, include=False, capture_data=True)
+    # 制造一轮同房自然复播 + 活跃伴随写者 + 补导队列 + 损坏的伴随摘要与归属冲突
+    with c.store.transaction() as db:
+        session_ledger.reopen(db, c.key, c.now + 10)
+    round_clips(c, valid_media, c.now + 12, ["ok"])
+    c.cloud.companion = SimpleNamespace(_runners={c.key: SimpleNamespace(task=None)})
+    with c.store.transaction() as db:
+        db.execute("INSERT OR REPLACE INTO companion_refresh VALUES(?,'1200',7,?)", (c.target, c.now + 120))
+        db.execute("""INSERT OR REPLACE INTO companion_repair_faults(target_id,room_id,session_key,kind,reason,version)
+            VALUES(?,'1200',?,'confirmed','owner_mismatch',7)""", c.key)
+    update_meta(c, anchor_uid="other", room_id="other",
+                gaps=[dict(started_at=STARTED + 10, ended_at=STARTED, reason="ws_disconnected")])
+
+    prepared = await advance(c, "prepared")
+    assert not prepared["backup_warning"]
+    assert manifest_names(prepared) == ["001.mp4", "002.mp4"]
+    # 伴随封口、刷新及异步补写 baidu_reopen_history.resumed_at 均不撤销或阻断未勾选伴随的已准备单
+    with c.store.transaction() as db:
+        ledger.sealed(db, c.runner.spec, uuid4().hex)
+        ledger.refreshed(db, c.key)
+        db.execute("UPDATE baidu_reopen_history SET resumed_at=? WHERE target_id=? AND session_key=?",
+                   (c.now, *c.key))
+    assert c.row()["phase"] == "prepared" and c.row()["work_id"] == prepared["work_id"]
+    tracking = await advance(c, "tracking")
+    # 发单后再触发伴随封口/刷新也不给纯视频原单加变更提醒
+    with c.store.transaction() as db:
+        ledger.sealed(db, c.runner.spec, uuid4().hex)
+        ledger.refreshed(db, c.key)
+    assert c.row()["notice"] is None and tracking["batch_id"] == c.sim.accepted["batch_id"]
+    c.now += 30
+    done = await advance(c, "succeeded")
+    assert not done["backup_warning"] and len(c.sim.posts) == 1
 
 
 @pytest.mark.asyncio
@@ -327,6 +365,10 @@ async def test_origin_selected_failures_leave_sources_and_keep_original_volume_n
             with c.store.transaction() as db:
                 db.execute("UPDATE origin_stream_volumes SET io_attempts=?", (len(space.IO_DELAYS),))
             volumes._mark(c.store, reserved, "io_error")
+        elif fault == "timeout_killed":
+            with c.store.transaction() as db:
+                db.execute("UPDATE origin_stream_volumes SET io_attempts=?", (space.TIMEOUT_MAX_RETRIES,))
+            volumes._mark(c.store, reserved, fault)
         else:
             volumes._mark(c.store, reserved, fault)
     elif fault == "probe_retry_exhausted":
@@ -468,6 +510,8 @@ async def test_floor_is_subtracted_once_and_video_rechecked_at_commit(case, vali
     monkeypatch.setattr(space, "available", lambda *_: space.FLOOR+100000)
     c.now += 30
     await advance(c, "prepared")
+    # 超出 30 秒短窗复用后进入发单，须重新执行 snapshots.verify 拦截磁盘视频篡改
+    c.now += 31
     original = snapshots.verify
     def replaced(*args):
         (c.folder / "001.mp4").write_bytes(b"changed after inspect")
@@ -483,6 +527,8 @@ async def test_mixed_bad_clip_and_volume_with_playlist(case, media, valid_media,
     setup_case(c, companion=True, auto=True)
     bad = add_raw(c, media, monkeypatch)
     pk = volumes.reserve(c.store, c.key, [c.store.row("SELECT * FROM origin_stream_segments")])
+    with c.store.transaction() as db:
+        db.execute("UPDATE origin_stream_volumes SET io_attempts=?", (space.TIMEOUT_MAX_RETRIES,))
     volumes._mark(c.store, pk, "timeout_killed")
     add_raw(c, media, monkeypatch, STARTED+6)
     round_clips(c, valid_media, STARTED, ["good", "bad", "good"])

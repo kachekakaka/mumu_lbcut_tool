@@ -5,6 +5,8 @@ import type { QualityFlag, Segment } from '../api/types'
 import { arrangementStatus, segmentUploads } from '../api/segmentUploads'
 import type { Arrangement, Parameters, Preview, UploadContext } from '../api/segmentUploads'
 import { qualityFlagLabel } from '../labels'
+import { formatBiliCategory } from '../bilibiliCategories'
+import BiliCategorySelect from './BiliCategorySelect.vue'
 
 const emit = defineEmits<{ changed: [] }>()
 const router = useRouter()
@@ -138,7 +140,7 @@ defineExpose({ show })
           <dt>标签</dt><dd>{{ preview.work.tags.join('、') }}</dd>
           <dt>账号</dt><dd>{{ preview.account.display_name }}（MID {{ preview.account.remote_user_id }}）</dd>
           <dt>可见范围</dt><dd>{{ preview.options.publish_mode === 'self_only' ? '仅自己可见' : '公开' }}</dd>
-          <dt>分区</dt><dd>{{ preview.options.category_id }}</dd>
+          <dt>分区</dt><dd>{{ formatBiliCategory(preview.options.category_id) }}</dd>
           <dt>版权</dt><dd>{{ preview.options.copyright === 2 ? '转载 · ' + preview.options.source : '自制' }}</dd>
         </dl>
         <el-alert v-for="warning in preview.warnings" :key="warning" :title="warning" type="warning" :closable="false" />
@@ -175,7 +177,7 @@ defineExpose({ show })
           <el-form-item label="标题"><el-input v-model="params.title" /></el-form-item>
           <el-form-item label="简介"><el-input v-model="params.description" type="textarea" /></el-form-item>
           <el-form-item label="标签（用逗号分隔）"><el-input v-model="tags" /></el-form-item>
-          <el-form-item label="B 站分区 ID"><el-input-number v-model="params.category_id" :min="1" :max="65535" :precision="0" /></el-form-item>
+          <el-form-item label="B 站投稿分区"><BiliCategorySelect v-model="params.category_id" /></el-form-item>
           <el-form-item label="版权"><el-radio-group v-model="params.copyright">
             <el-radio :value="1">自制</el-radio><el-radio :value="2">转载</el-radio>
           </el-radio-group></el-form-item>

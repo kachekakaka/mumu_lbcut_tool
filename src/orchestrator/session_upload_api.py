@@ -35,6 +35,7 @@ class PostingSettings(DTO):
 class BaiduSettings(DTO):
     enabled: bool
     revision: int = Field(ge=0)
+    preview: dict
     deployment: str | None = Field(default=None, min_length=1, max_length=128)
     account_id: str | None = Field(default=None, min_length=1, max_length=128)
     remote_user_id: str | None = Field(default=None, pattern=r"^[1-9][0-9]*$")
@@ -158,9 +159,8 @@ def install_session_uploads(router, uploads, baidu):
 
     def local_settings(target):
         with uploads.store.ledger.read_snapshot() as db:
-            if not db.execute("SELECT 1 FROM targets WHERE id=? AND enabled=1", (target,)).fetchone():
-                raise BridgeError("target_not_found", "找不到启用的主播", 404)
-            return baidu_ledger.settings(db, target)
+            preview = baidu_ledger.session_preview(db, target)
+            return dict(**baidu_ledger.settings(db, target), preview=preview)
 
     @router.get(base + "/baidu-settings")
     async def get_baidu(target_id: TargetId):
@@ -189,7 +189,9 @@ def install_session_uploads(router, uploads, baidu):
                            include_companion=body.include_companion, include_origin_stream=body.include_origin_stream)
             await asyncio.to_thread(uploads.expected_deployment, body.deployment)
         uploads.require_writable()
-        return await asyncio.to_thread(baidu_ledger.save_settings, uploads.store.ledger, target_id, body.revision, binding)
+        return await asyncio.to_thread(
+            baidu_ledger.save_settings, uploads.store.ledger, target_id, body.revision, binding, preview=body.preview
+        )
 
     @router.post(base + "/baidu-deliveries/{delivery_id}/close")
     async def close_baidu(target_id: TargetId, delivery_id: UUID, body: BaiduClose):

@@ -245,26 +245,26 @@ def test_only_preview_extends_total_and_read_timeout(monkeypatch):
 
     async def reply(request):
         requests.append((request.url.path, request.extensions["timeout"]))
-        if request.url.path.endswith("/health"):
-            return httpx.Response(200, json={"api": "ready", "database": "ready", "deployment_id": DEPLOYMENT})
         if request.url.path.endswith("/preview"):
             assert request.url.query == b"progress=1"
             return httpx.Response(200, headers=STREAM_HEADERS, content=END)
-        return httpx.Response(200, json={"ok": True})
+        return httpx.Response(200, json={"ok": True}, headers={api.DEPLOYMENT_HEADER: DEPLOYMENT})
 
     async def run():
         core = UploadPlatform(transport=httpx.MockTransport(reply))
-        assert await core.preview(DEPLOYMENT, {}) == RESULT
-        await core.submit({"deployment": DEPLOYMENT, "request_key": str(uuid4()), "request": "{}"})
+        try:
+            assert await core.preview(DEPLOYMENT, {}) == RESULT
+            await core.submit({"deployment": DEPLOYMENT, "request_key": str(uuid4()), "request": "{}"})
+        finally:
+            await core.aclose()
 
     monkeypatch.setattr(asyncio, "timeout", deadline)
     asyncio.run(run())
     normal = {"connect": 2, "read": 8, "write": 8, "pool": 8}
-    health = ("/api/v1/system/health", normal)
-    assert limits == [8, 20, 8, 8, 8, 8]
+    assert limits == [20, 8]
     assert requests == [
-        health, ("/api/v1/submissions/preview", normal | {"read": 20}), health,
-        health, ("/api/v1/submissions", normal), health,
+        ("/api/v1/submissions/preview", normal | {"read": 20}),
+        ("/api/v1/submissions", normal),
     ]
 
 
@@ -291,12 +291,14 @@ def test_preview_read_timeout_allows_retry_without_submission(host):
         assert [event for event, *_ in platform.trace] == ["PREVIEW"] * 3
 
 
-@pytest.mark.parametrize("switch,expected", [("online", ("preview_timeout", 504)), ("switch", ("binding", 409)),
-                                              ("offline", ("platform_offline", 503))])
-def test_preview_deadline_during_body_read_and_deployment_recheck(monkeypatch, switch, expected):
+@pytest.mark.parametrize("mode,expected", [
+    ("timeout", ("preview_timeout", 504)),
+    ("switch", ("binding", 409)),
+    ("offline", ("platform_offline", 503)),
+])
+def test_preview_deadline_during_body_read_without_extra_health_check(monkeypatch, mode, expected):
     monkeypatch.setattr(api, "PREVIEW_TIMEOUT", .1)
-    platform = Platform()
-    checks = []
+    paths = []
 
     class SlowBody(httpx.AsyncByteStream):
         async def __aiter__(self):
@@ -304,19 +306,18 @@ def test_preview_deadline_during_body_read_and_deployment_recheck(monkeypatch, s
             await asyncio.Event().wait()
 
     async def reply(request):
-        if request.url.path.endswith("/health"):
-            checks.append(platform.deployment)
-            return await platform.handle(request)
-        if switch == "switch":
-            platform.deployment = str(uuid4())
-        platform.available = switch != "offline"
+        paths.append(request.url.path)
+        if mode == "offline":
+            raise httpx.ConnectError("模拟平台离线", request=request)
+        if mode == "switch":
+            return httpx.Response(200, headers=STREAM_HEADERS | {api.DEPLOYMENT_HEADER: str(uuid4())}, stream=SlowBody())
         return httpx.Response(200, headers=STREAM_HEADERS, stream=SlowBody())
 
     core = UploadPlatform(transport=httpx.MockTransport(reply))
     with pytest.raises(BridgeError) as exc:
         asyncio.run(core.preview(DEPLOYMENT, {}))
     assert (exc.value.code, exc.value.status) == expected
-    assert checks == [DEPLOYMENT, platform.deployment]
+    assert paths == ["/api/v1/submissions/preview"]
 
 
 class PreviewChunks(httpx.AsyncByteStream):
@@ -367,7 +368,7 @@ def streamed(chunks, headers=STREAM_HEADERS):
     try:
         return asyncio.run(run())
     finally:
-        assert body.closed and paths == ["health","preview","health"]
+        assert body.closed and paths == ["preview"]
 
 
 PROGRESS = b'{"type":"progress","phase":"files","done":1,"total":2}\n'
@@ -398,7 +399,7 @@ def test_http_200_can_be_a_platform_error():
 
 
 @pytest.mark.parametrize("headers,expected", [
-    ({"content-type":"application/x-ndjson"},"protocol"),
+    ({"content-type":"application/x-ndjson"},"binding"),
     (list(STREAM_HEADERS.items())+[(api.DEPLOYMENT_HEADER,DEPLOYMENT)],"binding"),
     (STREAM_HEADERS | {api.DEPLOYMENT_HEADER:str(uuid4())},"binding"),
     (STREAM_HEADERS | {"Content-Type":"application/json"},"protocol"),
@@ -521,7 +522,8 @@ def test_upload_cold_start_shares_worker_and_survives_cancel(monkeypatch):
             release.set()
         await asyncio.gather(other, companion)
         await core.panel("overview")
-        assert len(loads) == 1 and len(clients) == 3
+        assert len(loads) == 1 and len(clients) == 2
+        await core.aclose()
         assert all(client.is_closed for client in clients)
         assert not http_context._loading
 
@@ -774,3 +776,54 @@ def test_preflight_rejects_frozen_neighbor_with_same_filename(host):
         result = browser.post(f"{BASE}/{row['id']}/continue", json={}).json()
         assert "已变化" in result["problem"]
     assert not platform.tasks and [r[0] for r in platform.trace].count("POST") == 1
+
+
+def test_upload_platform_reuses_client_skips_health_and_enforces_deployment_header(monkeypatch):
+    seen_paths, created = [], []
+    real_init = httpx.AsyncClient.__init__
+
+    def track_init(self, *args, **kwargs):
+        real_init(self, *args, **kwargs)
+        created.append(self)
+
+    monkeypatch.setattr(httpx.AsyncClient, "__init__", track_init)
+    mode = {"kind": "ok"}
+
+    async def handle(request):
+        seen_paths.append(request.url.path)
+        headers = {api.DEPLOYMENT_HEADER: DEPLOYMENT}
+        if mode["kind"] == "biz_error":
+            return httpx.Response(422, json={"code": "invalid_metadata"}, headers=headers)
+        if mode["kind"] == "missing_header":
+            return httpx.Response(200, json={"items": []})
+        if mode["kind"] == "wrong_header":
+            return httpx.Response(200, json={"items": []}, headers={api.DEPLOYMENT_HEADER: str(uuid4())})
+        return httpx.Response(200, json={"items": []}, headers=headers)
+
+    async def run():
+        core = UploadPlatform(transport=httpx.MockTransport(handle))
+        try:
+            assert await core.accounts(DEPLOYMENT) == []
+            assert await core.bound_request(DEPLOYMENT, "/accounts?view=summary") == {"items": []}
+            # 复用同一个 AsyncClient，且不夹带任何 /system/health
+            assert len(created) == 1
+            assert seen_paths == ["/api/v1/accounts", "/api/v1/accounts"]
+
+            # 业务错误直接透传，不触发额外请求也不被吞掉
+            mode["kind"] = "biz_error"
+            with pytest.raises(BridgeError) as exc:
+                await core.bound_request(DEPLOYMENT, "/submissions", body={})
+            assert (exc.value.code, exc.value.status) == ("invalid_metadata", 422)
+            assert seen_paths[-1] == "/api/v1/submissions" and len(seen_paths) == 3
+
+            # B 站受绑请求缺少或错配部署响应头均判部署切换
+            for bad in ("missing_header", "wrong_header"):
+                mode["kind"] = bad
+                with pytest.raises(BridgeError) as exc:
+                    await core.accounts(DEPLOYMENT)
+                assert exc.value.code == "binding"
+        finally:
+            await core.aclose()
+        assert created[0].is_closed
+
+    asyncio.run(run())

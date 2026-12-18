@@ -137,24 +137,13 @@ class SessionDeliveries:
                     self.retry(session,"读取归档文件",exc)
                     return
                 problems.append(f"任务 {clip['job_id']} 第 {clip['segment_index']} 片：{exc.message}")
-        if not problems:
-            try:
-                for clip, previous in zip(evidence, clips, strict=True):
-                    if self.uploads.session_clip(clip["job_id"], clip["segment_index"]) != previous:
-                        raise BridgeError("segment_changed", "冻结前录像文件已变化")
-            except BridgeError as exc:
-                if exc.status >= 500:
-                    self.retry(session,"冻结前核对",exc)
-                    return
-                problems.append(exc.message)
-            except OSError as exc:
-                self.retry(session,"冻结前核对",exc)
-                return
         if problems:
             self.update(session, "review", problem="；".join(problems))
             return
         try:
             with self.ledger.read_snapshot() as db:
+                if session["check_version"] != session_ledger.check_version(db, key):
+                    return
                 frozen = frozen_session(db,session,binding,clips,evidence)
         except (OverflowError, OSError, ValueError):
             self.update(session, "review", problem="首片开录时间无效")
