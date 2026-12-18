@@ -167,7 +167,8 @@ def test_restart_with_real_media(tmp_path, media_tools, clip):
         if clip == "静止":
             pipe.start(timeout_sec=8)
             assert time.monotonic() - pipe.monitor.first_video_at >= 10
-            assert pipe.monitor.frame_seq >= 50 and pipe.media_time() >= 8
+            # T92 改为仅解关键帧（-skip_frame nokey，本样本 rate=12 / -g 12 约每秒 1 关键帧），同时核对分装器真实帧数与媒体时长
+            assert pipe.monitor.frame_seq >= 8 and int(pipe.progress.get("frame") or 0) >= 80 and pipe.media_time() >= 8
         elif clip == "有视频轨但无首帧":
             with pytest.raises(TimeoutError, match="首个视频帧"):
                 pipe.start(timeout_sec=5)

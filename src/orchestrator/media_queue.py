@@ -115,7 +115,7 @@ def cleanup(store, row, now):
     except (OSError, ValueError, RuntimeError) as exc:
         with store.transaction() as db:
             failure = json.dumps(media.problem(exc, "清理副本"))
-            db.execute("""UPDATE segment_checks SET cleanup_error=?,due=MAX(due,?)
+            db.execute("""UPDATE segment_checks SET cleanup_error=?,due=MAX(COALESCE(due,0),?)
                 WHERE job_id=? AND segment_index=? AND attempt=?""",
                 (failure, now+15, *key, row["attempt"]))
             db.execute("""UPDATE check_history SET result=json_set(result,'$.cleanup',json(?))
@@ -124,7 +124,9 @@ def cleanup(store, row, now):
     with store.transaction() as db:
         db.execute("UPDATE media_progress SET checkpoint=NULL WHERE job_id=? AND segment_index=?", key)
         db.execute("""UPDATE segment_checks SET work=NULL,work_id=NULL,process=NULL,cleanup_at=?,
-            cleanup_error=NULL WHERE job_id=? AND segment_index=? AND attempt=?""", (now, *key, row["attempt"]))
+            cleanup_error=NULL,
+            due=CASE WHEN phase IN ('archived','held','reviewing') THEN NULL ELSE due END
+            WHERE job_id=? AND segment_index=? AND attempt=?""", (now, *key, row["attempt"]))
     return True
 
 
@@ -247,7 +249,8 @@ def check(store, row, clock, cancel):
 def hold(store, row, reason, now):
     key = key_of(row)
     with store.transaction() as db:
-        db.execute("""UPDATE segment_checks SET phase='held',version=version+1,detail=?,due=?
+        db.execute("""UPDATE segment_checks SET phase='held',version=version+1,detail=?,
+                   due=CASE WHEN work IS NOT NULL AND publish_path IS NULL THEN ? ELSE NULL END
                    WHERE job_id=? AND segment_index=?""", (reason, now, *key))
         db.execute("""UPDATE segments SET status='aborted',is_final=0,file_path=NULL,reason=?,
             archive_state=CASE WHEN archive_state='review_saved' THEN archive_state ELSE 'review' END
@@ -282,7 +285,8 @@ def review(store, row, now):
         hold(store, row, reason, now)
         return
     with store.transaction() as db:
-        if not db.execute("""UPDATE segment_checks SET phase='reviewing',version=version+1
+        if not db.execute("""UPDATE segment_checks SET phase='reviewing',version=version+1,
+                due=CASE WHEN work IS NOT NULL AND publish_path IS NULL THEN 0 ELSE NULL END
                 WHERE job_id=? AND segment_index=? AND phase='review'""", key).rowcount:
             return
         db.execute("UPDATE segments SET status='aborted',is_final=0 WHERE job_id=? AND segment_index=?", key)
@@ -472,7 +476,7 @@ class MediaQueue:
             if (self.file_key is not None if files else len(self.active) - int(self.file_key is not None) >= SLOTS):
                 continue
             rows = self.store.rows(f"""SELECT c.job_id,c.segment_index,j.status,c.phase FROM segment_checks c
-                JOIN jobs j ON j.id=c.job_id WHERE c.due<=? AND ({condition})
+                JOIN jobs j ON j.id=c.job_id WHERE c.due IS NOT NULL AND c.due<=? AND ({condition})
                 AND NOT (c.origin='salvage' AND c.phase IN ('ready','retry','running'))
                 ORDER BY (phase='retry')=? ASC,c.due,c.created""", (self.clock(), not self.retry_first))
             for row in rows:

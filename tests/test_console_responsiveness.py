@@ -38,13 +38,21 @@ def test_idle_session_checks_never_take_write_transaction(tmp_path):
                               auto_scan=False, query_executor=DeferredQueries())
         try:
             service = SessionDeliveries(SimpleNamespace(store=store), None)
-            statements = []
-            store.db.set_trace_callback(statements.append)
-            for _ in range(3):
-                scheduler._session_titles()
-                service.advance_merge_windows()
-            assert any("recording_sessions" in sql for sql in statements)
-            assert not [s for s in statements if s.startswith(("BEGIN IMMEDIATE", "UPDATE"))]
+            write_stmts, read_stmts = [], []
+            store.db.set_trace_callback(write_stmts.append)
+            with store.read_snapshot() as rdb:
+                rdb.set_trace_callback(read_stmts.append)
+            try:
+                for _ in range(3):
+                    scheduler._session_titles()
+                    service.advance_merge_windows()
+            finally:
+                store.db.set_trace_callback(None)
+                with store.read_snapshot() as rdb:
+                    rdb.set_trace_callback(None)
+            assert not write_stmts
+            assert any("recording_sessions" in sql for sql in read_stmts)
+            assert not [s for s in read_stmts if s.startswith(("BEGIN IMMEDIATE", "UPDATE"))]
         finally:
             scheduler.close()
 

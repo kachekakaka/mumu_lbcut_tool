@@ -73,10 +73,13 @@ CREATE TABLE IF NOT EXISTS companion_sessions (
  gap_count INTEGER NOT NULL DEFAULT 0,
  last_error_code TEXT,
  last_error_detail TEXT,
+ started_at REAL NOT NULL DEFAULT 0,
  updated_at REAL NOT NULL DEFAULT 0,
  PRIMARY KEY(target_id, session_key)
 );
 CREATE INDEX IF NOT EXISTS companion_sessions_room ON companion_sessions(target_id, room_id);
+CREATE INDEX IF NOT EXISTS companion_sessions_state_updated ON companion_sessions(state, updated_at);
+CREATE INDEX IF NOT EXISTS companion_sessions_started ON companion_sessions(started_at DESC, target_id, session_key);
 CREATE TABLE IF NOT EXISTS companion_refresh (
  target_id TEXT NOT NULL, room_id TEXT NOT NULL, version INTEGER NOT NULL, retry_at REAL NOT NULL DEFAULT 0,
  PRIMARY KEY(target_id, room_id)
@@ -268,8 +271,8 @@ class _SessionRunner:
                        (target_id, session_key, room_id, anchor_uid, web_rid, state, directory,
                         message_count, thousand_updated_at, thousand_changes,
                         audience34_updated_at, audience34_changes, gap_count,
-                        last_error_code, last_error_detail, updated_at)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        last_error_code, last_error_detail, started_at, updated_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                        ON CONFLICT(target_id, session_key) DO UPDATE SET
                         room_id=excluded.room_id,
                         anchor_uid=excluded.anchor_uid,
@@ -284,6 +287,7 @@ class _SessionRunner:
                         gap_count=excluded.gap_count,
                         last_error_code=excluded.last_error_code,
                         last_error_detail=excluded.last_error_detail,
+                        started_at=CASE WHEN companion_sessions.started_at>0 THEN companion_sessions.started_at ELSE excluded.started_at END,
                         updated_at=excluded.updated_at""",
                     (
                         self.spec.target_id,
@@ -301,6 +305,7 @@ class _SessionRunner:
                         len(meta["gaps"]),
                         code,
                         detail,
+                        self.writer.started_at or now,
                         now,
                     ),
                 )
@@ -400,13 +405,16 @@ class _SessionRunner:
         else:
             logger.warning("伴随采集异常 %s，正在恢复：%s", code, detail)
         def report():
+            now = self.manager.clock()
             with self.manager.store.transaction() as db:
                 if self.current():
                     db.execute("""INSERT INTO companion_sessions(target_id,session_key,room_id,state,
-                        last_error_code,last_error_detail,updated_at) VALUES(?,?,?,'reconnecting',?,?,?)
+                        last_error_code,last_error_detail,started_at,updated_at) VALUES(?,?,?,'reconnecting',?,?,?,?)
                         ON CONFLICT(target_id,session_key) DO UPDATE SET state='reconnecting',
-                        last_error_code=excluded.last_error_code,last_error_detail=excluded.last_error_detail""",
-                        (self.spec.target_id, self.spec.session_key, self.spec.room_id, code, detail, self.manager.clock()))
+                        started_at=CASE WHEN companion_sessions.started_at>0 THEN companion_sessions.started_at ELSE excluded.started_at END,
+                        last_error_code=excluded.last_error_code,last_error_detail=excluded.last_error_detail,
+                        updated_at=excluded.updated_at""",
+                        (self.spec.target_id, self.spec.session_key, self.spec.room_id, code, detail, self.writer.started_at or now, now))
         try:
             await _disk(report)
         except Exception:
@@ -824,6 +832,7 @@ class CompanionManager:
         clock: Callable[[], float] = time.time,
         monotonic: Callable[[], float] = time.perf_counter,
         poll_interval_sec: float = 1.0,
+        idle_poll_interval_sec: float | None = None,
     ):
         self.runtime = runtime
         self.transport: CompanionTransport = transport or DefaultCompanionTransport()
@@ -831,6 +840,13 @@ class CompanionManager:
         self.clock = clock
         self.monotonic = monotonic
         self.poll_interval_sec = poll_interval_sec
+        self.idle_poll_interval_sec = (
+            idle_poll_interval_sec
+            if idle_poll_interval_sec is not None
+            else (5.0 if poll_interval_sec >= 1.0 else min(5.0, poll_interval_sec * 5.0))
+        )
+        self._last_sync_idle = False
+        self._last_repair_worked = False
         self.credentials = CredentialStore(runtime.config.data_dir)
         self.gate = AccountGate(
             self.credentials,
@@ -925,12 +941,15 @@ class CompanionManager:
             await self._sync()
 
     def _record_open_failure(self, spec, detail):
+        now = self.clock()
         with self.store.transaction() as db:
             db.execute("""INSERT INTO companion_sessions(target_id,session_key,room_id,state,
-                last_error_code,last_error_detail,updated_at) VALUES(?,?,?,'reconnecting','companion_failed',?,?)
+                last_error_code,last_error_detail,started_at,updated_at) VALUES(?,?,?,'reconnecting','companion_failed',?,?,?)
                 ON CONFLICT(target_id,session_key) DO UPDATE SET state='reconnecting',
-                last_error_code='companion_failed',last_error_detail=excluded.last_error_detail""",
-                (spec.target_id, spec.session_key, spec.room_id, detail, self.clock()))
+                started_at=CASE WHEN companion_sessions.started_at>0 THEN companion_sessions.started_at ELSE excluded.started_at END,
+                last_error_code='companion_failed',last_error_detail=excluded.last_error_detail,
+                updated_at=excluded.updated_at""",
+                (spec.target_id, spec.session_key, spec.room_id, detail, now, now))
 
     async def _sync(self):
         if self.store is None:
@@ -1026,6 +1045,13 @@ class CompanionManager:
         active = {(r.spec.target_id, r.spec.room_id): r for r in self._runners.values()}
         for key in await _disk(self._refresh_archives, set(active)):
             active[key].summary_needed.set()
+        self._last_sync_idle = (
+            not desired
+            and not self._runners
+            and not self._retired
+            and not self._retry_after
+            and not self._last_repair_worked
+        )
 
     def _retire_book(self, key, directory, meta):
         """仅在摘要、台账和游客文件一致后释放可重建的工作库。"""
@@ -1048,6 +1074,7 @@ class CompanionManager:
         if reader := getattr(self.runtime, "companion_reader", None):
             reader.release_idle()
         wake = []
+        self._last_repair_worked = False
         now = self.clock()
         if now < self._repair_db_retry:
             return wake
@@ -1058,6 +1085,7 @@ class CompanionManager:
                 if work.key not in active:
                     archive_repair.defer(store, work, problem, now)
                 self._deferred_repair = None
+                self._last_repair_worked = True
             if not self._history_started:
                 if store.row("SELECT 1 FROM companion_sessions WHERE directory IS NOT NULL LIMIT 1"):
                     with store.transaction() as db:
@@ -1091,6 +1119,8 @@ class CompanionManager:
                             self._deferred_repair = None
                     if len(attempted) == 8:
                         break
+            if attempted:
+                self._last_repair_worked = True
             if self._repair_db_retry:
                 logger.info("伴随历史核对数据库已恢复")
                 self._repair_db_retry = 0.0
@@ -1188,20 +1218,29 @@ class CompanionManager:
     async def run(self, stop: asyncio.Event) -> None:
         self._loop = asyncio.get_running_loop()
         self.gate.bind_loop(self._loop)
+        registered_store = self.store
+        if registered_store is not None:
+            registered_store.add_wake_listener(self.wake)
         try:
             while not stop.is_set():
                 if self.store is not None:
+                    if registered_store is not self.store:
+                        if registered_store is not None:
+                            registered_store.remove_wake_listener(self.wake)
+                        registered_store = self.store
+                        registered_store.add_wake_listener(self.wake)
                     try:
                         await self.sync_once()
                     except Exception:
                         logger.exception("伴随采集巡检异常（不影响录播主链）")
                 self._wake.clear()
+                wait_timeout = self.idle_poll_interval_sec if self._last_sync_idle else self.poll_interval_sec
                 wait_stop = asyncio.create_task(stop.wait())
                 wait_wake = asyncio.create_task(self._wake.wait())
                 try:
                     await asyncio.wait(
                         {wait_stop, wait_wake},
-                        timeout=self.poll_interval_sec,
+                        timeout=wait_timeout,
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                 finally:
@@ -1210,6 +1249,8 @@ class CompanionManager:
                             t.cancel()
                     await asyncio.gather(wait_stop, wait_wake, return_exceptions=True)
         finally:
+            if registered_store is not None:
+                registered_store.remove_wake_listener(self.wake)
             await self.shutdown()
 
     async def shutdown(self) -> None:

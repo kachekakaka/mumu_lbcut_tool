@@ -82,8 +82,8 @@ def _seed_archived_and_held(tmp_path: Path):
             "room_identity_status": "verified",
             "timestamp": now - 900,
         }
-        db.execute("INSERT INTO events VALUES('job1:s1','job1','segment_started',?,?)", (json.dumps(s1), now - 900))
-        db.execute("INSERT INTO events VALUES('job1:h1','job1','segment_handed_off',?,?)", (json.dumps(h1), now - 500))
+        db.execute("INSERT INTO events(job_id,event_id,kind,payload,received_at) VALUES('job1','s1','segment_started',?,?)", (json.dumps(s1), now - 900))
+        db.execute("INSERT INTO events(job_id,event_id,kind,payload,received_at) VALUES('job1','h1','segment_handed_off',?,?)", (json.dumps(h1), now - 500))
         db.execute(
             """INSERT INTO segments(job_id,segment_index,session_index,started,status,file_path,raw_path,terminal_path,
                archive_state,archive_path,archive_identity,started_at,ended_at,duration_sec,file_size_mb,is_final,
@@ -137,9 +137,9 @@ def test_hot_query_plans_use_indexes(tmp_path):
                 lambda d: "SCAN segments" not in d,
             ),
             "events_recent_50": (
-                "SELECT * FROM events WHERE job_id=? AND kind<>'heartbeat' ORDER BY received_at DESC,id DESC LIMIT 50",
+                "SELECT * FROM events WHERE job_id=? AND kind<>'heartbeat' AND kind NOT LIKE 'segment_%' ORDER BY received_at DESC,seq DESC LIMIT 50",
                 ("j1",),
-                lambda d: "TEMP B-TREE" not in d,
+                lambda d: "TEMP B-TREE" not in d and "events_job_recent" in d,
             ),
             "jobs_reconcile_requested": (
                 "SELECT id FROM jobs WHERE reconcile_requested=1",

@@ -1,11 +1,15 @@
 <script setup lang="ts">
-import { computed, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
 import type { Instance, Target } from '../api/types'
 import { fmtClock, fmtTime } from '../format'
-import { jobStatusLabel, jobStatusType, PRIORITY_LABELS, priorityLabel, reasonLabel, TRUSTED_STATUS, trustedStatusLabel, trustedStatusType } from '../labels'
+import {
+  COMPANION_TERMINAL_STATES, companionStateLabel, companionStateType, jobStatusLabel, jobStatusType,
+  ORIGIN_ACTIVE_STATES, originStateLabel, originStateType, PRIORITY_LABELS, priorityLabel, reasonLabel,
+  TRUSTED_STATUS, trustedStatusLabel, trustedStatusType,
+} from '../labels'
 import { boolParam, PAGE_SIZES, usePager } from '../pager'
 import { canControl, connection, refreshNow, usePageLoader } from '../poller'
 import { ops } from '../operations'
@@ -30,7 +34,10 @@ const items = ref<Target[]>([])
 const instances = ref<Instance[]>([])
 const addOpen = ref(false)
 const companionSettingsOpen = ref(false)
-const companionCredentialState = ref<'unconfigured' | 'valid' | 'invalid'>('unconfigured')
+const credentialOverride = ref<'unconfigured' | 'valid' | 'invalid' | null>(null)
+const companionCredentialState = computed<'unconfigured' | 'valid' | 'invalid'>(
+  () => credentialOverride.value ?? connection.system?.companion_credential_state ?? 'unconfigured',
+)
 const postingOpen = ref(false)
 const postingTarget = ref<Target>()
 const rebindDialog = reactive<{ open: boolean; target: Target | null; nextVm: number | null }>({
@@ -41,26 +48,38 @@ const rebindDialog = reactive<{ open: boolean; target: Target | null; nextVm: nu
 const callbackOwner = Symbol('targets')
 onUnmounted(() => ops.detachOwner(callbackOwner))
 const { page, size, total, query, fit } = usePager()
+let loadingInstances = false
+
+async function loadInstances() {
+  if (loadingInstances) return
+  loadingInstances = true
+  try {
+    const instPage = await api.instances({ limit: 200, offset: 0 })
+    instances.value = instPage.items
+  } catch {
+    // 实例列表读取失败不影响主播列表展示
+  } finally {
+    loadingInstances = false
+  }
+}
+
+onMounted(() => {
+  void loadInstances()
+})
+
+watch(() => connection.system?.companion_credential_state, (next) => {
+  if (next) credentialOverride.value = null
+})
 
 usePageLoader(async () => {
-  const [p, ov, instPage] = await Promise.all([
-    api.targets({
-      ...query(),
-      q: filters.q.trim() || undefined,
-      trusted_status: filters.trusted_status || undefined,
-      auto_record: boolParam(filters.auto_record),
-      has_notice: boolParam(filters.has_notice),
-    }),
-    api.overview({ limit: 1 }).catch(() => null),
-    api.instances({ limit: 200, offset: 0 }).catch(() => null),
-  ])
+  const p = await api.targets({
+    ...query(),
+    q: filters.q.trim() || undefined,
+    trusted_status: filters.trusted_status || undefined,
+    auto_record: boolParam(filters.auto_record),
+    has_notice: boolParam(filters.has_notice),
+  })
   items.value = p.items
-  if (ov?.companion_credential_state) {
-    companionCredentialState.value = ov.companion_credential_state
-  }
-  if (instPage) {
-    instances.value = instPage.items
-  }
   fit(p)
 })
 watch(filters, () => {
@@ -70,6 +89,23 @@ watch(filters, () => {
 
 const name = (t: Target) => t.nickname || t.raw
 const rowClass = ({ row }: { row: Target }) => (focus.value && row.id === focus.value ? 'focus-row' : '')
+
+function hasActiveOrigin(t: Target): boolean {
+  return Boolean(t.origin_stream && ORIGIN_ACTIVE_STATES.has(t.origin_stream.state))
+}
+
+function hasActiveCompanion(t: Target): boolean {
+  return Boolean(t.companion_state && !COMPANION_TERMINAL_STATES.has(t.companion_state))
+}
+
+function canStopSession(t: Target): boolean {
+  if (!canControl.value || !t.recording_intent || !t.session_key) return false
+  if (t.trusted_status === 'live' || t.trusted_status === 'unknown') return true
+  if (t.active_job_id || t.is_retrying) return true
+  if (hasActiveOrigin(t)) return true
+  if (hasActiveCompanion(t)) return true
+  return false
+}
 
 function notices(t: Target): { type: 'warning' | 'danger' | 'info'; text: string }[] {
   const list: { type: 'warning' | 'danger' | 'info'; text: string }[] = []
@@ -300,6 +336,7 @@ async function remove(t: Target) {
             aria-label="绑定模拟器"
             :disabled="!canControl || ops.busy(row.id, 'update')"
             :value="row.bound_vmindex === null || row.bound_vmindex === undefined ? '' : String(row.bound_vmindex)"
+            @focus="loadInstances"
             @change="changeBoundVm(row, $event)"
           >
             <option value="">自动分配</option>
@@ -323,11 +360,29 @@ async function remove(t: Target) {
           <OriginStreamSettings :target="row" :writable="canControl" @saved="refreshNow" />
         </template>
       </el-table-column>
-      <el-table-column label="当前任务" min-width="110">
+      <el-table-column label="当前任务" min-width="135">
         <template #default="{ row }">
-          <router-link v-if="row.active_job_id" :to="{ path: '/jobs', query: { job: row.active_job_id } }">
-            <el-tag :type="jobStatusType(row.active_job_status)" size="small">{{ jobStatusLabel(row.active_job_status) }}</el-tag>
-          </router-link>
+          <div v-if="row.active_job_id || hasActiveOrigin(row) || hasActiveCompanion(row)" class="active-task-tags">
+            <router-link v-if="row.active_job_id" :to="{ path: '/jobs', query: { job: row.active_job_id } }">
+              <el-tag :type="jobStatusType(row.active_job_status)" size="small">{{ jobStatusLabel(row.active_job_status) }}</el-tag>
+            </router-link>
+            <router-link
+              v-if="hasActiveOrigin(row) && row.session_key"
+              :to="{ path: '/jobs', query: { target_id: row.id, session_key: row.session_key } }"
+            >
+              <el-tag :type="originStateType(row.origin_stream?.state)" size="small">
+                原始流·{{ originStateLabel(row.origin_stream?.state) }}
+              </el-tag>
+            </router-link>
+            <router-link
+              v-if="hasActiveCompanion(row) && row.session_key"
+              :to="{ path: '/jobs', query: { target_id: row.id, session_key: row.session_key } }"
+            >
+              <el-tag :type="companionStateType(row.companion_state)" size="small">
+                伴随·{{ companionStateLabel(row.companion_state) }}
+              </el-tag>
+            </router-link>
+          </div>
           <span v-else>—</span>
         </template>
       </el-table-column>
@@ -345,7 +400,7 @@ async function remove(t: Target) {
           <el-button
             size="small"
             type="warning"
-            :disabled="!canControl || !row.recording_intent || !row.session_key"
+            :disabled="!canStopSession(row)"
             :loading="ops.busy(row.id, 'stop_target')"
             @click="stopSession(row)"
           >
@@ -360,11 +415,11 @@ async function remove(t: Target) {
       </el-table-column>
     </el-table>
     <el-pagination v-model:current-page="page" v-model:page-size="size" :total="total" :page-sizes="PAGE_SIZES" layout="total, sizes, prev, pager, next" small />
-    <p class="muted">“停止本场”在本场录制意图有效时可用（包括失败重试中、等待对账），确认后固定停止点击时看到的场次。</p>
+    <p class="muted">“停止本场”在存在本场录制意图且主播在播／状态未确认、存在活跃或重试任务，或原始流／伴随尚未结束时可用；彻底下播且三路结束后自动置灰。</p>
     <AddTargetsDialog v-model="addOpen" />
     <CompanionSettingsDialog
       v-model="companionSettingsOpen"
-      @updated="(status) => { companionCredentialState = status.state }"
+      @updated="(status) => { credentialOverride = status.state; void refreshNow() }"
     />
     <SessionPostingDialog v-if="postingTarget" v-model="postingOpen" :target-id="postingTarget.id" :nickname="name(postingTarget)" />
     <el-dialog v-model="rebindDialog.open" title="切换绑定模拟器" width="440px" @close="closeRebindDialog">
@@ -392,5 +447,10 @@ async function remove(t: Target) {
 }
 .wide-select {
   max-width: 150px;
+}
+.active-task-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
 }
 </style>

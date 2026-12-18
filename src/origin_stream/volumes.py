@@ -9,7 +9,7 @@ from uuid import uuid4
 from src.orchestrator.baidu_evidence import checked, identity, require
 from src.orchestrator.upload_platform import BridgeError
 from .segments import KEY, PART, fault, folder, source_guard, verified_raw
-from .space import FLOOR, available, error_code, planned_peak, retry, used_bytes
+from .space import FLOOR, available, available_from_free, disk_free, error_code, planned_peak, retry, used_bytes
 from .finalizer_process import ProcessFailure, run_process
 
 SCHEMA = """
@@ -35,11 +35,11 @@ def _volume(store, pk):
     return store.row(f"SELECT * FROM origin_stream_volumes WHERE {VOL}", pk)
 
 
-def _admission(db, store, root, peak):
-    """在同一个短写事务内决定是否预留。未获准的卷只保留卷号和源段关系。"""
+def _admission(db, root, peak, free_bytes):
+    """在同一个短写事务内仅依据事务外测得的磁盘余量与最新库内预留决定是否预留，避免持写锁执行 disk_usage。"""
     if db.execute("SELECT 1 FROM origin_stream_volumes WHERE state='preparing' LIMIT 1").fetchone():
         return "deferred_space", time.time(), None
-    if available(store, root) - peak < FLOOR:
+    if available_from_free(db, root, free_bytes) - peak < FLOOR:
         return "deferred_space", time.time() + 300, "disk_full"
     return "preparing", None, None
 
@@ -54,8 +54,12 @@ def _destination(row, create=False):
 
 
 def reserve(store, key, sources):
-    """只在短写事务里确定卷号与分配关系。磁盘准入在真正启动前复测。"""
+    """只在短写事务里确定卷号与分配关系。磁盘余量在写事务外先测算，不在写锁内调用 disk_usage。"""
     require(0 < len(sources) <= 64, "无源段或源段过多")
+    session_hint = store.row(f"SELECT recording_root FROM origin_stream_sessions WHERE {KEY}", key)
+    require(session_hint is not None, "找不到原始流场次")
+    free_root = Path(session_hint["recording_root"])
+    free_bytes = disk_free(free_root)
     with store.transaction() as db:
         session = db.execute(f"SELECT * FROM origin_stream_sessions WHERE {KEY}", key).fetchone()
         root = Path(session["recording_root"])
@@ -74,7 +78,7 @@ def reserve(store, key, sources):
                 "源段已被分配或已变化")
             manifest.append({k: row[k] for k in ("run_seq", "part_seq", "protocol", "raw_path", "file_identity")})
         peak = planned_peak([s["size_bytes"] for s in sources])
-        state, when, code = _admission(db, store, root, peak)
+        state, when, code = _admission(db, root, peak, free_bytes)
         db.execute("""INSERT INTO origin_stream_volumes(target_id,session_key,volume_index,recording_root,
             anchor_uid,room_id,epoch,file_name,file_path,source_manifest,source_count,state,work_dir,
             planned_peak_bytes,actual_label,retry_at,error_code) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
@@ -261,8 +265,9 @@ def process_volume(store, pk, check_cancel, *, run=run_process):
     root = Path(row["recording_root"])
     try:
         if row["state"] != "preparing":
+            free_bytes = disk_free(root)
             with store.transaction() as db:
-                state, when, code = _admission(db, store, root, row["planned_peak_bytes"])
+                state, when, code = _admission(db, root, row["planned_peak_bytes"], free_bytes)
                 # 若暂未获准进入 preparing 且上次清理残留标记仍在，保留待清理标记不抹除总览告警。
                 kept_detail = None if state == "preparing" else (
                     row["error_detail"] if "work_cleanup_pending:" in (row["error_detail"] or "") else None

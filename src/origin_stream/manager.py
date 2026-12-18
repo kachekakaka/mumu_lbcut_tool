@@ -38,12 +38,44 @@ def bind_directory(store, session):
 
 
 class OriginStreamManager:
-    def __init__(self, runtime, *, capacity=4, recorder=Recorder):
+    def __init__(
+        self,
+        runtime,
+        *,
+        capacity=4,
+        recorder=Recorder,
+        poll_interval_sec: float = 1.0,
+        finalize_interval_sec: float = 3.0,
+        idle_poll_interval_sec: float = 5.0,
+    ):
         self.runtime = runtime
         self.capacity, self.recorder = capacity, recorder
+        self.poll_interval_sec = poll_interval_sec
+        self.finalize_interval_sec = finalize_interval_sec
+        self.idle_poll_interval_sec = idle_poll_interval_sec
         self.writers = {}
         self.finalization = None
         self.closing = False
+        self._wake = asyncio.Event()
+        self._finalize_wake = asyncio.Event()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._last_sync_idle = False
+
+    def wake(self) -> None:
+        def _trigger():
+            self._wake.set()
+            self._finalize_wake.set()
+
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            try:
+                current = asyncio.get_running_loop()
+            except RuntimeError:
+                current = None
+            if current is not loop:
+                loop.call_soon_threadsafe(_trigger)
+                return
+        _trigger()
 
     @property
     def store(self):
@@ -151,6 +183,7 @@ class OriginStreamManager:
                 continue
             if not waiting:
                 self.writers[key] = row["epoch"], asyncio.create_task(self._record(row))
+        self._last_sync_idle = not desired and not self.writers
 
     def _recover(self):
         with self.store.transaction() as db:
@@ -192,8 +225,24 @@ class OriginStreamManager:
             JOIN origin_stream_sessions USING(target_id,session_key) ORDER BY updated_at""",
             (time.time(),))
 
+    async def _wait_event_or_stop(self, stop: asyncio.Event, wake_event: asyncio.Event, timeout: float):
+        wait_stop = asyncio.create_task(stop.wait())
+        wait_wake = asyncio.create_task(wake_event.wait())
+        try:
+            await asyncio.wait(
+                {wait_stop, wait_wake},
+                timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            for t in (wait_stop, wait_wake):
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(wait_stop, wait_wake, return_exceptions=True)
+
     async def _finalize(self, stop):
         while not stop.is_set():
+            self._finalize_wake.clear()
             pending = await asyncio.to_thread(self._pending_finalize)
             for row in pending:
                 if stop.is_set():
@@ -208,15 +257,17 @@ class OriginStreamManager:
                         await asyncio.to_thread(self._finish, key, row["epoch"])
                 except Exception as exc:
                     log.warning("原始流收尾将在下一轮重试（%s）", type(exc).__name__)
-            try:
-                await asyncio.wait_for(stop.wait(), 3)
-            except TimeoutError:
-                pass
+            idle = not pending and not self.writers
+            timeout = self.idle_poll_interval_sec if idle else self.finalize_interval_sec
+            await self._wait_event_or_stop(stop, self._finalize_wake, timeout)
 
     async def run(self, stop):
         if self.store is None:
             return
-        self.finalization = Finalization(self.store)
+        self._loop = asyncio.get_running_loop()
+        store = self.store
+        store.add_wake_listener(self.wake)
+        self.finalization = Finalization(store)
         while not stop.is_set():
             try:
                 await asyncio.to_thread(self._recover)
@@ -230,15 +281,15 @@ class OriginStreamManager:
         finish = asyncio.create_task(self._finalize(stop))
         try:
             while not stop.is_set():
+                self._wake.clear()
                 try:
                     await self.sync()
                 except Exception as exc:
                     log.warning("原始流调度将重试（%s）", type(exc).__name__)
-                try:
-                    await asyncio.wait_for(stop.wait(), 1)
-                except TimeoutError:
-                    pass
+                timeout = self.idle_poll_interval_sec if self._last_sync_idle else self.poll_interval_sec
+                await self._wait_event_or_stop(stop, self._wake, timeout)
         finally:
+            store.remove_wake_listener(self.wake)
             self.closing = True
             stop.set()
             self.finalization.shutdown.set()

@@ -12,8 +12,10 @@ export const connection = reactive({
   system: null as SystemInfo | null,
 })
 export const pageError = ref('')
-/** 每轮成功刷新后递增，供页面内的附属区域（如任务详情）跟随刷新。 */
+/** 每轮成功刷新后递增，供页面内的附属区域（如活跃任务详情）跟随刷新。 */
 export const tick = ref(0)
+/** 仅在控制操作或上传变更完成后递增，供已停刷的历史视图按需补刷一次。 */
+export const actionTick = ref(0)
 
 const VISIBLE_MS = 2000
 const HIDDEN_MS = 10000
@@ -69,6 +71,12 @@ export async function refreshNow(): Promise<void> {
     running = false
     if (started) schedule()
   }
+}
+
+/** 控制操作或变更完成后触发：立即刷新主列表并通知已停刷的历史区域局部补刷一次。 */
+export async function notifyAction(): Promise<void> {
+  await refreshNow()
+  actionTick.value++
 }
 
 function onVisibilityChange() {

@@ -536,7 +536,7 @@ def test_completion_marker_waits_after_two_interleaved_workers_and_full_queue(sy
     assert job_status(e, a['id']) == 'finished_with_warnings'
     assert rejected == [True]
     assert row(e, 'SELECT collection_complete FROM jobs WHERE id=?', a['id'])['collection_complete'] == 1
-    assert len(e.store.rows("SELECT id FROM events WHERE job_id=? AND kind='segment_finished'", (a['id'],))) == 1
+    assert len(e.store.rows("SELECT seq FROM events WHERE job_id=? AND kind='segment_finished'", (a['id'],))) == 1
     b = e.store.active_job(second)
     assert b['status'] == 'running' and json.loads(b['heartbeat_json'])['elapsed_sec'] == 4000
 
@@ -575,17 +575,23 @@ def test_reconcile_candidates_have_fixed_queries_with_disabled_history(system):
         with e.store.transaction() as db:
             db.executemany("INSERT OR IGNORE INTO targets(id,raw,canonical,enabled,created_at,updated_at) "
                            "VALUES(?,?,?,0,1,1)", ((f'x{i}',)*3 for i in range(disabled_count)))
-        statements = []
-        e.store.db.set_trace_callback(statements.append)
+        write_stmts, statements = [], []
+        e.store.db.set_trace_callback(write_stmts.append)
+        with e.store.read_snapshot() as rdb:
+            rdb.set_trace_callback(statements.append)
         try:
             e.scheduler._reconcile_targets()
         finally:
             e.store.db.set_trace_callback(None)
-        assert len(statements) == 1
-        plan = e.store.rows('EXPLAIN QUERY PLAN ' + statements[0])
+            with e.store.read_snapshot() as rdb:
+                rdb.set_trace_callback(None)
+        assert not write_stmts
+        select_stmts = [s for s in statements if not s.lstrip().upper().startswith(("BEGIN", "ROLLBACK", "COMMIT"))]
+        assert len(select_stmts) == 1
+        plan = e.store.rows('EXPLAIN QUERY PLAN ' + select_stmts[0])
         assert any('targets_enabled' in step['detail'] for step in plan)
-        assert e.store.rows(statements[0]) == []
-        counts.append(len(statements))
+        assert e.store.rows(select_stmts[0]) == []
+        counts.append(len(select_stmts))
     assert counts == [1, 1]
 
 
@@ -785,7 +791,7 @@ def test_storage_failure_still_stops_owned_children(system, monkeypatch):
     pump(e, lambda: len(e.children) == 1)
     def broken_store(*args, **kwargs):
         raise OSError('injected database write failure')
-    monkeypatch.setattr(e.store, 'record_event', broken_store)
+    monkeypatch.setattr(e.store, 'record_event_in_tx', broken_store)
     e.children[0].emit('heartbeat', status='recording')
     with pytest.raises(OSError, match='database write failure'):
         e.scheduler.tick()
@@ -825,7 +831,7 @@ def test_late_incomplete_quality_does_not_block_other_worker_events(system):
     job = e.store.row('SELECT * FROM jobs WHERE id=?', (current.spec.job_id,))
     assert json.loads(job['heartbeat_json'])['fps'] == 20
     assert current.alive and job['status'] == 'running'
-    assert e.scheduler._event_pending is None and e.scheduler._events.empty()
+    assert not e.scheduler._event_buffer and e.scheduler._events.empty()
 
 
 def test_dynamic_instance_discovery_defaults_disabled_and_cleans_removed_ghost(tmp_path):

@@ -316,11 +316,11 @@ def test_task_archive_error_rolls_back_and_retries_without_claiming_slot(tmp_pat
         assert session['status'] == 'only_record' and session['problem'] is None
         # 使用其他轮次、同名片号的候选事件不能给原片证明身份。
         with store.transaction() as db:
-            row = db.execute("SELECT id,payload FROM events WHERE job_id=? AND kind='segment_tail_candidate'", (job,)).fetchone()
+            row = db.execute("SELECT seq,payload FROM events WHERE job_id=? AND kind='segment_tail_candidate'", (job,)).fetchone()
             packet = json.loads(row['payload'])
             for change in ({'generation_id': 2}, {'file_path': str(source.parent/'other.mp4')},
                            {'run_id': 'other'}, {'room_identity_status': 'mismatch'}):
-                db.execute("UPDATE events SET payload=? WHERE id=?", (json.dumps(packet | change), row['id']))
+                db.execute("UPDATE events SET payload=? WHERE seq=?", (json.dumps(packet | change), row['seq']))
                 assert session_ledger.gather_evidence(db, session)[1]
     finally:
         scheduler.close()

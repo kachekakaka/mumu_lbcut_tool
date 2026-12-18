@@ -125,6 +125,36 @@ class Segments(Timed):
     has_quality_flags: bool | None = None
 
 
+class SegmentGroups(Segments):
+    include_segments: bool = True
+
+
+class TasksQuery(Timed):
+    active: bool = True
+    target_id: str | None = Field(default=None, max_length=128)
+    channel: Literal["simulator", "origin", "companion"] | None = None
+    has_issue: bool | None = None
+
+
+class TaskDetailQuery(StrictModel):
+    target_id: str | None = Field(default=None, max_length=128)
+    session_key: str | None = Field(default=None, max_length=2048)
+    job_id: str | None = Field(default=None, max_length=128)
+
+    @model_validator(mode="after")
+    def require_selector(self):
+        if self.job_id:
+            return self
+        if not self.target_id or not self.session_key:
+            raise ValueError("必须提供 job_id 或成对的 target_id 与 session_key")
+        return self
+
+
+class OriginFolderRequest(StrictModel):
+    target_id: str = Field(min_length=1, max_length=128)
+    session_key: str = Field(min_length=1, max_length=2048)
+
+
 class LogQuery(StrictModel):
     lines: int = Field(default=200, ge=1, le=2000)
 
@@ -186,6 +216,7 @@ class TargetResponse(StrictModel):
     bound_instance_name: str | None = None
     bound_instance_status: str | None = None
     companion_enabled: bool = False
+    companion_state: str | None = None
     origin_stream_enabled: bool
     origin_stream_min_tier: int
     origin_stream_max_tier: int
@@ -341,7 +372,117 @@ class SegmentGroupResponse(StrictModel):
     target_id: str
     nickname: str | None
     target_raw: str | None
+    segment_count: int
+    finished_count: int
+    aborted_count: int
+    has_quality_flags: bool
     segments: list[SegmentResponse]
+
+
+class TaskSimulatorSummary(StrictModel):
+    latest_job: JobResponse
+    attempt_count: int
+    finished_segment_count: int
+    aborted_segment_count: int
+    has_archive_problem: bool = False
+    has_failed_attempt: bool = False
+    account_expired: bool = False
+
+
+class TaskOriginSummary(StrictModel):
+    state: str
+    actual_label: str | None
+    actual_resolution: str | None
+    reconnect_count: int
+    estimated_gap_sec: float
+    hls_missing_segments: int
+    published_volumes: int
+    pending_volumes: int
+    failed_volumes: int
+    cleanup_warning_volumes: int
+    cleanup_retry_volumes: int
+    permanent_error: ReasonResponse | None
+    last_error: ReasonResponse | None
+    directory: str | None
+    updated_at: float
+
+
+class TaskCompanionSummary(StrictModel):
+    state: str
+    room_id: str | None
+    message_count: int
+    thousand_updated_at: float | None
+    thousand_changes: int
+    audience34_updated_at: float | None
+    audience34_changes: int
+    gap_count: int
+    last_error: ReasonResponse | None
+    directory: str | None
+    updated_at: float
+
+
+class TaskResponse(StrictModel):
+    target_id: str
+    session_key: str
+    nickname: str | None
+    target_raw: str | None
+    room_id: str | None
+    started_at: float
+    updated_at: float
+    ended_at: float | None
+    active: bool
+    overall_status: str
+    has_issue: bool
+    issue_summary: str | None
+    can_stop: bool
+    simulator: TaskSimulatorSummary | None
+    origin: TaskOriginSummary | None
+    companion: TaskCompanionSummary | None
+
+
+class OriginVolumeResponse(StrictModel):
+    volume_index: int
+    state: str
+    file_name: str
+    file_path: str
+    size_bytes: int | None
+    duration_sec: float | None
+    has_audio: bool | None
+    actual_label: str | None
+    source_count: int
+    sources_cleaned: bool
+    io_attempts: int
+    retry_at: float | None
+    error_code: str | None
+    error_detail: str | None
+    error: ReasonResponse | None
+    published_at: float | None
+    cleanup_warning: bool
+
+
+class TaskOriginDetail(TaskOriginSummary):
+    target_min_tier: int
+    target_max_tier: int
+    actual_tier: int | None
+    disk_stopped: bool
+    volumes: list[OriginVolumeResponse]
+
+
+class TaskCompanionDetail(TaskCompanionSummary):
+    enabled: bool
+
+
+class TaskDetailResponse(TaskResponse):
+    focus_job_id: str | None = None
+    simulator_jobs: list[JobResponse]
+    origin_detail: TaskOriginDetail | None
+    companion_detail: TaskCompanionDetail | None
+
+
+class OpenOriginFolderResponse(StrictModel):
+    status: Literal["succeeded"]
+    folder_path: str
+    revealed: bool
 
 
 class CommandResponse(StrictModel):
@@ -394,7 +535,7 @@ def parameters(request, model):
     values = dict(request.query_params)
     if len(values) != len(request.query_params.multi_items()):
         raise ControlError("invalid_parameters", "不允许重复查询参数", 422)
-    for key in ("active", "auto_record", "enabled", "has_notice", "has_quality_flags"):
+    for key in ("active", "auto_record", "enabled", "has_notice", "has_quality_flags", "include_segments", "has_issue"):
         if key in values and values[key] not in ("true", "false"):
             raise ControlError("invalid_parameters", "布尔查询参数只能使用 true 或 false", 422)
     try:
@@ -469,7 +610,40 @@ def install_api(app: FastAPI, runtime):
 
     for kind, model, response in (("targets", Targets, TargetResponse), ("instances", Instances, InstanceResponse), ("jobs", Jobs, JobResponse), ("segments", Segments, SegmentResponse)):
         list_route(kind, model, response)
-    list_route("segment-groups", Segments, SegmentGroupResponse)
+    list_route("segment-groups", SegmentGroups, SegmentGroupResponse)
+
+    @router.get("/tasks", response_model=PageResponse[TaskResponse])
+    def tasks(request: Request):
+        params = parameters(request, TasksQuery)
+        limit, offset = params.pop("limit"), params.pop("offset")
+        return query().tasks(params, limit, offset)
+
+    @router.get("/tasks/detail", response_model=TaskDetailResponse)
+    def task_detail(request: Request):
+        params = parameters(request, TaskDetailQuery)
+        return query().task_detail(
+            target_id=params.get("target_id"),
+            session_key=params.get("session_key"),
+            job_id=params.get("job_id"),
+        )
+
+    @router.post("/tasks/origin-folder", response_model=OpenOriginFolderResponse)
+    def open_origin_folder(body: OriginFolderRequest, request: Request):
+        from src.orchestrator.companion_api import is_local_console_request
+        from src.orchestrator.task_queries import resolve_origin_folder
+
+        parameters(request, Empty)
+        if not is_local_console_request(request):
+            raise ControlError("local_only", "请在录制机打开 http://127.0.0.1:8000", 403)
+        if runtime.store is None:
+            raise ControlError("service_unavailable", "服务尚未就绪", 503)
+        folder = resolve_origin_folder(runtime.store, body.target_id, body.session_key)
+        try:
+            reveal_in_file_manager(folder, is_file=False)
+        except Exception as exc:
+            logger.warning("拉起宿主机文件管理器失败: %s", exc, exc_info=True)
+            raise ControlError("desktop_open_failed", "无法启动录制机文件管理器，请查看服务日志", 500) from exc
+        return OpenOriginFolderResponse(status="succeeded", folder_path=str(folder), revealed=True)
 
     @router.get("/jobs/{key}", response_model=JobDetailResponse)
     def job(key: str, request: Request):

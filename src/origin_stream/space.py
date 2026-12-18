@@ -28,22 +28,40 @@ def same_disk(path, root):
     return Path(path or "").drive.casefold() == root.drive.casefold()
 
 
-def remaining_origin(store, root):
-    rows = store.rows("""SELECT recording_root,planned_peak_bytes,work_dir_used_bytes
-        FROM origin_stream_volumes WHERE state='preparing'""")
+def disk_free(root):
+    return shutil.disk_usage(root).free
+
+
+def _remaining_origin_db(db, root):
+    rows = db.execute("""SELECT recording_root,planned_peak_bytes,work_dir_used_bytes
+        FROM origin_stream_volumes WHERE state='preparing'""").fetchall()
     return sum(max(0, row["planned_peak_bytes"] - row["work_dir_used_bytes"]) for row in rows
                if same_disk(row["recording_root"], root))
 
 
-def remaining_sim(store, root):
-    rows = store.rows("""SELECT c.source_id,j.recording_root FROM segment_checks c JOIN jobs j ON j.id=c.job_id
-        WHERE c.phase IN ('ready','running','retry') AND c.source_id IS NOT NULL""")
+def _remaining_sim_db(db, root):
+    rows = db.execute("""SELECT c.source_id,j.recording_root FROM segment_checks c JOIN jobs j ON j.id=c.job_id
+        WHERE c.phase IN ('ready','running','retry') AND c.source_id IS NOT NULL""").fetchall()
     return sum(json.loads(row["source_id"])[2] * 2 + 64 * MIB for row in rows
                if same_disk(row["recording_root"], root))
 
 
+def remaining_origin(store, root):
+    with store.read_snapshot() as db:
+        return _remaining_origin_db(db, root)
+
+
+def remaining_sim(store, root):
+    with store.read_snapshot() as db:
+        return _remaining_sim_db(db, root)
+
+
+def available_from_free(db, root, free_bytes):
+    return free_bytes - _remaining_sim_db(db, root) - _remaining_origin_db(db, root)
+
+
 def available(store, root):
-    return shutil.disk_usage(root).free - remaining_sim(store, root) - remaining_origin(store, root)
+    return disk_free(root) - remaining_sim(store, root) - remaining_origin(store, root)
 
 
 async def can_record(store, root, defer):

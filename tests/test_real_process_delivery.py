@@ -438,7 +438,7 @@ def test_runtime_owns_shutdown_and_replays_after_write_failure(tmp_path, monkeyp
             handles[1].request_stop()
             until(lambda: len(runtime.store.rows("SELECT id FROM jobs WHERE status='finished'")) == 2)
             assert runtime.failure is None
-            assert len(runtime.store.rows("SELECT id FROM events WHERE kind='segment_finished'")) == 2
+            assert len(runtime.store.rows("SELECT seq FROM events WHERE kind='segment_finished'")) == 2
             return
         until(lambda: runtime.failure is not None)
         assert isinstance(runtime.failure, sqlite3.OperationalError)
@@ -466,7 +466,7 @@ def test_runtime_owns_shutdown_and_replays_after_write_failure(tmp_path, monkeyp
     try:
         recovered.start()
         until(lambda: len(recovered.store.rows("SELECT id FROM jobs WHERE ended_at IS NOT NULL")) == 2)
-        assert len(recovered.store.rows("SELECT id FROM events WHERE kind='segment_finished'")) == 2
+        assert len(recovered.store.rows("SELECT seq FROM events WHERE kind='segment_finished'")) == 2
         results = recovered.store.rows('SELECT status,collection_complete,error_reason FROM jobs')
         assert sum(row['collection_complete'] for row in results) == (1 if missing_stop else 2)
         if missing_stop:

@@ -32,15 +32,16 @@ def opened(db, target, root, now):
     db.execute(f"UPDATE recording_sessions SET recording_root=coalesce(recording_root,?) WHERE {KEY}",
                (str(root), *key))
     db.execute("""INSERT INTO origin_stream_sessions(target_id,session_key,stage_id,recording_root,
-        room_id,anchor_uid,web_rid,epoch,target_min_tier,target_max_tier,state,directory,updated_at)
-        VALUES(?,?,?,?,?,?,?,1,?,?,'recording',?,?)
+        room_id,anchor_uid,web_rid,epoch,target_min_tier,target_max_tier,state,directory,started_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,1,?,?,'recording',?,?,?)
         ON CONFLICT(target_id,session_key) DO UPDATE SET target_min_tier=excluded.target_min_tier,
         target_max_tier=excluded.target_max_tier,updated_at=excluded.updated_at,
+        started_at=CASE WHEN origin_stream_sessions.started_at>0 THEN origin_stream_sessions.started_at ELSE excluded.started_at END,
         epoch=epoch+(state IN ('finalizing','finished')),
         state=CASE WHEN state IN ('finalizing','finished') THEN 'recording' ELSE state END
         WHERE disk_stopped=0 OR state IN ('recording','queued')""",
         (*key, uuid4().hex, row["recording_root"] or str(root), row["room_id"], row["anchor_uid"],
-         target["canonical"], config["min_tier"], config["max_tier"], row["recording_directory"], now))
+         target["canonical"], config["min_tier"], config["max_tier"], row["recording_directory"], now, now))
     baidu_ledger.opened(db, key, origin=True)
 
 
@@ -80,4 +81,6 @@ def configure(store, target_id, *, enabled, min_tier, max_tier, now=None):
         elif enabled:
             db.execute(f"""UPDATE origin_stream_sessions SET target_min_tier=?,target_max_tier=?
                 WHERE {KEY} AND state IN ('recording','queued')""", (min_tier, max_tier, *key))
-        return settings(db, target_id)
+        result = settings(db, target_id)
+    store.notify_wake()
+    return result

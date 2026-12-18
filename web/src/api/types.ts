@@ -15,6 +15,7 @@ export interface SystemInfo {
   last_tick_at: number | null
   server_time: number
   upload_retry_available?: boolean
+  companion_credential_state?: 'unconfigured' | 'valid' | 'invalid'
   service_version: string
   api_version: number
   statistics_timezone: string
@@ -30,6 +31,7 @@ export interface Alert {
   type: string
   object_type: string
   target_id: string | null
+  session_key?: string | null
   job_id: string | null
   segment_index: number | null
   nickname: string | null
@@ -84,6 +86,7 @@ export interface Target {
   bound_instance_name?: string | null
   bound_instance_status?: string | null
   companion_enabled?: boolean
+  companion_state?: string | null
   origin_stream_enabled?: boolean
   origin_stream_min_tier?: number
   origin_stream_max_tier?: number
@@ -279,7 +282,117 @@ export interface SegmentGroup {
   target_id: string
   nickname: string | null
   target_raw: string | null
+  segment_count?: number
+  finished_count?: number
+  aborted_count?: number
+  has_quality_flags?: boolean
   segments: Segment[]
+}
+
+export interface TaskSimulatorSummary {
+  latest_job: Job
+  attempt_count: number
+  finished_segment_count: number
+  aborted_segment_count: number
+  has_archive_problem?: boolean
+  has_failed_attempt?: boolean
+  account_expired?: boolean
+}
+
+export interface TaskOriginSummary {
+  state: string
+  actual_label: string | null
+  actual_resolution: string | null
+  reconnect_count: number
+  estimated_gap_sec: number
+  hls_missing_segments: number
+  published_volumes: number
+  pending_volumes: number
+  failed_volumes: number
+  cleanup_warning_volumes: number
+  cleanup_retry_volumes: number
+  permanent_error: Reason | null
+  last_error: Reason | null
+  directory: string | null
+  updated_at: number
+}
+
+export interface TaskCompanionSummary {
+  state: string
+  room_id: string | null
+  message_count: number
+  thousand_updated_at: number | null
+  thousand_changes: number
+  audience34_updated_at: number | null
+  audience34_changes: number
+  gap_count: number
+  last_error: Reason | null
+  directory: string | null
+  updated_at: number
+}
+
+export interface SessionTask {
+  target_id: string
+  session_key: string
+  nickname: string | null
+  target_raw: string | null
+  room_id: string | null
+  started_at: number
+  updated_at: number
+  ended_at: number | null
+  active: boolean
+  overall_status: string
+  has_issue: boolean
+  issue_summary: string | null
+  can_stop: boolean
+  simulator: TaskSimulatorSummary | null
+  origin: TaskOriginSummary | null
+  companion: TaskCompanionSummary | null
+}
+
+export interface OriginVolume {
+  volume_index: number
+  state: string
+  file_name: string
+  file_path: string
+  size_bytes: number | null
+  duration_sec: number | null
+  has_audio: boolean | null
+  actual_label: string | null
+  source_count: number
+  sources_cleaned: boolean
+  io_attempts: number
+  retry_at: number | null
+  error_code: string | null
+  error_detail: string | null
+  error: Reason | null
+  published_at: number | null
+  cleanup_warning: boolean
+}
+
+export interface TaskOriginDetail extends TaskOriginSummary {
+  target_min_tier: number
+  target_max_tier: number
+  actual_tier: number | null
+  disk_stopped: boolean
+  volumes: OriginVolume[]
+}
+
+export interface TaskCompanionDetail extends TaskCompanionSummary {
+  enabled: boolean
+}
+
+export interface SessionTaskDetail extends SessionTask {
+  focus_job_id?: string | null
+  simulator_jobs: Job[]
+  origin_detail: TaskOriginDetail | null
+  companion_detail: TaskCompanionDetail | null
+}
+
+export interface OpenOriginFolderResponse {
+  status: 'succeeded'
+  folder_path: string
+  revealed: boolean
 }
 
 export interface JobLog {

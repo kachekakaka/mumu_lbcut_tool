@@ -207,7 +207,7 @@ def _attach_evidence(db, job, directory, uid, rid):
             event = dict(event=kind, run_id=job, job_id=job, segment_index=i, file_path=raw,
                          room_identity_status="verified" if "review" not in row["archive_state"] else "unconfirmed",
                          decoded_file=proof, duration_sec=row["duration_sec"], generation_id=1)
-            db.execute("INSERT INTO events VALUES(?,?,?,?,?)", (f"{job}:{kind}:{i}", job, kind, json.dumps(event), 1))
+            db.execute("INSERT INTO events(job_id,event_id,kind,payload,received_at) VALUES(?,?,?,?,?)", (job, f"{kind}:{i}", kind, json.dumps(event), 1))
 
 
 def test_room_all_saved_files_and_strict_position_evidence(tmp_path):
@@ -271,10 +271,10 @@ def test_room_all_saved_files_and_strict_position_evidence(tmp_path):
             db.execute("UPDATE segment_playback SET started_at=108 WHERE segment_index=2")
             db.execute("UPDATE segment_playback SET started_at=109 WHERE segment_index=3")
             db.execute("UPDATE segment_playback SET started_at=NULL WHERE segment_index=4")
-            db.execute("UPDATE events SET payload=json_set(payload,'$.validation_error','decode') WHERE id='j:segment_aborted:5'")
-            db.execute("""INSERT INTO events SELECT 'conflict',job_id,'segment_measured',
+            db.execute("UPDATE events SET payload=json_set(payload,'$.validation_error','decode') WHERE job_id='j' AND event_id='segment_aborted:5'")
+            db.execute("""INSERT INTO events(job_id,event_id,kind,payload,received_at) SELECT job_id,'conflict','segment_measured',
                 json_set(payload,'$.duration_sec',9,'$.event','segment_measured'),received_at
-                FROM events WHERE id='j:segment_aborted:6'""")
+                FROM events WHERE job_id='j' AND event_id='segment_aborted:6'""")
         assert refs()[2]["session_index"] == 2 and refs()[3] is None
         (directory/"007-中断.mp4").write_bytes(b"changed")
         parts = segments()

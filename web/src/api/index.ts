@@ -1,7 +1,7 @@
 import { request, type Query } from './client'
 import type { DiagnosticState } from './types'
 import { newRequestId } from '../ids'
-import type { Command, Instance, Job, JobDetail, JobLog, OpenFolderResponse, Overview, Page, Receipt, Segment, SegmentGroup, SystemInfo, Target } from './types'
+import type { Command, Instance, Job, JobDetail, JobLog, OpenFolderResponse, OpenOriginFolderResponse, Overview, Page, Receipt, Segment, SegmentGroup, SessionTask, SessionTaskDetail, SystemInfo, Target } from './types'
 
 const get = <T>(path: string, query?: Query) => request<T>('GET', path, { query }).then((r) => r.data)
 const id = (value: string) => encodeURIComponent(value)
@@ -19,6 +19,14 @@ export const api = {
     request<typeof body>('POST', '/api/origin-stream/settings/' + id(targetId), { body }).then(r => r.data),
   jobs: (q: Query) => get<Page<Job>>('/api/jobs', q),
   job: (jobId: string) => get<JobDetail>(`/api/jobs/${id(jobId)}`),
+  tasks: (q: Query) => get<Page<SessionTask>>('/api/tasks', q),
+  taskDetail: (q: { target_id?: string; session_key?: string; job_id?: string }) =>
+    get<SessionTaskDetail>('/api/tasks/detail', q),
+  openOriginFolder: (targetId: string, sessionKey: string) =>
+    request<OpenOriginFolderResponse>('POST', '/api/tasks/origin-folder', {
+      body: { target_id: targetId, session_key: sessionKey },
+      timeoutMs: 10000,
+    }).then((r) => r.data),
   diagnostics: (jobId: string) => get<DiagnosticState>(`/api/jobs/${id(jobId)}/diagnostics`),
   setDiagnostics: (jobId: string, state: DiagnosticState, enabled: boolean) =>
     request<DiagnosticState>('PUT', `/api/jobs/${id(jobId)}/diagnostics`, {

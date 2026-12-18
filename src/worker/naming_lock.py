@@ -30,7 +30,7 @@ class WorkerInstanceLock:
         self.lock_file = self.lock_dir / f"worker_vm{vmindex}.lock"
         self._file = None
 
-    def acquire(self) -> bool:
+    def acquire(self, *, silent: bool = False) -> bool:
         if self._file is not None:
             raise LockAcquisitionError("此句柄已经持有实例锁")
         self.lock_dir.mkdir(parents=True, exist_ok=True)
@@ -53,7 +53,8 @@ class WorkerInstanceLock:
                 raise
             raise LockAcquisitionError(f"模拟器 VM {self.vmindex} 已被其他 Worker 独占") from exc
         self._file = stream
-        logger.info("获取实例 OS 锁: VM %s，PID %s", self.vmindex, os.getpid())
+        if not silent:
+            logger.info("获取实例 OS 锁: VM %s，PID %s", self.vmindex, os.getpid())
         return True
 
     def release(self) -> None:

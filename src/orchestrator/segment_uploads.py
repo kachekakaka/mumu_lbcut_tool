@@ -182,13 +182,33 @@ class SegmentUploads:
         root = Path(frozen["asset_root"])
         part = (job, index, deployment)
         account = frozen["account"]["id"]
+        # 阶段 1：事务外校验预览门票、读取 MP4 文件印记与多草稿 YAML 属主，绝不在写锁内打开视频或读盘。
+        self.require_current(ticket)
+        clip = self.clip(job, index)
+        if clip != frozen["clips"][0]:
+            raise BridgeError("segment_changed", "切片已变化，请重新打开安排窗口")
+        with self.store.ledger.read_snapshot() as db:
+            snap_drafts = list(db.execute("""SELECT * FROM upload_drafts WHERE job_id=? AND segment_index=?
+                AND deployment=? ORDER BY (config_version IS NOT NULL) DESC,rowid""", part))
+        disk_owner = None
+        disk_version = None
+        disk_conflict = False
+        if len(snap_drafts) > 1:
+            path = manifest_path(root, clip["session_index"])
+            try:
+                content = read_yaml(path)
+                disk_owner = yaml.safe_load(content)["work"]["id"]
+                disk_version = version(content)
+            except FileNotFoundError:
+                pass
+            except (yaml.YAMLError, TypeError, KeyError):
+                disk_conflict = True
+        # 阶段 2：短写事务内仅做库内原子核对与作品编号登记。
         with self.store.ledger.transaction() as db:
             self.require_current(ticket)
             records = list(for_segments(db, [(job, index)]))
             original = self.original(records, deployment, revise)
-            clip = self.clip(job, index)
-            if clip != frozen["clips"][0]:
-                raise BridgeError("segment_changed", "切片已变化，请重新打开安排窗口")
+            self.store.assert_clip_unchanged_in_db(db, job, index, clip)
             work_id, revision = str(uuid4()), None
             if original:
                 saved = json.loads(original["frozen"])
@@ -201,19 +221,13 @@ class SegmentUploads:
             drafts = list(db.execute("""SELECT * FROM upload_drafts WHERE job_id=? AND segment_index=?
                 AND deployment=? ORDER BY (config_version IS NOT NULL) DESC,rowid""", part))
             if len(drafts) > 1:
-                path = manifest_path(root, clip["session_index"])
-                try:
-                    content = read_yaml(path)
-                    owner = yaml.safe_load(content)["work"]["id"]
-                    drafts = [d for d in drafts if d["work_id"] == owner]
-                    disk_version = version(content)
+                if disk_conflict:
+                    raise BridgeError("version_conflict", "现有作品 YAML 的归属待核对")
+                if disk_owner is not None:
+                    drafts = [d for d in drafts if d["work_id"] == disk_owner]
                     drafts.sort(key=lambda d: d["config_version"] != disk_version)
                     if not drafts:
                         raise BridgeError("version_conflict", "现有作品 YAML 的归属待核对")
-                except FileNotFoundError:
-                    pass
-                except (yaml.YAMLError, TypeError, KeyError) as exc:
-                    raise BridgeError("version_conflict", "现有作品 YAML 的归属待核对") from exc
             if drafts:
                 row = drafts[0]
                 if original and row["work_id"] != work_id:
@@ -222,12 +236,16 @@ class SegmentUploads:
             else:
                 # 首次写盘前持久化作品编号。即使写完文件后提交失败，仍能核对重试。
                 db.execute("INSERT INTO upload_drafts VALUES (?,?,?,?,?,?)", (*part, account, work_id, revision))
+        # 阶段 3：写事务外生成清单并执行 fsync 落盘。
+        self.require_writable()
+        self.require_current(ticket)
+        manifest = manifest_for(root, work_id, frozen)
+        path, revision = save_manifest(root, manifest, revision, segment=clip["session_index"])
+        # 阶段 4：短写事务内核对仍为当前有效预览且无新增冲突后登记最新版本号。
         with self.store.ledger.transaction() as db:
             self.require_writable()
             self.require_current(ticket)
             self.original(list(for_segments(db, [(job, index)])), deployment, revise)
-            manifest = manifest_for(root, work_id, frozen)
-            path, revision = save_manifest(root, manifest, revision, segment=clip["session_index"])
             db.execute("DELETE FROM upload_drafts WHERE job_id=? AND segment_index=? AND deployment=?", part)
             db.execute("INSERT INTO upload_drafts VALUES (?,?,?,?,?,?)", (*part, account, work_id, revision))
         return work_id, path, revision, manifest

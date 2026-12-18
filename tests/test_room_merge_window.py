@@ -294,7 +294,7 @@ def test_current_database_reopens_and_preserves_legacy_directory(tmp_path):
 
     # 同版库重新打开后自动补表并保留旧目录不改名。
     raw_db = sqlite3.connect(db_path)
-    assert raw_db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 10
+    assert raw_db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 11
     raw_db.close()
 
     reopened = Store(db_path)

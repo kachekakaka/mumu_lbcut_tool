@@ -1,0 +1,377 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { api } from '../api'
+import { roomsApi } from '../api/rooms'
+import { onLocalConsole } from '../api/segmentUploads'
+import type { SessionTaskDetail } from '../api/types'
+import { fmtDuration, fmtTime, shortId } from '../format'
+import {
+  companionStateLabel, companionStateType, jobStatusLabel, jobStatusType,
+  ORIGIN_TIER_LABELS, originStateLabel, originStateType, originVolumeStateLabel, originVolumeStateType,
+  reasonLabel, taskStatusLabel, taskStatusType,
+} from '../labels'
+import { ops } from '../operations'
+import { actionTick, canControl, connection, errorText, tick } from '../poller'
+import CopyText from './CopyText.vue'
+import JobDetail from './JobDetail.vue'
+import SessionPostingDialog from './SessionPostingDialog.vue'
+
+const props = defineProps<{
+  targetId?: string | null
+  sessionKey?: string | null
+  jobId?: string | null
+}>()
+const emit = defineEmits<{ log: [jobId: string]; loaded: [detail: SessionTaskDetail] }>()
+
+const detail = ref<SessionTaskDetail | null>(null)
+const selectedJobId = ref<string | null>(null)
+const error = ref('')
+const posting = ref(false)
+const openingOrigin = ref(false)
+const openingCompanion = ref(false)
+let busy = false
+let loadGen = 0
+
+const displayName = computed(() => {
+  const d = detail.value
+  if (!d) return '—'
+  return d.nickname || d.target_raw || d.target_id
+})
+
+const shouldAutoPoll = computed(() => {
+  const d = detail.value
+  if (!d) return true
+  return d.active || Boolean(d.simulator?.has_archive_problem)
+})
+
+function fmtSizeBytes(bytes: number | null | undefined): string {
+  if (bytes === null || bytes === undefined) return '—'
+  if (bytes >= 1073741824) return `${(bytes / 1073741824).toFixed(2)} GB`
+  return `${(bytes / 1048576).toFixed(1)} MB`
+}
+
+function tierRangeText(minTier: number, maxTier: number): string {
+  const low = ORIGIN_TIER_LABELS[minTier] || String(minTier)
+  const high = ORIGIN_TIER_LABELS[maxTier] || String(maxTier)
+  return low === high ? low : `${low} ～ ${high}`
+}
+
+async function load() {
+  if (busy) return
+  if (!props.jobId && (!props.targetId || !props.sessionKey)) return
+  busy = true
+  const gen = ++loadGen
+  try {
+    const query = props.jobId
+      ? { job_id: props.jobId }
+      : { target_id: props.targetId!, session_key: props.sessionKey! }
+    const data = await api.taskDetail(query)
+    if (gen !== loadGen) return
+    detail.value = data
+    error.value = ''
+    emit('loaded', data)
+    const validIds = new Set(data.simulator_jobs.map((j) => j.id))
+    if (!selectedJobId.value || !validIds.has(selectedJobId.value)) {
+      selectedJobId.value = (data.focus_job_id && validIds.has(data.focus_job_id))
+        ? data.focus_job_id
+        : (data.simulator?.latest_job.id ?? data.simulator_jobs[0]?.id ?? null)
+    }
+  } catch (e) {
+    if (gen === loadGen) error.value = errorText(e)
+  } finally {
+    busy = false
+  }
+}
+
+async function stopSession() {
+  const d = detail.value
+  if (!d || !d.can_stop) return
+  try {
+    await ElMessageBox.confirm(
+      `确认停止「${displayName.value}」本场录制？将平滑停止本场模拟器、原始流与伴随采集，且本场不再自动续录（长期开关不变）。`,
+      '停止本场',
+      { type: 'warning', confirmButtonText: '停止本场', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  ops.start('stop_target', d.target_id, `停止本场：${displayName.value}`, (key) => api.stopTarget(d.target_id, d.session_key, key))
+}
+
+async function openOriginFolder() {
+  const d = detail.value
+  if (!onLocalConsole() || !d?.origin_detail?.directory || connection.ok !== true || openingOrigin.value) return
+  openingOrigin.value = true
+  try {
+    await api.openOriginFolder(d.target_id, d.session_key)
+    ElMessage.success('已发送打开原始流目录请求，请在录制机桌面确认')
+  } catch (err: any) {
+    ElMessage.error(err?.message || '打开原始流目录失败')
+  } finally {
+    setTimeout(() => { openingOrigin.value = false }, 1200)
+  }
+}
+
+async function openCompanionFolder() {
+  const d = detail.value
+  if (!onLocalConsole() || !d?.companion_detail?.room_id || connection.ok !== true || openingCompanion.value) return
+  openingCompanion.value = true
+  try {
+    await roomsApi.openFolder(d.target_id, d.companion_detail.room_id)
+    ElMessage.success('已发送打开伴随目录请求，请在录制机桌面确认')
+  } catch (err: any) {
+    ElMessage.error(err?.message || '打开伴随目录失败')
+  } finally {
+    setTimeout(() => { openingCompanion.value = false }, 1200)
+  }
+}
+
+watch(() => [props.targetId, props.sessionKey, props.jobId], () => {
+  loadGen++
+  busy = false
+  posting.value = false
+  detail.value = null
+  selectedJobId.value = props.jobId ?? null
+  error.value = ''
+  void load()
+}, { immediate: true })
+
+watch(tick, () => {
+  if (shouldAutoPoll.value) void load()
+})
+watch(actionTick, () => {
+  if (!shouldAutoPoll.value) void load()
+})
+</script>
+
+<template>
+  <div class="task-detail">
+    <el-alert v-if="error" type="error" :title="error" :closable="false" show-icon />
+    <template v-if="detail">
+      <div class="section-head top-bar">
+        <div class="title-group">
+          <strong>{{ displayName }}</strong>
+          <el-tag :type="taskStatusType(detail.overall_status)" size="small">{{ taskStatusLabel(detail.overall_status) }}</el-tag>
+          <span v-if="detail.room_id" class="muted">房号 {{ detail.room_id }}</span>
+          <span class="muted">开始 {{ fmtTime(detail.started_at) }}</span>
+          <span v-if="detail.ended_at" class="muted">结束 {{ fmtTime(detail.ended_at) }}</span>
+        </div>
+        <div class="action-group">
+          <el-button size="small" @click="load">刷新</el-button>
+          <el-button v-if="onLocalConsole() && detail.session_key" size="small" type="primary" plain @click="posting = true">
+            本场录像与合投
+          </el-button>
+          <el-button
+            v-if="detail.can_stop"
+            size="small"
+            type="warning"
+            :disabled="!canControl"
+            :loading="ops.busy(detail.target_id, 'stop_target')"
+            @click="stopSession"
+          >
+            停止本场
+          </el-button>
+        </div>
+      </div>
+
+      <el-alert v-if="detail.issue_summary" type="warning" :title="detail.issue_summary" :closable="false" show-icon class="gap-bottom" />
+
+      <el-descriptions :column="2" size="small" border class="gap-bottom">
+        <el-descriptions-item label="场次标识"><CopyText :text="detail.session_key" /></el-descriptions-item>
+        <el-descriptions-item label="最近更新">{{ fmtTime(detail.updated_at) }}</el-descriptions-item>
+      </el-descriptions>
+
+      <!-- 区块 1：模拟器录制 -->
+      <template v-if="detail.simulator_jobs.length > 0">
+        <div class="section-head">
+          <h4>
+            模拟器录制
+            <span class="muted">（共 {{ detail.simulator_jobs.length }} 次尝试，完成 {{ detail.simulator?.finished_segment_count ?? 0 }} 片 / 中止 {{ detail.simulator?.aborted_segment_count ?? 0 }} 片）</span>
+          </h4>
+        </div>
+        <div v-if="detail.simulator_jobs.length > 1" class="attempt-tabs gap-bottom">
+          <el-button
+            v-for="(j, idx) in detail.simulator_jobs"
+            :key="j.id"
+            size="small"
+            :type="selectedJobId === j.id ? 'primary' : 'default'"
+            :plain="selectedJobId !== j.id"
+            @click="selectedJobId = j.id"
+          >
+            第 {{ detail.simulator_jobs.length - idx }} 次 · {{ shortId(j.id) }} · {{ jobStatusLabel(j.status) }}
+            <span v-if="j.vmindex !== null"> (#{{ j.vmindex }})</span>
+            <span class="attempt-time"> {{ fmtTime(j.started_at || j.created_at) }} ～ {{ j.ended_at ? fmtTime(j.ended_at) : '进行中' }}</span>
+          </el-button>
+        </div>
+        <JobDetail v-if="selectedJobId" :job-id="selectedJobId" embedded @log="$emit('log', $event)" />
+      </template>
+
+      <!-- 区块 2：原始流旁路录制 -->
+      <template v-if="detail.origin_detail">
+        <div class="section-head">
+          <h4>原始流旁路录制</h4>
+          <div class="action-group">
+            <el-button
+              v-if="onLocalConsole() && detail.origin_detail.directory"
+              size="small"
+              :disabled="connection.ok !== true || openingOrigin"
+              :loading="openingOrigin"
+              @click="openOriginFolder"
+            >
+              打开原始流目录
+            </el-button>
+          </div>
+        </div>
+        <el-alert
+          v-if="detail.origin_detail.permanent_error"
+          type="error"
+          :title="`原始流永久异常：${reasonLabel(detail.origin_detail.permanent_error)}`"
+          :closable="false"
+          show-icon
+          class="gap-bottom"
+        />
+        <el-alert
+          v-if="detail.origin_detail.cleanup_warning_volumes > 0"
+          type="warning"
+          :title="`有 ${detail.origin_detail.cleanup_warning_volumes} 卷存在源段或临时目录清理告警，请查看下方分卷表`"
+          :closable="false"
+          show-icon
+          class="gap-bottom"
+        />
+        <el-descriptions :column="2" size="small" border class="gap-bottom">
+          <el-descriptions-item label="状态">
+            <el-tag :type="originStateType(detail.origin_detail.state)" size="small">
+              {{ originStateLabel(detail.origin_detail.state) }}
+            </el-tag>
+            <span v-if="detail.origin_detail.disk_stopped" class="warn-text gap-left">（磁盘空间不足已停拉）</span>
+          </el-descriptions-item>
+          <el-descriptions-item label="画质与分辨率">
+            {{ detail.origin_detail.actual_label || '—' }} {{ detail.origin_detail.actual_resolution || '' }}
+            <span class="muted gap-left">期望 {{ tierRangeText(detail.origin_detail.target_min_tier, detail.origin_detail.target_max_tier) }}</span>
+          </el-descriptions-item>
+          <el-descriptions-item label="分卷统计">
+            已发布 {{ detail.origin_detail.published_volumes }} 卷
+            <span v-if="detail.origin_detail.pending_volumes"> · 待处理 {{ detail.origin_detail.pending_volumes }}</span>
+            <span v-if="detail.origin_detail.failed_volumes" class="warn-text"> · 失败 {{ detail.origin_detail.failed_volumes }}</span>
+          </el-descriptions-item>
+          <el-descriptions-item label="重连与缺口">
+            重连 {{ detail.origin_detail.reconnect_count }} 次 · 估测缺口 {{ Math.round(detail.origin_detail.estimated_gap_sec) }} 秒
+            <span v-if="detail.origin_detail.hls_missing_segments"> · HLS 缺片 {{ detail.origin_detail.hls_missing_segments }}</span>
+          </el-descriptions-item>
+          <el-descriptions-item v-if="detail.origin_detail.last_error" label="最近异常" :span="2">
+            <span class="warn-text">{{ reasonLabel(detail.origin_detail.last_error) }}</span>
+          </el-descriptions-item>
+        </el-descriptions>
+
+        <el-table :data="detail.origin_detail.volumes" row-key="volume_index" size="small" border empty-text="尚未生成分卷" class="gap-bottom">
+          <el-table-column label="分卷" width="90">
+            <template #default="{ row }">{{ row.file_name }}</template>
+          </el-table-column>
+          <el-table-column label="状态" width="110">
+            <template #default="{ row }">
+              <el-tag :type="originVolumeStateType(row.state)" size="small">{{ originVolumeStateLabel(row.state) }}</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="时长 / 大小" min-width="130">
+            <template #default="{ row }">
+              {{ fmtDuration(row.duration_sec) }} / {{ fmtSizeBytes(row.size_bytes) }}
+            </template>
+          </el-table-column>
+          <el-table-column label="源段清理" width="96">
+            <template #default="{ row }">
+              <span v-if="row.sources_cleaned">已清理</span>
+              <span v-else-if="row.cleanup_warning" class="warn-text">清理告警</span>
+              <span v-else class="muted">待清理</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="异常、重试与清理说明" min-width="200">
+            <template #default="{ row }">
+              <div v-if="row.error" class="warn-text">{{ reasonLabel(row.error) }}</div>
+              <div v-if="row.io_attempts > 0 || row.retry_at" class="muted">
+                重试 {{ row.io_attempts }} 次<span v-if="row.retry_at"> · 下次 {{ fmtTime(row.retry_at) }}</span>
+              </div>
+              <span v-if="!row.error && !row.io_attempts && !row.retry_at">—</span>
+            </template>
+          </el-table-column>
+        </el-table>
+      </template>
+
+      <!-- 区块 3：伴随采集 -->
+      <template v-if="detail.companion_detail">
+        <div class="section-head">
+          <h4>伴随采集</h4>
+          <div class="action-group">
+            <router-link
+              v-if="detail.companion_detail.room_id"
+              :to="`/rooms/${encodeURIComponent(detail.target_id)}/${encodeURIComponent(detail.companion_detail.room_id)}`"
+              class="room-shortcut-link"
+            >
+              <el-button size="small" type="primary" plain>查看房间数据</el-button>
+            </router-link>
+            <el-button
+              v-if="onLocalConsole() && detail.companion_detail.directory && detail.companion_detail.room_id"
+              size="small"
+              :disabled="connection.ok !== true || openingCompanion"
+              :loading="openingCompanion"
+              @click="openCompanionFolder"
+            >
+              打开伴随目录
+            </el-button>
+          </div>
+        </div>
+        <el-descriptions :column="2" size="small" border>
+          <el-descriptions-item label="采集状态">
+            <el-tag :type="companionStateType(detail.companion_detail.state)" size="small">
+              {{ companionStateLabel(detail.companion_detail.state) }}
+            </el-tag>
+            <span v-if="!detail.companion_detail.enabled" class="muted gap-left">（主播开关已关闭）</span>
+          </el-descriptions-item>
+          <el-descriptions-item label="已记互动消息">{{ detail.companion_detail.message_count }} 条</el-descriptions-item>
+          <el-descriptions-item label="千钻排行">
+            变更 {{ detail.companion_detail.thousand_changes }} 次
+            <span class="muted gap-left">更新于 {{ fmtTime(detail.companion_detail.thousand_updated_at) }}</span>
+          </el-descriptions-item>
+          <el-descriptions-item label="34 榜单">
+            变更 {{ detail.companion_detail.audience34_changes }} 次
+            <span class="muted gap-left">更新于 {{ fmtTime(detail.companion_detail.audience34_updated_at) }}</span>
+          </el-descriptions-item>
+          <el-descriptions-item label="中断缺口">{{ detail.companion_detail.gap_count }} 次</el-descriptions-item>
+          <el-descriptions-item label="异常提示">
+            <span v-if="detail.companion_detail.last_error" class="warn-text">{{ reasonLabel(detail.companion_detail.last_error) }}</span>
+            <span v-else>—</span>
+          </el-descriptions-item>
+        </el-descriptions>
+      </template>
+
+      <SessionPostingDialog
+        v-if="posting && onLocalConsole() && detail.session_key"
+        v-model="posting"
+        :target-id="detail.target_id"
+        :nickname="displayName"
+        :session-key="detail.session_key"
+      />
+    </template>
+    <el-skeleton v-else-if="!error" :rows="5" />
+  </div>
+</template>
+
+<style scoped>
+.top-bar {
+  margin-bottom: 10px;
+}
+.title-group,
+.action-group,
+.attempt-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.gap-bottom {
+  margin-bottom: 12px;
+}
+.gap-left {
+  margin-left: 6px;
+}
+</style>

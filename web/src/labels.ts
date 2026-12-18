@@ -317,7 +317,12 @@ export const WORKER_REASON: Record<string, string> = {
   timeout_killed: '原始流处理超时',
   foreign_file_conflict: '目录存在外来文件或身份冲突',
   sources_cleanup_anomaly: '原始流源段清理异常',
+  sources_cleanup_retry: '原始流源段清理重试中',
   work_cleanup_pending: '原始流临时目录待清理',
+  disk_full: '录像盘可用空间不足',
+  disk_space_stopped: '磁盘空间不足已停拉',
+  stopped_by_user: '已手动停止',
+  no_media: '本场未录到有效原始流',
   media_invalid: '原始流媒体校验未通过',
   io_retry_exhausted: '原始流磁盘读写重试耗尽',
   unspecified: '其他原因',
@@ -333,3 +338,59 @@ export function reasonLabel(value: Reason | null | undefined): string {
 export const originState: Record<string, string> = {
   recording: '录制中', queued: '排队中', finalizing: '收尾中', finished: '已收尾',
 }
+const ORIGIN_STATE_TAG: Record<string, TagType> = {
+  recording: 'primary', queued: 'info', finalizing: 'warning', finished: 'success',
+}
+export const originStateLabel = (v: unknown) => pick(originState, v)
+export const originStateType = (v: unknown) => tag(ORIGIN_STATE_TAG, v)
+
+export const ORIGIN_VOLUME_STATE: Record<string, string> = {
+  preparing: '合卷中',
+  deferred_space: '等待磁盘空间',
+  retry_io: '读写重试中',
+  published: '已发布',
+  failed: '失败',
+}
+const ORIGIN_VOLUME_TAG: Record<string, TagType> = {
+  preparing: 'primary',
+  deferred_space: 'warning',
+  retry_io: 'warning',
+  published: 'success',
+  failed: 'danger',
+}
+export const originVolumeStateLabel = (v: unknown) => pick(ORIGIN_VOLUME_STATE, v)
+export const originVolumeStateType = (v: unknown) => tag(ORIGIN_VOLUME_TAG, v)
+
+export const TASK_OVERALL_STATUS: Record<string, string> = {
+  running: '进行中',
+  starting: '启动中',
+  pending: '排队中',
+  finalizing: '收尾中',
+  attention: '异常重试中',
+  needs_reconcile: '待对账',
+  archive_failed: '归档待重试',
+  finished: '已完成',
+  finished_with_warnings: '完成但有告警',
+  failed: '失败',
+  cancelled: '已取消',
+}
+const TASK_OVERALL_TAG: Record<string, TagType> = {
+  running: 'primary',
+  starting: 'warning',
+  pending: 'info',
+  finalizing: 'warning',
+  attention: 'danger',
+  needs_reconcile: 'danger',
+  archive_failed: 'danger',
+  finished: 'success',
+  finished_with_warnings: 'warning',
+  failed: 'danger',
+  cancelled: 'info',
+}
+export const TERMINAL_JOB_STATUSES = new Set(['finished', 'finished_with_warnings', 'failed', 'cancelled'])
+export const ORIGIN_ACTIVE_STATES = new Set(['queued', 'recording', 'finalizing'])
+export const COMPANION_TERMINAL_STATES = new Set(['idle', 'finished', 'stopped'])
+export const ORIGIN_TIER_LABELS = ['', '标清', '540P', '720P', '1080P', '原画']
+
+export const taskStatusLabel = (v: unknown) => pick(TASK_OVERALL_STATUS, v)
+export const taskStatusType = (v: unknown) => tag(TASK_OVERALL_TAG, v)

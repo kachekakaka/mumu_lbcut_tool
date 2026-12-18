@@ -35,7 +35,7 @@ ACTIVE = ("pending", "starting", "running", "stopping", "needs_reconcile")
 NEEDS_FIX = "needs_fix: "          # 目标无效，直到显式 record 查询确认 LIVE 后解除
 RETRY_BASE_SEC, RETRY_MAX_SEC = 5, 300
 BOOT_RETRY_BASE_SEC, BOOT_RETRY_MAX_SEC = 30, 300
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 # 这些停止原因已由目标状态或调度控制决定后续（移除、下播、换场、停服、让位、抢占、换绑、关闭模拟器），无需失败退避。
 SETTLED_STOPS = (
     "target_removed", "anchor_offline", "live_session_changed", "scheduler_shutdown",
@@ -82,8 +82,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_active_target ON jobs(target_id)
 CREATE UNIQUE INDEX IF NOT EXISTS one_active_vm ON jobs(vmindex)
  WHERE vmindex IS NOT NULL AND status IN ('starting','running','stopping','needs_reconcile');
 CREATE TABLE IF NOT EXISTS events (
- id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs(id), kind TEXT NOT NULL,
- payload TEXT NOT NULL, received_at REAL NOT NULL
+ seq INTEGER PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs(id),
+ event_id TEXT NOT NULL, kind TEXT NOT NULL,
+ payload TEXT NOT NULL, received_at REAL NOT NULL,
+ UNIQUE(job_id, event_id)
 );
 CREATE TABLE IF NOT EXISTS segments (
  job_id TEXT NOT NULL REFERENCES jobs(id), segment_index INTEGER NOT NULL,
@@ -101,6 +103,7 @@ CREATE TABLE IF NOT EXISTS commands (
 );
 CREATE INDEX IF NOT EXISTS jobs_query ON jobs(status,target_id,created_at,id);
 CREATE INDEX IF NOT EXISTS jobs_status_created ON jobs(status,created_at);
+CREATE INDEX IF NOT EXISTS jobs_created_id ON jobs(created_at DESC,id DESC);
 CREATE INDEX IF NOT EXISTS jobs_reconcile_pending ON jobs(id) WHERE reconcile_requested=1;
 CREATE INDEX IF NOT EXISTS jobs_target_room ON jobs(target_id,room_id);
 CREATE INDEX IF NOT EXISTS targets_enabled ON targets(id) WHERE enabled=1;
@@ -110,9 +113,10 @@ CREATE INDEX IF NOT EXISTS segments_time ON segments(COALESCE(started_at,created
 CREATE INDEX IF NOT EXISTS segments_updated ON segments(updated_at);
 CREATE INDEX IF NOT EXISTS segments_status_ended ON segments(status,ended_at);
 CREATE INDEX IF NOT EXISTS events_job ON events(job_id,kind,received_at);
-CREATE INDEX IF NOT EXISTS events_job_recent ON events(job_id,received_at DESC,id DESC);
+CREATE INDEX IF NOT EXISTS events_job_recent ON events(job_id,received_at DESC,seq DESC)
+ WHERE kind<>'heartbeat' AND kind NOT LIKE 'segment_%';
 CREATE INDEX IF NOT EXISTS events_clip ON events(job_id,kind,json_extract(payload,'$.segment_index'))
- WHERE kind IN ('segment_started','segment_aborted','segment_measured','segment_tail_candidate');
+ WHERE kind='segment_started' OR kind='segment_handed_off' OR kind='segment_aborted' OR kind='segment_measured' OR kind='segment_tail_candidate';
 CREATE INDEX IF NOT EXISTS commands_pending ON commands(status,created_at,id);
 """
 
@@ -231,6 +235,9 @@ class Store:
         self.path = Path(path).resolve()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._tx_local = threading.local()
+        self._wake_lock = threading.Lock()
+        self._wake_listeners = []
         self._blocked_until = {}
         self._readers_local = threading.local()
         self._readers_lock = threading.Lock()
@@ -271,6 +278,7 @@ class Store:
             nested = self.db.in_transaction
             savepoint = "s" + uuid.uuid4().hex
             self.db.execute("SAVEPOINT " + savepoint if nested else "BEGIN IMMEDIATE")
+            self._tx_local.depth = getattr(self._tx_local, "depth", 0) + 1
             try:
                 yield self.db
                 if nested:
@@ -284,6 +292,8 @@ class Store:
                 else:
                     self.db.rollback()
                 raise
+            finally:
+                self._tx_local.depth = max(0, getattr(self._tx_local, "depth", 1) - 1)
 
     def _open_reader(self) -> _ThreadReader:
         if self._closed:
@@ -356,6 +366,25 @@ class Store:
                         if getattr(self._readers_local, "holder", None) is holder:
                             self._readers_local.holder = None
 
+    def add_wake_listener(self, callback):
+        with self._wake_lock:
+            if callback not in self._wake_listeners:
+                self._wake_listeners.append(callback)
+
+    def remove_wake_listener(self, callback):
+        with self._wake_lock:
+            if callback in self._wake_listeners:
+                self._wake_listeners.remove(callback)
+
+    def notify_wake(self):
+        with self._wake_lock:
+            listeners = tuple(self._wake_listeners)
+        for callback in listeners:
+            try:
+                callback()
+            except Exception:
+                logger.debug("后台唤醒回调执行失败", exc_info=True)
+
     def close(self):
         with self._readers_lock:
             self._closed = True
@@ -372,8 +401,11 @@ class Store:
             self.db.close()
 
     def rows(self, sql: str, params=()) -> list[dict]:
-        with self._lock:
-            return [dict(r) for r in self.db.execute(sql, params)]
+        if getattr(self._tx_local, "depth", 0) > 0:
+            with self._lock:
+                return [dict(r) for r in self.db.execute(sql, params)]
+        with self.read_snapshot() as db:
+            return [dict(r) for r in db.execute(sql, params)]
 
     def row(self, sql: str, params=()) -> dict | None:
         rows = self.rows(sql, params)
@@ -528,6 +560,7 @@ class Store:
         """未知保留可信状态；两次间隔达标的明确下播才改变可信状态。"""
         value = getattr(room.status, "value", room.status)
         value = value if value in ("live", "ended") else "unknown"
+        should_wake = False
         with self.transaction() as db:
             t = db.execute("""SELECT t.*, n.anchor_uid AS nickname_owner_uid FROM targets t
                 LEFT JOIN target_nickname_owners n ON n.target_id=t.id WHERE t.id=?""", (target_id,)).fetchone()
@@ -615,6 +648,8 @@ class Store:
                     (session, target_id)).fetchone()
                 if changed or missing or not t["room_id"] or not t["anchor_uid"]:
                     self._accept_recording(db, target_id, now, observation=changed, origin_request=bool(missing))
+                if changed or missing:
+                    should_wake = True
             else:
                 count = t["ended_count"] + 1
                 since = t["ended_since"] if t["ended_count"] else now
@@ -626,6 +661,9 @@ class Store:
                     session_ledger.close_session(db, target_id, t["session_key"], "anchor_offline",
                                                  now=now, merge_grace_sec=self.merge_grace_sec())
                     self.origin_cache.clear(target_id)
+                    should_wake = True
+        if should_wake:
+            self.notify_wake()
 
     def _instance_busy_or_reconcile(self, db, row, *, allow_booting: bool = False) -> bool:
         if row["job_id"] or row["status"] == "reconcile":
@@ -905,149 +943,155 @@ class Store:
                 session_ledger.close_session(db, job["target_id"], job["session_key"], reason)
 
     def record_event(self, job_id: str, event: dict, now: float, *, replay=False):
+        with self.transaction() as db:
+            return self.record_event_in_tx(db, job_id, event, now, replay=replay)
+
+    def record_event_in_tx(self, db, job_id: str, event: dict, now: float, *, replay=False):
         validate_worker_event(job_id, event)
         payload = json.dumps(event, sort_keys=True, ensure_ascii=False)
-        key = job_id + ":" + event["event_id"]
+        event_id = event["event_id"]
         kind = event.get("event", "")
         stamp = event.get("timestamp")
         stamp = stamp if type(stamp) in (int, float) and abs(stamp) < 2**63 else now
         quality_issue = None
-        with self.transaction() as db:
-            if db.execute("INSERT OR IGNORE INTO events VALUES(?,?,?,?,?)", (key, job_id, kind, payload, now)).rowcount == 0:
-                return
-            if run_id := event.get("run_id"):
-                row = db.execute("""UPDATE jobs SET worker_run_id=COALESCE(worker_run_id,?)
-                    WHERE id=? RETURNING worker_run_id""", (run_id, job_id)).fetchone()
-                if row[0] != run_id:
-                    return
-            if kind in ("heartbeat", "room_identity_check", "worker_stopped"):
-                old = json.loads(db.execute("SELECT heartbeat_json FROM jobs WHERE id=?", (job_id,)).fetchone()[0] or "{}")
-                # 身份事件和终态可先于下一次心跳。仅合并任务快照，保留真实心跳时间。
-                seq = event.get("event_seq", 0)
-                last_seq = old.get("snapshot_seq", 0)
-                numeric = [event.get(k) for k in ("elapsed_sec", "fps")]
-                valid = all(v is None or (type(v) in (int, float) and 0 <= v < 2**63) for v in numeric)
-                snapshot = dict(old)
-                if kind == "heartbeat" and valid and stamp >= old.get("timestamp", 0):
-                    snapshot.update(event, timestamp=stamp)
-                    snapshot["window_check_pending"] = event.get("window_check_pending") is True
-                for name in set(event) | set(old):
-                    if name.startswith(("room_identity_", "room_evidence_")) or name == "diagnostics":
-                        source = event if seq >= last_seq and name in event else old
-                        if name in source:
-                            snapshot[name] = source[name]
-                snapshot["snapshot_seq"] = max(seq, last_seq)
-                if snapshot != old:
-                    db.execute("UPDATE jobs SET heartbeat_json=? WHERE id=?", (json.dumps(snapshot, ensure_ascii=False), job_id))
-            if kind in ("segment_started", "segment_finished", "segment_aborted", "segment_quality_warning", "segment_tail_candidate", "segment_handed_off"):
-                idx = int(event["segment_index"])
-                old = db.execute("SELECT * FROM segments WHERE job_id=? AND segment_index=?", (job_id, idx)).fetchone()
-                generation = event.get('generation_id')
-                if generation is not None and old and old['started']:
-                    started = db.execute("""SELECT json_extract(payload,'$.generation_id') FROM events
-                        WHERE job_id=? AND kind='segment_started' AND json_extract(payload,'$.segment_index')=?
-                        AND json_extract(payload,'$.run_id') IS ? AND json_extract(payload,'$.file_path')=?
-                        ORDER BY rowid LIMIT 1""", (job_id, idx, run_id, old['raw_path'])).fetchone()
-                    if (started and started[0] is not None and generation != started[0]
-                            and kind != "segment_handed_off"):
-                        return
-                db.execute("INSERT OR IGNORE INTO segments(job_id,segment_index,created_at,updated_at) VALUES(?,?,?,?)", (job_id, idx, stamp, stamp))
-                db.execute("UPDATE segments SET updated_at=MAX(updated_at,?) WHERE job_id=? AND segment_index=?", (stamp, job_id, idx))
-                if ('playback_started_at' in event and kind in ('segment_started','segment_finished','segment_tail_candidate','segment_aborted','segment_handed_off')
-                        and (not old or not old['raw_path'] or old['raw_path'] == event.get('file_path'))):
-                    origin = event.get('playback_started_at')
-                    origin = origin if type(origin) in (int, float) and 0 < origin < 2**63 else None
-                    db.execute('INSERT INTO segment_playback VALUES(?,?,?) ON CONFLICT(job_id,segment_index) ' +
-                               'DO UPDATE SET started_at=COALESCE(excluded.started_at,segment_playback.started_at)',
-                               (job_id, idx, origin))
-                if kind == "segment_handed_off" or (kind != "segment_quality_warning" and
-                        db.execute("SELECT 1 FROM segment_checks WHERE job_id=? AND segment_index=?", (job_id, idx)).fetchone()):
-                    from .segment_checks import receive
-                    receive(db, job_id, idx, old, event, stamp)
-                elif kind == "segment_started":
-                    db.execute("UPDATE segments SET started=1,raw_path=?,started_at=? WHERE job_id=? AND segment_index=? AND started=0", (event.get("file_path"), stamp, job_id, idx))
-                    if (old and not old["started"] and old["archive_state"] and old["terminal_path"]
-                            and event.get("file_path") != old["terminal_path"]):
-                        recording_archive.hold(db, job_id, idx, "同一切片的开始与终态路径不一致")
-                    if generation is not None and old and not old['started'] and old['risk_json']:
-                        own = [r for r in json.loads(old['risk_json']) if r.get('generation_id') in (None, generation)]
-                        db.execute("UPDATE segments SET risk_json=? WHERE job_id=? AND segment_index=?",
-                                   (json.dumps(own, ensure_ascii=False), job_id, idx))
-                    session_ledger.first_segment(db, job_id, stamp, now, replay)
-                    first = event.get("playback_started_at") or stamp
-                    if type(first) in (int,float) and 0 < first < 2**63:
-                        db.execute("UPDATE instance_waits SET first_media=COALESCE(first_media,?) WHERE job_id=?",
-                                   (first, job_id))
-                    recording_archive.number(db, job_id, idx)
-                    # Popen 成功不等于开始录制；首片开始后才将任务标为 running，并把失败计数清零。
-                    if not replay and db.execute("UPDATE jobs SET status='running' WHERE id=? AND status='starting'", (job_id,)).rowcount:
-                        db.execute("UPDATE targets SET attempts=0 WHERE id=(SELECT target_id FROM jobs WHERE id=?)", (job_id,))
-                elif kind == "segment_quality_warning":
-                    quality_issue = self._record_quality_warning(db, job_id, idx, old, event, stamp)
-                elif kind == "segment_tail_candidate":
-                    reason = (event['reason'] + ': 续录尝试中断，短片已保存' if event.get('recovery_attempt_failed')
-                              else '文件已保存，正在确认是否下播')
-                    db.execute("""UPDATE segments SET status='tail_pending',duration_sec=?,file_size_mb=?,
-                        terminal_path=?,ended_at=?,reason=?
-                        WHERE job_id=? AND segment_index=? AND status='started'""",
-                        (event['duration_sec'], event['file_size_mb'], event['file_path'], stamp, reason, job_id, idx))
-                    recording_tail.record_resume(db, job_id, event, now)
-                else:
-                    status = "finished" if kind == "segment_finished" else "aborted"
-                    if old and old["status"] in ("finished", "aborted", "conflicted"):
-                        if old["status"] == "conflicted":
-                            return
-                        if (old["status"] != status or (old["terminal_path"] or old["file_path"]) != event.get("file_path")
-                                or bool(old["is_final"]) != bool(event.get("is_final"))):
-                            recording_archive.hold(db, job_id, idx, "segment_terminal_conflict")
-                            db.execute("""UPDATE segments SET status='conflicted',is_final=0
-                                WHERE job_id=? AND segment_index=?""",
-                                       (job_id, idx))
-                            db.execute("""UPDATE jobs SET status='failed',exit_code=COALESCE(NULLIF(exit_code,0),30),
-                                collection_complete=0,error_reason=? WHERE id=?
-                                AND status IN ('finished','finished_with_warnings','failed','cancelled')""",
-                                       (f"event_collection_incomplete: 切片 {idx} 终态冲突", job_id))
-                        return
-                    db.execute("""UPDATE segments SET status=?,file_path=?,duration_sec=?,file_size_mb=?,is_final=?,reason=?,ended_at=?,terminal_path=?
-                        WHERE job_id=? AND segment_index=?""", (status, event.get("file_path"), event.get("duration_sec"),
-                        event.get("file_size_mb"), int(bool(event.get("is_final"))), event.get("reason"), stamp, event.get("file_path"), job_id, idx))
-                    recording_archive.terminal(db, job_id, idx, event, stamp, now)
-            if kind == "room_identity_check" and event.get("accepted") and event.get("identity_risk_number"):
-                db.execute("""UPDATE segment_checks SET due=0 WHERE job_id=? AND generation=? AND phase IN ('validated','publishing')
-                    AND detail='等待本轮身份复核'""", (job_id,event.get("generation_id")))
-            if ((kind == "room_identity_check" and event.get("accepted") and event.get("action") != "discarded"
-                    and event.get("sample_status") == "mismatch" and event.get("continuous"))
-                    or (kind == "segment_quality_warning" and event.get("flag") in
-                        ("identity_mismatch","identity_unconfirmed") and old and old["archive_state"] == "archived")):
-                self._late_identity(db,job_id,event)
-            if kind == "account_expired":
-                job_vm = db.execute("SELECT vmindex FROM jobs WHERE id=?", (job_id,)).fetchone()
-                if job_vm and job_vm["vmindex"] is not None:
-                    db.execute("""UPDATE instances SET douyin_logged_in=0,login_expired_at=?,
-                        login_expired_reason=?,updated_at=? WHERE vmindex=? AND douyin_logged_in=1""",
-                        (now, event.get("reason") or "emulator_account_expired", now, job_vm["vmindex"]))
-            if kind in ('stall_healed','recovery_attempt_failed'):
+        if db.execute(
+            "INSERT OR IGNORE INTO events(job_id,event_id,kind,payload,received_at) VALUES(?,?,?,?,?)",
+            (job_id, event_id, kind, payload, now),
+        ).rowcount == 0:
+            return None
+        if run_id := event.get("run_id"):
+            row = db.execute("""UPDATE jobs SET worker_run_id=COALESCE(worker_run_id,?)
+                WHERE id=? RETURNING worker_run_id""", (run_id, job_id)).fetchone()
+            if row[0] != run_id:
+                return None
+        if kind in ("heartbeat", "room_identity_check", "worker_stopped"):
+            old = json.loads(db.execute("SELECT heartbeat_json FROM jobs WHERE id=?", (job_id,)).fetchone()[0] or "{}")
+            # 身份事件和终态可先于下一次心跳。仅合并任务快照，保留真实心跳时间。
+            seq = event.get("event_seq", 0)
+            last_seq = old.get("snapshot_seq", 0)
+            numeric = [event.get(k) for k in ("elapsed_sec", "fps")]
+            valid = all(v is None or (type(v) in (int, float) and 0 <= v < 2**63) for v in numeric)
+            snapshot = dict(old)
+            if kind == "heartbeat" and valid and stamp >= old.get("timestamp", 0):
+                snapshot.update(event, timestamp=stamp)
+                snapshot["window_check_pending"] = event.get("window_check_pending") is True
+            for name in set(event) | set(old):
+                if name.startswith(("room_identity_", "room_evidence_")) or name == "diagnostics":
+                    source = event if seq >= last_seq and name in event else old
+                    if name in source:
+                        snapshot[name] = source[name]
+            snapshot["snapshot_seq"] = max(seq, last_seq)
+            if snapshot != old:
+                db.execute("UPDATE jobs SET heartbeat_json=? WHERE id=?", (json.dumps(snapshot, ensure_ascii=False), job_id))
+        if kind in ("segment_started", "segment_finished", "segment_aborted", "segment_quality_warning", "segment_tail_candidate", "segment_handed_off"):
+            idx = int(event["segment_index"])
+            old = db.execute("SELECT * FROM segments WHERE job_id=? AND segment_index=?", (job_id, idx)).fetchone()
+            generation = event.get('generation_id')
+            if generation is not None and old and old['started']:
+                started = db.execute("""SELECT json_extract(payload,'$.generation_id') FROM events
+                    WHERE job_id=? AND kind='segment_started' AND json_extract(payload,'$.segment_index')=?
+                    AND json_extract(payload,'$.run_id') IS ? AND json_extract(payload,'$.file_path')=?
+                    ORDER BY rowid LIMIT 1""", (job_id, idx, run_id, old['raw_path'])).fetchone()
+                if (started and started[0] is not None and generation != started[0]
+                        and kind != "segment_handed_off"):
+                    return None
+            db.execute("INSERT OR IGNORE INTO segments(job_id,segment_index,created_at,updated_at) VALUES(?,?,?,?)", (job_id, idx, stamp, stamp))
+            db.execute("UPDATE segments SET updated_at=MAX(updated_at,?) WHERE job_id=? AND segment_index=?", (stamp, job_id, idx))
+            if ('playback_started_at' in event and kind in ('segment_started','segment_finished','segment_tail_candidate','segment_aborted','segment_handed_off')
+                    and (not old or not old['raw_path'] or old['raw_path'] == event.get('file_path'))):
+                origin = event.get('playback_started_at')
+                origin = origin if type(origin) in (int, float) and 0 < origin < 2**63 else None
+                db.execute('INSERT INTO segment_playback VALUES(?,?,?) ON CONFLICT(job_id,segment_index) ' +
+                           'DO UPDATE SET started_at=COALESCE(excluded.started_at,segment_playback.started_at)',
+                           (job_id, idx, origin))
+            if kind == "segment_handed_off" or (kind != "segment_quality_warning" and
+                    db.execute("SELECT 1 FROM segment_checks WHERE job_id=? AND segment_index=?", (job_id, idx)).fetchone()):
+                from .segment_checks import receive
+                receive(db, job_id, idx, old, event, stamp)
+            elif kind == "segment_started":
+                db.execute("UPDATE segments SET started=1,raw_path=?,started_at=? WHERE job_id=? AND segment_index=? AND started=0", (event.get("file_path"), stamp, job_id, idx))
+                if (old and not old["started"] and old["archive_state"] and old["terminal_path"]
+                        and event.get("file_path") != old["terminal_path"]):
+                    recording_archive.hold(db, job_id, idx, "同一切片的开始与终态路径不一致")
+                if generation is not None and old and not old['started'] and old['risk_json']:
+                    own = [r for r in json.loads(old['risk_json']) if r.get('generation_id') in (None, generation)]
+                    db.execute("UPDATE segments SET risk_json=? WHERE job_id=? AND segment_index=?",
+                               (json.dumps(own, ensure_ascii=False), job_id, idx))
+                session_ledger.first_segment(db, job_id, stamp, now, replay)
+                first = event.get("playback_started_at") or stamp
+                if type(first) in (int,float) and 0 < first < 2**63:
+                    db.execute("UPDATE instance_waits SET first_media=COALESCE(first_media,?) WHERE job_id=?",
+                               (first, job_id))
+                recording_archive.number(db, job_id, idx)
+                # Popen 成功不等于开始录制；首片开始后才将任务标为 running，并把失败计数清零。
+                if not replay and db.execute("UPDATE jobs SET status='running' WHERE id=? AND status='starting'", (job_id,)).rowcount:
+                    db.execute("UPDATE targets SET attempts=0 WHERE id=(SELECT target_id FROM jobs WHERE id=?)", (job_id,))
+            elif kind == "segment_quality_warning":
+                quality_issue = self._record_quality_warning(db, job_id, idx, old, event, stamp)
+            elif kind == "segment_tail_candidate":
+                reason = (event['reason'] + ': 续录尝试中断，短片已保存' if event.get('recovery_attempt_failed')
+                          else '文件已保存，正在确认是否下播')
+                db.execute("""UPDATE segments SET status='tail_pending',duration_sec=?,file_size_mb=?,
+                    terminal_path=?,ended_at=?,reason=?
+                    WHERE job_id=? AND segment_index=? AND status='started'""",
+                    (event['duration_sec'], event['file_size_mb'], event['file_path'], stamp, reason, job_id, idx))
                 recording_tail.record_resume(db, job_id, event, now)
-            if kind in ('segment_measured', 'segment_aborted') and run_id:
-                idx = event['segment_index']
-                measured = event if kind == 'segment_measured' else None
-                if measured is None:
-                    saved = db.execute("""SELECT payload FROM events WHERE job_id=? AND kind='segment_measured'
-                        AND json_extract(payload,'$.segment_index')=? AND json_extract(payload,'$.run_id')=?
-                        AND json_extract(payload,'$.file_path')=? AND json_extract(payload,'$.generation_id') IS ?
-                        ORDER BY rowid DESC LIMIT 1""", (job_id, idx, run_id, event.get('file_path'),event.get('generation_id'))).fetchone()
-                    measured = json.loads(saved[0]) if saved else None
-                if measured and (measured.get('duration_sec') or 0) > 0 and (measured.get('decoded_file') or
-                        measured.get('room_identity_status') == 'verified'):
-                    db.execute("""UPDATE segments SET duration_sec=?,file_size_mb=? WHERE job_id=? AND segment_index=?
-                        AND status='aborted' AND duration_sec IS NULL AND terminal_path=?
-                        AND (raw_path IS NULL OR raw_path=terminal_path) AND EXISTS (
-                        SELECT 1 FROM events e WHERE e.job_id=segments.job_id AND e.kind='segment_aborted'
-                        AND json_extract(e.payload,'$.segment_index')=segments.segment_index
-                        AND json_extract(e.payload,'$.file_path')=segments.terminal_path
-                        AND json_extract(e.payload,'$.run_id')=? AND json_extract(e.payload,'$.generation_id') IS ?)""",
-                        (measured['duration_sec'], measured.get('file_size_mb'), job_id, idx, measured.get('file_path'),
-                         run_id, measured.get('generation_id')))
+            else:
+                status = "finished" if kind == "segment_finished" else "aborted"
+                if old and old["status"] in ("finished", "aborted", "conflicted"):
+                    if old["status"] == "conflicted":
+                        return None
+                    if (old["status"] != status or (old["terminal_path"] or old["file_path"]) != event.get("file_path")
+                            or bool(old["is_final"]) != bool(event.get("is_final"))):
+                        recording_archive.hold(db, job_id, idx, "segment_terminal_conflict")
+                        db.execute("""UPDATE segments SET status='conflicted',is_final=0
+                            WHERE job_id=? AND segment_index=?""",
+                                   (job_id, idx))
+                        db.execute("""UPDATE jobs SET status='failed',exit_code=COALESCE(NULLIF(exit_code,0),30),
+                            collection_complete=0,error_reason=? WHERE id=?
+                            AND status IN ('finished','finished_with_warnings','failed','cancelled')""",
+                                   (f"event_collection_incomplete: 切片 {idx} 终态冲突", job_id))
+                    return None
+                db.execute("""UPDATE segments SET status=?,file_path=?,duration_sec=?,file_size_mb=?,is_final=?,reason=?,ended_at=?,terminal_path=?
+                    WHERE job_id=? AND segment_index=?""", (status, event.get("file_path"), event.get("duration_sec"),
+                    event.get("file_size_mb"), int(bool(event.get("is_final"))), event.get("reason"), stamp, event.get("file_path"), job_id, idx))
+                recording_archive.terminal(db, job_id, idx, event, stamp, now)
+        if kind == "room_identity_check" and event.get("accepted") and event.get("identity_risk_number"):
+            db.execute("""UPDATE segment_checks SET due=0 WHERE job_id=? AND generation=? AND phase IN ('validated','publishing')
+                AND detail='等待本轮身份复核'""", (job_id,event.get("generation_id")))
+        if ((kind == "room_identity_check" and event.get("accepted") and event.get("action") != "discarded"
+                and event.get("sample_status") == "mismatch" and event.get("continuous"))
+                or (kind == "segment_quality_warning" and event.get("flag") in
+                    ("identity_mismatch","identity_unconfirmed") and old and old["archive_state"] == "archived")):
+            self._late_identity(db,job_id,event)
+        if kind == "account_expired":
+            job_vm = db.execute("SELECT vmindex FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if job_vm and job_vm["vmindex"] is not None:
+                db.execute("""UPDATE instances SET douyin_logged_in=0,login_expired_at=?,
+                    login_expired_reason=?,updated_at=? WHERE vmindex=? AND douyin_logged_in=1""",
+                    (now, event.get("reason") or "emulator_account_expired", now, job_vm["vmindex"]))
+        if kind in ('stall_healed','recovery_attempt_failed'):
+            recording_tail.record_resume(db, job_id, event, now)
+        if kind in ('segment_measured', 'segment_aborted') and run_id:
+            idx = event['segment_index']
+            measured = event if kind == 'segment_measured' else None
+            if measured is None:
+                saved = db.execute("""SELECT payload FROM events WHERE job_id=? AND kind='segment_measured'
+                    AND json_extract(payload,'$.segment_index')=? AND json_extract(payload,'$.run_id')=?
+                    AND json_extract(payload,'$.file_path')=? AND json_extract(payload,'$.generation_id') IS ?
+                    ORDER BY rowid DESC LIMIT 1""", (job_id, idx, run_id, event.get('file_path'),event.get('generation_id'))).fetchone()
+                measured = json.loads(saved[0]) if saved else None
+            if measured and (measured.get('duration_sec') or 0) > 0 and (measured.get('decoded_file') or
+                    measured.get('room_identity_status') == 'verified'):
+                db.execute("""UPDATE segments SET duration_sec=?,file_size_mb=? WHERE job_id=? AND segment_index=?
+                    AND status='aborted' AND duration_sec IS NULL AND terminal_path=?
+                    AND (raw_path IS NULL OR raw_path=terminal_path) AND EXISTS (
+                    SELECT 1 FROM events e WHERE e.job_id=segments.job_id AND e.kind='segment_aborted'
+                    AND json_extract(e.payload,'$.segment_index')=segments.segment_index
+                    AND json_extract(e.payload,'$.file_path')=segments.terminal_path
+                    AND json_extract(e.payload,'$.run_id')=? AND json_extract(e.payload,'$.generation_id') IS ?)""",
+                    (measured['duration_sec'], measured.get('file_size_mb'), job_id, idx, measured.get('file_path'),
+                     run_id, measured.get('generation_id')))
         if quality_issue:
             logger.warning("迟到质量事件收集不完整：job_id=%s event_id=%s segment_index=%s reason=%s",
                            job_id, event.get("event_id"), idx, quality_issue)
@@ -1232,6 +1276,9 @@ class Store:
                        worker_reason=? WHERE id=?""",
                        (status, code, reason or None, ended_at if ended_at is not None else now,
                         int(collection_complete), worker_reason or None, job_id))
+            # 仅当任务正常或取消终结且事件核实收齐后清理历史心跳；异常失败或未收齐任务保留心跳排障。
+            if collection_complete and status in ("finished", "finished_with_warnings", "cancelled"):
+                db.execute("DELETE FROM events WHERE job_id=? AND kind='heartbeat'", (job_id,))
             quality_decisions.recompute(db, job_id)
             if job["status"] == "archive_failed":
                 db.execute("DELETE FROM job_archive_retries WHERE job_id=?", (job_id,))
@@ -1339,6 +1386,8 @@ class Store:
                     self._check_instance_control(db, int(subject), bool(payload["enabled"]))
             db.execute("INSERT INTO commands(id,request_id,kind,subject,payload_json,created_at) VALUES(?,?,?,?,?,?)",
                        (key, request_id, kind, subject, json.dumps(payload, ensure_ascii=False, sort_keys=True), time.time() if now is None else now))
+        if kind in ("record", "stop_target", "stop", "update", "remove"):
+            self.notify_wake()
         return key
 
     def validate_subject(self, kind, subject):
@@ -1362,6 +1411,8 @@ class Store:
                        ("failed" if error_code else "succeeded", json.dumps(result, ensure_ascii=False) if result is not None else None,
                         error_code, message or ("操作未生效" if error_code else "调度状态已生效，媒体结果请查看任务"),
                         time.time() if now is None else now, key))
+        if not error_code:
+            self.notify_wake()
 
     def interrupt_commands(self, now):
         with self.transaction() as db:

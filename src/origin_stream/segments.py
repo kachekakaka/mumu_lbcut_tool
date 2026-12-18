@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS origin_stream_sessions(
  actual_tier INTEGER, actual_label TEXT, actual_resolution TEXT, state TEXT NOT NULL, directory TEXT,
  reconnect_count INTEGER NOT NULL DEFAULT 0, estimated_gap_sec REAL NOT NULL DEFAULT 0,
  hls_missing_segments INTEGER NOT NULL DEFAULT 0, permanent_error_code TEXT, permanent_error_detail TEXT,
- last_error_code TEXT, last_error_detail TEXT, updated_at REAL NOT NULL, writer_epoch INTEGER,
+ last_error_code TEXT, last_error_detail TEXT, started_at REAL NOT NULL DEFAULT 0, updated_at REAL NOT NULL, writer_epoch INTEGER,
  disk_stopped INTEGER NOT NULL DEFAULT 0,
  PRIMARY KEY(target_id,session_key)
 );
@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS origin_stream_segments(
 );
 CREATE INDEX IF NOT EXISTS origin_pending ON origin_stream_segments(state,volume_index,target_id,session_key);
 CREATE INDEX IF NOT EXISTS origin_status ON origin_stream_sessions(state,updated_at);
+CREATE INDEX IF NOT EXISTS origin_sessions_started ON origin_stream_sessions(started_at DESC,target_id,session_key);
 """
 KEY = "target_id=? AND session_key=?"
 PART = KEY + " AND run_seq=? AND part_seq=?"

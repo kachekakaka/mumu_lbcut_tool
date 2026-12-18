@@ -162,10 +162,13 @@ class Runtime:
         return available
 
     def system(self):
+        from src.companion.credentials import CredentialStore
+        cred_state = CredentialStore(self.config.data_dir).public_status()["state"]
         return dict(scheduler_running=self.state == "running" and bool(self.thread and self.thread.is_alive()),
                     discovered_instance_count=self.scheduler.discovered_instance_count if self.scheduler else None,
                     service_state=self.state, last_tick_at=self.last_tick_at, server_time=time.time(),
                     upload_retry_available=self.config.retry_upload is not None,
+                    companion_credential_state=cred_state,
                     service_version=SERVICE_VERSION, api_version=1,
                     statistics_timezone="Asia/Shanghai", frontend_available=self.frontend_available())
 

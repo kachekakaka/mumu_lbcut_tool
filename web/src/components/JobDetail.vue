@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { api } from '../api'
 import { roomsApi } from '../api/rooms'
@@ -7,14 +7,14 @@ import { onLocalConsole } from '../api/segmentUploads'
 import type { DiagnosticState, JobDetail, Segment } from '../api/types'
 import { fmtDuration, fmtFps, fmtTime } from '../format'
 import { endText, heartbeatAge, jobName, STALE_HEARTBEAT_SEC } from '../jobs'
-import { companionStateLabel, companionStateType, eventLabel, identityLabel, identityType, jobStatusLabel, jobStatusType, reasonLabel } from '../labels'
-import { canControl, connection, errorText, tick } from '../poller'
+import { companionStateLabel, companionStateType, eventLabel, identityLabel, identityType, jobStatusLabel, jobStatusType, reasonLabel, TERMINAL_JOB_STATUSES } from '../labels'
+import { actionTick, canControl, connection, errorText, tick } from '../poller'
 import { ops } from '../operations'
 import CopyText from './CopyText.vue'
 import SegmentTable from './SegmentTable.vue'
 import SessionPostingDialog from './SessionPostingDialog.vue'
 
-const props = defineProps<{ jobId: string }>()
+const props = defineProps<{ jobId: string; embedded?: boolean }>()
 defineEmits<{ log: [jobId: string] }>()
 
 const job = ref<JobDetail | null>(null)
@@ -87,6 +87,15 @@ async function load() {
   }
 }
 
+const shouldAutoPoll = computed(() => {
+  const current = job.value
+  if (!current) return true
+  if (!TERMINAL_JOB_STATUSES.has(current.status)) return true
+  if (current.archive_problem || current.automatic_retry) return true
+  if (current.file_progress && (current.file_progress.pending > 0 || current.file_progress.cleanup > 0)) return true
+  return false
+})
+
 watch(() => props.jobId, () => {
   posting.value = false
   controlGeneration++
@@ -97,7 +106,13 @@ watch(() => props.jobId, () => {
   segPage.value = 1
   void load()
 }, { immediate: true })
-watch([tick, segPage], () => void load())
+watch(tick, () => {
+  if (shouldAutoPoll.value) void load()
+})
+watch(actionTick, () => {
+  if (!shouldAutoPoll.value) void load()
+})
+watch(segPage, () => void load())
 </script>
 
 <template>
@@ -118,10 +133,14 @@ watch([tick, segPage], () => void load())
           <span v-if="job.file_progress.free_bytes != null"> · 上次检查磁盘剩余 {{ (job.file_progress.free_bytes / 1073741824).toFixed(1) }} GB</span>
         </div>
       </div>
+      <div v-if="!embedded && !shouldAutoPoll" class="section-head">
+        <span class="muted">任务已完结，已暂停自动轮询</span>
+        <el-button size="small" class="manual-refresh-btn" @click="load">刷新</el-button>
+      </div>
       <div v-if="job.automatic_retry" :class="{ 'warn-text': job.automatic_retry.alert }">
         {{ job.automatic_retry.alert ? '长时间未恢复，仍在自动重试' : '正在自动重试' }} · 下次复查 {{ fmtTime(job.automatic_retry.due) }}
       </div>
-      <template v-if="onLocalConsole() && job.session_key">
+      <template v-if="!embedded && onLocalConsole() && job.session_key">
         <el-button link type="primary" @click="posting = true">查看本场录像与合投</el-button>
         <SessionPostingDialog v-if="posting" v-model="posting" :target-id="job.target_id" :nickname="jobName(job)" :session-key="job.session_key" />
       </template>
@@ -173,7 +192,7 @@ watch([tick, segPage], () => void load())
         </el-descriptions-item>
       </el-descriptions>
 
-      <template v-if="job.companion">
+      <template v-if="!embedded && job.companion">
         <div class="section-head">
           <h4>本场伴随采集</h4>
           <div class="section-head-actions">

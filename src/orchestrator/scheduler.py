@@ -1,4 +1,5 @@
 """单机最小调度器：持久化核对、FIFO、异步扫描、在播期间退避重试、实例同步与开机、重启对账。"""
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
@@ -32,6 +33,8 @@ OLD_WORKER_PROBE_INTERVAL_SEC = 2.0
 INSTANCE_STARTUP_RETRY_SEC = 5.0
 LOGIN_CHECK_WINDOW_SEC = 120.0
 LOGIN_REASONS = {"login_prompt_detected", "login_blocked"}
+EVENT_BATCH_SIZE = 200
+LOCK_PROBE_COOLDOWN_SEC = 1.5
 
 
 class HostLease:
@@ -190,7 +193,7 @@ class Scheduler:
         self._queries = ThreadPoolExecutor(max_workers=2 * pool_cap + 2, thread_name_prefix="scheduler-query")
         self._stoppers = ThreadPoolExecutor(max_workers=pool_cap, thread_name_prefix="scheduler-stop")
         self._events: queue.Queue = queue.Queue(maxsize=8192)
-        self._event_pending = None
+        self._event_buffer: deque = deque()
         self._handles, self._closing, self._verifying = {}, {}, {}
         self._replays = {}
         self._media_repairs = {}
@@ -209,6 +212,8 @@ class Scheduler:
         self._boots = {}
         self._boot_stop = threading.Event()
         self._preempt_claims = {}
+        self._lock_busy_until: dict[int, float] = {}
+        self._demanded_locks: set[tuple[str, int]] = set()
         self._waiting_exit = {}
         self._login_checks = {}
         self._admissions = {}
@@ -302,65 +307,98 @@ class Scheduler:
                 self.test_ready = False
         return self.test_ready
 
+    def _apply_event_side_effects(self, job_id: str, event: dict):
+        kind = event["event"]
+        if kind == "segment_started":
+            self._next_title_check = 0.0
+        if kind == "instance_lock" and self.observer:
+            self._daily_ready(force=True)
+        if kind in ("worker_failed", "worker_stopped") and event.get("reason") == "recording_write_failed":
+            self._admissions.pop(job_id, None)
+            self.store.request_stop(job_id, "recording_write_failed")
+        if kind == "stall_detected" and event.get("reason") in ("file_progress_stalled", "video_frozen"):
+            if owner := self.store.row("SELECT target_id FROM jobs WHERE id=?", (job_id,)):
+                if owner["target_id"] not in self._scan_requested:
+                    self._scan_requested.append(owner["target_id"])
+        if kind == "adb_admission" and job_id in self._handles:
+            handle = self._handles[job_id]
+            token = event.get("token")
+            if token and event.get("session_key") == handle.spec.session_key:
+                self._admissions[job_id] = (token, self.clock())
+        login_notice = (kind == "stall_detected" or
+                        (kind == "capture_startup" and event.get("action") == "rejected"))
+        if login_notice and event.get("reason") in LOGIN_REASONS:
+            # 同一次恢复重复通知不延长窗口，也不产生无界查询队列。
+            self._login_checks.setdefault(job_id, (self.clock(), self.clock() + LOGIN_CHECK_WINDOW_SEC, uuid.uuid4().hex))
+        elif (kind in ("stall_healed", "worker_stopped") or
+              (kind == "capture_session" and event.get("action") == "started")):
+            self._login_checks.pop(job_id, None)
+
     def _drain_events(self):
-        for _ in range(2000):
-            if self._event_pending is None:
-                try:
-                    self._event_pending = self._events.get_nowait()
-                except queue.Empty:
-                    break
-            job_id, event, *attempt = self._event_pending
-            if isinstance(event, str):
-                if event:
-                    self._replays[job_id] = 0
-                    self._replay_contexts[job_id] = event
+        processed = 0
+        while processed < 2000:
+            batch: list[tuple] = []
+            sentinel = None
+            while processed + len(batch) < 2000 and len(batch) < EVENT_BATCH_SIZE:
+                if self._event_buffer:
+                    item = self._event_buffer.popleft()
                 else:
-                    job = self.store.row("SELECT * FROM jobs WHERE id=?", (job_id,))
-                    if job["recording_root"] and self.process_probe(job) != "absent":
-                        self.store.mark_waiting_exit(job_id, self.clock(), quarantine=True,
-                            reason="worker_recording_process_still_present")
-                        self._forget_worker(job_id)
-                        self._check_old_worker(self.store.row("SELECT * FROM jobs WHERE id=?", (job_id,)))
+                    try:
+                        item = self._events.get_nowait()
+                    except queue.Empty:
+                        break
+                if isinstance(item[1], str):
+                    sentinel = item
+                    break
+                batch.append(item)
+            if batch:
+                valid_items: list[tuple[str, dict, int | None]] = []
+                for job_id, event, *attempt in batch:
+                    try:
+                        validate_worker_event(job_id, event)
+                    except ValueError as exc:
+                        logger.warning("任务 %s 收到无效 Worker 事件：%s", job_id, exc)
+                        continue
+                    valid_items.append((job_id, event, attempt[0] if attempt else None))
+                accepted: list[tuple[str, dict]] = []
+                if valid_items:
+                    now = self.clock()
+                    try:
+                        with self.store.transaction() as db:
+                            for job_id, event, att in valid_items:
+                                if instance_priority.record_in_tx(db, self.store, job_id, event, now, attempt=att):
+                                    accepted.append((job_id, event))
+                    except BaseException:
+                        # 数据库失败时保留整批尚未提交的事件与紧随其后的退出哨兵，不静默丢弃。
+                        if sentinel is not None:
+                            self._event_buffer.appendleft(sentinel)
+                        for raw in reversed(batch):
+                            self._event_buffer.appendleft(raw)
+                        raise
+                processed += len(batch)
+                for job_id, event in accepted:
+                    self._apply_event_side_effects(job_id, event)
+            if sentinel is not None:
+                job_id, event, *_ = sentinel
+                try:
+                    if event:
+                        self._replays[job_id] = 0
+                        self._replay_contexts[job_id] = event
                     else:
-                        self._finish_recording(job_id, self._handles[job_id].poll_exit_code(), "")
-                self._event_pending = None
-                continue
-            # 数据库失败时保留当前事件，不静默丢弃；主循环异常会停止本主控创建的 Worker。
-            try:
-                validate_worker_event(job_id, event)
-            except ValueError as exc:
-                logger.warning("任务 %s 收到无效 Worker 事件：%s", job_id, exc)
-                self._event_pending = None
-                continue
-            if not instance_priority.record(self.store, job_id, event, self.clock(),
-                                            attempt=attempt[0] if attempt else None):
-                self._event_pending = None
-                continue
-            if event["event"] == "segment_started":
-                self._next_title_check = 0.0
-            if event["event"] == "instance_lock" and self.observer:
-                self._daily_ready(force=True)
-            if event["event"] in ("worker_failed", "worker_stopped") and event.get("reason") == "recording_write_failed":
-                self._admissions.pop(job_id, None)
-                self.store.request_stop(job_id, "recording_write_failed")
-            if event["event"] == "stall_detected" and event.get("reason") in ("file_progress_stalled", "video_frozen"):
-                if owner := self.store.row("SELECT target_id FROM jobs WHERE id=?", (job_id,)):
-                    if owner["target_id"] not in self._scan_requested:
-                        self._scan_requested.append(owner["target_id"])
-            if event["event"] == "adb_admission" and job_id in self._handles:
-                handle = self._handles[job_id]
-                token = event.get("token")
-                if token and event.get("session_key") == handle.spec.session_key:
-                    self._admissions[job_id] = (token, self.clock())
-            login_notice = (event.get("event") == "stall_detected" or
-                            (event.get("event") == "capture_startup" and event.get("action") == "rejected"))
-            if login_notice and event.get("reason") in LOGIN_REASONS:
-                # 同一次恢复重复通知不延长窗口，也不产生无界查询队列。
-                self._login_checks.setdefault(job_id, (self.clock(), self.clock() + LOGIN_CHECK_WINDOW_SEC, uuid.uuid4().hex))
-            elif (event.get("event") in ("stall_healed", "worker_stopped") or
-                  (event.get("event") == "capture_session" and event.get("action") == "started")):
-                self._login_checks.pop(job_id, None)
-            self._event_pending = None
+                        job = self.store.row("SELECT * FROM jobs WHERE id=?", (job_id,))
+                        if job["recording_root"] and self.process_probe(job) != "absent":
+                            self.store.mark_waiting_exit(job_id, self.clock(), quarantine=True,
+                                reason="worker_recording_process_still_present")
+                            self._forget_worker(job_id)
+                            self._check_old_worker(self.store.row("SELECT * FROM jobs WHERE id=?", (job_id,)))
+                        else:
+                            self._finish_recording(job_id, self._handles[job_id].poll_exit_code(), "")
+                except BaseException:
+                    self._event_buffer.appendleft(sentinel)
+                    raise
+                processed += 1
+            elif not batch:
+                break
 
     def _collect(self):
         self._drain_events()
@@ -796,14 +834,18 @@ class Scheduler:
             if ready:
                 self.store.create_pending(target["id"], now)
 
-    def _set_pending_reason(self, job_id: str, reason: str | None):
+    def _set_pending_reason(self, job: dict, reason: str | None):
+        if job.get("error_reason") == reason:
+            return
         with self.store.transaction() as db:
             db.execute("UPDATE jobs SET error_reason=? WHERE id=? AND status='pending' AND error_reason IS NOT ?",
-                       (reason, job_id, reason))
+                       (reason, job["id"], reason))
+        job["error_reason"] = reason
 
     def _claim_and_verify(self, job: dict, target: dict, vmindex: int, now: float) -> bool:
         if not self.store.claim(job["id"], vmindex, now):
             return False
+        self._demanded_locks = {pair for pair in self._demanded_locks if pair[0] != job["id"]}
         if self.observations.dispatch("verify", target, job["id"]):
             self._verifying[job["id"]] = True
         return True
@@ -816,31 +858,44 @@ class Scheduler:
     def _login_pref_rank(logged_in, high: bool) -> int:
         return (0 if logged_in else 1) if high else (1 if logged_in else 0)
 
-    def _lock_busy(self, vm: int, job_id: str, now: float, unavailable: set[int]) -> bool | None:
+    def _lock_busy(self, vm: int, job: dict, now: float, unavailable: set[int]) -> bool | None:
         if self.observer and vm != self.observer.vmindex:
             return True
         if vm in unavailable:
             return True
-        try:
-            occupied = instance_priority.busy(vm)
-        except (OSError, ValueError):
-            if self.observer:
-                self._yield_test("无法核对共享实例锁")
-                return None
-            return False
+        job_id = job["id"]
+        mono_now = time.monotonic()
+        if not self.observer and mono_now < self._lock_busy_until.get(vm, 0.0):
+            occupied = True
+        else:
+            try:
+                occupied = instance_priority.busy(vm)
+            except (OSError, ValueError):
+                if self.observer:
+                    self._yield_test("无法核对共享实例锁")
+                    return None
+                return False
+            if occupied:
+                if not self.observer:
+                    self._lock_busy_until[vm] = mono_now + LOCK_PROBE_COOLDOWN_SEC
+            else:
+                self._lock_busy_until.pop(vm, None)
         if not occupied:
             return False
         if self.observer:
             self._yield_test("共享实例已被其他进程占用")
             return None
         unavailable.add(vm)
-        instance_priority.demand(self.store, job_id, vm, now)
+        if (job_id, vm) not in self._demanded_locks or job.get("error_reason") != "instance_busy":
+            instance_priority.demand(self.store, job_id, vm, now)
+            self._demanded_locks.add((job_id, vm))
+            job["error_reason"] = "instance_busy"
         return True
 
-    def _first_available(self, items, vm_of, job_id: str, now: float, unavailable: set[int]):
+    def _first_available(self, items, vm_of, job: dict, now: float, unavailable: set[int]):
         """按既定顺序找第一台未被共享锁占用的候选，命中即停，避免误向无关实例写抢占需求。"""
         for item in items:
-            busy_res = self._lock_busy(vm_of(item), job_id, now, unavailable)
+            busy_res = self._lock_busy(vm_of(item), job, now, unavailable)
             if busy_res is None:
                 return None, True
             if not busy_res:
@@ -852,38 +907,38 @@ class Scheduler:
         job_id = job["id"]
         slot = ctx["inst_map"].get(bound_vm)
         if not slot or slot["reason"] == "not_discovered":
-            self._set_pending_reason(job_id, "bound_instance_not_found")
+            self._set_pending_reason(job, "bound_instance_not_found")
             return True
         if slot["status"] == "reconcile":
-            self._set_pending_reason(job_id, "bound_instance_reconcile")
+            self._set_pending_reason(job, "bound_instance_reconcile")
             return True
         if not slot["enabled"]:
-            self._set_pending_reason(job_id, "bound_instance_disabled")
+            self._set_pending_reason(job, "bound_instance_disabled")
             return True
         if bound_vm in ctx["claimed_vms"] or bound_vm in self._preempt_claims:
-            self._set_pending_reason(job_id, "bound_instance_busy")
+            self._set_pending_reason(job, "bound_instance_busy")
             return True
         if slot["status"] == "idle" and not slot["job_id"]:
-            busy_res = self._lock_busy(bound_vm, job_id, now, ctx["unavailable"])
+            busy_res = self._lock_busy(bound_vm, job, now, ctx["unavailable"])
             if busy_res is None:
                 return False
             if not busy_res and self._claim_and_verify(job, target, bound_vm, now):
                 ctx["claimed_vms"].add(bound_vm)
             return True
         if slot["status"] == "booting":
-            self._set_pending_reason(job_id, None)
+            self._set_pending_reason(job, None)
             return True
         if slot["status"] == "offline" and not slot["job_id"]:
             if ctx["bootable"](bound_vm):
-                busy_res = self._lock_busy(bound_vm, job_id, now, ctx["unavailable"])
+                busy_res = self._lock_busy(bound_vm, job, now, ctx["unavailable"])
                 if busy_res is None:
                     return False
                 if not busy_res:
-                    self._set_pending_reason(job_id, None)
+                    self._set_pending_reason(job, None)
                     ctx["queue_boot"](bound_vm)
             else:
                 # 处于开机失败冷却或外部占用等待中，不误报为绑定实例被他任务占用。
-                self._set_pending_reason(job_id, None)
+                self._set_pending_reason(job, None)
             return True
         occ = ctx["active_by_vm"].get(bound_vm)
         if occ and occ["status"] in ("starting", "running"):
@@ -891,7 +946,7 @@ class Scheduler:
             if not occ_is_owner or priority < int(occ["priority"]):
                 self._initiate_preempt(occ["id"], bound_vm, job_id, now)
                 return True
-        self._set_pending_reason(job_id, "bound_instance_busy")
+        self._set_pending_reason(job, "bound_instance_busy")
         return True
 
     def _dispatch_auto(self, job: dict, target: dict, priority: int, now: float, ctx: dict) -> bool:
@@ -927,7 +982,7 @@ class Scheduler:
         # 特等／一等先检查空闲已登录机，其次拉起已登录离线机或换出已登录机上的更低优非绑定任务，最后才落到非登录空机。
         if high:
             logged_idle = [s for s in idle_pool if s["douyin_logged_in"]]
-            best_logged, aborted = self._first_available(logged_idle, lambda s: int(s["vmindex"]), job_id, now, unavailable)
+            best_logged, aborted = self._first_available(logged_idle, lambda s: int(s["vmindex"]), job, now, unavailable)
             if aborted:
                 return False
             if best_logged is not None:
@@ -943,7 +998,7 @@ class Scheduler:
                 [vm for vm, slot in inst_map.items() if slot["douyin_logged_in"] and bootable(vm) and vm not in pending_bound_vms],
                 key=lambda vm: (1 if vm in bound_vms else 0, inst_map[vm]["boot_attempts"], vm),
             )
-            best_logged_off, aborted = self._first_available(logged_offline, lambda vm: vm, job_id, now, unavailable)
+            best_logged_off, aborted = self._first_available(logged_offline, lambda vm: vm, job, now, unavailable)
             if aborted:
                 return False
             if logged_booting or best_logged_off is not None:
@@ -955,7 +1010,7 @@ class Scheduler:
                 return True
             idle_pool = [s for s in idle_pool if not s["douyin_logged_in"]]
 
-        best_idle, aborted = self._first_available(idle_pool, lambda s: int(s["vmindex"]), job_id, now, unavailable)
+        best_idle, aborted = self._first_available(idle_pool, lambda s: int(s["vmindex"]), job, now, unavailable)
         if aborted:
             return False
         if best_idle is not None:
@@ -975,7 +1030,7 @@ class Scheduler:
                 vm,
             ),
         )
-        best_offline, aborted = self._first_available(offline_pool, lambda vm: vm, job_id, now, unavailable)
+        best_offline, aborted = self._first_available(offline_pool, lambda vm: vm, job, now, unavailable)
         if aborted:
             return False
         if auto_booting or best_offline is not None:
@@ -1019,6 +1074,7 @@ class Scheduler:
         )
         if not pending_rows:
             self._preempt_claims.clear()
+            self._demanded_locks.clear()
             return
 
         ready_pending = []
@@ -1033,13 +1089,15 @@ class Scheduler:
             )
             reason = self._identity_reason(target_view)
             if reason:
-                self._set_pending_reason(row["id"], reason)
+                self._set_pending_reason(row, reason)
                 continue
             if now < row["retry_at"]:
                 continue
             ready_pending.append(row)
 
         pending_ids = {r["id"] for r in pending_rows}
+        if self._demanded_locks:
+            self._demanded_locks = {pair for pair in self._demanded_locks if pair[0] in pending_ids}
         if not ready_pending:
             for vm, (waiter_id, expires_at) in list(self._preempt_claims.items()):
                 if now >= expires_at or waiter_id not in pending_ids:
@@ -1351,21 +1409,37 @@ class Scheduler:
                 raise FileNotFoundError
             with path.open("rb") as stream:
                 stream.seek(offset)
-                for _ in range(1000):
-                    line = stream.readline()
-                    if not line:
+                lines_read = 0
+                eof = False
+                while lines_read < 1000:
+                    batch_events: list[dict] = []
+                    batch_offset = offset
+                    while lines_read < 1000 and len(batch_events) < EVENT_BATCH_SIZE:
+                        line = stream.readline()
+                        if not line:
+                            eof = True
+                            break
+                        lines_read += 1
+                        try:
+                            if not line.endswith(b"\n"):
+                                raise ValueError("残行")
+                            event = json.loads(line.decode("utf-8"))
+                            validate_worker_event(job_id, event)
+                        except ValueError as exc:
+                            logger.warning("任务 %s 日志字节 %s 无效：%s", job_id, batch_offset, exc)
+                        else:
+                            batch_events.append(event)
+                        batch_offset = stream.tell()
+                    if batch_events:
+                        now = self.clock()
+                        with self.store.transaction() as db:
+                            for event in batch_events:
+                                instance_priority.record_in_tx(db, self.store, job_id, event, now, replay=True)
+                    if batch_offset != offset:
+                        self._replays[job_id] = offset = batch_offset
+                    if eof:
                         break
-                    try:
-                        if not line.endswith(b"\n"):
-                            raise ValueError("残行")
-                        event = json.loads(line.decode("utf-8"))
-                        validate_worker_event(job_id, event)
-                    except ValueError as exc:
-                        logger.warning("任务 %s 日志字节 %s 无效：%s", job_id, offset, exc)
-                    else:
-                        instance_priority.record(self.store, job_id, event, self.clock(), replay=True)
-                    self._replays[job_id] = offset = stream.tell()
-                else:
+                if not eof:
                     return
         except FileNotFoundError:
             logger.warning("任务 %s 事件日志缺失：%s", job_id, path)

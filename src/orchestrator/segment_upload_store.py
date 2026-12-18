@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS deliveries (
  FOREIGN KEY(auto_target, auto_session) REFERENCES recording_sessions(target_id, session_key)
 );
 CREATE INDEX IF NOT EXISTS deliveries_task ON deliveries(task_id);
+CREATE INDEX IF NOT EXISTS deliveries_auto_session ON deliveries(auto_target, auto_session) WHERE auto_target IS NOT NULL;
 CREATE INDEX IF NOT EXISTS deliveries_manual_due ON deliveries(sent,rejected,retry_at) WHERE auto_target IS NULL AND task_id IS NULL;
 CREATE TABLE IF NOT EXISTS delivery_segments (
  delivery_id TEXT NOT NULL REFERENCES deliveries(id), position INTEGER NOT NULL,
@@ -228,12 +229,53 @@ class DeliveryStore:
             AND account_id=? AND work_id=? AND config_version=?""", (*part, deployment, account, work, revision)).fetchone():
             raise BridgeError("version_conflict", "切片草稿已变化，请重新预览")
 
+    @staticmethod
+    def assert_clip_unchanged_in_db(db, job, index, expected_clip):
+        """在写事务内单次轻量核对切片归档身份、segment_checks 核验证据与质量标记，避免持写锁打开 MP4 或跑重型事件查询。"""
+        from . import quality_decisions, queries, segment_checks
+        row = segment_checks.get(db, (job, index))
+        if (
+            not row
+            or row["status"] != "finished"
+            or row["started_at"] is None
+            or row["archive_state"] != "archived"
+            or row["session_root"] != expected_clip["recording_root"]
+            or row["recording_directory"] != expected_clip["asset_root"]
+            or row["session_index"] != expected_clip["session_index"]
+            or row["archive_path"] != expected_clip["file"]["path"]
+            or row["file_path"] != expected_clip["file"]["path"]
+        ):
+            raise BridgeError("segment_changed", "录像或质量提示已变化，请重新预览")
+        expected_identity = [
+            expected_clip["file"]["device"],
+            expected_clip["file"]["file_id"],
+            expected_clip["file"]["size"],
+            expected_clip["file"]["mtime_ns"],
+        ]
+        if not row["archive_identity"] or json.loads(row["archive_identity"]) != expected_identity:
+            raise BridgeError("segment_changed", "录像或质量提示已变化，请重新预览")
+        if row["phase"]:
+            if row["phase"] != "archived" or segment_checks.proof_error(db, row, archived=True):
+                raise BridgeError("segment_changed", "录像或质量提示已变化，请重新预览")
+        pb = db.execute("SELECT started_at FROM segment_playback WHERE job_id=? AND segment_index=?", (job, index)).fetchone()
+        origin = pb["started_at"] if pb else None
+        approximate = pb is None
+        if (approximate and row["started_at"] and row["ended_at"]
+                and row["duration_sec"] and abs(row["ended_at"] - row["started_at"] - row["duration_sec"]) <= 3):
+            origin = row["started_at"]
+        flags = queries.quality_flags(quality_decisions.effective(row), origin, row["duration_sec"], approximate)
+        if flags != expected_clip["quality_flags"]:
+            raise BridgeError("segment_changed", "录像或质量提示已变化，请重新预览")
+
     def confirm(self, preview, current_clip, check_version, require_current):
         frozen = preview["frozen"]
         job, index = preview["part"]
+        # 写事务外核对真实 MP4 文件印记与磁盘 YAML 版本，不在 SQLite 写锁内读盘。
+        if current_clip(job, index) != frozen["clips"][0]:
+            raise BridgeError("segment_changed", "录像或质量提示已变化，请重新预览")
+        check_version(preview["path"], preview["version"])
         with self.ledger.transaction() as db:
-            if current_clip(job, index) != frozen["clips"][0]:
-                raise BridgeError("segment_changed", "录像或质量提示已变化，请重新预览")
+            self.assert_clip_unchanged_in_db(db, job, index, frozen["clips"][0])
             linked = list(for_segments(db, [(job, index)]))
             for old in linked:
                 if old["auto_target"] or old["session_attached"]:
@@ -245,7 +287,6 @@ class DeliveryStore:
             require_current()
             self.check_draft(db, (job, index), preview["deployment"], frozen["account"]["id"],
                              preview["work_id"], preview["version"])
-            check_version(preview["path"], preview["version"])
             if linked:
                 db.execute("DELETE FROM delivery_segments WHERE delivery_id=?", (linked[0]["id"],))
             record_id = self.insert(db, preview["deployment"], preview["work_id"], frozen,
@@ -255,10 +296,19 @@ class DeliveryStore:
             return record_id, True
 
     def mark_sent(self, row, current_clip):
+        # 先在只读快照确认交付仍待发送，避免对已停用/已拒绝/已受理的投递误因磁盘变更抛 segment_changed。
+        with self.ledger.read_snapshot() as snap:
+            pre = snap.execute("SELECT stopped, rejected, task_id, sent FROM deliveries WHERE id=?", (row["id"],)).fetchone()
+            if not pre or pre["stopped"] or pre["rejected"] or pre["task_id"] or (row["auto_target"] and pre["sent"]):
+                return False
         frozen = json.loads(row["frozen"])
+        if not row["auto_target"]:
+            clip = frozen["clips"][0]
+            if current_clip(clip["job_id"], clip["segment_index"]) != clip:
+                raise BridgeError("segment_changed", "录像或质量提示已变化，请重新预览")
         with self.ledger.transaction() as db:
             current = db.execute("SELECT * FROM deliveries WHERE id=?", (row["id"],)).fetchone()
-            if current["stopped"] or current["rejected"] or current["task_id"]:
+            if not current or current["stopped"] or current["rejected"] or current["task_id"]:
                 return False
             if row["auto_target"]:
                 if current["sent"]:
@@ -269,7 +319,6 @@ class DeliveryStore:
                     return False
             else:
                 clip = frozen["clips"][0]
-                if current_clip(clip["job_id"], clip["segment_index"]) != clip:
-                    raise BridgeError("segment_changed", "录像或质量提示已变化，请重新预览")
+                self.assert_clip_unchanged_in_db(db, clip["job_id"], clip["segment_index"], clip)
             db.execute("UPDATE deliveries SET sent=1 WHERE id=?", (row["id"],))
             return True

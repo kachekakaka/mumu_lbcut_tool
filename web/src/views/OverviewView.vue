@@ -51,6 +51,10 @@ function detail(a: Alert): string {
 function open(a: Alert) {
   if (a.object_type === 'companion' || a.type === 'companion_credential_invalid') {
     if (onLocalConsole()) companionSettingsOpen.value = true
+  } else if (a.object_type === 'origin_volume' && a.target_id && a.session_key) {
+    router.push({ path: '/jobs', query: { target_id: a.target_id, session_key: a.session_key } })
+  } else if (a.type.startsWith('companion_') && a.target_id && a.session_key) {
+    router.push({ path: '/jobs', query: { target_id: a.target_id, session_key: a.session_key } })
   } else if (a.type === 'retrying' || a.type === 'needs_fix' || a.object_type === 'origin_volume') {
     router.push({ path: '/targets', query: { notice: 'true', focus: a.target_id ?? '' } })
   } else if (a.object_type === 'segment' && a.job_id) {

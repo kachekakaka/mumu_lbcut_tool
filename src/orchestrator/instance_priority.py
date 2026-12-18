@@ -35,7 +35,7 @@ CREATE TABLE IF NOT EXISTS isolated_test(
 def busy(vmindex):
     lock = WorkerInstanceLock(vmindex=vmindex)
     try:
-        lock.acquire()
+        lock.acquire(silent=True)
     except LockAcquisitionError:
         return True
     else:
@@ -133,43 +133,48 @@ class DailyObserver:
         return reason
 
 
+def record_in_tx(db, store, job, event, now, *, replay=False, attempt=None):
+    """在调用方已持有的写事务内记录单条事件，供在线批提交与崩溃回放复用。"""
+    launch = db.execute("SELECT * FROM launch_attempts WHERE job_id=? AND ended IS NULL", (job,)).fetchone()
+    if attempt is not None and (not launch or launch["attempt"] != attempt):
+        return False
+    if not launch:
+        return store.record_event_in_tx(db, job, event, now, replay=replay)
+    key = (job, launch["attempt"])
+    if launch["outcome"] == "acquired":
+        # 迟到的旧尝试已在入口隔离。当前日志混入其他运行号必须留给终态对账。
+        return store.record_event_in_tx(db, job, event, now, replay=replay)
+    db.execute("INSERT OR IGNORE INTO launch_events VALUES(?,?,?,?)", (*key, event["event_id"], json.dumps(event)))
+    if event["event"] != "instance_lock" or launch["outcome"]:
+        return False
+    slot = db.execute("SELECT job_id FROM instances WHERE vmindex=?", (launch["vmindex"],)).fetchone()
+    entries = [json.loads(r[0]) for r in db.execute("""SELECT payload FROM launch_events
+        WHERE job_id=? AND attempt=? ORDER BY json_extract(payload,'$.event_seq')""", key)]
+    if (not slot or slot[0] != job or event.get("vmindex") != launch["vmindex"]
+            or not event.get("run_id") or entries[0]["event"] != "worker_started"
+            or (launch["pid"] and entries[0].get("pid") != launch["pid"])
+            or any(e.get("run_id") != event["run_id"] or e.get("event_seq") != i
+                   for i, e in enumerate(entries, 1))):
+        return False
+    result = event.get("result")
+    if result not in ("acquired", "busy", "error"):
+        return False
+    db.execute("UPDATE launch_attempts SET outcome=?,run_id=?,reason=? WHERE job_id=? AND attempt=?",
+               (result, event["run_id"], event.get("reason"), *key))
+    if result != "acquired":
+        return False
+    db.execute("UPDATE instance_waits SET acquired=? WHERE job_id=?", (event.get("timestamp") or now, job))
+    db.execute("INSERT INTO recording_admissions VALUES(?,?,?,?,?,?)", (job, *json.loads(launch["admission"])))
+    db.execute("UPDATE targets SET attempts=attempts+1 WHERE id=(SELECT target_id FROM jobs WHERE id=?)", (job,))
+    for item in entries:
+        store.record_event_in_tx(db, job, item, now, replay=replay)
+    return True
+
+
 def record(store, job, event, now, *, replay=False, attempt=None):
     """取锁前按尝试隔离。只有持锁成功才能登记本次开录和自首条起的有序事件。"""
     with store.transaction() as db:
-        launch = db.execute("SELECT * FROM launch_attempts WHERE job_id=? AND ended IS NULL", (job,)).fetchone()
-        if attempt is not None and (not launch or launch["attempt"] != attempt):
-            return False
-        if not launch:
-            return store.record_event(job, event, now, replay=replay)
-        key = (job, launch["attempt"])
-        if launch["outcome"] == "acquired":
-            # 迟到的旧尝试已在入口隔离。当前日志混入其他运行号必须留给终态对账。
-            return store.record_event(job, event, now, replay=replay)
-        db.execute("INSERT OR IGNORE INTO launch_events VALUES(?,?,?,?)", (*key,event["event_id"],json.dumps(event)))
-        if event["event"] != "instance_lock" or launch["outcome"]:
-            return False
-        slot = db.execute("SELECT job_id FROM instances WHERE vmindex=?", (launch["vmindex"],)).fetchone()
-        entries = [json.loads(r[0]) for r in db.execute("""SELECT payload FROM launch_events
-            WHERE job_id=? AND attempt=? ORDER BY json_extract(payload,'$.event_seq')""", key)]
-        if (not slot or slot[0] != job or event.get("vmindex") != launch["vmindex"]
-                or not event.get("run_id") or entries[0]["event"] != "worker_started"
-                or (launch["pid"] and entries[0].get("pid") != launch["pid"])
-                or any(e.get("run_id") != event["run_id"] or e.get("event_seq") != i
-                       for i,e in enumerate(entries,1))):
-            return False
-        result = event.get("result")
-        if result not in ("acquired","busy","error"):
-            return False
-        db.execute("UPDATE launch_attempts SET outcome=?,run_id=?,reason=? WHERE job_id=? AND attempt=?",
-                   (result, event["run_id"],event.get("reason"), *key))
-        if result != "acquired":
-            return False
-        db.execute("UPDATE instance_waits SET acquired=? WHERE job_id=?", (event.get("timestamp") or now,job))
-        db.execute("INSERT INTO recording_admissions VALUES(?,?,?,?,?,?)", (job,*json.loads(launch["admission"])))
-        db.execute("UPDATE targets SET attempts=attempts+1 WHERE id=(SELECT target_id FROM jobs WHERE id=?)", (job,))
-        for item in entries:
-            store.record_event(job, item, now, replay=replay)
-        return True
+        return record_in_tx(db, store, job, event, now, replay=replay, attempt=attempt)
 
 
 def finish(store, job, now, code, isolated):

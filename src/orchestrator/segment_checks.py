@@ -15,7 +15,7 @@ CREATE TABLE IF NOT EXISTS segment_checks(
  free_bytes INTEGER, created REAL NOT NULL, original_reason TEXT, publish_path TEXT,
  PRIMARY KEY(job_id,segment_index), FOREIGN KEY(job_id,segment_index) REFERENCES segments(job_id,segment_index)
 );
-CREATE INDEX IF NOT EXISTS checks_due ON segment_checks(phase,due);
+CREATE INDEX IF NOT EXISTS checks_due ON segment_checks(phase,due) WHERE due IS NOT NULL;
 CREATE TABLE IF NOT EXISTS media_progress(
  job_id TEXT NOT NULL, segment_index INTEGER NOT NULL, checkpoint TEXT, preserve_reason TEXT,
  PRIMARY KEY(job_id,segment_index), FOREIGN KEY(job_id,segment_index) REFERENCES segment_checks(job_id,segment_index)
@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS posting_decisions(
  anchor_uid TEXT, room_id TEXT, job_id TEXT, segment_index INTEGER, session_index INTEGER,
  reason TEXT, decided REAL, PRIMARY KEY(job_id,segment_index)
 );
+CREATE INDEX IF NOT EXISTS posting_decisions_room ON posting_decisions(anchor_uid,room_id,session_index);
 CREATE TABLE IF NOT EXISTS check_history(
  job_id TEXT, segment_index INTEGER, attempt INTEGER, result TEXT, recorded REAL,
  PRIMARY KEY(job_id,segment_index,attempt)
@@ -256,7 +257,9 @@ def receive(db, job, idx, old, event, stamp):
             or start[0].get("event_seq", 0) >= event.get("event_seq", 0)):
         recording_archive.hold(db, *key, "切片交接与开片或终态冲突")
         db.execute("UPDATE segments SET status='conflicted',is_final=0 WHERE job_id=? AND segment_index=?", key)
-        db.execute("UPDATE segment_checks SET phase='held',version=version+1 WHERE job_id=? AND segment_index=?", key)
+        db.execute("""UPDATE segment_checks SET phase='held',version=version+1,
+                    due=CASE WHEN work IS NOT NULL AND publish_path IS NULL THEN COALESCE(due,0) ELSE NULL END
+                    WHERE job_id=? AND segment_index=?""", key)
         db.execute("""UPDATE jobs SET collection_complete=0,status='failed',error_reason='segment_terminal_conflict'
                     WHERE id=? AND status IN ('finished','finished_with_warnings')""", (job,))
         quality_decisions.recompute(db, *key)

@@ -125,13 +125,18 @@ it('任务详情分别显示中止原因、已核过的可播放时长和回看�
     expect(wrapper.text()).toContain(visible)
   vi.mocked(api.segments).mockResolvedValue({ items: [{ ...clip, playback_state: 'changed', playable_duration_sec: null }],
     total: 1, limit: 20, offset: 0, generated_at: 1042 })
+  // T89：已完结且无后台收尾的历史任务详情不再跟随 2 秒 tick 空刷，手动点刷新后显示最新核盘状态。
+  const callsBeforeTick = vi.mocked(api.job).mock.calls.length
   tick.value++
+  await flushPromises()
+  expect(vi.mocked(api.job).mock.calls.length).toBe(callsBeforeTick)
+  await wrapper.get('.manual-refresh-btn').trigger('click')
   await flushPromises()
   expect(wrapper.text()).toContain('文件已变化')
   expect(wrapper.text()).not.toContain('13:37')
 })
 
-it('成功任务刷新后显示迟到风险条数，再显示收集不完整失败原因', async () => {
+it('成功任务手动刷新后显示迟到风险条数，再显示收集不完整失败原因', async () => {
   const job = { id: 'job-t20', status: 'finished', nickname: '质量测试', created_at: 1000,
     recent_events: [] } as unknown as Job
   const segment = { job_id: job.id, segment_index: 1, status: 'finished', nickname: '质量测试',
@@ -145,14 +150,14 @@ it('成功任务刷新后显示迟到风险条数，再显示收集不完整失�
   vi.mocked(api.job).mockResolvedValue({ ...job, status: 'finished_with_warnings' })
   vi.mocked(api.segments).mockResolvedValue({ items: [{ ...segment, quality_flags: [risk, risk] }],
     total: 1, limit: 20, offset: 0, generated_at: 1002 })
-  tick.value++
+  await wrapper.get('.manual-refresh-btn').trigger('click')
   await nextTick()
   await flushPromises()
   expect(wrapper.text()).toContain('完成但有警告')
   expect(wrapper.text()).toContain('低帧率 · 2 条')
   vi.mocked(api.job).mockResolvedValue({ ...job, status: 'failed', exit_code: 30,
     error_reason: { code: 'event_collection_incomplete', detail: '迟到质量事件，切片 2：未知切片' } })
-  tick.value++
+  await wrapper.get('.manual-refresh-btn').trigger('click')
   await nextTick()
   await flushPromises()
   expect(wrapper.text()).toContain('失败')

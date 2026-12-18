@@ -301,7 +301,12 @@ async function loadVisitors(page = visitorPage.value) {
 }
 
 function visibilityChanged() {
-  pageVisible.value = !document.hidden
+  const visible = !document.hidden
+  const wasHidden = !pageVisible.value
+  pageVisible.value = visible
+  if (visible && wasHidden && needsPolling.value && autoRefresh.value) {
+    void refreshSelectedRoom(true)
+  }
 }
 
 async function loadRanks() {
@@ -439,7 +444,7 @@ function restartLivePolling() {
     clearInterval(pollTimer)
     pollTimer = null
   }
-  if (!needsPolling.value || !autoRefresh.value) return
+  if (!needsPolling.value || !autoRefresh.value || !pageVisible.value) return
   pollTimer = setInterval(() => void refreshSelectedRoom(true), retryDelay.value)
 }
 
@@ -471,7 +476,7 @@ watch(visitorVisible, (visible) => {
   else resetVisitors()
 })
 watch(selectedRankSeq, () => void loadRanks())
-watch([needsPolling, autoRefresh, retryDelay], () => restartLivePolling(), { immediate: true })
+watch([needsPolling, autoRefresh, retryDelay, pageVisible], () => restartLivePolling(), { immediate: true })
 
 onMounted(() => {
   document.addEventListener('visibilitychange', visibilityChanged)

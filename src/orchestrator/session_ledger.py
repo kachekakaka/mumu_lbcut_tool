@@ -27,6 +27,8 @@ CREATE TABLE IF NOT EXISTS recording_sessions (
 );
 CREATE INDEX IF NOT EXISTS recording_sessions_status ON recording_sessions(status, started_at);
 CREATE INDEX IF NOT EXISTS recording_sessions_target_room ON recording_sessions(target_id, room_id);
+CREATE INDEX IF NOT EXISTS recording_sessions_arrangement ON recording_sessions(arrangement_id) WHERE arrangement_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS recording_sessions_root_dir ON recording_sessions(recording_root, recording_directory) WHERE recording_directory IS NOT NULL;
 CREATE INDEX IF NOT EXISTS recording_sessions_title ON recording_sessions(title_step, title_deadline) WHERE title_step<>'done';
 CREATE INDEX IF NOT EXISTS recording_sessions_deliver ON recording_sessions(status, retry_at) WHERE status IN ('pending','checking','review');
 CREATE INDEX IF NOT EXISTS jobs_session ON jobs(target_id, session_key);
@@ -241,6 +243,8 @@ def gather_evidence(db, session, *, selection=False, posting=True):
             event = json.loads(row['payload'])
             if event.get('run_id') == job['worker_run_id']:
                 proof.setdefault((event['segment_index'], row['kind']), []).append(event)
+        from . import segment_checks
+        checked_map = segment_checks.get_many(db, [(job_id, clip['segment_index']) for clip in segments])
         for expected, clip in enumerate(segments, 1):
             index = clip['segment_index']
             label = f"任务 {job_id} 第 {index} 片"
@@ -262,8 +266,7 @@ def gather_evidence(db, session, *, selection=False, posting=True):
                 issues.append(f"{label} 未正常封口（{clip['reason'] or clip['status']}）")
             risks = json.loads(clip['risk_json'] or '[]')
             endings = proof.get((index, 'segment_finished'), [])
-            from . import segment_checks
-            checked = segment_checks.get(db, (job_id, index))
+            checked = checked_map.get((job_id, index))
             error = None
             backup = None if posting else _backup_clip(db, checked, review)
             if not posting and not backup:
