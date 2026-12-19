@@ -69,12 +69,12 @@ def remove_book(path: Path) -> None:
             pass
 
 
-def connect(path, *, readonly=False):
+def connect(path, *, readonly=False, check_same_thread=True):
     if readonly:
-        db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.2)
+        db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.2, check_same_thread=check_same_thread)
     else:
         path.parent.mkdir(parents=True, exist_ok=True)
-        db = sqlite3.connect(path, timeout=.5)
+        db = sqlite3.connect(path, timeout=.5, check_same_thread=check_same_thread)
     try:
         _configure(db, readonly)
     except BaseException:
@@ -329,20 +329,3 @@ def observe(db, user, at, anchor_uid):
         if values != tuple(rows[0][k] for k in _COLUMNS):
             db.execute(_UPDATE, (*values, rows[0]["id"]))
     return 1 - len(rows)
-
-
-def restore(db, path):
-    """只从本场已封口游客文件还原可丢弃索引，不读取互动原文。"""
-    # 这是可丢弃的只读索引，异常中断后一律从封口文件重建。
-    db.execute("PRAGMA cache_size=-1024")
-    db.execute("PRAGMA synchronous=OFF")
-    db.execute("PRAGMA journal_mode=OFF")
-    with path.open("rb") as stream:
-        while lines := stream.readlines(256 * 1024):
-            with db:
-                for line in lines:
-                    row = json.loads(line)
-                    if row.get("nickname") and row["nickname"] == row.get("display_name"):
-                        row["nickname"] = ""
-                    db.execute(_INSERT, tuple(row.get(k, 0 if k in ("conflict", "wconflict") else None)
-                                              for k in _COLUMNS))

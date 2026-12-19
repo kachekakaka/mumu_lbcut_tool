@@ -14,6 +14,7 @@ from typing import Any, Callable
 
 from .parser import ParsedRank, format_bj_iso, rank_entries_changed
 from .message_log import count_messages, separate_partial_line
+from .raw_archive import RawArchiveWriter
 
 COMPANION_SUBDIR = "伴随数据"
 MESSAGES_FILE = "messages.jsonl"
@@ -51,7 +52,7 @@ def _replace_json(tmp_path: Path, path: Path, current: Callable[[], bool]) -> No
 
 
 def _atomic_write_json(path: Path, data: dict[str, Any], *, current=lambda: True, before_replace=None,
-                       create_parent=True) -> None:
+                       create_parent=True, sync: bool = True) -> None:
     step = "mkdir"
     try:
         if create_parent:
@@ -67,8 +68,9 @@ def _atomic_write_json(path: Path, data: dict[str, Any], *, current=lambda: True
                 stream.write(text)
                 step = "flush"
                 stream.flush()
-                step = "fsync"
-                os.fsync(stream.fileno())
+                if sync:
+                    step = "fsync"
+                    os.fsync(stream.fileno())
                 step = "close"
             step = "current"
             if current():
@@ -129,6 +131,7 @@ class CompanionArchiveWriter:
         formal_session_dir: Path | None = None,
         resolve_session_dir: Callable[[float, str], Path] | None = None,
         started_at: float | None = None,
+        raw_enabled: Callable[[], bool] | None = None,
     ):
         self._lock = threading.RLock()
         self.serial = threading.RLock()
@@ -146,6 +149,8 @@ class CompanionArchiveWriter:
         self._dir: Path | None = None
         self._msg_stream = None
         self._msg_stream_path: Path | None = None
+        self._raw_enabled = raw_enabled or (lambda: True)
+        self._raw = RawArchiveWriter()
 
         self.started_at: float = time.time() if started_at is None else started_at
         self.ended_at: float | None = None
@@ -304,10 +309,31 @@ class CompanionArchiveWriter:
                 except OSError:
                     self._close_message_stream_locked()
                     raise
+            self._raw.flush()
 
     def close(self) -> None:
         with self._lock:
             self._close_message_stream_locked()
+            self._raw.close()
+
+    def record_raw_ws(self, kind: int, payload: bytes, received_at: float) -> bool:
+        """按开关记录无凭据 WS 下行帧或 im/fetch 响应体；任何写入异常均降级不阻断业务伴随。"""
+        if not payload or not self._raw_enabled():
+            return False
+        directory = self._dir
+        if directory is None:
+            with self._lock:
+                directory = self._dir
+                if directory is None:
+                    try:
+                        directory = self._ensure_directory()
+                    except Exception:
+                        return False
+        written = self._raw.write_ws(directory, kind, payload, received_at)
+        if written:
+            self._has_written_data = True
+            self.revision += 1
+        return written
 
     def __del__(self) -> None:
         try:
@@ -381,8 +407,8 @@ class CompanionArchiveWriter:
                 if replaced[0]:
                     self._dirty_latest.pop(source, None)
 
-    def record_rank(self, rank: ParsedRank, *, current=lambda: True) -> bool:
-        """榜单与摘要共用串行锁，慢速文件同步不持有消息锁。内容未变时跳过 latest.json 空刷。"""
+    def record_rank(self, rank: ParsedRank, *, current=lambda: True, raw_body: bytes | None = None) -> bool:
+        """榜单与摘要共用串行锁，慢速文件同步不持有消息锁。人员集合未变时跳过历史与 latest.json 空刷。"""
         with self.serial:
             if not current():
                 return False
@@ -438,6 +464,16 @@ class CompanionArchiveWriter:
                     with history_file.open("a", encoding="utf-8") as stream:
                         stream.write(json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")) + "\n")
                         stream.flush()
+                    if raw_body and self._raw_enabled():
+                        self._raw.write_rank(
+                            self._dir,
+                            source=rank.source,
+                            change_seq=common["change_seq"],
+                            capture_phase=rank.capture_phase,
+                            observed_at=rank.observed_at,
+                            observed_at_bj=rank.observed_at_bj,
+                            raw_body=raw_body,
+                        )
                 if is_thousand:
                     self.thousand_checks += 1
                     self.thousand_updated_at = rank.observed_at
@@ -478,6 +514,7 @@ class CompanionArchiveWriter:
     def take_over(self, owner, session_key):
         with self._lock:
             self._close_message_stream_locked()
+            self._raw.reset_for_new_run()
             self.owner = owner
             self.session_key = session_key
             self.ended_at = None
@@ -485,21 +522,23 @@ class CompanionArchiveWriter:
             self.state = "connecting"
             self.revision += 1
 
-    def write_meta(self, *, state=None, ended_at=None, current=lambda: True):
+    def write_meta(self, *, state=None, ended_at=None, current=lambda: True, sync: bool = True, write_disk: bool = True):
         with self.serial:
             if not current():
                 return None
             self.flush_messages()
-            closing = state in ("finished", "stopped")
+            closing = state in ("finished", "stopped") or ended_at is not None
             if closing:
                 self.flush_ranks(current=current)
             try:
-                return self._write_snapshot(state, ended_at, current)
+                return self._write_snapshot(state, ended_at, current,
+                                            sync=True if closing else sync,
+                                            write_disk=True if closing else write_disk)
             finally:
                 if closing and current():
                     self.close()
 
-    def _write_snapshot(self, state, ended_at, current):
+    def _write_snapshot(self, state, ended_at, current, *, sync: bool = True, write_disk: bool = True):
         with self._lock:
             if not current():
                 return None
@@ -532,6 +571,6 @@ class CompanionArchiveWriter:
                 "segments": list(self.segments),
             }
             directory = self._dir if self._has_written_data or meta.get("visitors_sealed") else None
-        if directory is not None:
-            _atomic_write_json(directory / META_FILE, meta, current=current)
+        if directory is not None and write_disk:
+            _atomic_write_json(directory / META_FILE, meta, current=current, sync=sync)
         return revision, meta, directory

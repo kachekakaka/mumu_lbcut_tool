@@ -22,8 +22,48 @@ BATCH_BYTES = 512 * 1024
 BATCH_ROWS = 512
 SOURCES = ("messages.jsonl", "rank_thousand_history.jsonl", "rank_34_history.jsonl")
 LATEST = ("rank_thousand_latest.json", "rank_34_latest.json")
+_LATEST_TO_HISTORY = {
+    LATEST[0]: SOURCES[1],
+    LATEST[1]: SOURCES[2],
+}
 MAX_ALLOWED_INVALID_ROWS = 5
 MAX_ALLOWED_INVALID_RATIO = 0.001
+
+
+class VisitorWorkbook:
+    """单场活跃伴随共用的游客工作库连接句柄（T87）：复用连接与初始化状态，仍按批提交释放全局写锁。"""
+
+    def __init__(self, data_dir: Path, token: str):
+        self.path = book_path(data_dir, token)
+        self._lock = threading.Lock()
+        self._conn: sqlite3.Connection | None = None
+
+    def open_for_batch(self) -> sqlite3.Connection:
+        """返回已打开的复用连接；首次打开在 WRITE_BATCH 保护下建表并允许跨线程池复用与主线程关闭。"""
+        with self._lock:
+            if self._conn is not None:
+                return self._conn
+        with _batch("connect"):
+            with self._lock:
+                if self._conn is None:
+                    self._conn = connect(self.path, check_same_thread=False)
+                return self._conn
+
+    def close(self) -> None:
+        with self._lock:
+            conn = self._conn
+            self._conn = None
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+    def __enter__(self) -> "VisitorWorkbook":
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.close()
 
 
 def invalid_rows_allowed(invalid_rows: int, valid_rows: int) -> bool:
@@ -153,6 +193,12 @@ def _advance(db, root, state, anchor, room, final, current):
             files[name] = actual
             continue
         latest = name in LATEST
+        if latest:
+            # T87：对应榜单历史文件非空时，历史已覆盖全部变化版本，无需重复解析 latest.json。
+            hist_name = _LATEST_TO_HISTORY.get(name)
+            if hist_name and current.get(hist_name, [0, 0, 0])[1] > 0:
+                files[name] = actual
+                continue
         offset = 0 if latest else old[1]
         with (root / name).open("rb") as stream:
             stream.seek(offset)
@@ -269,13 +315,16 @@ def _save(db, state):
 
 
 def advance(directory, data_dir, token, anchor, room, *, final=False, current=lambda: True, single=False,
-            before_publish=None):
-    """每批释放写权。直播时可主动让位，封口只处理已确认归属的本场文件。"""
+            before_publish=None, workbook: VisitorWorkbook | None = None):
+    """每批释放写权。直播时可复用工作库连接并主动让位，封口只处理已确认归属的本场文件。"""
     path = book_path(data_dir, token)
-    # 追赶积压时复用连接和已编译语句，每批事务结束归还全局写权。
-    with _batch("connect"):
-        connection = connect(path)
-    with closing(connection) as db:
+    reusable = workbook is not None and workbook.path == path
+    if reusable:
+        db = workbook.open_for_batch()
+    else:
+        with _batch("connect"):
+            db = connect(path)
+    try:
         while True:
             with _batch("transaction") as mark:
                 if not current():
@@ -326,3 +375,14 @@ def advance(directory, data_dir, token, anchor, room, *, final=False, current=la
                             invalid_rows=invalid,
                             milestone_count=state.get("milestone_count", 0) if side[1] else 0,
                             milestone_length=side[1], milestone_stamp=side, visitor_stamp=state.get("published"))
+    except BaseException:
+        if reusable:
+            workbook.close()
+        else:
+            db.close()
+        raise
+    finally:
+        if final and reusable:
+            workbook.close()
+        elif not reusable:
+            db.close()

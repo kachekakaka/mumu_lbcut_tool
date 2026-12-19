@@ -265,6 +265,53 @@ export interface RoomRanksResponse {
   generated_at: number
 }
 
+export interface CrossSessionVisitor {
+  uid: string | null
+  sec_uid: string | null
+  user_key: string | null
+  latest_nickname: string | null
+  latest_display_name: string | null
+  aliases: string[]
+  pay_grade_level: number | null
+  first_seen_at: number
+  last_seen_at: number
+  session_count: number
+  years: number[]
+}
+
+export interface CrossSessionVisitorsResponse {
+  items: CrossSessionVisitor[]
+  total: number
+  limit: number
+  offset: number
+  available_years: number[]
+}
+
+export interface VisitorAppearance {
+  target_id: string
+  room_id: string
+  anchor_uid: string | null
+  anchor_nickname: string | null
+  started_at: number
+  year: number
+  display_name: string | null
+  nickname: string | null
+  fans_club_level: number | null
+  pay_grade_level: number | null
+  hidden: boolean | null
+  mystery_man: number | null
+  user_key: string | null
+}
+
+export interface VisitorAppearancesResponse {
+  profile: CrossSessionVisitor | null
+  items: VisitorAppearance[]
+  total: number
+  limit: number
+  offset: number
+  available_years: number[]
+}
+
 const enc = (value: string) => encodeURIComponent(value)
 const get = <T>(path: string, query?: Query, signal?: AbortSignal) => request<T>('GET', path, { query, signal, timeoutMs: 15000 }).then((r) => r.data)
 
@@ -283,4 +330,15 @@ export const roomsApi = {
     ),
   openFolder: (targetId: string, roomId: string) =>
     localCompanionRequest<OpenFolderResponse>('POST', `/rooms/${enc(targetId)}/${enc(roomId)}/open-folder`),
+  searchVisitors: (query: { q: string; target_id?: string; year?: number; limit?: number; offset?: number }) =>
+    get<CrossSessionVisitorsResponse>('/api/companion/visitors/search', query),
+  visitorAppearances: (query: {
+    uid?: string
+    sec_uid?: string
+    user_key?: string
+    target_id?: string
+    year?: number
+    limit?: number
+    offset?: number
+  }) => get<VisitorAppearancesResponse>('/api/companion/visitors/appearances', query),
 }

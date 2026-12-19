@@ -328,11 +328,13 @@ export const WORKER_REASON: Record<string, string> = {
   unspecified: '其他原因',
 }
 
-/** 未知代码保留，后端提供的详情按原文显示。 */
+/** 未知代码保留，后端提供的详情按原文显示；详情与代码或中文标签重复时不冗余拼接。 */
 export function reasonLabel(value: Reason | null | undefined): string {
   if (!value) return '—'
   const label = pick({ ...INSTANCE_REASON, ...ERROR_CODE, ...WORKER_REASON, ...STOP_REASON }, value.code)
-  return value.detail ? `${label}：${value.detail}` : label
+  const detail = value.detail?.trim()
+  if (!detail || detail === value.code || detail === label) return label
+  return `${label}：${detail}`
 }
 
 export const originState: Record<string, string> = {

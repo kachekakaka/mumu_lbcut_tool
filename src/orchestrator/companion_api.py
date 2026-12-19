@@ -8,11 +8,12 @@ import logging
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, Path as ApiPath
+from fastapi import APIRouter, Body, Path as ApiPath
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from src.companion.config import CompanionConfig, load_companion_config, save_companion_config
+from src.companion.visitor_index import rebuild_index as rebuild_visitor_index
 from src.companion.credentials import (
     CredentialError,
     extract_cookie_from_yaml,
@@ -46,6 +47,11 @@ class CompanionSettingsPayload(_StrictDTO):
     audience34_interval_sec: int = Field(strict=True, ge=30, le=3600)
     http_min_interval_sec: float = Field(ge=0.5, le=60.0)
     merge_grace_sec: int = Field(strict=True, ge=0, le=3600)
+    save_raw_archive: bool = Field(default=True, strict=True)
+
+
+class VisitorIndexRebuildPayload(_StrictDTO):
+    year: int | None = Field(default=None, strict=True, ge=2000, le=2100)
 
 
 class CredentialUpdatePayload(_StrictDTO):
@@ -153,6 +159,7 @@ def install_companion_api(app, config, manager):
             audience34_interval_sec=body.audience34_interval_sec,
             http_min_interval_sec=float(body.http_min_interval_sec),
             merge_grace_sec=body.merge_grace_sec,
+            save_raw_archive=body.save_raw_archive,
         )
         await asyncio.to_thread(save_companion_config, config.data_dir, updated)
         manager.wake()
@@ -215,6 +222,14 @@ def install_companion_api(app, config, manager):
         )
         manager.notify_credential_updated()
         return {"credential": saved}
+
+    @router.post("/visitor-index/rebuild")
+    async def rebuild_index_route(body: VisitorIndexRebuildPayload = Body(default_factory=VisitorIndexRebuildPayload)):
+        runtime = getattr(app.state, "runtime", None)
+        store = getattr(runtime, "store", None) if runtime is not None else None
+        if store is None:
+            raise ControlError("service_unavailable", "控制台尚未就绪", 503)
+        return await asyncio.to_thread(rebuild_visitor_index, store, config.data_dir, year=body.year)
 
     @router.post("/rooms/{target_id}/{room_id}/open-folder")
     async def open_room_folder(

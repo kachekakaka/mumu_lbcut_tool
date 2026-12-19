@@ -251,6 +251,7 @@ def test_room_all_saved_files_and_strict_position_evidence(tmp_path):
         with (writer.directory / "messages.jsonl").open("ab") as out:
             out.write(b'bad\n' + json.dumps(_msg("chat", 235)).encode() + b'\n{"truncated"')
         with store.transaction() as db:
+            db.execute("UPDATE companion_sessions SET state='collecting' WHERE target_id=? AND room_id='7100'", (tid,))
             db.execute("UPDATE segments SET archive_state='pending' WHERE segment_index=13")
         assert json.loads(meta.read_text(encoding="utf8"))["segments"] == []
         asyncio.run(manager.sync_once())

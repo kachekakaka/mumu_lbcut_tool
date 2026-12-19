@@ -698,3 +698,46 @@ def test_nan_quality_event_safe_and_segment_upload_store_checks_state(tmp_path):
             with store.transaction() as db:
                 dstore.assert_clip_unchanged_in_db(db, "j9", 1, expected_clip)
         assert exc_info.value.code == "segment_changed"
+
+
+def test_tasks_api_manual_stop_origin_not_treated_as_issue(tmp_path):
+    """T97：手动停录写入 stopped_by_user 时保留底层值，但任务聚合不判为异常且不混入仅看异常。"""
+    store, out_dir, client = _make_runtime_app(tmp_path)
+    try:
+        now = 1_797_600_000.0
+        t_three = store.add_target("https://live.douyin.com/971", now=now - 500)
+        t_pure = store.add_target("https://live.douyin.com/972", now=now - 400)
+        with store.transaction() as db:
+            db.execute("UPDATE targets SET nickname='三路手停',trusted_status='live',room_id='r971',anchor_uid='u971',session_key='room:r971',suppressed_session='room:r971' WHERE id=?", (t_three,))
+            db.execute("UPDATE targets SET nickname='纯原始流零卷手停',trusted_status='live',room_id='r972',anchor_uid='u972',session_key='room:r972',suppressed_session='room:r972' WHERE id=?", (t_pure,))
+            # 场次 1：三路手停（已发 1 卷，origin permanent_error_code='stopped_by_user'）
+            db.execute("INSERT INTO jobs(id,target_id,session_key,room_id,status,created_at,started_at,ended_at,exit_code,stop_reason) VALUES('j971',?,'room:r971','r971','finished',?,?,?,0,'manual_stop')", (t_three, now - 300, now - 290, now - 100))
+            db.execute("INSERT INTO origin_stream_sessions(target_id,session_key,stage_id,recording_root,room_id,anchor_uid,web_rid,epoch,target_min_tier,target_max_tier,actual_label,state,permanent_error_code,permanent_error_detail,last_error_code,started_at,updated_at) VALUES(?,'room:r971','s971',?,'r971','u971','971',1,2,3,'超清','finished','stopped_by_user','stopped_by_user','stopped_by_user',?,?)", (t_three, str(out_dir), now - 300, now - 90))
+            db.execute("INSERT INTO origin_stream_volumes(target_id,session_key,volume_index,recording_root,anchor_uid,room_id,epoch,file_name,file_path,source_manifest,source_count,state,sources_cleaned,work_dir,planned_peak_bytes,published_at) VALUES(?,'room:r971',1,?,'u971','r971',1,'001.mp4','p971.mp4','[]',1,'published',1,'w971',100,?)", (t_three, str(out_dir), now - 90))
+            db.execute("INSERT INTO companion_sessions(target_id,session_key,room_id,anchor_uid,state,message_count,started_at,updated_at) VALUES(?,'room:r971','r971','u971','stopped',50,?,?)", (t_three, now - 295, now - 95))
+            # 场次 2：纯原始流零卷手停
+            db.execute("INSERT INTO origin_stream_sessions(target_id,session_key,stage_id,recording_root,room_id,anchor_uid,web_rid,epoch,target_min_tier,target_max_tier,actual_label,state,permanent_error_code,permanent_error_detail,last_error_code,started_at,updated_at) VALUES(?,'room:r972','s972',?,'r972','u972','972',1,2,3,'超清','finished','stopped_by_user','stopped_by_user','stopped_by_user',?,?)", (t_pure, str(out_dir), now - 200, now - 80))
+
+        # 仅看异常不应包含这两场
+        issues = client.get("/api/tasks?active=false&has_issue=true").json()["items"]
+        assert issues == []
+
+        # 仅看正常应包含这两场，且整体状态 finished、无 issue_summary，同时保留底层 stopped_by_user 供百度核对
+        normal = client.get("/api/tasks?active=false&has_issue=false").json()["items"]
+        assert len(normal) == 2
+        by_tid = {x["target_id"]: x for x in normal}
+        for tid in (t_three, t_pure):
+            row = by_tid[tid]
+            assert row["has_issue"] is False
+            assert row["overall_status"] == "finished"
+            assert row["issue_summary"] is None
+            assert row["origin"]["permanent_error"]["code"] == "stopped_by_user"
+
+        det = client.get(f"/api/tasks/detail?target_id={t_pure}&session_key=room:r972").json()
+        assert det["has_issue"] is False
+        assert det["overall_status"] == "finished"
+        assert det["issue_summary"] is None
+        assert det["origin_detail"]["permanent_error"]["code"] == "stopped_by_user"
+    finally:
+        store.close()
+

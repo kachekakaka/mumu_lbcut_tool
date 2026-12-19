@@ -146,3 +146,14 @@ export function rankDiffTagType(status: RankDiffStatus): 'primary' | 'success' |
 export function rankDiffRowClass(status: RankDiffStatus): string {
   return RANK_DIFF_META[status]?.rowClass ?? ''
 }
+
+export function stableHistoryKey(
+  user?: (Partial<RoomUserInfo> & { user_key?: string | null }) | null,
+  fallbackUserKey?: string | null,
+): string | null {
+  if (user?.uid && !user.id_placeholder) return `uid:${user.uid}`
+  if (user?.sec_uid && !user.id_placeholder) return `sec:${user.sec_uid}`
+  const key = fallbackUserKey ?? user?.user_key
+  if (key && (key.startsWith('uid:') || key.startsWith('sec:'))) return key
+  return null
+}

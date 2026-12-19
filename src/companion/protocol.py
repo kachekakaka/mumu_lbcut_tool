@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import lru_cache
@@ -10,6 +11,7 @@ import hashlib
 import inspect
 import json
 from pathlib import Path
+import threading
 from typing import Any, AsyncIterator, Protocol
 from urllib.parse import quote, urlencode
 
@@ -228,16 +230,18 @@ def _load_signature_js() -> str:
     return WEBCAST_SIGNATURE_JS_PATH.read_text(encoding="utf-8")
 
 
-def websocket_signature(room_id: str, collector_uid: str, *, user_agent: str = USER_AGENT) -> str:
-    """在带 32 MiB 内存与 5 秒超时限制的 QuickJS 沙箱内生成 WebSocket X-Bogus 签名。"""
+_SIG_LOCK = threading.Lock()
+_SIG_CTX_CACHE: dict[str, Any] = {}
+
+
+def _reset_signature_context_for_test() -> None:
+    with _SIG_LOCK:
+        _SIG_CTX_CACHE.clear()
+
+
+def _create_signature_context(user_agent: str):
     import quickjs
 
-    raw = (
-        "live_id=1,aid=6383,version_code=180800,webcast_sdk_version=1.0.14-beta.0,"
-        f"room_id={room_id},sub_room_id=,sub_channel_id=,did_rule=3,"
-        f"user_unique_id={collector_uid},device_platform=web,device_type=,ac=,identity=audience"
-    )
-    stub = hashlib.md5(raw.encode("utf-8")).hexdigest()
     js_code = _load_signature_js()
     ctx = quickjs.Context()
     ctx.set_memory_limit(32 * 1024 * 1024)
@@ -247,7 +251,37 @@ def websocket_signature(room_id: str, collector_uid: str, *, user_agent: str = U
         "var _window,_document,_history,_screen,_location,window,document,navigator,history;"
         f"var _navigator={{userAgent:{json.dumps(user_agent)}}};\n{js_code}"
     )
-    encoded = ctx.eval(f"JSON.stringify(get_signature({json.dumps(stub)}))")
+    return ctx
+
+
+def websocket_signature(room_id: str, collector_uid: str, *, user_agent: str = USER_AGENT) -> str:
+    """在带 32 MiB 内存与 5 秒超时限制的复用 QuickJS 沙箱内生成 WebSocket X-Bogus 签名（T93）。"""
+    raw = (
+        "live_id=1,aid=6383,version_code=180800,webcast_sdk_version=1.0.14-beta.0,"
+        f"room_id={room_id},sub_room_id=,sub_channel_id=,did_rule=3,"
+        f"user_unique_id={collector_uid},device_platform=web,device_type=,ac=,identity=audience"
+    )
+    stub = hashlib.md5(raw.encode("utf-8")).hexdigest()
+    expr = f"JSON.stringify(get_signature({json.dumps(stub)}))"
+    with _SIG_LOCK:
+        ctx = _SIG_CTX_CACHE.get(user_agent)
+        if ctx is None:
+            if len(_SIG_CTX_CACHE) >= 4:
+                _SIG_CTX_CACHE.clear()
+            ctx = _create_signature_context(user_agent)
+            _SIG_CTX_CACHE[user_agent] = ctx
+        try:
+            ctx.set_memory_limit(32 * 1024 * 1024)
+            ctx.set_time_limit(5)
+            encoded = ctx.eval(expr)
+        except Exception:
+            # 上下文异常时丢弃并重建一次，防止单次 JS 故障污染后续签名。
+            _SIG_CTX_CACHE.pop(user_agent, None)
+            ctx = _create_signature_context(user_agent)
+            _SIG_CTX_CACHE[user_agent] = ctx
+            ctx.set_memory_limit(32 * 1024 * 1024)
+            ctx.set_time_limit(5)
+            encoded = ctx.eval(expr)
     try:
         result = json.loads(encoded)
     except (TypeError, json.JSONDecodeError) as exc:
@@ -324,14 +358,42 @@ def build_heartbeat_frame(seq_id: int) -> bytes:
 
 
 class DefaultCompanionTransport:
-    """生产默认异步传输实现：HTTP 使用 httpx，WebSocket 使用 websockets。"""
+    """生产默认异步传输实现：复用共享 httpx.AsyncClient 连接池，WebSocket 使用 websockets。"""
 
-    async def http_get(self, request: PreparedRequest, *, timeout: float = 10.0) -> HttpResponse:
+    def __init__(self) -> None:
+        self._client: Any = None
+        self._client_loop: asyncio.AbstractEventLoop | None = None
+
+    async def _get_client(self):
         import httpx
 
+        loop = asyncio.get_running_loop()
+        if self._client is not None and not self._client.is_closed and self._client_loop is loop:
+            return self._client
+        old = self._client
+        old_loop = self._client_loop
+        self._client = None
+        self._client_loop = None
+        if old is not None and not old.is_closed and old_loop is loop:
+            try:
+                await old.aclose()
+            except Exception:
+                pass
         context = await shared_context()
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=False, verify=context) as client:
-            resp = await client.get(request.url, headers=request.headers)
+        self._client = httpx.AsyncClient(follow_redirects=False, trust_env=False, verify=context)
+        self._client_loop = loop
+        return self._client
+
+    async def aclose(self) -> None:
+        client = self._client
+        self._client = None
+        self._client_loop = None
+        if client is not None and not client.is_closed:
+            await client.aclose()
+
+    async def http_get(self, request: PreparedRequest, *, timeout: float = 10.0) -> HttpResponse:
+        client = await self._get_client()
+        resp = await client.get(request.url, headers=request.headers, timeout=timeout)
         return HttpResponse(status=resp.status_code, headers=dict(resp.headers), body=resp.content)
 
     async def stream_enter(self, request: PreparedRequest, *, timeout: float) -> HttpResponse:

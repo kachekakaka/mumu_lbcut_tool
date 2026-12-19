@@ -28,10 +28,12 @@ VISITOR = "SELECT target_id,room_id FROM companion_visitor_work WHERE retry_at<=
 
 
 def seed(db):
-    # 若之前仅补导失败，启动巡检不能绕过同代补导的退避。
+    # T87：开机仅巡检未终态场次或仍有未完成游客补导任务的场次，避免把全部已封口历史场塞回扫盘队列。
     db.execute("""INSERT OR IGNORE INTO companion_refresh(target_id,room_id,version,retry_at)
         SELECT c.target_id,c.room_id,0,COALESCE(v.retry_at,0) FROM companion_sessions c
-        LEFT JOIN companion_visitor_work v USING(target_id,room_id) WHERE c.directory IS NOT NULL""")
+        LEFT JOIN companion_visitor_work v USING(target_id,room_id)
+        WHERE c.directory IS NOT NULL
+          AND (c.state NOT IN ('finished','stopped') OR v.token IS NOT NULL)""")
     db.execute("""UPDATE companion_repair_faults AS f SET version=0 WHERE version IS NULL
         AND EXISTS (SELECT 1 FROM companion_refresh r JOIN companion_visitor_work v USING(target_id,room_id)
          WHERE r.target_id=f.target_id AND r.room_id=f.room_id AND r.version=0 AND v.token=f.token)""")

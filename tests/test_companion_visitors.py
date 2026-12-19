@@ -396,6 +396,7 @@ def test_restart_seals_interrupted_generation_only_once(tmp_path, monkeypatch):
         runner._persist_summary()
         writer.append_messages([_msg("chat", 1021, uid="22", nick="乙", room_id=runner.spec.room_id)])
         assert manager.store.row("SELECT token FROM companion_visitor_work")["token"] == runner.token
+        runner.close_resources()
         resumed = CompanionManager(manager.runtime)
         resumed._refresh_archives(set())
         result = manager.store.row("SELECT * FROM companion_sessions WHERE target_id=?", (tid,))
@@ -509,8 +510,8 @@ def test_zero_uid_uses_valid_id_str_before_setting_placeholder():
 def test_active_room_trims_idle_views_before_refusing_growth(rank_room, tmp_path):
     writer, get = rank_room()
     writer.append_messages([_msg("member", 1001, uid="101")])
-    for seq in (1, 2):
-        _rank_snapshot(writer, [_rank_row("w1", 1, seq, uid="101")], seq, "thousand")
+    _rank_snapshot(writer, [_rank_row("w1", 1, 1, uid="101")], 1, "thousand")
+    _rank_snapshot(writer, [_rank_row("w1", 1, 2, uid="101"), _rank_row("w2", 2, 1, uid="102")], 2, "thousand")
     persist(writer, tmp_path)
     get("summary")
     get("messages")

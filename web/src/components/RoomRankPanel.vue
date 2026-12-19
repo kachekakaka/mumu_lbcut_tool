@@ -2,7 +2,7 @@
 import { computed, ref } from 'vue'
 import type { RankEntry, RankSource, RoomRanksResponse, RoomVisitorsResponse, TopGifter, Visitor } from '../api/rooms'
 import { fmtClock, fmtTime } from '../format'
-import { fmtLevels, fmtNumber, fmtRankDiff, fmtUserDisplay, rankDiffRowClass, rankDiffTagType } from '../rooms/formatting'
+import { fmtLevels, fmtNumber, fmtRankDiff, fmtUserDisplay, rankDiffRowClass, rankDiffTagType, stableHistoryKey } from '../rooms/formatting'
 
 export type RankPanelTab = RankSource | 'gifters' | 'visitors'
 
@@ -23,6 +23,7 @@ const emit = defineEmits<{
   'visitor-page': [page: number]
   'select-seq': [seq: number | null]
   'select-user': [payload: { userKey: string; label: string }]
+  'lookup-history': [payload: { userKey: string; label: string }]
 }>()
 
 const onlineFilter = ref<'all' | 'online' | 'offline'>('all')
@@ -81,6 +82,11 @@ function isHidden(row: RankEntry) {
 function selectUser(row: Visitor) {
   if (row.user_key) emit('select-user', { userKey: row.user_key, label: fmtUserDisplay(row) })
 }
+
+function lookupHistory(row: Partial<Visitor>) {
+  const key = stableHistoryKey(row)
+  if (key) emit('lookup-history', { userKey: key, label: fmtUserDisplay(row) })
+}
 </script>
 
 <template>
@@ -132,9 +138,20 @@ function selectUser(row: Visitor) {
             <span v-else class="rank-user-name">{{ fmtUserDisplay(person) }}</span>
             <span class="muted rank-sub-meta">{{ fmtLevels(person) }}</span>
           </div>
-          <span v-if="person.hidden || person.mystery_man === 2" class="micro-badge gray">
-            {{ person.mystery_man === 2 ? '神秘人' : '隐身' }}
-          </span>
+          <div class="rank-user-actions">
+            <button
+              v-if="stableHistoryKey(person)"
+              type="button"
+              class="history-chip-btn"
+              title="查看该观众跨场历史出场记录"
+              @click.stop="lookupHistory(person)"
+            >
+              查历史
+            </button>
+            <span v-if="person.hidden || person.mystery_man === 2" class="micro-badge gray">
+              {{ person.mystery_man === 2 ? '神秘人' : '隐身' }}
+            </span>
+          </div>
         </div>
       </div>
       <div v-if="visitors && visitors.total > visitors.limit" class="wb-pane-foot">
@@ -166,6 +183,15 @@ function selectUser(row: Visitor) {
             </div>
             <div class="rank-score-col">
               <span class="gifter-diamonds">约 {{ fmtNumber(g.estimated_diamonds) }} 钻</span>
+              <button
+                v-if="stableHistoryKey(g)"
+                type="button"
+                class="history-chip-btn"
+                title="查看该观众跨场历史出场记录"
+                @click.stop="lookupHistory(g)"
+              >
+                查历史
+              </button>
             </div>
           </div>
         </div>
@@ -268,6 +294,15 @@ function selectUser(row: Visitor) {
                   {{ row.online ? '上线' : '离线' }}
                 </span>
                 <span v-if="isHidden(row)" class="micro-badge gray">隐藏</span>
+                <button
+                  v-if="stableHistoryKey(row)"
+                  type="button"
+                  class="history-chip-btn"
+                  title="查看该观众跨场历史出场记录"
+                  @click.stop="lookupHistory(row)"
+                >
+                  查历史
+                </button>
               </div>
               <span v-if="fmtLevels(row)" class="muted rank-sub-meta">{{ fmtLevels(row) }}</span>
               <span v-if="row.gap_description" class="muted rank-sub-meta">{{ row.gap_description }}</span>
@@ -295,7 +330,18 @@ function selectUser(row: Visitor) {
                 <span v-else class="rank-user-name">{{ fmtUserDisplay(item) }}</span>
                 <span class="muted rank-sub-meta">{{ fmtLevels(item) }}</span>
               </div>
-              <span class="micro-badge">消息补录 · No.{{ item.milestone_no }}</span>
+              <div class="rank-user-actions">
+                <button
+                  v-if="stableHistoryKey(item)"
+                  type="button"
+                  class="history-chip-btn"
+                  title="查看该观众跨场历史出场记录"
+                  @click.stop="lookupHistory(item)"
+                >
+                  查历史
+                </button>
+                <span class="micro-badge">消息补录 · No.{{ item.milestone_no }}</span>
+              </div>
             </div>
           </template>
         </div>
@@ -306,4 +352,18 @@ function selectUser(row: Visitor) {
 
 <style scoped>
 .wb-rank-pane .seg-pills { flex-wrap: wrap; }
+.rank-user-actions { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.history-chip-btn {
+  padding: 1px 6px;
+  font-size: 11px;
+  line-height: 1.5;
+  border: 1px solid var(--el-border-color);
+  border-radius: 4px;
+  background: var(--el-fill-color-light);
+  color: var(--el-color-primary);
+  cursor: pointer;
+}
+.history-chip-btn:hover {
+  border-color: var(--el-color-primary);
+}
 </style>

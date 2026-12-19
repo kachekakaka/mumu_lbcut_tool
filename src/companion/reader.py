@@ -32,8 +32,15 @@ from .archive_writer import (
 )
 
 from .message_log import ALL_EVENT_TYPES, TYPE_CODE, count_messages, message_key, parse_line
+from .visitor_index import (
+    connect_year,
+    ensure_session_indexed,
+    list_session_visitors,
+    lookup_session_profile,
+    lookup_session_profiles,
+)
 from .visitors import (MILESTONES, VISITORS, account, as_profile, book_path, connect, profile_for,
-                       profiles_for_batch, public_user, remove_book, restore)
+                       profiles_for_batch, public_user, remove_book)
 from .parser import _clean_id
 
 LIVE_STATES = frozenset({"connecting", "collecting", "reconnecting", "rate_limited", "credential_invalid"})
@@ -485,11 +492,46 @@ MAX_LINE = 512 * 1024
 READ_SCRATCH = 10 * 1024 * 1024  # 单请求临时计算上限（轻槽 4 并发 + 重槽 1 并发）
 
 
+@dataclass(slots=True)
+class _VisitorSource:
+    db: sqlite3.Connection
+    annual: bool
+    target_id: str
+    room_id: str
+
+    def profiles_for_batch(self, raws: list[dict[str, Any]]) -> list[dict[str, Any] | None]:
+        if self.annual:
+            return lookup_session_profiles(self.db, self.target_id, self.room_id, raws)
+        return profiles_for_batch(self.db, raws)
+
+    def profile_for(self, raw: dict[str, Any]) -> dict[str, Any] | None:
+        if self.annual:
+            return lookup_session_profile(self.db, self.target_id, self.room_id, raw)
+        return profile_for(self.db, raw)
+
+    def list_visitors(self, *, limit: int, offset: int, count_hint: int | None) -> tuple[list[dict[str, Any]], int]:
+        if self.annual:
+            items, total = list_session_visitors(self.db, self.target_id, self.room_id, limit=limit, offset=offset)
+            return items, (count_hint if count_hint is not None else total)
+        total = count_hint
+        if total is None:
+            total = self.db.execute("SELECT count(*) FROM visitor").fetchone()[0]
+        rows = self.db.execute("SELECT * FROM visitor ORDER BY id LIMIT ? OFFSET ?", (limit, offset))
+        items = []
+        for row in rows:
+            item = as_profile(row)
+            item["user_key"] = None if item.get("conflict") else canonical_user_key(item)
+            items.append(item)
+        return items, int(total)
+
+
 class _ParsedRoomCache:
     """只保留偏移、精确键和增量统计。单场写锁只在只读请求间共享。"""
 
-    def __init__(self, directory, reserve=None):
+    def __init__(self, directory, reserve=None, *, target_id: str = "", room_id: str = ""):
         self.lock = threading.RLock()
+        self.target_id = target_id
+        self.room_id = room_id
         self.directory = directory
         self.reserve = reserve
         self.reserved = 0
@@ -955,15 +997,20 @@ class _RankIndex:
         self.side_bytes = self.side_lines = 0
         self.side_blocked = None
 
-    def _read(self, seq):
+    def _read(self, seq, *, stream=None, raw_cache=None):
+        if raw_cache is not None and seq in raw_cache:
+            return raw_cache[seq]
         offset = self.offsets[seq]
         if offset is None:
             data = self.latest_data
             return dict(data, observed_at=data.get("last_changed_at", data.get("last_checked_at")),
                         observed_at_bj=data.get("last_checked_at_bj"))
-        with self.history.open("rb") as stream:
+        if stream is not None:
             stream.seek(offset)
             return json.loads(stream.readline(8 * 1024 * 1024))
+        with self.history.open("rb") as fh:
+            fh.seek(offset)
+            return json.loads(fh.readline(8 * 1024 * 1024))
 
     def _include(self, data, offset, cache):
         rows = data["entries"]
@@ -1005,11 +1052,16 @@ class _RankIndex:
         self._reserve(cache, delta)
         self.view_bytes[name] = size
 
-    def _build(self, seq, previous):
-        raw = self._read(seq)
-        prev = _rank_entries(self._read(previous)["entries"], self.identities, self.source) if previous else None
+    def _build(self, seq, previous, *, stream=None, raw_cache=None, prev_entries=None):
+        raw = self._read(seq, stream=stream, raw_cache=raw_cache)
+        if prev_entries is None and previous is not None:
+            prev_entries = _rank_entries(
+                self._read(previous, stream=stream, raw_cache=raw_cache)["entries"],
+                self.identities,
+                self.source,
+            )
         entries = _rank_entries(raw["entries"], self.identities, self.source)
-        rows, added, moved = _compute_rank_diff(prev, entries, source=self.source)
+        rows, added, moved = _compute_rank_diff(prev_entries, entries, source=self.source)
         item = dict(change_seq=seq, observed_at=raw.get("observed_at"), observed_at_bj=raw.get("observed_at_bj"),
                     capture_phase=raw.get("capture_phase") or "live")
         snap = dict(item, entries=rows)
@@ -1017,7 +1069,7 @@ class _RankIndex:
             snap["groups"] = raw.get("groups") or []
         else:
             snap.update(platform_total=raw.get("platform_total"), has_more=raw.get("has_more"))
-        return snap, dict(item, entry_count=len(rows), added_count=added, moved_count=moved)
+        return snap, dict(item, entry_count=len(rows), added_count=added, moved_count=moved), entries
 
     def _reserve(self, cache, extra):
         if extra > 0:
@@ -1034,8 +1086,12 @@ class _RankIndex:
                 raise _Full
             self._view(cache, "latest", latest.get("entries", []))
             self.latest_data = latest
-        if hs[1] > self.offset:
-            with self.history.open("rb") as stream:
+        raw_cache: dict[int, dict[str, Any]] = {}
+        # T93：单次打开 history.jsonl 完成增量扫描与全部脏版本滚动差分，避免 200 版开关文件 401 次。
+        with ExitStack() as stack:
+            stream = None
+            if hs[1] > self.offset and self.history.is_file():
+                stream = stack.enter_context(self.history.open("rb"))
                 stream.seek(self.offset)
                 while stream.tell() < hs[1]:
                     line = stream.readline(min(hs[1] - stream.tell(), 2 * 1024 * 1024 + 1))
@@ -1046,27 +1102,45 @@ class _RankIndex:
                     try:
                         data = json.loads(line)
                         if isinstance(data, dict) and isinstance(data.get("entries"), list):
+                            seq = int(data.get("change_seq") or len(self.offsets) + 1)
                             self._include(data, self.offset, cache)
+                            raw_cache[seq] = data
                     except (ValueError, TypeError):
                         pass
                     self.offset = stream.tell()
-        latest_seq = int(self.latest_data.get("change_seq") or 1)
-        if isinstance(self.latest_data.get("entries"), list) and latest_seq > max(self.offsets, default=0):
-            self._include(self.latest_data, None, cache)
-        if dirty:
-            ordered = sorted(self.offsets)
-            keep = {item["change_seq"]: item for item in self.timeline}
-            self.selected = None
-            self._view(cache, "selected", [])
-            for i, seq in enumerate(ordered):
-                previous = ordered[i - 1] if i else None
-                if seq in dirty or previous in dirty:
-                    snap, keep[seq] = self._build(seq, previous)
-                    if seq == ordered[-1]:
-                        self._view(cache, "last", snap["entries"])
-                        self.last = snap
-            self.timeline = [keep[seq] for seq in ordered]
-            dirty.clear()
+            latest_seq = int(self.latest_data.get("change_seq") or 1)
+            if isinstance(self.latest_data.get("entries"), list) and latest_seq > max(self.offsets, default=0):
+                self._include(self.latest_data, None, cache)
+            if dirty:
+                ordered = sorted(self.offsets)
+                keep = {item["change_seq"]: item for item in self.timeline}
+                self.selected = None
+                self._view(cache, "selected", [])
+                if stream is None and any(self.offsets.get(s) is not None for s in ordered) and self.history.is_file():
+                    stream = stack.enter_context(self.history.open("rb"))
+                prev_seq_built: int | None = None
+                prev_entries_built: list[dict[str, Any]] | None = None
+                for i, seq in enumerate(ordered):
+                    previous = ordered[i - 1] if i else None
+                    if seq in dirty or previous in dirty:
+                        reuse_prev = prev_entries_built if (previous is not None and previous == prev_seq_built) else None
+                        snap, keep[seq], curr_entries = self._build(
+                            seq,
+                            previous,
+                            stream=stream,
+                            raw_cache=raw_cache,
+                            prev_entries=reuse_prev,
+                        )
+                        prev_seq_built = seq
+                        prev_entries_built = curr_entries
+                        if seq == ordered[-1]:
+                            self._view(cache, "last", snap["entries"])
+                            self.last = snap
+                    else:
+                        prev_seq_built = None
+                        prev_entries_built = None
+                self.timeline = [keep[seq] for seq in ordered]
+                dirty.clear()
         self.hstamp, self.lstamp = hs, ls
 
     def _clear_side(self, cache):
@@ -1495,8 +1569,6 @@ class CompanionRoomReader:
 
     def _drop(self, key):
         entry = self._cache.pop(key)
-        if entry.derived_path:
-            entry.retired.add(entry.derived_path)
         self._release_books(entry)
 
     def release_idle(self):
@@ -1527,6 +1599,14 @@ class CompanionRoomReader:
                 if not other.busy and not other.live:
                     self._drop(key)
                     total -= other.reserved
+            # T93：若仍超预算，允许淘汰空闲超过 60 秒的冷置 live 槽（busy==0）。
+            now = self.clock()
+            for key, other in others:
+                if total <= self.budget:
+                    break
+                if key in self._cache and not other.busy and other.live and now - other.last_use >= 60.0:
+                    self._drop(key)
+                    total -= other.reserved
             if total > self.budget:
                 return False
             owner.reserved = needed
@@ -1546,10 +1626,15 @@ class CompanionRoomReader:
                 if len(self._cache) >= self.max_cached_rooms:
                     victim = next((k for k, v in self._cache.items() if not v.busy and not v.live), None)
                     if victim is None:
+                        now = self.clock()
+                        victim = next(
+                            (k for k, v in self._cache.items() if not v.busy and v.live and now - v.last_use >= 60.0),
+                            None,
+                        )
+                    if victim is None:
                         raise _Full
                     self._drop(victim)
-                entry = _ParsedRoomCache(directory, self._reserve)
-                entry.derived_path = entry.derived_stamp = None
+                entry = _ParsedRoomCache(directory, self._reserve, target_id=target_id, room_id=room_id)
                 if not self._reserve(entry, entry.size()):
                     raise _Full
                 self._cache[key] = entry
@@ -1572,38 +1657,44 @@ class CompanionRoomReader:
         except ValueError:
             yield None
             return
-        if not path.is_file() and meta.get("visitors_sealed"):
-            # 只在封口文件完整且没有工作库时按需还原，避免整场字典常驻内存。
-            source = entry.directory / VISITORS
-            if list(_stamp(source)) != meta.get("visitor_stamp") or source.resolve() != source:
-                yield None
-                return
-            path = path.with_suffix(".read.sqlite3")
-            if entry.derived_path != path or entry.derived_stamp != meta.get("visitor_stamp"):
-                if entry.derived_path:
-                    remove_book(entry.derived_path)
-                    entry.derived_path = None
-                remove_book(path)
-                try:
-                    with closing(connect(path)) as db:
-                        restore(db, source)
-                    if list(_stamp(source)) != meta["visitor_stamp"]:
-                        raise _Full
-                except (OSError, ValueError, sqlite3.Error, _Full):
-                    remove_book(path)
-                    raise _Full from None
-                entry.derived_path, entry.derived_stamp = path, meta["visitor_stamp"]
-        if not path.is_file():
-            yield None
-            return
-        with closing(connect(path, readonly=True)) as db:
-            db.execute("BEGIN")
-            if path != entry.derived_path:
+        if path.is_file():
+            with closing(connect(path, readonly=True)) as db:
+                db.execute("BEGIN")
                 row = db.execute("SELECT state FROM progress WHERE id=1").fetchone()
                 if not row or json.loads(row[0]).get("owner") != [meta["anchor_uid"], meta["room_id"]]:
                     yield None
                     return
-            yield db
+                yield _VisitorSource(db, False, entry.target_id, entry.room_id)
+            return
+        if not meta.get("visitors_sealed"):
+            yield None
+            return
+        # T95：已封口历史场次直接读自然年观众索引库（必要时从 visitors.jsonl 惰性自愈），绝不创建 .read.sqlite3。
+        source = entry.directory / VISITORS
+        expected_stamp = meta.get("visitor_stamp")
+        if source.is_file() and expected_stamp is not None:
+            if list(_stamp(source)) != expected_stamp or source.resolve() != source:
+                yield None
+                return
+        try:
+            year_path = ensure_session_indexed(
+                self.runtime.config.data_dir,
+                target_id=entry.target_id,
+                room_id=entry.room_id,
+                anchor_uid=meta.get("anchor_uid"),
+                anchor_nickname=meta.get("nickname"),
+                session_started_at=meta.get("started_at"),
+                visitor_generation=token,
+                visitors_path=source,
+            )
+        except (OSError, ValueError, sqlite3.Error):
+            raise _Full from None
+        if not year_path or not year_path.is_file():
+            yield None
+            return
+        with closing(connect_year(year_path, readonly=True)) as db:
+            db.execute("BEGIN")
+            yield _VisitorSource(db, True, entry.target_id, entry.room_id)
 
     def _profile_version(self, entry, meta):
         version = (meta.get("visitor_generation"), meta.get("visitor_sources"), meta.get("visitor_stamp"),
@@ -1653,10 +1744,11 @@ class CompanionRoomReader:
                     missing_raws.append(raw)
                 if not missing_raws:
                     return
-                db = ensure_db()
-                if not db:
+                src = ensure_db()
+                if not src:
                     return
-                for key, user in zip(missing_keys, profiles_for_batch(db, missing_raws)):
+                batch = src.profiles_for_batch(missing_raws)
+                for key, user in zip(missing_keys, batch):
                     remember(key, user)
 
             def find(raw):
@@ -1665,10 +1757,10 @@ class CompanionRoomReader:
                     return entry.profiles[key]
                 if key in batch_cache:
                     return batch_cache[key]
-                db = ensure_db()
-                if not db:
+                src = ensure_db()
+                if not src:
                     return None
-                user = profile_for(db, raw)
+                user = src.profile_for(raw)
                 remember(key, user)
                 return user
 
@@ -1735,17 +1827,12 @@ class CompanionRoomReader:
             self._profile_version(entry, meta)
             if entry.visitor_page and entry.visitor_page[:2] == (offset, limit):
                 return entry.visitor_page[2]
-            with self._profiles(entry, meta) as db:
-                if db is None:
+            with self._profiles(entry, meta) as src:
+                if src is None:
                     return result
-                total = meta.get("visitor_count")
-                if total is None:
-                    total = db.execute("SELECT count(*) FROM visitor").fetchone()[0]
-                rows = db.execute("SELECT * FROM visitor ORDER BY id LIMIT ? OFFSET ?", (limit, offset))
                 size = 0
-                for row in rows:
-                    item = as_profile(row)
-                    item["user_key"] = None if item.get("conflict") else canonical_user_key(item)
+                items, total = src.list_visitors(limit=limit, offset=offset, count_hint=meta.get("visitor_count"))
+                for item in items:
                     size += 640 + sum(map(sys.getsizeof, item.values()))
                     if size > 2 * 1024 * 1024:
                         raise _Full
@@ -1957,7 +2044,7 @@ class CompanionRoomReader:
                     continue
                 if live_only is False and is_live:
                     continue
-                if needle is not None and not is_live and latest["state"] == "finished" and latest["nickname"]:
+                if needle is not None and not is_live and latest["state"] in ("finished", "stopped") and latest["nickname"]:
                     haystack = " ".join(
                         part.lower()
                         for part in (latest["nickname"] or "", key[1], latest["web_rid"] or latest["target_canonical"] or "", rows[0]["target_raw"] or "")
@@ -1968,28 +2055,52 @@ class CompanionRoomReader:
                 anchor_uid = next((r["anchor_uid"] for r in rows if r["anchor_uid"]), latest["target_anchor_uid"])
                 candidates.append((key, rows, latest, is_live, anchor_uid))
 
+            # T93：无可能改写过滤集合的缺昵称项时，先排序分页再只对当前页候选执行局部聚合，避免全库聚合后再切片。
+            can_pre_paginate = (needle is None) or all(
+                bool(c[2]["nickname"]) and not c[3] and c[2]["state"] in ("finished", "stopped")
+                for c in candidates
+            )
+            if can_pre_paginate:
+                candidates.sort(
+                    key=lambda c: (
+                        1 if c[3] else 0,
+                        float(c[2]["started_at"] or 0) or float(c[2]["updated_at"] or 0),
+                        float(c[2]["updated_at"] or 0),
+                        c[0][1],
+                    ),
+                    reverse=True,
+                )
+                total = len(candidates)
+                work_candidates = candidates[offset : offset + limit]
+            else:
+                total = None
+                work_candidates = candidates
+
             changes = self._aggregate_rooms_local(
                 db,
-                [(key[0], key[1], anchor_uid) for key, _, _, _, anchor_uid in candidates],
+                [(key[0], key[1], anchor_uid) for key, _, _, _, anchor_uid in work_candidates],
             )
             self._last_list = self.clock()
             items: list[RoomIdentity] = []
-            for key, rows, latest, is_live, anchor_uid in candidates:
+            for key, rows, latest, is_live, anchor_uid in work_candidates:
                 agg = changes.get(key)
                 stamp = (tuple(map(tuple, rows)), agg)
-                is_clean_finished = (
+                is_clean_terminal = (
                     not is_live
-                    and latest["state"] == "finished"
+                    and latest["state"] in ("finished", "stopped")
                     and (agg is None or (int(agg[6] or 0) == 0 and int(agg[7] or 0) == 0))
                 )
                 with self._lock:
                     cached = self._history.get(key)
+                    if cached is not None:
+                        self._history.move_to_end(key)
                 if cached and cached[0] == stamp and (cached[1] is None or cached[1] == _file_stamp(cached[2].directory)):
                     ident = cached[2]
-                elif is_clean_finished:
+                elif is_clean_terminal:
                     ident = self._build_finished_room_from_db(db, rows, latest, anchor_uid, agg, default_root)
                     with self._lock:
                         self._history[key] = (stamp, None, ident)
+                        self._history.move_to_end(key)
                         if len(self._history) > 128:
                             self._history.popitem(last=False)
                 else:
@@ -1998,6 +2109,7 @@ class CompanionRoomReader:
                         saved = stamp, _file_stamp(ident.directory), ident
                         with self._lock:
                             self._history[key] = saved
+                            self._history.move_to_end(key)
                             if len(self._history) > 128:
                                 self._history.popitem(last=False)
                 if live_only is True and not ident.is_live:
@@ -2023,8 +2135,11 @@ class CompanionRoomReader:
             ),
             reverse=True,
         )
-        total = len(items)
-        sliced = items[offset : offset + limit]
+        if total is None:
+            total = len(items)
+            sliced = items[offset : offset + limit]
+        else:
+            sliced = items
         return {
             "items": [
                 {

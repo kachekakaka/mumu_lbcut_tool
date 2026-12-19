@@ -52,6 +52,11 @@ def includes_companion(row):
     return bool(json.loads(row["binding"]).get("include_companion", True))
 
 
+def includes_companion_raw(row):
+    binding = json.loads(row["binding"])
+    return bool(binding.get("include_companion", True) and binding.get("include_companion_raw", True))
+
+
 def settings(db, target):
     row = db.execute("SELECT * FROM baidu_settings WHERE target_id=?", (target,)).fetchone()
     if not row:

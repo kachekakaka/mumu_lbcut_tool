@@ -224,7 +224,15 @@ watch(actionTick, () => {
           </div>
         </div>
         <el-alert
-          v-if="detail.origin_detail.permanent_error"
+          v-if="detail.origin_detail.permanent_error?.code === 'stopped_by_user'"
+          type="info"
+          title="原始流已手动停止"
+          :closable="false"
+          show-icon
+          class="gap-bottom"
+        />
+        <el-alert
+          v-else-if="detail.origin_detail.permanent_error"
           type="error"
           :title="`原始流永久异常：${reasonLabel(detail.origin_detail.permanent_error)}`"
           :closable="false"
@@ -259,7 +267,11 @@ watch(actionTick, () => {
             重连 {{ detail.origin_detail.reconnect_count }} 次 · 估测缺口 {{ Math.round(detail.origin_detail.estimated_gap_sec) }} 秒
             <span v-if="detail.origin_detail.hls_missing_segments"> · HLS 缺片 {{ detail.origin_detail.hls_missing_segments }}</span>
           </el-descriptions-item>
-          <el-descriptions-item v-if="detail.origin_detail.last_error" label="最近异常" :span="2">
+          <el-descriptions-item
+            v-if="detail.origin_detail.last_error && detail.origin_detail.last_error.code !== 'stopped_by_user'"
+            label="最近异常"
+            :span="2"
+          >
             <span class="warn-text">{{ reasonLabel(detail.origin_detail.last_error) }}</span>
           </el-descriptions-item>
         </el-descriptions>

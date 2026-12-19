@@ -6,9 +6,12 @@ import math
 import os
 from pathlib import Path
 import tempfile
+import threading
 from src.temp_cleanup import discard_temp
 
 CONFIG_FILENAME = "companion_config.json"
+_CONFIG_CACHE_LOCK = threading.Lock()
+_CONFIG_CACHE: dict[Path, tuple[tuple[int, int, int] | None, "CompanionConfig"]] = {}
 
 
 @dataclass(frozen=True)
@@ -17,6 +20,7 @@ class CompanionConfig:
     audience34_interval_sec: int = 120
     http_min_interval_sec: float = 1.5
     merge_grace_sec: int = 300
+    save_raw_archive: bool = True
 
     def validate(self) -> "CompanionConfig":
         if isinstance(self.thousand_interval_sec, bool) or not isinstance(self.thousand_interval_sec, int):
@@ -35,11 +39,14 @@ class CompanionConfig:
             raise ValueError("自然下播合场静默等待期必须为整数秒")
         if not 0 <= self.merge_grace_sec <= 3600:
             raise ValueError("自然下播合场静默等待期需在 0～3600 秒之间")
+        if not isinstance(self.save_raw_archive, bool):
+            raise ValueError("原始报文留存开关必须为布尔值")
         return CompanionConfig(
             thousand_interval_sec=int(self.thousand_interval_sec),
             audience34_interval_sec=int(self.audience34_interval_sec),
             http_min_interval_sec=float(self.http_min_interval_sec),
             merge_grace_sec=int(self.merge_grace_sec),
+            save_raw_archive=bool(self.save_raw_archive),
         )
 
     def to_dict(self) -> dict:
@@ -51,26 +58,49 @@ def config_path(data_dir: Path) -> Path:
 
 
 def load_companion_config(data_dir: Path) -> CompanionConfig:
-    path = config_path(data_dir)
+    path = config_path(data_dir).resolve()
+    transient_err = False
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        st = path.stat()
+        stamp: tuple[int, int, int] | None = (st.st_ino, st.st_mtime_ns, st.st_size)
     except FileNotFoundError:
-        return CompanionConfig()
-    except (OSError, ValueError):
-        return CompanionConfig()
-    if not isinstance(raw, dict):
-        return CompanionConfig()
+        stamp = None
+    except OSError:
+        stamp = None
+        transient_err = True
+    if not transient_err:
+        with _CONFIG_CACHE_LOCK:
+            cached = _CONFIG_CACHE.get(path)
+            if cached is not None and cached[0] == stamp:
+                return cached[1]
     defaults = CompanionConfig()
-    try:
-        cfg = CompanionConfig(
-            thousand_interval_sec=raw.get("thousand_interval_sec", defaults.thousand_interval_sec),
-            audience34_interval_sec=raw.get("audience34_interval_sec", defaults.audience34_interval_sec),
-            http_min_interval_sec=raw.get("http_min_interval_sec", defaults.http_min_interval_sec),
-            merge_grace_sec=raw.get("merge_grace_sec", defaults.merge_grace_sec),
-        )
-        return cfg.validate()
-    except ValueError:
-        return defaults
+    if stamp is None:
+        result = defaults
+    else:
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return defaults
+        if not isinstance(raw, dict):
+            result = defaults
+        else:
+            try:
+                cfg = CompanionConfig(
+                    thousand_interval_sec=raw.get("thousand_interval_sec", defaults.thousand_interval_sec),
+                    audience34_interval_sec=raw.get("audience34_interval_sec", defaults.audience34_interval_sec),
+                    http_min_interval_sec=raw.get("http_min_interval_sec", defaults.http_min_interval_sec),
+                    merge_grace_sec=raw.get("merge_grace_sec", defaults.merge_grace_sec),
+                    save_raw_archive=raw.get("save_raw_archive", defaults.save_raw_archive),
+                )
+                result = cfg.validate()
+            except ValueError:
+                result = defaults
+    if not transient_err:
+        with _CONFIG_CACHE_LOCK:
+            if len(_CONFIG_CACHE) > 64:
+                _CONFIG_CACHE.clear()
+            _CONFIG_CACHE[path] = (stamp, result)
+    return result
 
 
 def save_companion_config(data_dir: Path, config: CompanionConfig) -> CompanionConfig:
@@ -88,4 +118,15 @@ def save_companion_config(data_dir: Path, config: CompanionConfig) -> CompanionC
         os.replace(tmp_path, target)
     finally:
         discard_temp(tmp_path)
+    resolved = target.resolve()
+    try:
+        st = resolved.stat()
+        stamp: tuple[int, int, int] | None = (st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        stamp = None
+    with _CONFIG_CACHE_LOCK:
+        if stamp is None:
+            _CONFIG_CACHE.pop(resolved, None)
+        else:
+            _CONFIG_CACHE[resolved] = (stamp, validated)
     return validated

@@ -47,6 +47,10 @@ def visitor(h, token=TOKEN):
     h.store.db.execute("INSERT OR REPLACE INTO companion_visitor_work VALUES(?,?,?,0)", (*h.key, token))
 
 
+def refresh(h, version=1):
+    h.store.db.execute("INSERT OR REPLACE INTO companion_refresh VALUES(?,?,?,0)", (*h.key, version))
+
+
 def fault(h):
     return h.store.row("SELECT * FROM companion_repair_faults WHERE target_id=? AND room_id=?", h.key)
 
@@ -148,6 +152,7 @@ def test_reject_before_read_or_export(history, reason, monkeypatch, caplog):
 
 def test_offline_permission_then_new_archive(history, monkeypatch, caplog):
     h = history
+    refresh(h)
     other = h.root.with_name("断盘")
     h.root.rename(other)
     h.manager._refresh_archives(set())
@@ -174,6 +179,7 @@ def test_offline_permission_then_new_archive(history, monkeypatch, caplog):
 
 def test_change_on_publish_preserves_replacement_and_retries(history, monkeypatch):
     h = history
+    refresh(h)
     write = capture._atomic_write_json
     def replace_first(path, *args, **kwargs):
         write(path, h.meta | {"message_count": 8})
@@ -190,6 +196,7 @@ def test_change_on_publish_preserves_replacement_and_retries(history, monkeypatc
 def test_retry_rechecks_archive_changed_during_replace_backoff(history, monkeypatch):
     from src.companion import archive_writer as writer
     h = history
+    refresh(h)
     replacement = h.meta | {"message_count": 8}
     attempts = []
 
@@ -236,6 +243,7 @@ def test_disconnect_while_checking_children_is_temporary(history, monkeypatch, c
 @pytest.mark.parametrize("case", ["exact", "wrong_key", "wrong_anchor", "wrong_dir", "conflict"])
 def test_recording_session_binding_requires_exact_match(history, case):
     h = history
+    refresh(h)
     target, room = h.key
     session = "room:11" if case != "wrong_key" else "room:other"
     anchor = "22" if case != "wrong_anchor" else "222"
@@ -266,6 +274,7 @@ def test_recording_session_binding_requires_exact_match(history, case):
 @pytest.mark.parametrize("case", ["deleted", "replaced", "corrupt"])
 def test_zero_count_must_not_overwrite_nonempty_history(history, monkeypatch, case):
     h = history
+    refresh(h)
     h.store.db.execute("UPDATE companion_sessions SET message_count=4")
     h.meta.update(message_count=4)
     h.path.write_text(json.dumps(h.meta), encoding="utf8")

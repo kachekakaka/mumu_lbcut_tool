@@ -15,6 +15,7 @@ export interface CompanionSettingsResponse {
   audience34_interval_sec: number
   http_min_interval_sec: number
   merge_grace_sec: number
+  save_raw_archive?: boolean
   credential: CompanionCredentialStatus
 }
 
@@ -23,6 +24,7 @@ export interface CompanionConfigInput {
   audience34_interval_sec: number
   http_min_interval_sec: number
   merge_grace_sec: number
+  save_raw_archive: boolean
 }
 
 export type CredentialUpdateInput =

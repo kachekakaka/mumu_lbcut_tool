@@ -219,6 +219,7 @@ class CredentialStore:
         self.path = self.data_dir / CREDENTIAL_FILENAME
         self._lock = threading.RLock()
         self.version = 0
+        self._active_cache: tuple[Any, LoadedCredential] | None = None
 
     def _check(self, expected):
         if expected is not None and expected != self.version:
@@ -245,9 +246,32 @@ class CredentialStore:
         return data
 
     def _invalidate_status_cache(self) -> None:
+        self._active_cache = None
         resolved = self.path.resolve()
         with self._STATUS_CACHE_LOCK:
             self._STATUS_CACHE.pop(resolved, None)
+
+    @staticmethod
+    def _path_stamp(path: Path) -> tuple[int, int, int] | None:
+        try:
+            st = path.stat()
+            return (st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _external_stamps(self, source_path: str | None, yaml_file: Path | None) -> tuple[Any, ...]:
+        if not source_path:
+            return ()
+        src = Path(source_path)
+        stamps: list[Any] = [self._path_stamp(src)]
+        if yaml_file is not None:
+            stamps.append((str(yaml_file), self._path_stamp(yaml_file)))
+        if src.is_dir():
+            for rel in ("directory.sqlite3", "private/accounts/directory.sqlite3"):
+                cand = src / rel
+                if cand.is_file():
+                    stamps.append((rel, self._path_stamp(cand)))
+        return tuple(stamps)
 
     def _write_raw(self, payload: dict[str, Any]) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -328,14 +352,25 @@ class CredentialStore:
             return self._load_active()
 
     def _load_active(self) -> LoadedCredential | None:
+        main_stamp = self._path_stamp(self.path)
+        if main_stamp is not None and self._active_cache is not None:
+            cached_key, cached_cred = self._active_cache
+            c_ver, c_main, c_src, c_yaml, c_ext = cached_key
+            if c_ver == self.version and c_main == main_stamp:
+                if cached_cred.mode != "external_yaml":
+                    return cached_cred
+                if self._external_stamps(c_src, c_yaml) == c_ext:
+                    return cached_cred
         raw = self._read_raw()
         if not raw:
+            self._active_cache = None
             return None
         mode = str(raw.get("mode") or "")
         source_path = raw.get("source_path")
         state = raw.get("state") if raw.get("state") in ("valid", "invalid") else "invalid"
         last_error = raw.get("last_error")
         cookie = ""
+        resolved_yaml: Path | None = None
         if mode == "external_yaml":
             if not source_path:
                 last_error = "外部凭据路径缺失"
@@ -343,7 +378,7 @@ class CredentialStore:
                 state = "invalid"
             else:
                 try:
-                    cookie, _ = extract_cookie_from_yaml(source_path)
+                    cookie, resolved_yaml = extract_cookie_from_yaml(source_path)
                 except CredentialError as exc:
                     last_error = str(exc)
                     self.mark_invalid(last_error)
@@ -356,7 +391,7 @@ class CredentialStore:
                 last_error = "凭据文件缺少有效 Cookie"
                 self.mark_invalid(last_error)
                 state = "invalid"
-        return LoadedCredential(
+        cred = LoadedCredential(
             mode=mode,
             cookie=cookie,
             state=state,
@@ -368,6 +403,12 @@ class CredentialStore:
             last_error=last_error,
             version=self.version,
         )
+        if cred.state == "valid" and main_stamp is not None:
+            ext_stamps = self._external_stamps(source_path, resolved_yaml) if mode == "external_yaml" else ()
+            self._active_cache = ((self.version, main_stamp, source_path, resolved_yaml, ext_stamps), cred)
+        else:
+            self._active_cache = None
+        return cred
 
     def save_verified(
         self,

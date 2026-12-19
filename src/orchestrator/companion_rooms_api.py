@@ -10,6 +10,7 @@ from fastapi import APIRouter, Path, Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from src.companion.reader import ALL_EVENT_TYPES, CompanionRoomReader
+from src.companion.visitor_index import list_visitor_appearances, search_visitors
 from src.orchestrator.storage import ControlError
 
 
@@ -38,6 +39,37 @@ class SummaryQuery(_StrictQuery):
 class VisitorQuery(_StrictQuery):
     limit: int = Field(default=50, ge=1, le=100)
     offset: int = Field(default=0, ge=0)
+
+
+class VisitorSearchQuery(_StrictQuery):
+    q: str = Field(min_length=1, max_length=200)
+    target_id: str | None = Field(default=None, max_length=128)
+    year: int | None = Field(default=None, ge=2000, le=2100)
+    limit: int = Field(default=30, ge=1, le=100)
+    offset: int = Field(default=0, ge=0)
+
+    @model_validator(mode="after")
+    def _strip_q(self) -> "VisitorSearchQuery":
+        if not self.q.strip():
+            raise ValueError("检索关键词不能为空")
+        return self
+
+
+class VisitorAppearancesQuery(_StrictQuery):
+    uid: str | None = Field(default=None, max_length=64)
+    sec_uid: str | None = Field(default=None, max_length=256)
+    user_key: str | None = Field(default=None, max_length=256)
+    target_id: str | None = Field(default=None, max_length=128)
+    year: int | None = Field(default=None, ge=2000, le=2100)
+    limit: int = Field(default=50, ge=1, le=200)
+    offset: int = Field(default=0, ge=0)
+
+    @model_validator(mode="after")
+    def _check_identity(self) -> "VisitorAppearancesQuery":
+        if not any((self.uid and self.uid.strip(), self.sec_uid and self.sec_uid.strip(),
+                    self.user_key and self.user_key.strip())):
+            raise ValueError("uid、sec_uid、user_key 至少需要提供一个")
+        return self
 
 
 class RankQuery(_StrictQuery):
@@ -146,4 +178,39 @@ def install_companion_rooms_api(app, runtime) -> CompanionRoomReader:
         return await asyncio.to_thread(reader.get_ranks, target_id, room_id, source, change_seq=q.change_seq)
 
     app.include_router(router)
+
+    visitors_router = APIRouter(prefix="/api/companion/visitors")
+
+    @visitors_router.get("/search")
+    async def search_cross_session_visitors(request: Request):
+        q = _parse_query(request, VisitorSearchQuery)
+        return await asyncio.to_thread(
+            search_visitors,
+            runtime.config.data_dir,
+            q=q.q,
+            target_id=q.target_id,
+            year=q.year,
+            limit=q.limit,
+            offset=q.offset,
+        )
+
+    @visitors_router.get("/appearances")
+    async def visitor_appearances(request: Request):
+        q = _parse_query(request, VisitorAppearancesQuery)
+        try:
+            return await asyncio.to_thread(
+                list_visitor_appearances,
+                runtime.config.data_dir,
+                uid=q.uid,
+                sec_uid=q.sec_uid,
+                user_key=q.user_key,
+                target_id=q.target_id,
+                year=q.year,
+                limit=q.limit,
+                offset=q.offset,
+            )
+        except ValueError as exc:
+            raise ControlError("invalid_parameters", str(exc), 422) from exc
+
+    app.include_router(visitors_router)
     return reader

@@ -33,6 +33,7 @@ const thousandIntervalSec = ref<number>(60)
 const audience34IntervalSec = ref<number>(120)
 const httpMinIntervalSec = ref<number>(1.5)
 const mergeGraceSec = ref<number>(300)
+const saveRawArchive = ref<boolean>(true)
 
 const credMode = ref<'inline' | 'import_yaml' | 'external_yaml'>('inline')
 const cookieInput = ref('')
@@ -61,6 +62,7 @@ function applyResponse(res: CompanionSettingsResponse) {
   audience34IntervalSec.value = res.audience34_interval_sec
   httpMinIntervalSec.value = res.http_min_interval_sec
   mergeGraceSec.value = res.merge_grace_sec
+  saveRawArchive.value = res.save_raw_archive ?? true
   credential.value = res.credential
 }
 
@@ -87,6 +89,7 @@ async function saveConfig() {
       audience34_interval_sec: Number(audience34IntervalSec.value),
       http_min_interval_sec: Number(httpMinIntervalSec.value),
       merge_grace_sec: Number(mergeGraceSec.value),
+      save_raw_archive: Boolean(saveRawArchive.value),
     })
     applyResponse(res)
     ElMessage.success('已保存伴随采集与合场参数')
@@ -283,6 +286,12 @@ watch(
           </el-form-item>
         </div>
         <p class="muted">{{ graceHint }}</p>
+        <el-form-item label="原始报文留存（伴随数据/raw/）">
+          <el-switch v-model="saveRawArchive" active-text="留存压缩原始报文（用于后续补提点赞或新字段）" />
+        </el-form-item>
+        <p class="muted">
+          仅留存下行 WebSocket 原始帧与上榜人员变化时的榜单 HTTP 响应体，按轮次编号只读压缩，绝不保存任何 Cookie、请求头或签名地址。
+        </p>
         <el-button native-type="submit" type="primary" size="small" :loading="savingSettings">
           保存参数
         </el-button>

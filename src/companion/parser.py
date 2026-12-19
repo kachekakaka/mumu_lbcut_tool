@@ -213,12 +213,38 @@ def _milestone(common, anchor_uid):
     return user, number
 
 
-def _platform_time(payload: bytes, method: str) -> tuple[int | None, str | None]:
-    common = first_bytes(payload, 1)
-    raw = first_varint(common, 4) if common is not None else None
+def _index_wire_fields(data: bytes | None) -> tuple[dict[int, int], dict[int, bytes]]:
+    """单遍扫描 Protobuf wire 字段，记录各字段号首次出现的 varint 与 length-delimited 字节。"""
+    if not data:
+        return {}, {}
+    varints: dict[int, int] = {}
+    blobs: dict[int, bytes] = {}
+    for f in parse_wire_fields(data):
+        if f.wire_type == 0 and f.number not in varints:
+            varints[f.number] = int(f.value)
+        elif f.wire_type == 2 and f.number not in blobs:
+            blobs[f.number] = bytes(f.value)
+    return varints, blobs
+
+
+def _indexed_num(indexed: tuple[dict[int, int], dict[int, bytes]], field_number: int) -> int | None:
+    varints, blobs = indexed
+    val = varints.get(field_number)
+    if val is not None:
+        return val
+    text = _text(blobs.get(field_number))
+    return int(text) if text and text.isascii() and text.isdecimal() else None
+
+
+def _platform_time_indexed(
+    payload_idx: tuple[dict[int, int], dict[int, bytes]],
+    common_idx: tuple[dict[int, int], dict[int, bytes]],
+    method: str,
+) -> tuple[int | None, str | None]:
+    raw = common_idx[0].get(4)
     unit: str | None = "ms" if raw is not None else None
     if method == "WebcastChatMessage" and raw in (None, 0):
-        event_time = first_varint(payload, 15)
+        event_time = payload_idx[0].get(15)
         if event_time is not None:
             raw = event_time
             unit = "s" if 946684800 <= raw < 4102444800 else "unknown"
@@ -249,11 +275,16 @@ def parse_webcast_message(
         decoded = cls()
         decoded.ParseFromString(payload)
 
+    # T93：单遍扫描 payload 与 common 的 wire 字段并复用，避免同一消息重复扫描 7～20 次。
+    payload_idx = _index_wire_fields(payload)
+    p_blobs = payload_idx[1]
+    common = p_blobs.get(1)
+    common_idx = _index_wire_fields(common)
+
     msg_id_val = getattr(raw_message, "msg_id", 0)
     message_id = str(msg_id_val) if isinstance(msg_id_val, int) and not isinstance(msg_id_val, bool) and msg_id_val > 0 else None
-    ptime, punit = _platform_time(payload, method)
-    common = first_bytes(payload, 1)
-    msg_room = first_varint(common, 3) if common is not None else None
+    ptime, punit = _platform_time_indexed(payload_idx, common_idx, method)
+    msg_room = common_idx[0].get(3)
     effective_room = str(msg_room) if msg_room else room_id
 
     sender: dict[str, Any] | None = None
@@ -268,10 +299,10 @@ def parse_webcast_message(
         detail = {"milestone_no": number}
         content = f"本场千钻达标 · No.{number}"
     elif method == "WebcastChatMessage":
-        sender = _extract_user(decoded.user, first_bytes(payload, 2), anchor_uid)
+        sender = _extract_user(decoded.user, p_blobs.get(2), anchor_uid)
         content = str(decoded.content)
     elif method == "WebcastEmojiChatMessage":
-        sender = _extract_user(decoded.user, first_bytes(payload, 2), anchor_uid)
+        sender = _extract_user(decoded.user, p_blobs.get(2), anchor_uid)
         text = str(decoded.default_content or "")
         if not text and decoded.emoji_content.default_pattern:
             pieces = decoded.emoji_content.pieces
@@ -286,65 +317,67 @@ def parse_webcast_message(
         content = text or "[表情]"
         detail = {"emoji_id": str(decoded.emoji_id) if decoded.emoji_id else None}
     elif method == "WebcastGiftMessage":
-        sender = _extract_user(decoded.user, first_bytes(payload, 7), anchor_uid)
-        recipient = _extract_user(decoded.to_user, first_bytes(payload, 8), anchor_uid) if first_bytes(payload, 8) is not None else None
-        gift_wire = first_bytes(payload, 15)
+        sender = _extract_user(decoded.user, p_blobs.get(7), anchor_uid)
+        to_user_wire = p_blobs.get(8)
+        recipient = _extract_user(decoded.to_user, to_user_wire, anchor_uid) if to_user_wire is not None else None
+        gift_idx = _index_wire_fields(p_blobs.get(15))
         gift_name = str(decoded.gift.name) or None
         content = gift_name
         detail = {
-            "gift_id": _numeric_value(payload, 2),
+            "gift_id": _indexed_num(payload_idx, 2),
             "gift_name": gift_name,
-            "diamond_count": _numeric_value(gift_wire, 12),
-            "gift_type": _numeric_value(gift_wire, 11),
-            "group_id": _numeric_value(payload, 11),
-            "group_count": _numeric_value(payload, 4),
-            "repeat_count": _numeric_value(payload, 5),
-            "combo_count": _numeric_value(payload, 6),
-            "total_count": _numeric_value(payload, 29),
-            "repeat_end": val if (val := _numeric_value(payload, 9)) is not None else int(decoded.repeat_end),
+            "diamond_count": _indexed_num(gift_idx, 12),
+            "gift_type": _indexed_num(gift_idx, 11),
+            "group_id": _indexed_num(payload_idx, 11),
+            "group_count": _indexed_num(payload_idx, 4),
+            "repeat_count": _indexed_num(payload_idx, 5),
+            "combo_count": _indexed_num(payload_idx, 6),
+            "total_count": _indexed_num(payload_idx, 29),
+            "repeat_end": val if (val := _indexed_num(payload_idx, 9)) is not None else int(decoded.repeat_end),
         }
     elif method == "WebcastLightGiftMessage":
-        gift_info_wire = first_bytes(payload, 7)
-        gift_struct_wire = first_bytes(payload, 13)
+        gift_info_wire = p_blobs.get(7)
+        gift_struct_wire = p_blobs.get(13)
+        gift_struct_idx = _index_wire_fields(gift_struct_wire)
         gift_name = str(decoded.gift_struct.name) or None
         content = gift_name
         gift_id = (
             int(decoded.gift_info.gift_id)
             if gift_info_wire is not None and decoded.gift_info.gift_id
-            else _numeric_value(gift_struct_wire, 5)
+            else _indexed_num(gift_struct_idx, 5)
         )
-        diamond_count = _numeric_value(gift_struct_wire, 12)
+        diamond_count = _indexed_num(gift_struct_idx, 12)
         if diamond_count is None and gift_struct_wire is not None and decoded.gift_struct.diamond_count:
             diamond_count = int(decoded.gift_struct.diamond_count)
         detail = {
             "gift_id": gift_id,
             "gift_name": gift_name,
             "diamond_count": diamond_count,
-            "group_count": _numeric_value(payload, 2),
-            "repeat_count": _numeric_value(payload, 3),
-            "combo_count": _numeric_value(payload, 4),
-            "to_user_id": str(val) if (val := _numeric_value(payload, 5)) is not None else None,
-            "count": _numeric_value(payload, 10),
+            "group_count": _indexed_num(payload_idx, 2),
+            "repeat_count": _indexed_num(payload_idx, 3),
+            "combo_count": _indexed_num(payload_idx, 4),
+            "to_user_id": str(val) if (val := _indexed_num(payload_idx, 5)) is not None else None,
+            "count": _indexed_num(payload_idx, 10),
             "sender_unavailable": True,
         }
     elif method == "WebcastMemberMessage":
-        sender = _extract_user(decoded.user, first_bytes(payload, 2), anchor_uid)
-        action = _numeric_value(payload, 10)
+        sender = _extract_user(decoded.user, p_blobs.get(2), anchor_uid)
+        action = _indexed_num(payload_idx, 10)
         content = "来了" if action == 1 else (str(decoded.action_description) or None)
         detail = {
             "action": action,
-            "enter_type": _numeric_value(payload, 9),
-            "member_count": _numeric_value(payload, 3),
+            "enter_type": _indexed_num(payload_idx, 9),
+            "member_count": _indexed_num(payload_idx, 3),
         }
     elif method == "WebcastSocialMessage":
-        sender = _extract_user(decoded.user, first_bytes(payload, 2), anchor_uid)
+        sender = _extract_user(decoded.user, p_blobs.get(2), anchor_uid)
         action = int(decoded.action)
         kind = {1: "follow", 3: "share"}.get(action, "other")
         content = {1: "关注了主播", 3: "分享了直播间"}.get(action, f"社交互动({action})")
         detail = {"action": action, "kind": kind}
     elif method == "WebcastFansclubMessage":
-        sender = _extract_user(decoded.user, first_bytes(payload, 4), anchor_uid)
-        action = _numeric_value(payload, 2)
+        sender = _extract_user(decoded.user, p_blobs.get(4), anchor_uid)
+        action = _indexed_num(payload_idx, 2)
         content = str(decoded.content) or "粉丝团通知"
         detail = {"action": action}
 
@@ -478,34 +511,35 @@ class ParsedRank:
     has_more: bool | None = None
 
 
-def canonical_rank_entries(entries: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
-    """提取用于无哈希精确相等比较的业务关键字段，排除时间戳与头像签名链接噪音。"""
-    result: list[tuple[Any, ...]] = []
+def rank_user_keys(entries: list[dict[str, Any]]) -> frozenset[str]:
+    """提取去重后的上榜人员名单集合（忽略名次、分值文案和在线状态波动）。"""
+    keys: set[str] = set()
     for item in entries:
-        result.append(
-            (
-                item.get("online"),
-                item.get("rank"),
-                item.get("uid"),
-                item.get("sec_uid"),
-                item.get("webcast_uid"),
-                item.get("nickname"),
-                bool(item.get("hidden", False)),
-                item.get("mystery_man"),
-                item.get("score"),
-                item.get("exactly_score"),
-                item.get("score_description"),
-                item.get("gap_description"),
-            )
-        )
-    return result
+        if not isinstance(item, dict):
+            continue
+        uid = _clean_id(item.get("uid"))
+        if uid:
+            keys.add(f"uid:{uid}")
+            continue
+        sec_uid = _clean_id(item.get("sec_uid"))
+        if sec_uid:
+            keys.add(f"sec:{sec_uid}")
+            continue
+        wuid = _clean_id(item.get("webcast_uid"))
+        if wuid:
+            keys.add(f"wuid:{wuid}")
+            continue
+        nick = _scalar_str(item.get("nickname"))
+        if nick:
+            keys.add(f"nick:{nick}")
+    return frozenset(keys)
 
 
 def rank_entries_changed(previous: list[dict[str, Any]] | None, current: list[dict[str, Any]]) -> bool:
-    """严格结构相等比对，不使用 SHA-256 或任何哈希摘要。"""
+    """仅看去重后的上榜人员名单集合是否变化（含 1 进 1 出换人），不使用任何哈希摘要。"""
     if previous is None:
         return True
-    return canonical_rank_entries(previous) != canonical_rank_entries(current)
+    return rank_user_keys(previous) != rank_user_keys(current)
 
 
 def _decode_rank_json(body: bytes) -> dict[str, Any]:

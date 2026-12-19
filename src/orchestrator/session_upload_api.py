@@ -42,6 +42,7 @@ class BaiduSettings(DTO):
     parent: str | None = Field(default=None, max_length=4096)
     confirmed: bool = False
     include_companion: bool = True
+    include_companion_raw: bool = True
     include_origin_stream: bool = True
 
 
@@ -186,7 +187,9 @@ def install_session_uploads(router, uploads, baidu):
                 dict(id=body.account_id, remote_user_id=body.remote_user_id), automatic=False)
             account.pop("default_directory", None)
             binding = dict(deployment=body.deployment, account=account, parent=parent,
-                           include_companion=body.include_companion, include_origin_stream=body.include_origin_stream)
+                           include_companion=body.include_companion,
+                           include_companion_raw=bool(body.include_companion and body.include_companion_raw),
+                           include_origin_stream=body.include_origin_stream)
             await asyncio.to_thread(uploads.expected_deployment, body.deployment)
         uploads.require_writable()
         return await asyncio.to_thread(

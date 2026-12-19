@@ -206,10 +206,11 @@ async def test_real_archive_to_full_receipt_and_cleanup(case, valid_media, inclu
     assert sources[0] == "001.mp4" and len(sources) == (9 if include else 1)
     if include:
         assert {Path(p).name for p in sources[1:]} == set(evidence.ATOMIC + evidence.APPEND)
+        assert not (path.parent / "伴随数据").exists()
         for rel in sources[1:]:
             dest = c.folder / rel
-            assert rel.startswith("网盘交付/" + row["work_id"] + "/伴随数据/")
-            assert dest.samefile(c.archive / dest.name) == (dest.name in evidence.ATOMIC)
+            assert rel.startswith("伴随数据/")
+            assert dest.samefile(c.archive / dest.name)
             assert dest.read_bytes() == originals[c.archive / dest.name]
         assert all("网盘交付" not in f["relative_path"] for f in manifest["upload_units"][0]["files"])
     await advance(c, "tracking")
@@ -222,7 +223,7 @@ async def test_real_archive_to_full_receipt_and_cleanup(case, valid_media, inclu
     assert c.sim.calls == ["/submissions/status"]
     await advance(c, "succeeded")
     assert c.store.row("SELECT 1 FROM baidu_snapshots") is None
-    assert path.exists() and all(not (c.folder / p).exists() for p in sources[1:])
+    assert not path.exists() and not (c.folder / "网盘交付").exists()
     assert all(p.read_bytes() == data for p, data in originals.items())
     assert len(c.sim.posts) == 1
 
@@ -253,7 +254,9 @@ async def test_ready_account_revision_and_offline_disable(case):
         assert (await client.post(p, json=body)).status_code == 409
         c.sim.account.update(availability="ready", block_reasons=[])
         saved = (await client.post(p, json=body)).json()
-        assert saved == dict(enabled=True, revision=1, saved=dict(BIND, include_companion=True), preview=initial["preview"])
+        assert saved == dict(enabled=True, revision=1,
+                             saved=dict(BIND, include_companion=True, include_companion_raw=True),
+                             preview=initial["preview"])
         assert (await client.post(p, json=body)).status_code == 409
         c.sim.header.clear()
         offline = (await client.get(p)).json()
@@ -334,7 +337,7 @@ async def test_review_page_embedded_batch_and_delayed_close_rechecks_reposts(cas
         items = (await client.get(c.route + "?review=true")).json()["items"]
         assert len(items) == 1 and not c.sim.calls
         cloud = items[0]["baidu"]
-        assert 0 < cloud["copied"] < cloud["logical"] and cloud["can_close"] and len(cloud["issues"]) == 1
+        assert cloud["copied"] == 0 and cloud["logical"] > 0 and cloud["can_close"] and len(cloud["issues"]) == 1
         assert "binding" not in cloud and "proof" not in cloud
         panel = "/api/uploads/panel?page=batches"
         for suffix in ("", "&batch_id="+batch+"&compact=true", "&batch_id="+batch+"&task_id="+batch):
@@ -501,40 +504,27 @@ async def test_split_before_first_clip_and_never_retroactive(case, valid_media):
 
 
 @pytest.mark.asyncio
-async def test_snapshot_fallback_stop_reuse_and_cleanup_identity(case, valid_media, monkeypatch):
+async def test_snapshot_space_stop_reuse_and_cleanup(case, valid_media, monkeypatch):
     c = case
     record(c, valid_media, include=True, capture_data=True)
-    def unsupported(*args):
-        raise OSError(errno.ENOTSUP, "不支持链接")
-    monkeypatch.setattr(os, "link", unsupported)
     with monkeypatch.context() as patch:
         patch.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(free=0))
         assert "空间" in (await advance(c, "waiting"))["reason"]
     c.now += 15
-    copied = []
-    original = snapshots.copy_file
-    def interrupt(*args):
-        copied.append(args[3].name)
-        if len(copied) == 2:
-            c.stop.set()
-        return original(*args)
-    monkeypatch.setattr(snapshots, "copy_file", interrupt)
+    c.stop.set()
     await advance(c, "waiting")
-    snap = c.store.row("SELECT * FROM baidu_snapshots")
-    assert list(json.loads(snap["entries"])) == ["meta.json"]
-    assert snap["logical"] == snap["copied"] > 0
     c.now += 30
     c.stop.clear()
     row = await advance(c, "prepared")
-    assert copied.count("meta.json") == 1
-    folder = Path(json.loads(row["request"])["manifest_path"]).parent
-    other = folder / "伴随数据" / "messages.jsonl"
-    replacement = folder / "replacement"
-    replacement.write_bytes(b"other")
-    replacement.replace(other)
+    manifest = Path(json.loads(row["request"])["manifest_path"])
+    assert manifest.is_file() and not (manifest.parent / "伴随数据").exists()
+    snap = c.store.row("SELECT * FROM baidu_snapshots")
+    assert snap["copied"] == 0 and snap["logical"] > 0
     ledger.save_settings(c.store, c.target, 1, None)
     await advance(c, "cancelled")
-    assert c.store.row("SELECT * FROM baidu_snapshots")["error"] and other.read_bytes() == b"other"
+    assert not manifest.exists() and not (c.folder / "网盘交付").exists()
+    assert not c.store.row("SELECT * FROM baidu_snapshots")
+    assert (c.archive / "messages.jsonl").is_file()
 
 
 @pytest.mark.asyncio
@@ -604,7 +594,7 @@ def test_switches_activate_live_session_and_never_retroactively_on_replay(case, 
 
 
 @pytest.mark.asyncio
-async def test_never_send_after_copy_race_or_shutdown(case, valid_media, monkeypatch):
+async def test_never_send_while_companion_active_or_file_missing(case, valid_media):
     c = case
     record(c, valid_media, include=True, capture_data=True)
     c.cloud.companion = SimpleNamespace(_runners={c.key: c.runner})
@@ -612,12 +602,10 @@ async def test_never_send_after_copy_race_or_shutdown(case, valid_media, monkeyp
     assert not c.sim.calls
     c.cloud.companion._runners.clear()
     c.now += 15
-    original = snapshots.copy_file
-    def append(*args):
-        original(*args)
-        with args[3].open("ab") as stream:
-            stream.write(b"extra")
-    monkeypatch.setattr(snapshots, "copy_file", append)
+    await advance(c, "prepared")
+    # 跳过短窗口复用并删除原档，发单前 verify 应拦下而不提交。
+    c.now += 60
+    (c.archive / "messages.jsonl").unlink()
     assert "变化" in (await advance(c, "review"))["reason"]
     assert not c.sim.posts
 
@@ -676,26 +664,18 @@ async def test_sent_then_reopen_never_reposts_and_ignores_late_account_errors(ca
 
 
 @pytest.mark.asyncio
-async def test_replaced_archive_and_directory_reparse_are_refused(case, valid_media, monkeypatch):
+async def test_zero_copy_allows_meta_rewrite_and_checks_manifest_before_send(case, valid_media):
     c = case
     record(c, valid_media, include=True, capture_data=True)
-    original = Path.lstat
-    def reparse(path):
-        info = original(path)
-        if path == c.archive:
-            return SimpleNamespace(st_mode=info.st_mode, st_file_attributes=0x400)
-        return info
-    with monkeypatch.context() as patch:
-        patch.setattr(Path, "lstat", reparse)
-        with pytest.raises(BridgeError, match="重解析点"):
-            evidence.inspect(c.store, c.row(), c.now)
     await advance(c, "prepared")
+    # ADR 0032：不做 inode/mtime 防篡改拦截，等价重写 meta.json 不再误拦。
     new = c.folder / "new"
     path = c.archive / "meta.json"
     shutil.copy2(path, new)
     new.replace(path)
-    assert "变化" in (await advance(c, "review"))["reason"]
-    assert not c.sim.posts
+    c.now += 60
+    await advance(c, "tracking")
+    assert len(c.sim.posts) == 1
 
 
 @pytest.mark.asyncio
@@ -728,7 +708,7 @@ async def test_release_rejected_only_after_second_lookup(case, valid_media, fail
     record(c, valid_media, include=True, capture_data=True)
     prepared = await advance(c, "prepared")
     manifest = Path(json.loads(prepared["request"])["manifest_path"])
-    copy = manifest.parent / "伴随数据" / "messages.jsonl"
+    assert not (manifest.parent / "伴随数据").exists()
     if failure in ("rejected", "work_id_mismatch"):
         c.sim.rejection = "invalid_manifest" if failure == "rejected" else failure
     else:
@@ -742,23 +722,23 @@ async def test_release_rejected_only_after_second_lookup(case, valid_media, fail
     assert row["request_key"] and row["due"] is None and not row["receipt"]
     snap = c.store.row("SELECT * FROM baidu_snapshots")
     if failure == "work_id_mismatch":
-        assert snap["cleanup_at"] is None and copy.exists()
+        assert snap["cleanup_at"] is None and manifest.exists()
         return
-    assert snap["cleanup_at"] == 0 and copy.exists()
+    assert snap["cleanup_at"] == 0 and manifest.exists()
     c.sim.header.clear()
     await advance(c, "review")
-    assert c.store.row("SELECT error FROM baidu_snapshots")["error"] and copy.exists()
+    assert c.store.row("SELECT error FROM baidu_snapshots")["error"] and manifest.exists()
     c.sim.header[DEPLOYMENT_HEADER] = DEPLOYMENT
     c.now += 15
     if failure == "late_receipt":
         c.sim.accepted = late
         await advance(c, "tracking")
-        assert copy.exists() and c.store.row("SELECT cleanup_at FROM baidu_snapshots")["cleanup_at"] is None
+        assert manifest.exists() and c.store.row("SELECT cleanup_at FROM baidu_snapshots")["cleanup_at"] is None
     else:
         await advance(c, "review")
-        assert not copy.exists() and not c.store.row("SELECT * FROM baidu_snapshots")
+        assert not manifest.exists() and not c.store.row("SELECT * FROM baidu_snapshots")
     assert c.sim.calls[-1] == "/submissions/result" and len(c.sim.posts) == 1
-    assert c.row()["request_key"] == row["request_key"] and manifest.exists()
+    assert c.row()["request_key"] == row["request_key"]
     assert (c.archive / "messages.jsonl").is_file()
 
 

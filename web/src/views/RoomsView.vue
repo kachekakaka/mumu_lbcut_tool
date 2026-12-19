@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
+import { api } from '../api'
 import {
   roomsApi,
   type CompanionEventType,
@@ -29,9 +30,11 @@ import {
   fmtSegmentOffset,
   fmtShortMinute,
   fmtUserDisplay,
+  stableHistoryKey,
 } from '../rooms/formatting'
 import RoomRankPanel, { type RankPanelTab } from '../components/RoomRankPanel.vue'
 import RoomTrendChart from '../components/RoomTrendChart.vue'
+import VisitorSearchDrawer, { type TargetOption } from '../components/VisitorSearchDrawer.vue'
 
 type FeedPreset = 'highlights' | 'chat' | 'gifts' | 'all' | 'custom'
 
@@ -42,6 +45,11 @@ const isLocal = computed(() => onLocalConsole())
 
 // 场次切换抽屉状态
 const drawerOpen = ref(false)
+// 跨场搜观众抽屉状态（T95）
+const visitorDrawerOpen = ref(false)
+const visitorDrawerUser = ref<{ userKey: string; label: string } | null>(null)
+const targetOptions = ref<TargetOption[]>([])
+let targetsLoaded = false
 const listQuery = ref('')
 const liveOnly = ref(false)
 const targetFilter = computed(() => {
@@ -182,7 +190,12 @@ async function loadRoomList(selectDefault = false): Promise<boolean> {
   }
 }
 
-function selectRoom(targetId: string, roomId: string, pushRoute = true) {
+function selectRoom(
+  targetId: string,
+  roomId: string,
+  pushRoute = true,
+  initialSelectedUser: { userKey: string; label: string } | null = null,
+) {
   const changed = selectedTargetId.value !== targetId || selectedRoomId.value !== roomId
   selectedTargetId.value = targetId
   selectedRoomId.value = roomId
@@ -198,10 +211,13 @@ function selectRoom(targetId: string, roomId: string, pushRoute = true) {
     rankData.value = null
     selectedRankSeq.value = null
     timeWindow.value = null
-    selectedUser.value = null
+    selectedUser.value = initialSelectedUser
     msgPage.value = 1
     msgOrder.value = 'desc'
     selectedTypes.value = [...DEFAULT_MESSAGE_TYPES]
+  } else if (initialSelectedUser) {
+    selectedUser.value = initialSelectedUser
+    msgPage.value = 1
   }
   if (pushRoute) {
     const nextPath = `/rooms/${encodeURIComponent(targetId)}/${encodeURIComponent(roomId)}`
@@ -405,6 +421,35 @@ function clearUserFilter() {
   void loadMessages()
 }
 
+async function ensureTargetOptions() {
+  if (targetsLoaded) return
+  targetsLoaded = true
+  try {
+    const res = await api.targets({ limit: 200 })
+    targetOptions.value = res.items.map((t) => ({ id: t.id, nickname: t.nickname, raw: t.raw }))
+  } catch {
+    targetsLoaded = false
+  }
+}
+
+function openCrossSessionSearch() {
+  visitorDrawerUser.value = null
+  visitorDrawerOpen.value = true
+  void ensureTargetOptions()
+}
+
+function openVisitorHistory(payload: { userKey: string; label: string }) {
+  visitorDrawerUser.value = payload
+  visitorDrawerOpen.value = true
+  void ensureTargetOptions()
+}
+
+function handleJumpFromVisitor(payload: { targetId: string; roomId: string; userKey: string; label: string }) {
+  visitorDrawerOpen.value = false
+  if (mobile.value) mobileSectionTab.value = 'feed'
+  selectRoom(payload.targetId, payload.roomId, true, { userKey: payload.userKey, label: payload.label })
+}
+
 function clearTargetFilter() {
   void router.push({ path: '/rooms' })
 }
@@ -534,6 +579,9 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="wb-topbar-actions">
+        <el-button size="small" type="primary" plain @click="openCrossSessionSearch">
+          跨场搜观众
+        </el-button>
         <el-button
           v-if="needsPolling"
           size="small"
@@ -788,6 +836,15 @@ onBeforeUnmount(() => {
               <el-tag v-if="selectedUser" type="primary" closable size="small" @close="clearUserFilter">
                 仅看观众：{{ selectedUser.label }}（全类型）
               </el-tag>
+              <el-button
+                v-if="selectedUser && stableHistoryKey(null, selectedUser.userKey)"
+                size="small"
+                link
+                type="primary"
+                @click="openVisitorHistory({ userKey: stableHistoryKey(null, selectedUser.userKey)!, label: selectedUser.label })"
+              >
+                查 TA 历史场次
+              </el-button>
             </div>
           </div>
 
@@ -810,6 +867,15 @@ onBeforeUnmount(() => {
                   <span v-else class="danmu-user muted">
                     {{ row.event_type === 'light_gift' ? '轻量礼物' : fmtUserDisplay(row.sender) }}
                   </span>
+                  <button
+                    v-if="stableHistoryKey(row.sender, row.user_key)"
+                    type="button"
+                    class="danmu-history-btn"
+                    title="查看该观众历史出场记录"
+                    @click.stop="openVisitorHistory({ userKey: stableHistoryKey(row.sender, row.user_key)!, label: fmtUserDisplay(row.sender) })"
+                  >
+                    历史
+                  </button>
                   <small v-if="fmtLevels(row.sender)" class="muted">{{ fmtLevels(row.sender) }}</small>
                   <span v-if="row.recipient" class="danmu-user"> → {{ fmtUserDisplay(row.recipient) }} {{ fmtLevels(row.recipient) }}</span>
                   <span class="danmu-sep">{{ row.gift_summary ? '送出' : '：' }}</span>
@@ -856,6 +922,7 @@ onBeforeUnmount(() => {
           @visitor-page="loadVisitors"
           @select-seq="selectedRankSeq = $event"
           @select-user="handleSelectUser"
+          @lookup-history="openVisitorHistory"
         />
       </section>
     </template>
@@ -912,5 +979,31 @@ onBeforeUnmount(() => {
           @current-change="switchPage" />
       </div>
     </el-drawer>
+
+    <!-- 跨场搜观众与历史出场抽屉（T95） -->
+    <VisitorSearchDrawer
+      v-model="visitorDrawerOpen"
+      :targets="targetOptions"
+      :initial-user="visitorDrawerUser"
+      :mobile="mobile"
+      @jump="handleJumpFromVisitor"
+    />
   </div>
 </template>
+
+<style scoped>
+.danmu-history-btn {
+  margin-left: 4px;
+  padding: 0 5px;
+  font-size: 11px;
+  line-height: 1.4;
+  border: 1px solid var(--el-border-color);
+  border-radius: 4px;
+  background: var(--el-fill-color-light);
+  color: var(--el-color-primary);
+  cursor: pointer;
+}
+.danmu-history-btn:hover {
+  border-color: var(--el-color-primary);
+}
+</style>

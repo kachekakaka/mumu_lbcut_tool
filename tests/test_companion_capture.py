@@ -62,7 +62,9 @@ def test_rank_mystery_enum_and_explicit_privacy(value, hidden, raw):
     assert [e["hidden"] for e in entries] == [hidden, True, True]
     assert all(e["mystery_man"] == raw for e in entries)
     assert all(e[field] is None for e in entries for field in ("uid", "sec_uid", "webcast_uid"))
-    assert rank_entries_changed(entries, [dict(entries[0], mystery_man=4), *entries[1:]])
+    # ADR 0032：榜单变更仅看去重后的人员名单集合，无有效标识且仅 mystery_man 枚举变动不触发快照变更
+    assert not rank_entries_changed(entries, [dict(entries[0], mystery_man=4), *entries[1:]])
+    assert rank_entries_changed(entries, [dict(entries[0], uid="900999"), *entries[1:]])
 
 
 def test_thousand_ignores_placeholder_accounts():
@@ -1098,16 +1100,26 @@ def test_quickjs_signature_and_own_room_descriptor_patch():
 def test_rank_parser_ignores_timestamp_and_avatar_noise_without_hashing(tmp_path):
     first = parse_thousand_rank(_thousand_json(score="1200", avatar_sig="sig-1"), observed_at=1000.0)
     second = parse_thousand_rank(_thousand_json(score="1200", avatar_sig="sig-2"), observed_at=1060.0)
-    third = parse_thousand_rank(_thousand_json(score="1500", avatar_sig="sig-2"), observed_at=1120.0)
+    third_same_users = parse_thousand_rank(_thousand_json(score="1500", avatar_sig="sig-2"), observed_at=1120.0)
+    fourth_new_user = parse_thousand_rank(
+        json.dumps({"status_code": 0, "data": {"stalls": [{"online": True, "seats": [{"rank": "1", "score": "1500", "user_info": {"user_id": "999001", "nick_name": "新上榜"}}]}]}}).encode("utf-8"),
+        observed_at=1180.0,
+    )
     assert not rank_entries_changed(first.entries, second.entries)
-    assert rank_entries_changed(second.entries, third.entries)
+    assert not rank_entries_changed(second.entries, third_same_users.entries)
+    assert rank_entries_changed(second.entries, fourth_new_user.entries)
     assert first.groups == [{"index": 0, "online": True, "count": 1}, {"index": 1, "online": False, "count": 1}]
 
     a1 = parse_audience34_rank(_audience34_json(score="800", avatar_sig="x1"), observed_at=1000.0)
     a2 = parse_audience34_rank(_audience34_json(score="800", avatar_sig="x2"), observed_at=1120.0)
-    a3 = parse_audience34_rank(_audience34_json(score="900", avatar_sig="x2"), observed_at=1240.0)
+    a3_same_users = parse_audience34_rank(_audience34_json(score="900", avatar_sig="x2"), observed_at=1240.0)
+    a4_new_user = parse_audience34_rank(
+        json.dumps({"status_code": 0, "data": {"total": "21", "has_more": False, "ranks": [{"rank": "1", "score": "900", "user": {"id_str": "999002", "nickname": "新人34"}}]}}).encode("utf-8"),
+        observed_at=1300.0,
+    )
     assert not rank_entries_changed(a1.entries, a2.entries)
-    assert rank_entries_changed(a2.entries, a3.entries)
+    assert not rank_entries_changed(a2.entries, a3_same_users.entries)
+    assert rank_entries_changed(a2.entries, a4_new_user.entries)
     assert a1.platform_total == "20" and a1.has_more is False
 
     # 下播后补拉返回空列表时保留下播前最后一次非空有效快照，不覆盖为空。

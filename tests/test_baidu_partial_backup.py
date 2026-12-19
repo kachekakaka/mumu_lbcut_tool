@@ -213,27 +213,25 @@ async def test_sealed_capture_gaps_keep_all_available_files(case, valid_media, k
     row = await advance(c, "prepared")
     assert expected in row["backup_warning"] and not row["notice"]
     assert len(manifest_names(row)) == 9
-    folder = Path(json.loads(row["request"])["manifest_path"]).parent / "伴随数据"
+    manifest_path = Path(json.loads(row["request"])["manifest_path"])
+    assert not (manifest_path.parent / "伴随数据").exists()
+    manifest = yaml.safe_load(manifest_path.read_bytes())
+    direct_paths = {item["path"] for item in manifest["assets"]["files"]}
     for name in json.loads(row["proof"])["files"]:
-        assert (folder / name).read_bytes() == (c.archive / name).read_bytes()
+        assert f"伴随数据/{name}" in direct_paths and (c.archive / name).is_file()
     await advance(c, "tracking")
     assert len(c.sim.posts) == 1
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("problem", ["missing", "counter", "unsealed", "length", "corrupt", "pending", "confirmed"])
+@pytest.mark.parametrize("problem", ["missing", "unsealed", "corrupt", "pending", "confirmed"])
 async def test_archive_local_fault_excludes_entire_set_with_independent_warning(case, valid_media, problem):
     c = case
     record(c, valid_media, include=True, capture_data=True)
     if problem == "missing":
         (c.archive / "messages.jsonl").unlink()
-    elif problem == "counter":
-        update_meta(c, message_count=8)
     elif problem == "unsealed":
         update_meta(c, visitors_sealed=False)
-    elif problem == "length":
-        with (c.archive / "messages.jsonl").open("ab") as out:
-            out.write(b"changed length")
     elif problem == "corrupt":
         (c.archive / "meta.json").write_bytes(b"{")
     elif problem == "pending":
@@ -251,16 +249,12 @@ async def test_archive_local_fault_excludes_entire_set_with_independent_warning(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("problem", ["replacement", "generation", "uid", "foreign", "restart", "yield", "playlist",
+@pytest.mark.parametrize("problem", ["generation", "uid", "foreign", "restart", "yield", "playlist",
                                      "time", "no_recovery", "identity_fault", "no_cover"])
 async def test_conflicting_companion_blocks_when_selected_and_is_skipped_when_unselected(case, valid_media, problem):
     c = case
     record(c, valid_media, include=True, capture_data=True)
-    if problem == "replacement":
-        replacement = c.archive / "replacement"
-        shutil.copy2(c.archive / "messages.jsonl", replacement)
-        replacement.replace(c.archive / "messages.jsonl")
-    elif problem == "generation":
+    if problem == "generation":
         update_meta(c, visitor_generation=uuid4().hex)
     elif problem == "uid":
         update_meta(c, anchor_uid="other")

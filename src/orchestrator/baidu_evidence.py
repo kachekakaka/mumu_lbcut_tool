@@ -9,6 +9,7 @@ import stat
 from datetime import datetime, timezone, timedelta
 
 from src.companion.archive_writer import COMPANION_SUBDIR, META_FILE
+from src.companion.raw_archive import RAW_SUBDIR
 from src.companion.visitor_archive import SOURCES, LATEST
 from src.companion.visitors import MILESTONES, VISITORS
 
@@ -19,8 +20,6 @@ from .upload_platform import BridgeError
 
 APPEND = (*SOURCES, MILESTONES)
 ATOMIC = (META_FILE, *LATEST, VISITORS)
-MAX_FILES = 1000
-MAX_BYTES = 1024**3
 
 
 def require(value, message):
@@ -39,11 +38,8 @@ def waiting(message, retry_at=None):
 
 
 def checked(path, directory=False):
-    info = path.lstat()
-    require(not stat.S_ISLNK(info.st_mode)
-            and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-            and (stat.S_ISDIR if directory else stat.S_ISREG)(info.st_mode),
-            "目录或文件已被替换或包含重解析点")
+    info = path.stat()
+    require((stat.S_ISDIR if directory else stat.S_ISREG)(info.st_mode), "路径类型与预期不符")
     return info
 
 
@@ -52,9 +48,7 @@ def local_root(root):
             "录像路径必须在本机正式目录内")
     if os.name == "nt":
         require(ctypes.windll.kernel32.GetDriveTypeW(str(root.anchor)) != 4, "网盘自动上传不能使用网络盘")
-    for parent in (*reversed(root.parents), root):
-        checked(parent, directory=True)
-    require(root.resolve(strict=True) == root, "正式目录已变化")
+    checked(root, directory=True)
 
 
 def identity(info):
@@ -194,35 +188,44 @@ def _check_playlist(db, key, info, meta):
             require(entry.get("position_unavailable_reason"), "伴随片单未标记待核对原件")
 
 
-def _sealed_files(directory, before, row, meta):
-    sources = meta.get("visitor_sources")
-    if not isinstance(sources, dict):
-        sources = {}
-    require(set(sources) <= set(SOURCES + LATEST), "游客档案存在未知来源")
-    files = {META_FILE: before}
+def _sealed_files(directory, row, meta, *, include_raw=True):
+    """ADR 0032：不做 4 元指纹防篡改拦截，仅核实封口后直接收集存在且非空的业务伴随与原始报文。"""
     complete = (meta.get("visitors_sealed") is True and meta.get("visitor_pending") is False
-                and meta.get("visitor_incomplete") is False and not row["fault"]
-                and all(meta.get(k) == row[k] for k in ("message_count", "thousand_changes", "audience34_changes")))
-    counters = ("message_count", "thousand_changes", "audience34_changes", "thousand_checks",
-                "audience34_checks", "milestone_count", "visitor_count")
-    for name, counter in zip(SOURCES + LATEST + (MILESTONES, VISITORS), counters, strict=True):
-        count = meta.get(counter)
-        actual = source_id(directory / name)
-        stamp = actual[1:] if actual else [0, 0, 0]
-        expected = sources.get(name, [0, 0, 0])
-        if name == MILESTONES:
-            expected = meta.get("milestone_stamp")
-            complete &= meta.get("milestone_length") == stamp[1]
-        if name == VISITORS:
-            expected = meta.get("visitor_stamp")
-            complete &= actual is not None
-        if actual:
-            require(isinstance(expected, list) and len(expected) == 3 and expected[0] == stamp[0],
-                    "伴随文件身份已变化或存在外来文件")
-        complete &= type(count) is int and count >= 0 and expected == stamp and bool(count) == bool(stamp[1])
-        if count and actual:
-            files[name] = actual
-    return files if complete else {}
+                and meta.get("visitor_incomplete") is False and not row["fault"])
+    if not complete:
+        return {}, {}
+    files = {}
+    for name in (META_FILE, *SOURCES, *LATEST, MILESTONES, VISITORS):
+        path = directory / name
+        try:
+            info = checked(path)
+        except FileNotFoundError:
+            continue
+        if info.st_size > 0:
+            files[name] = int(info.st_size)
+    if META_FILE not in files:
+        return {}, {}
+    # 最小存在性核实：摘要记录有互动或已封口游客，但对应原档被删失时，不静默漏传。
+    if int(meta.get("message_count") or 0) > 0 and SOURCES[0] not in files:
+        return {}, {}
+    if not (directory / VISITORS).is_file():
+        return {}, {}
+    if int(meta.get("visitor_count") or 0) > 0 and VISITORS not in files:
+        return {}, {}
+    raw_files = {}
+    if include_raw:
+        raw_dir = directory / RAW_SUBDIR
+        if raw_dir.is_dir():
+            for child in sorted(raw_dir.iterdir(), key=lambda p: p.name):
+                if not child.name.endswith(".gz"):
+                    continue
+                try:
+                    info = checked(child)
+                except OSError:
+                    continue
+                if info.st_size > 0:
+                    raw_files[child.name] = int(info.st_size)
+    return files, raw_files
 
 
 def _capture(info, meta):
@@ -276,47 +279,36 @@ def _rank_warnings(meta, warnings):
     return True
 
 
-def companion_files(db, key, info, root):
+def companion_files(db, key, info, root, *, include_raw=True):
     directory = root / COMPANION_SUBDIR
     row = info["companion"]
     if not row or not row["directory"]:
         require(not any(h["finished"] or h["resumed_at"] for h in info["history"]),
                 "缺少已覆盖的伴随复播记录")
         require(not row or not row["visitor_generation"], "伴随封口目录登记缺失")
-        try:
-            checked(directory, directory=True)
-        except FileNotFoundError:
-            checked(root, directory=True)
-        else:
-            require(source_id(directory / META_FILE) is None, "伴随目录有未登记的摘要")
-        return {}, ["整套伴随未备份，未采集或没有档案"]
+        return {}, {}, ["整套伴随未备份，未采集或没有档案"]
     path = directory / META_FILE
     try:
         checked(directory, directory=True)
-        before = identity(checked(path))
+        checked(path)
+        content = path.read_bytes()
     except FileNotFoundError:
         checked(root, directory=True)
         require(not any(h["finished"] for h in info["history"]), "缺少已覆盖的伴随复播记录")
-        return {}, ["整套伴随未备份，档案缺失"]
-    with path.open("rb") as stream:
-        require(identity(os.fstat(stream.fileno())) == before, "伴随摘要已替换")
-        content = stream.read(min(before[2], 2 * 1024**2) + 1)
-        require(len(content) <= 2 * 1024**2, "伴随摘要超过 2 MiB，请核对")
+        return {}, {}, ["整套伴随未备份，档案缺失"]
     try:
         meta = json.loads(content.decode("utf8"))
-    except (ValueError, RecursionError):
+    except (ValueError, UnicodeError, RecursionError):
         meta = None
-    require(identity(checked(path)) == before, "伴随摘要已换代")
     if not isinstance(meta, dict) or not meta:
         require(not any(h["finished"] for h in info["history"]), "缺少已覆盖的伴随复播记录")
-        return {}, ["整套伴随未备份，摘要损坏"]
+        return {}, {}, ["整套伴随未备份，摘要损坏"]
     warnings = _capture(info, meta)
     _check_playlist(db, key, info, meta)
-    files = _sealed_files(directory, before, row, meta)
-    require(identity(checked(path)) == before, "伴随摘要已换代")
+    files, raw_files = _sealed_files(directory, row, meta, include_raw=include_raw)
     if not files or not _rank_warnings(meta, warnings):
-        return {}, ["整套伴随未备份，" + (row["fault"] or "封口、计数或来源核对不完整")]
-    return files, warnings
+        return {}, {}, ["整套伴随未备份，" + (row["fault"] or "封口、计数或来源核对不完整")]
+    return files, raw_files, warnings
 
 
 def _videos(root, clips, warnings):
@@ -365,12 +357,12 @@ def inspect(store, row, now):
         if info["origin"]:
             warnings.extend(info["origin"]["warnings"])
         if baidu_ledger.includes_companion(row):
-            files, notes = companion_files(db, key, info, root)
+            files, raw_files, notes = companion_files(
+                db, key, info, root, include_raw=baidu_ledger.includes_companion_raw(row)
+            )
             warnings.extend(notes)
         else:
-            files = {}
+            files, raw_files = {}, {}
     require(videos or origin, "未选中合格视频")
-    require(len(files) + len(videos) + len(origin) <= MAX_FILES and sum(v[2] for v in files.values()) <= MAX_BYTES,
-            "网盘交付超过 1,000 个文件或伴随快照超过 1 GiB，请人工核对")
     summary = f"共 {len(warnings)} 项提示，" + "。".join(warnings[:10]) if warnings else None
-    return dict(gate=info, videos=videos, files=files, origin=origin, warnings=warnings, backup_warning=summary)
+    return dict(gate=info, videos=videos, files=files, raw_files=raw_files, origin=origin, warnings=warnings, backup_warning=summary)

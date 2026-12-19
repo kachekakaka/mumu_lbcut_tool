@@ -18,6 +18,13 @@ ORIGIN_ACTIVE_SESSION_SET = frozenset(("queued", "recording", "finalizing"))
 ORIGIN_ACTIVE_VOLUME_SET = frozenset(("preparing", "deferred_space", "retry_io"))
 COMPANION_ACTIVE_SET = frozenset(("connecting", "collecting", "reconnecting", "rate_limited", "credential_invalid", "closing"))
 COMPANION_ISSUE_SET = frozenset(("reconnecting", "rate_limited", "credential_invalid"))
+ORIGIN_NON_ISSUE_ERRORS = frozenset(("stopped_by_user",))
+
+
+def _is_origin_issue_error(err: dict | None) -> bool:
+    if not err:
+        return False
+    return err.get("code") not in ORIGIN_NON_ISSUE_ERRORS
 
 
 def _compose_error(code: str | None, detail: str | None, fallback: str | None = None):
@@ -102,7 +109,7 @@ def _overall_status(
     if (sim_status == "failed") or (
         sim_summary is None
         and origin_summary is not None
-        and (origin_summary["failed_volumes"] > 0 or origin_summary["permanent_error"] is not None)
+        and (origin_summary["failed_volumes"] > 0 or _is_origin_issue_error(origin_summary["permanent_error"]))
         and origin_summary["published_volumes"] == 0
     ):
         return "failed"
@@ -135,7 +142,7 @@ def _issue_summary(sim_summary: dict | None, origin_summary: dict | None, comp_s
             parts.append(f"原始流 {origin_summary['failed_volumes']} 卷失败")
         if origin_summary["cleanup_warning_volumes"] > 0:
             parts.append(f"原始流 {origin_summary['cleanup_warning_volumes']} 卷清理告警")
-        elif origin_summary["permanent_error"]:
+        elif _is_origin_issue_error(origin_summary["permanent_error"]):
             err = origin_summary["permanent_error"]
             parts.append(f"原始流异常（{err.get('detail') or err.get('code')}）")
     if comp_summary:
@@ -347,7 +354,7 @@ def _hydrate_tasks(db, keys: list[tuple[str, str]], *, include_detail: bool = Fa
             perm_err = _compose_error(orig["permanent_error_code"], orig["permanent_error_detail"])
             last_err = _compose_error(orig["last_error_code"], orig["last_error_detail"])
             origin_issue = bool(
-                perm_err is not None or failed_vols > 0 or perm_cleanup_warn_vols > 0
+                _is_origin_issue_error(perm_err) or failed_vols > 0 or perm_cleanup_warn_vols > 0
             )
             origin_summary = dict(
                 state=orig["state"],
@@ -577,6 +584,7 @@ def list_tasks(db, filters: dict, limit: int = 50, offset: int = 0, now: float |
                 SELECT 1 FROM origin_stream_sessions o
                 WHERE o.target_id=c.target_id AND o.session_key=c.session_key
                   AND o.permanent_error_code IS NOT NULL
+                  AND o.permanent_error_code <> 'stopped_by_user'
             )
             OR EXISTS (
                 SELECT 1 FROM origin_stream_volumes v

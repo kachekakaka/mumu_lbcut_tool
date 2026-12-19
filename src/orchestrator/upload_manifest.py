@@ -55,14 +55,17 @@ def baidu_path(raw):
     return "/" + "/".join(parts)
 
 
-def baidu_manifest(root, work_id, binding, videos, companions, origin=()):
+def baidu_manifest(root, work_id, binding, videos, companions, origin=(), companion_raw=()):
     parent = baidu_path(binding["parent"])
     remote = baidu_path(parent.rstrip("/") + "/" + root.name)
     paths = [remote]
     directories = []
-    if companions:
+    if companions or companion_raw:
         directories.append(dict(id="companion", relative_path="伴随数据"))
         paths.append(baidu_path(remote + "/伴随数据"))
+    if companion_raw:
+        directories.append(dict(id="companion_raw", relative_path="伴随数据/raw"))
+        paths.append(baidu_path(remote + "/伴随数据/raw"))
     if origin:
         directories.append(dict(id="origin", relative_path="原始流"))
         paths.append(baidu_path(remote + "/原始流"))
@@ -70,6 +73,7 @@ def baidu_manifest(root, work_id, binding, videos, companions, origin=()):
     assets, files = [], []
     sources = [(name, "") for name in videos]
     sources.extend((name, "伴随数据/") for name in companions)
+    sources.extend((name, "伴随数据/raw/") for name in companion_raw)
     sources.extend((name, "原始流/") for name in origin)
     for name, prefix in sources:
         if "/" in name or "\\" in name or name.endswith((" ", ".")):
@@ -79,9 +83,9 @@ def baidu_manifest(root, work_id, binding, videos, companions, origin=()):
         if cloud.casefold() in seen:
             raise BridgeError("invalid_path", "网盘文件或目录同名，请核对整场")
         seen.add(cloud.casefold())
-        source = f"网盘交付/{work_id}/{relative}" if prefix == "伴随数据/" else relative
+        # ADR 0032：所有视频、原始流、伴随与伴随原始报文全部零复制直接引用场次目录内原路径。
         code = f"f{len(files)+1}"
-        assets.append(dict(id=code, path=source))
+        assets.append(dict(id=code, path=relative))
         files.append(dict(asset=code, relative_path=cloud[len(remote)+1:]))
     target = dict(platform="baidu", account=binding["account"]["id"], enabled=True,
                   options=dict(remote_directory=remote, conflict_policy="fail"))
@@ -89,8 +93,6 @@ def baidu_manifest(root, work_id, binding, videos, companions, origin=()):
                     upload_units=[dict(id="recording", mode="file_set", files=files,
                                        directories=directories, targets=[target])])
     content = yaml.safe_dump(manifest, allow_unicode=True, sort_keys=False).encode("utf8")
-    if len(content) > 1024**2:
-        raise BridgeError("invalid_manifest", "网盘清单超过 1 MiB")
     return content, paths
 
 

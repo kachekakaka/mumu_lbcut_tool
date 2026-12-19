@@ -56,12 +56,12 @@ def recovered(store, row, proof, fresh, now):
     prior, current = proof["gate"], fresh["gate"]
     if any(prior[k] != current[k] for k in ("uid", "room", "root", "recording_root", "ended", "history")):
         return False
-    if any(fresh[group].get(k) != v for group in ("videos", "origin", "files") for k, v in proof[group].items()):
+    if any(fresh.get(group, {}).get(k) != v for group in ("videos", "origin", "files", "raw_files") for k, v in proof.get(group, {}).items()):
         return False
-    # 同代次补导有独立的事务撤销入口。未登记的摘要替换不能借其它恢复绕过核对。
+    # 同代次补导有独立的事务撤销入口。
     if proof["files"] and proof["files"] != fresh["files"]:
         return False
-    growth = any(len(fresh[k]) > len(proof[k]) for k in ("videos", "origin", "files"))
+    growth = any(len(fresh.get(k, {})) > len(proof.get(k, {})) for k in ("videos", "origin", "files", "raw_files"))
     if not growth:
         return False
     snapshots.verify(store, row, proof)
@@ -136,15 +136,8 @@ class BaiduDeliveries:
             snap_folder = snapshots.folder_of(snap)
         except (BridgeError, OSError, ValueError):
             return None
-        if not Path(snap["root"]).is_dir() or not snap_folder.is_dir():
+        if not Path(snap["root"]).is_dir() or not snap_folder.is_dir() or not (snap_folder / "upload.yaml").is_file():
             return None
-        files = proof.get("files") or {}
-        if "meta.json" in files:
-            try:
-                if evidence.source_id(Path(proof["gate"]["root"]) / COMPANION_SUBDIR / "meta.json") != files["meta.json"]:
-                    return None
-            except OSError:
-                return None
         return account
 
     @property
@@ -287,13 +280,6 @@ class BaiduDeliveries:
                 values["due"] = now + max(30, delay(row["attempts"]))
                 if not row["notice"]:
                     values["notice"] = "回执无法确认，仅查询原单"
-        if row["work_id"] and not row["request_key"] and retry:
-            snapshot = self.store.row("SELECT * FROM baidu_snapshots WHERE work_id=?", (row["work_id"],))
-            if snapshot and snapshot["owner"]:
-                try:
-                    snapshots.cleanup_files(self.store, snapshot, incomplete=True)
-                except (BridgeError, OSError):
-                    pass  # 已登记，下一次准备或明确作废时再核对。
         save(self.store, row, unaccepted=bool(row.get("unaccepted") and not retry and not row["receipt"]), **values)
 
     async def confirm_terminal(self, row):
@@ -338,7 +324,7 @@ class BaiduDeliveries:
                     await self.confirm_terminal(row)
                 else:
                     evidence.require(row["phase"] == "succeeded", "原单仍在使用")
-            await asyncio.to_thread(snapshots.cleanup_files, self.store, snapshot)
+            await asyncio.to_thread(snapshots.cleanup_files, snapshot)
         except (OSError, BridgeError, ValueError) as exc:
             error = exc.message if isinstance(exc, BridgeError) else "清理暂未完成，保留已登记的快照"
 

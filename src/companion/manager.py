@@ -15,13 +15,15 @@ from typing import Any, Callable
 from src.orchestrator import baidu_ledger, recording_archive, playback
 
 from . import archive_repair, rank_health
-from .visitor_archive import LOCK_DELAYS, advance, lock_conflict, log_sqlite, stamp
+from .visitor_archive import LOCK_DELAYS, VisitorWorkbook, advance, lock_conflict, log_sqlite, stamp
+from .visitor_index import ingest_session as ingest_visitor_index
 from .visitors import VISITORS, book_path, remove_book
 from .account_gate import AccountGate, GateError
 from .archive_writer import (
     META_FILE, MESSAGES_FILE, CompanionArchiveWriter, FrameTiming, _atomic_write_json, _read_json,
 )
 from .message_log import count_messages
+from .raw_archive import RECORD_IM_FETCH, RECORD_WS_FRAME
 from .config import CompanionConfig, load_companion_config
 from .credentials import CredentialStore
 from .parser import (
@@ -96,6 +98,7 @@ END;
 
 FINAL_RANK_TIMEOUT_SEC = 10.0
 SUMMARY_INTERVAL_SEC = 15.0
+META_WRITE_INTERVAL_SEC = 60.0
 SLOW_FRAME_SEC = 0.5
 
 
@@ -160,6 +163,7 @@ class _SessionRunner:
             resolve_session_dir=partial(recording_archive.resolve_room_directory, manager.store,
                                         spec.recording_root, spec.anchor_uid, spec.room_id, spec.nickname),
             started_at=manager.clock(),
+            raw_enabled=lambda: manager.current_config().save_raw_archive,
         )
         self.writer.take_over(self, spec.session_key)
         self.natural_end = False
@@ -175,7 +179,11 @@ class _SessionRunner:
         self._visitor_retry = 0.0
         self._visitor_locks = 0
         self._registered = False
+        self._indexed_generation: str | None = None
         self._reopen_gap = None
+        self._visitor_book = VisitorWorkbook(manager.runtime.config.data_dir, self.token)
+        self._last_meta_written_at: float | None = None
+        self._last_meta_sig: tuple[Any, ...] | None = None
         if resumed_gap is not None:
             now = manager.clock()
             self.writer.record_gap(resumed_gap[0], now, resumed_gap[1])
@@ -186,10 +194,14 @@ class _SessionRunner:
     def current(self):
         return self.writer.owner is self
 
+    def close_resources(self) -> None:
+        self._visitor_book.close()
+
     def supersede(self):
         self.stop_event.set()
         if self.final_rank and not self.final_rank.done():
             self.final_rank.cancel()
+        self._visitor_book.close()
 
     def _collect_segments(self) -> list[dict[str, Any]]:
         store = self.manager.store
@@ -217,7 +229,8 @@ class _SessionRunner:
         try:
             directory = self.writer.directory
             info = advance(directory, self.manager.runtime.config.data_dir, self.token, self.spec.anchor_uid,
-                           self.spec.room_id, final=final, current=self.current, single=not final)
+                           self.spec.room_id, final=final, current=self.current, single=not final,
+                           workbook=self._visitor_book)
             if self.current():
                 self.writer.extra_meta.update(info)
                 if self._visitor_locks:
@@ -257,11 +270,39 @@ class _SessionRunner:
             self.writer.extra_meta["capture_end_reason"] = reason or "interrupted"
         queue = store.row("SELECT version FROM companion_refresh WHERE target_id=? AND room_id=?",
                           (self.spec.target_id, self.spec.room_id))
-        self.writer.update_segments(self._collect_segments())
-        result = self.writer.write_meta(state=state, ended_at=ended_at, current=self.current)
+        segments = self._collect_segments()
+        self.writer.update_segments(segments)
+        meta_sig = (
+            state,
+            code,
+            detail,
+            len(segments),
+            bool(self.writer.extra_meta.get("visitors_sealed")),
+            self.writer.extra_meta.get("visitor_generation"),
+            len(self.writer.gaps),
+        )
+        closing = ended_at is not None or state in ("finished", "stopped")
+        state_changed = self._last_meta_sig != meta_sig
+        first_or_closing = self._last_meta_written_at is None or closing
+        periodic_due = (
+            self._last_meta_written_at is None
+            or (now - self._last_meta_written_at) >= META_WRITE_INTERVAL_SEC
+        )
+        write_disk = first_or_closing or state_changed or periodic_due
+        sync_disk = first_or_closing or state_changed
+        result = self.writer.write_meta(
+            state=state,
+            ended_at=ended_at,
+            current=self.current,
+            sync=sync_disk,
+            write_disk=write_disk,
+        )
         if result is None or not self.current():
             return
         revision, meta, directory = result
+        if directory is not None and write_disk:
+            self._last_meta_written_at = now
+            self._last_meta_sig = meta_sig
         try:
             with store.transaction() as db:
                 if not self.current():
@@ -340,6 +381,17 @@ class _SessionRunner:
             self._reopen_gap = None
             self.writer.saved_revision = revision
             if meta.get("visitors_sealed"):
+                gen = meta.get("visitor_generation")
+                if gen and self._indexed_generation != gen:
+                    self.manager._index_sealed_visitors(
+                        self.spec.target_id,
+                        self.spec.room_id,
+                        self.spec.anchor_uid,
+                        self.spec.nickname,
+                        directory,
+                        meta,
+                    )
+                    self._indexed_generation = gen
                 self.manager._retire_book(visitor_key, directory, meta)
         except Exception as exc:
             exc.companion_step = "summary_db"
@@ -446,8 +498,9 @@ class _SessionRunner:
             return cred
         return None
 
-    async def _fetch_rank_once(self, source: str, *, capture_phase: str, timeout: float = 10.0) -> bool:
-        cred = await self._load_ready_credential()
+    async def _fetch_rank_once(self, source: str, *, capture_phase: str, timeout: float = 10.0, cred=None) -> bool:
+        if cred is None:
+            cred = await self._load_ready_credential()
         if cred is None or cred.state != "valid" or not cred.cookie or not cred.collector_uid or self.manager.gate.is_credential_invalid:
             if self.manager.gate.is_credential_invalid or (cred and cred.state == "invalid"):
                 await self._set_state_async(
@@ -476,15 +529,19 @@ class _SessionRunner:
                 return self.current() and cred.version == self.manager.gate.credential_version
             if not current():
                 return False
-            await _disk(self.writer.record_rank, parsed, current=current)
+            had_error = bool(self.health.sources.get(source, {}).get("error"))
+            changed = await _disk(self.writer.record_rank, parsed, current=current, raw_body=resp.body)
             if not current():
                 return False
             self.health.success(source)
+            state_recovered = False
             if self.state in ("rate_limited", "credential_invalid"):
                 self.state = "collecting"
                 self.last_error_code = None
                 self.last_error_detail = None
-            await self._persist_summary_async()
+                state_recovered = True
+            if changed or had_error or state_recovered:
+                await self._persist_summary_async()
             return True
         except TimeoutError:
             if not self.current() or cred.version != self.manager.gate.credential_version:
@@ -543,7 +600,7 @@ class _SessionRunner:
                 if not ready:
                     break
                 continue
-            await self._fetch_rank_once(source, capture_phase="live", timeout=FINAL_RANK_TIMEOUT_SEC)
+            await self._fetch_rank_once(source, capture_phase="live", timeout=FINAL_RANK_TIMEOUT_SEC, cred=cred)
             # 若本次拉取遇到 401/403 凭据失效，立即切回凭据就绪等待，确保本机更新后第一时间恢复。
             if self.manager.gate.is_credential_invalid or cred.version != self.manager.gate.credential_version:
                 continue
@@ -570,10 +627,7 @@ class _SessionRunner:
             if waiter is not None:
                 await asyncio.wait_for(waiter, timeout=10.0)
 
-    def _consume_messages(self, raw_messages: Any, queued_at: float, timing: FrameTiming) -> int:
-        started = time.perf_counter()
-        timing.queue = started - queued_at
-        now = self.manager.clock()
+    def _parse_and_append_messages(self, raw_messages: Any, now: float, timing: FrameTiming, *, parse_started: float) -> int:
         parsed_batch: list[dict[str, Any]] = []
         for raw in raw_messages:
             try:
@@ -583,8 +637,13 @@ class _SessionRunner:
                     parsed_batch.append(item)
             except Exception:
                 logger.debug("单条互动消息解析失败，跳过", exc_info=True)
-        timing.parse = time.perf_counter() - started
+        timing.parse = time.perf_counter() - parse_started
         return self.writer.append_messages(parsed_batch, timing=timing)
+
+    def _consume_messages(self, raw_messages: Any, queued_at: float, timing: FrameTiming) -> int:
+        started = time.perf_counter()
+        timing.queue = started - queued_at
+        return self._parse_and_append_messages(raw_messages, self.manager.clock(), timing, parse_started=started)
 
     async def _append_batch(self, batch, version, timing):
         self.manager.gate.check_version(version)
@@ -594,24 +653,38 @@ class _SessionRunner:
             self.summary_needed.set()
         return added
 
+    def _process_ws_frame(self, frame_data: bytes, queued_at: float, timing: FrameTiming):
+        """单次工作线程内完成帧解压解码、业务消息落盘与无凭据原始帧归档。"""
+        started = time.perf_counter()
+        timing.queue = started - queued_at
+        now = self.manager.clock()
+        decoded = decode_push_frame(frame_data)
+        unpacked = time.perf_counter()
+        added = self._parse_and_append_messages(decoded.messages, now, timing, parse_started=unpacked) if decoded.messages else 0
+        if frame_data:
+            self.writer.record_raw_ws(RECORD_WS_FRAME, frame_data, now)
+        return decoded, added, unpacked - started
+
     async def _prepare_ack(self, frame_data: bytes, version: int) -> bytes | None:
         """计时到回执就绪，不含网络发送。快帧不格式化日志，也不保留帧历史。"""
         timing = FrameTiming()
         started = time.perf_counter()
         decoded = None
         added = 0
+        decode_sec = 0.0
         try:
-            decoded = decode_push_frame(frame_data)
-            unpacked = time.perf_counter()
-            if decoded.messages:
-                added = await self._append_batch(decoded.messages, version, timing)
+            self.manager.gate.check_version(version)
+            decoded, added, decode_sec = await _disk(self._process_ws_frame, frame_data, started, timing)
+            if (added or self.writer.has_data) and self._first_batch:
+                self._first_batch = False
+                self.summary_needed.set()
             if decoded.need_ack and decoded.internal_ext:
                 return build_ack_frame(decoded.log_id, decoded.internal_ext)
             return None
         finally:
             total = time.perf_counter() - started
             if total >= SLOW_FRAME_SEC:
-                decode = total if decoded is None else unpacked - started
+                decode = total if decoded is None else decode_sec
                 logger.warning(
                     "伴随慢帧 room_id=%s messages=%d written=%d first_dir=%s decode_ms=%.3f queue_ms=%.3f "
                     "parse_ms=%.3f resolve_ms=%.3f lock_wait_ms=%.3f io_open_ms=%.3f io_write_ms=%.3f total_ms=%.3f",
@@ -656,6 +729,8 @@ class _SessionRunner:
                     fetch_req = im_fetch_request(self.spec.room_id, cred.collector_uid, cred.cookie)
                     resp = await self.manager.gate.http_get(fetch_req, timeout=10.0, version=cred.version)
                     cursor, internal_ext, init_messages = parse_im_fetch_response(resp.body, self.spec.room_id)
+                    if resp.body:
+                        await _disk(self.writer.record_raw_ws, RECORD_IM_FETCH, resp.body, self.manager.clock())
                     if init_messages:
                         await self._append_batch(init_messages, cred.version, FrameTiming())
                     sig = await asyncio.to_thread(self.manager.sign_ws, self.spec.room_id, cred.collector_uid)
@@ -816,6 +891,7 @@ class _SessionRunner:
         try:
             await _disk(self._persist_summary, self.manager.clock())
         finally:
+            self._visitor_book.close()
             if self.current():
                 await _disk(self.writer.close)
 
@@ -1053,6 +1129,28 @@ class CompanionManager:
             and not self._last_repair_worked
         )
 
+    def _index_sealed_visitors(self, target_id, room_id, anchor_uid, anchor_nickname, directory, meta):
+        """场次游客封口后，单事务批量写入自然年观众索引库；失败仅告警不阻断封口主链。"""
+        if directory is None or not meta.get("visitors_sealed"):
+            return
+        visitors_path = directory / VISITORS
+        if not visitors_path.is_file():
+            return
+        try:
+            ingest_visitor_index(
+                self.runtime.config.data_dir,
+                target_id=target_id,
+                room_id=room_id,
+                anchor_uid=anchor_uid or meta.get("anchor_uid"),
+                anchor_nickname=anchor_nickname or meta.get("nickname"),
+                session_started_at=meta.get("started_at"),
+                visitor_generation=meta.get("visitor_generation"),
+                visitors_path=visitors_path,
+                now=self.clock(),
+            )
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            logger.warning("写入自然年观众索引库失败 room_id=%s err=%s", room_id, type(exc).__name__)
+
     def _retire_book(self, key, directory, meta):
         """仅在摘要、台账和游客文件一致后释放可重建的工作库。"""
         try:
@@ -1155,8 +1253,14 @@ class CompanionManager:
 
         with self.store.read_snapshot() as db:
             segments = playback.room_segments(db, *key, row["anchor_uid"])
-        count = count_messages(message_path)
-        archive_repair.check_messages(message_path, messages)
+        meta_msg_stamp = (meta.get("visitor_sources") or {}).get(MESSAGES_FILE)
+        meta_msg_count = int(meta.get("message_count") or 0)
+        if messages is not None and meta_msg_count > 0 and meta_msg_stamp == list(messages[1:]):
+            # T87：messages.jsonl 印记与摘要登记一致且计数有效，直接复用免全量读行。
+            count = meta_msg_count
+        else:
+            count = count_messages(message_path)
+            archive_repair.check_messages(message_path, messages)
         if not count and (row["message_count"] or meta.get("message_count")):
             # 消息消失或换代已在上面拦截。同一文件没有有效记录也不能覆盖原非零计数。
             raise archive_repair.InvalidArchive("messages_corrupt")
@@ -1207,7 +1311,17 @@ class CompanionManager:
         if recovered:
             logger.info("伴随历史核对已恢复 %s", work.describe())
         if (meta | changes).get("visitors_sealed"):
-            self._retire_book(key, directory, meta | changes)
+            merged_meta = meta | changes
+            if changes.get("visitors_sealed"):
+                self._index_sealed_visitors(
+                    key[0],
+                    key[1],
+                    row.get("anchor_uid"),
+                    merged_meta.get("nickname"),
+                    directory,
+                    merged_meta,
+                )
+            self._retire_book(key, directory, merged_meta)
 
     async def _retry_close(self, runner):
         await asyncio.sleep(1)
@@ -1267,3 +1381,9 @@ class CompanionManager:
                     logger.warning("伴随停机收尾失败：%s", type(result).__name__)
         self._retired.clear()
         self._runners.clear()
+        aclose = getattr(self.transport, "aclose", None)
+        if callable(aclose):
+            try:
+                await aclose()
+            except Exception:
+                logger.warning("关闭伴随 HTTP 客户端失败")
