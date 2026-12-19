@@ -290,7 +290,10 @@ class SegmentUploads:
             )
         except OSError:
             raise BridgeError("manifest_write", "无法保存作品 YAML", 503) from None
-        data = await self.core.preview(deployment, {"manifest_path": path, "asset_root": frozen["asset_root"]})
+        data = await self.core.preview(
+            deployment,
+            {"manifest_path": path, "asset_root": frozen["asset_root"], "assets_verified": True},
+        )
         self.require_current(ticket)
         await asyncio.to_thread(self._check_preview, (job, index), deployment, revise, account["id"], work_id, revision)
         self.require_current(ticket)

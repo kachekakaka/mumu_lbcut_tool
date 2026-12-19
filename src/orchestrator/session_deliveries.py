@@ -193,6 +193,7 @@ class SessionDeliveries:
         reference = f"{row['auto_target']}:{row['auto_session']}"
         request = {
             "manifest_path": path, "asset_root": str(root), "expected_version": revision,
+            "assets_verified": True,
             "execution": {"type": "immediate"},
             "source": {"application": "mumu", "kind": "session", "external_reference": reference[:200]},
         }

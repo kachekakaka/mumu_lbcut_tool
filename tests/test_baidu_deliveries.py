@@ -66,6 +66,9 @@ class Simulated:
             data = dict(items=self.accounts)
         elif path == "/submissions":
             body = json.loads(req.content)
+            for prev_key, prev_body in self.posts:
+                if prev_key == key and prev_body != body:
+                    return httpx.Response(409, json=dict(code="idempotency_conflict"), headers=self.header)
             self.posts.append((key, body))
             if self.rejection:
                 return httpx.Response(409, json=dict(code=self.rejection), headers=self.header)
@@ -757,3 +760,94 @@ def test_late_offline_cannot_hide_nonnatural_end(case, reason):
         session_ledger.close_session(db, *key, "anchor_offline", now=STARTED+5)
     assert c.row()["phase"] == "review" and c.row()["due"] is None
     assert not c.sim.calls
+
+
+@pytest.mark.asyncio
+async def test_baidu_submission_sets_assets_verified_and_handles_slimmed_batches(case, valid_media):
+    c = case
+    record(c, valid_media, include=True, capture_data=True)
+    # 补充真实已发布原始流分卷与伴随 raw 压缩报文，覆盖视频 + 原始流 + 伴随 + raw/ 四类素材
+    origin_dir = c.folder / "原始流"
+    origin_dir.mkdir(parents=True, exist_ok=True)
+    origin_file = origin_dir / "001.mp4"
+    shutil.copyfile(valid_media, origin_file)
+    origin_ident = list(recording_archive.identity(origin_file))
+    origin_id = json.dumps(origin_ident)
+    origin_owner = json.dumps(origin_ident[:2])
+    origin_size = origin_file.stat().st_size
+    verification = json.dumps({
+        "duration_sec": 2.0,
+        "has_audio": True,
+        "kept_counts": {"video": 10, "audio": 10},
+        "parts": [{"run_seq": 1, "part_seq": 1, "kept_counts": {"video": 10, "audio": 10}}],
+    })
+    source_manifest = json.dumps([{
+        "run_seq": 1, "part_seq": 1, "protocol": "flv",
+        "raw_path": str(origin_file), "file_identity": origin_id,
+    }])
+    with c.store.transaction() as db:
+        db.execute("""INSERT INTO origin_stream_sessions(target_id,session_key,stage_id,recording_root,
+            room_id,anchor_uid,web_rid,epoch,target_min_tier,target_max_tier,state,directory,started_at,updated_at,
+            writer_epoch,hls_missing_segments,disk_stopped)
+            VALUES(?,?,'stage-1',?,'1200','9001','live-a',1,2,3,'finished',?,?,?,NULL,0,0)""",
+            (*c.key, str(c.root), str(c.folder), STARTED + 2, STARTED + 62))
+        db.execute("""INSERT INTO origin_stream_segments(target_id,session_key,run_seq,part_seq,epoch,protocol,
+            raw_path,file_owner,file_identity,size_bytes,started_at,ended_at,has_media,state,volume_index,
+            forced_cut_no_entry,hls_seq_gap) VALUES(?,?,1,1,1,'flv',?,?,?,?, ?,?,1,'published',1,0,0)""",
+            (*c.key, str(origin_file), origin_owner, origin_id, origin_size, STARTED + 2, STARTED + 4))
+        db.execute("""INSERT INTO origin_stream_volumes(target_id,session_key,volume_index,room_id,anchor_uid,
+            recording_root,epoch,file_name,file_path,candidate_identity,file_identity,size_bytes,duration_sec,
+            has_audio,source_manifest,source_count,state,sources_cleaned,work_dir,planned_peak_bytes,
+            io_attempts,published_at,verification)
+            VALUES(?,?,1,'1200','9001',?,1,'001.mp4',?,?,?,?,2.0,1,?,1,'published',1,?,?,0,?,?)""",
+            (*c.key, str(c.root), str(origin_file), origin_id, origin_id, origin_size,
+             source_manifest, str(c.root / "_work" / "v1"), origin_size, STARTED + 62, verification))
+        db.execute("UPDATE baidu_deliveries SET origin_stream=1 WHERE target_id=? AND session_key=?", c.key)
+    raw_dir = c.archive / "raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    raw_file = raw_dir / "ws_001.bin.gz"
+    raw_file.write_bytes(b"\x1f\x8b\x08\x00test-raw-archive")
+    prepared = await advance(c, "prepared")
+    req = json.loads(prepared["request"])
+    assert req["assets_verified"] is True
+    manifest = yaml.safe_load(Path(req["manifest_path"]).read_bytes())
+    assert "assets_verified" not in manifest
+    asset_paths = {item["path"] for item in manifest["assets"]["files"]}
+    assert {"001.mp4", "原始流/001.mp4", "伴随数据/messages.jsonl", "伴随数据/raw/ws_001.bin.gz"} <= asset_paths
+    await advance(c, "tracking")
+    assert len(c.sim.posts) == 1 and c.sim.posts[0][1]["assets_verified"] is True
+
+    # 列表／批次响应瘦身后不含 snapshot.manifest，人工结案仍正常通过
+    c.sim.status["tasks"][0]["posting"] = "FAILED"
+    c.now += 30
+    review_row = await advance(c, "review")
+    async with local(c) as client:
+        resp = await client.post(
+            f"{c.route}/baidu-deliveries/{review_row['id']}/close",
+            json={"version": review_row["version"], "confirmed": True},
+        )
+        assert resp.status_code == 200 and resp.json()["closed"] is True
+    assert "/batches" in c.sim.calls
+
+
+@pytest.mark.asyncio
+async def test_baidu_submission_replays_legacy_request_without_assets_verified(case, valid_media):
+    c = case
+    record(c, valid_media, include=False, capture_data=False)
+    prepared = await advance(c, "prepared")
+    legacy_req = json.loads(prepared["request"])
+    legacy_req.pop("assets_verified", None)
+    with c.store.transaction() as db:
+        db.execute("UPDATE baidu_deliveries SET request=? WHERE id=?",
+                   (json.dumps(legacy_req, ensure_ascii=False), prepared["id"]))
+    # 模拟升级前已持原 Idempotency-Key 发出但超时中断（sending），升级后原键原体查回并重放无 409
+    c.sim.disconnected = "before"
+    sending = await advance(c, "sending")
+    assert sending["request_key"] and len(c.sim.posts) == 1
+    assert c.sim.posts[0][0] == sending["request_key"] and "assets_verified" not in c.sim.posts[0][1]
+    c.sim.disconnected = None
+    c.now += 15
+    await advance(c, "tracking")
+    assert len(c.sim.posts) == 2
+    assert c.sim.posts[1][0] == sending["request_key"]
+    assert c.sim.posts[1][1] == c.sim.posts[0][1] and "assets_verified" not in c.sim.posts[1][1]

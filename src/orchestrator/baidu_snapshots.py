@@ -115,6 +115,7 @@ def prepare(store, row, proof, now, stop):
         manifest_path=str(path),
         asset_root=str(root),
         expected_version=proof["yaml_version"],
+        assets_verified=True,
         execution=dict(type="immediate"),
         source=dict(application="mumu", kind="baidu_session", external_reference=row["id"]),
     )

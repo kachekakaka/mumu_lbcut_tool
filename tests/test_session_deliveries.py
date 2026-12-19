@@ -1013,3 +1013,53 @@ def test_prepare_checks_each_clip_once_without_redundant_second_pass(delivery, m
 
     asyncio.run(scenario())
     assert current(store, target)["status"] == "delivered" and len(platform.tasks) == 1
+
+
+def test_session_submission_sets_assets_verified(delivery):
+    store, target, root, platform, services = delivery
+    close_recording(store, target, root)
+    _, service = services()
+
+    async def scenario():
+        # 新生成整场自动投稿请求携带 assets_verified=True，且不改写 upload.yaml 内容
+        await service.deliver(current(store, target))
+        await service.deliver(current(store, target))
+        posts = [item for item in platform.trace if item[0] == "POST"]
+        assert len(posts) == 1
+        _, _, body = posts[0]
+        assert body["assets_verified"] is True
+        manifest = yaml.safe_load(Path(body["manifest_path"]).read_bytes())
+        assert "assets_verified" not in manifest
+        assert current(store, target)["status"] == "delivered"
+
+    asyncio.run(scenario())
+
+
+def test_session_submission_replays_legacy_request_without_assets_verified(delivery):
+    store, target, root, platform, services = delivery
+    close_recording(store, target, root)
+    uploads, service = services()
+
+    async def replay_legacy():
+        # 先准备冻结清单，再模拟升级前已落库的不含 assets_verified 的旧请求
+        await service.deliver(current(store, target))
+        session = current(store, target)
+        row = uploads.store.get(session["arrangement_id"])
+        legacy_request = json.loads(row["request"])
+        legacy_request.pop("assets_verified", None)
+        with store.transaction() as db:
+            db.execute("UPDATE deliveries SET request=? WHERE id=?",
+                       (json.dumps(legacy_request, ensure_ascii=False), row["id"]))
+        # 平台侧已按原旧请求落单，重放同 Idempotency-Key 时保持原请求体不触发 409
+        platform.tasks[row["request_key"]] = (
+            legacy_request,
+            {"work_id": row["work_id"], "task_ids": ["00000000-0000-4000-8000-000000000001"],
+             "status": "accepted", "config_version": row["config_version"]},
+        )
+        await service.deliver(current(store, target))
+        posts = [item for item in platform.trace if item[0] == "POST"]
+        assert len(posts) == 1
+        assert "assets_verified" not in posts[0][2]
+        assert current(store, target)["status"] == "delivered"
+
+    asyncio.run(replay_legacy())

@@ -827,3 +827,21 @@ def test_upload_platform_reuses_client_skips_health_and_enforces_deployment_head
         assert created[0].is_closed
 
     asyncio.run(run())
+
+
+def test_manual_preview_sets_assets_verified_and_confirm_uses_preview_id(host):
+    client, platform, _, job, clip = host
+    with client() as browser:
+        stage = preview(browser, platform, job).raise_for_status().json()
+        previews = [item for item in platform.trace if item[0] == "PREVIEW"]
+        assert len(previews) == 1
+        preview_body = previews[0][2]
+        assert preview_body["assets_verified"] is True
+        manifest = yaml.safe_load(Path(preview_body["manifest_path"]).read_bytes())
+        assert "assets_verified" not in manifest
+        accepted = confirm(browser, stage).raise_for_status().json()
+        assert accepted["task_id"]
+        posts = [item for item in platform.trace if item[0] == "POST"]
+        assert len(posts) == 1 and "preview_id" in posts[0][2]
+        assert "assets_verified" not in posts[0][2]
+        assert Path(preview_body["asset_root"]) == clip.parent
