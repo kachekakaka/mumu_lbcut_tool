@@ -1,7 +1,7 @@
 # 0032 伴随原始报文按段只读留存、自然年观众索引库与百度网盘伴随零复制直传
 
 ## Status
-accepted（2026-12-19 已完成第 4 批核心实现与自动化测试，待实机短长测验收；对应[待办](../待办.md)第 4 批 T87、T93、T82、T95、T97，演进 [ADR 0024](0024-session-companion-data-capture.md)、[ADR 0026](0026-room-companion-visualization-read-model.md) 与 [ADR 0030](0030-baidu-live-session-activation-and-companion-isolation.md)）
+accepted（2026-12-19 已完成第 4 批核心实现、自动化测试及候选 60 双大房实机短测与 63 分钟双房并发长测验收；对应[第 4 批归档方案](../../archive/docs/方案/20261219-第四批伴随采集与自然年观众库及网盘零复制直传方案.md) T87、T93、T82、T95、T97，演进 [ADR 0024](0024-session-companion-data-capture.md)、[ADR 0026](0026-room-companion-visualization-read-model.md) 与 [ADR 0030](0030-baidu-live-session-activation-and-companion-isolation.md)）
 
 ## Context
 前 3 批完成录播瘦身、交付隔离与 `v11` 数据库底座后，伴随采集与相关交付链路剩余四类结构性取舍：

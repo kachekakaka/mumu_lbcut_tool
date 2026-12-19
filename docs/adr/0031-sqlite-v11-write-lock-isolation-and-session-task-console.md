@@ -1,7 +1,7 @@
 # 0031 SQLite v11 写锁隔离、心跳瘦身与按场归口的多通道任务控制台
 
 ## Status
-proposed（2026-12-18 已完成全部代码实现、文档同步与本机自动化回归验证，待合包实机短长测后转正；对应[待办](../待办.md)第 3 批 T85、T86、T91、T89、T96。本决定演进 [ADR 0029](0029-high-frequency-polling-io-and-verification-boundaries.md) 的高频轮询边界，并将调度库格式统一升级至 v11）
+accepted（2026-12-19 已完成全部代码实现、文档同步、候选 59 与候选 60 实机短测及 63 分钟双房并发长测验收；对应[第 3 批归档方案](../../archive/docs/方案/20261218-第三批数据库底座与控制台防卡及多通道任务统一方案.md) T85、T86、T91、T89、T96。本决定演进 [ADR 0029](0029-high-frequency-polling-io-and-verification-boundaries.md) 的高频轮询边界，并将调度库格式统一升级至 v11）
 
 ## Context
 长期无人值守多路录制下，调度数据库与控制台面临两类结构性瓶颈：
