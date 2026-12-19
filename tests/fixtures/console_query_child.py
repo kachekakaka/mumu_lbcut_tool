@@ -21,6 +21,8 @@ for line in sys.stdin.buffer:
         continue
     if raw == 'exit':
         sys.exit(2)
+    if raw.startswith('sleep_'):
+        time.sleep(float(raw[6:]))
     result = dict(room=dict(web_rid=raw, status='live', room_id=f'{os.getpid()}:{count}',
                            title=None, nickname='合成目标', anchor_uid=None), error=None)
     sys.stdout.buffer.write(json.dumps(result).encode('utf-8') + b'\n')

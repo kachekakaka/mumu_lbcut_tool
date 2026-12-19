@@ -16,9 +16,9 @@ from src.worker.executor import run_command
 
 logger = logging.getLogger(__name__)
 media_trace = ContextVar("media_trace", default=None)
-PROBE_TIMEOUT = 15.0
+PROBE_TIMEOUT = 45.0
 REMUX_TIMEOUT = 180.0
-DECODE_TIMEOUT = 15.0
+DECODE_TIMEOUT = 45.0
 VIDEO_TIMING = ("-fps_mode:v", "passthrough", "-enc_time_base:v", "demux")
 
 

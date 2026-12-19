@@ -4,6 +4,7 @@ from contextlib import closing, contextmanager, nullcontext
 import ctypes
 from ctypes import wintypes
 from importlib import import_module
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -390,17 +391,29 @@ def main():
     if args.segment_duration < 1:
         parser.error("每片秒数必须为正数")
     try:
+        # 固定单线程 BLAS/OpenMP，避免主控自检或后续子进程导入 NumPy 时预分配大块提交内存。
+        os.environ["OPENBLAS_NUM_THREADS"] = "1"
+        os.environ["OMP_NUM_THREADS"] = "1"
+        # 生产独立进程进入前未加载 numpy；记录初态以兼容同进程单测夹具，同时拦截 start 路径新增导入。
+        had_numpy = "numpy" in sys.modules
         check_tools()
         from src.orchestrator.cli import main as run
         from src.orchestrator.scheduler import HostLease
         from src.orchestrator import server
-        for module in ("src.worker.cli", "src.orchestrator.room_query_process", "httpx",
-                       "yaml", "numpy", "PIL.Image"):
+        for module in ("src.orchestrator.room_query_process", "httpx", "yaml"):
             import_module(module)
+        worker_modules = ("src.worker.cli", "numpy", "PIL.Image")
         if args.action == "check":
+            for module in worker_modules:
+                import_module(module)
             check_origin_stream()
             print(f"环境自检通过。控制台 {server.SERVICE_VERSION}，采集工具和网页就绪。")
             return 0
+        for module in worker_modules:
+            if importlib.util.find_spec(module) is None:
+                raise ModuleNotFoundError(f"缺少依赖模块：{module}")
+        if not had_numpy and "numpy" in sys.modules:
+            raise RuntimeError("主控进程意外加载 numpy")
         home = Path(os.environ["LOCALAPPDATA"]).resolve() / "MuMuLBCut"
         bundle = BUNDLE.parent if args.combined or (
             BUNDLE.name == "录播" and (BUNDLE.parent / "启动MuMu.cmd").is_file()) else BUNDLE

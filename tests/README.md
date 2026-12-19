@@ -37,7 +37,7 @@ py -3.11 -m pytest tests -q -p no:cacheprovider --basetemp "$TestRoot/work" --ju
 | --- | --- | --- |
 | 文档与制包 | `test_doc_links.py`、`test_portable_build.py`、`test_portable_settings.py` | 仓内 Markdown 链接与锚点；整合 ZIP 逐文件核对、伴随依赖锁定与白名单；便携包工作目录指针、录像盘与硬链接校验 |
 | 调度与控制台核心 | `test_console_api.py`、`test_console_controls.py`、`test_scheduler_integration.py`、`test_quality_delivery.py` | FastAPI 参数与响应契约、分页筛选、北京时间统计、告警、桌面定位、日志尾部、静态托管；真实 SQLite 本场意图、失败退避、命令原子性与幂等、跨来源迟到观测、强制 `event_id` 去重与迟到质量回标 |
-| 控制台进程与查询隔离 | `test_console_browser.py`、`test_console_lifecycle.py`、`test_console_query_process.py`、`test_real_process_delivery.py` | 浏览器就绪打开与关闭守卫；Windows 宿主端口/锁冲突、信号回收与 11 槽查询进程 Job Object 隔离；分阶段阻塞、IPC 截断与超时回收；真实 Worker 句柄、事件回放与 SQLite 故障恢复 |
+| 控制台进程与查询隔离 | `test_console_browser.py`、`test_console_lifecycle.py`、`test_console_query_process.py`、`test_real_process_delivery.py` | 浏览器就绪打开与关闭守卫；Windows 宿主端口/锁冲突、信号回收与 8 槽查询进程 Job Object 隔离；分阶段阻塞、IPC 截断、跨用途 MRU 共享复用与超时归零回收；真实 Worker 句柄、事件回放与 SQLite 故障恢复 |
 | 切片归档与上传交接 | `test_recording_archive.py`、`test_archive_retry.py`、`test_segment_uploads.py`、`test_session_deliveries.py`、`test_room_merge_window.py` | 真实调度开停和复播、跨午夜归口、独立归档重试、连续片号与待核对说明。覆盖 0、300、600 秒、迟到核对、冻结前后合投和补录、换账号、派发与查回、分 P 顺序及原单保护 |
 | 场次伴随采集 | `test_companion_capture.py`、`test_companion_rooms_api.py` | 协议签名和解码、7 类互动、榜单差异与下播保护、凭据版本、冷却、同键及换键交接、慢写回执、摘要失败重试与重启计数。覆盖 13 片证据、半开区间与重叠、尾片补写、分页及本机目录边界 |
 | 原始流录制与交付 | `test_origin_stream_*.py`、`test_baidu_deliveries.py`、`test_baidu_partial_backup.py`、`test_portable_build.py` | 查房隔离、选流与重连、FLV/HLS 边界、真实子进程封卷与自检、跨目录锁、低空间让位、崩溃恢复、纯场与混合场逐轮证据、网盘清单和回执。新包另做[嵌入式自检](../scripts/README.md#制作-windows-录播便携包) |

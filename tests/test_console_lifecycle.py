@@ -12,7 +12,10 @@ import psutil
 import pytest
 import requests
 
+from src.orchestrator.room_query_process import CAPACITY
 from src.orchestrator.storage import Store
+
+EXPECTED_QUERY_SLOTS = sum(CAPACITY.values())
 
 HOST = Path(__file__).parent / 'fixtures' / 'console_host.py'
 pytestmark = pytest.mark.skipif(os.name != 'nt', reason='本组验证 Windows 原生生命周期')
@@ -137,10 +140,10 @@ def test_windows_signals_reclaim_all_queries(tmp_path, sig):
                 pids = json.loads((tmp_path / 'pids.json').read_text(encoding='utf-8'))
             except (FileNotFoundError, ValueError):
                 pass
-            if len(pids) == 11:
+            if len(pids) == EXPECTED_QUERY_SLOTS:
                 break
             time.sleep(.05)
-        assert len(pids) == 11
+        assert len(pids) == EXPECTED_QUERY_SLOTS == 8
         started = time.monotonic()
         if sig == 'ctrl_c':
             subprocess.run([sys.executable, str(HOST.with_name('console_signal.py')), str(child.pid)], check=True, timeout=5)
@@ -161,13 +164,13 @@ def test_forced_host_death_kills_query_job_only(tmp_path):
         ready(child, number)
         deadline = time.monotonic() + 5
         pids = []
-        while len(pids) != 11 and time.monotonic() < deadline:
+        while len(pids) != EXPECTED_QUERY_SLOTS and time.monotonic() < deadline:
             try:
                 pids = json.loads((tmp_path / 'pids.json').read_text(encoding='utf-8'))
             except (FileNotFoundError, ValueError):
                 pass
             time.sleep(.05)
-        assert len(pids) == 11
+        assert len(pids) == EXPECTED_QUERY_SLOTS == 8
         identity = json.loads((tmp_path / 'worker.json').read_text(encoding='utf-8'))
         sentinel = psutil.Process(identity['pid'])
         assert sentinel.create_time() == identity['born']

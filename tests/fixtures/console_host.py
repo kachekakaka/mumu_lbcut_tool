@@ -12,7 +12,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from src.orchestrator.server import ServerConfig, run_server
 from src.orchestrator.scheduler import Scheduler
-from src.orchestrator.room_query_process import QueryProcesses
+from src.orchestrator.room_query_process import CAPACITY, QueryProcesses
 
 parser = argparse.ArgumentParser()
 parser.add_argument('root', type=Path)
@@ -70,7 +70,7 @@ class Host(Scheduler):
         queries = QueryProcesses(child_command=[sys.executable, str(Path(__file__).with_name('console_query_child.py'))])
         super().__init__(*a, **kw, pool=Pool(), query_executor=queries, auto_scan=False)
         if args.mode == 'blocked':
-            for source, count in (('scan', 5), ('verify', 1), ('manual', 2), ('login', 1), ('title', 2)):
+            for source, count in CAPACITY.items():
                 for _ in range(count):
                     queries.submit(source, 'block_dns')
 

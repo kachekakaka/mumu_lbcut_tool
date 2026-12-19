@@ -1,9 +1,14 @@
 """录播 Worker 独立子进程 CLI 入口。"""
 import argparse
 import logging
+import os
 from pathlib import Path
 import signal
 import sys
+
+# 画面静止检测仅做小图切片差值，导入 NumPy 前先固定单线程避免 OpenBLAS 预分配大块提交内存。
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["OMP_NUM_THREADS"] = "1"
 
 from src.worker.controller import WorkerConfig, WorkerController
 from src.worker import diagnostics

@@ -396,7 +396,7 @@ def test_timeout_reaping_then_windows_sharing_violation(tmp_path, valid_media, m
         original = directory/"part_000001.mp4"
         with holder(original) as owner:
             def hung(cmd, **kw):
-                assert kw["timeout"] == 15
+                assert kw["timeout"] == media.PROBE_TIMEOUT == 45.0
                 error = CommandTimeoutError(cmd,kw["timeout"])
                 error.reap = dict(pid=owner.pid, created=psutil.Process(owner.pid).create_time(),
                                   exited=False,errors=["模拟回收超时"])

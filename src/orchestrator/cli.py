@@ -2,6 +2,7 @@
 import argparse
 import json
 import logging
+import os
 from pathlib import Path
 import uuid
 import requests
@@ -69,6 +70,8 @@ def main(argv=None, *, retry_upload=None) -> int:
     request_id = None
     try:
         if args.command == "run":
+            os.environ["OPENBLAS_NUM_THREADS"] = "1"
+            os.environ["OMP_NUM_THREADS"] = "1"
             from src.orchestrator.server import ServerConfig, run_server
             instances = ([int(v) for v in args.instances.split(",")] if args.instances.strip() else []) if args.instances is not None else None
             config = ServerConfig(args.data_dir.resolve(), args.output_dir.resolve(), instances,

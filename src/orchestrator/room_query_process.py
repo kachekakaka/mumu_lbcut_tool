@@ -14,7 +14,9 @@ from src.mvp.windows_job import WindowsJob, close_process_handle
 from src.origin_stream.quality import response_bytes
 
 MAX_MESSAGE = 65536
-CAPACITY = {"scan": 5, "verify": 1, "manual": 2, "login": 1, "title": 2}
+IDLE_TIMEOUT = 300.0
+IDLE_CLOSE_GRACE = 0.2
+CAPACITY = {"scan": 2, "verify": 1, "manual": 2, "login": 1, "title": 2}
 
 
 @dataclass
@@ -35,11 +37,13 @@ class Slot:
 
 
 class QueryProcesses:
-    def __init__(self, timeout=30.0, reclaim_timeout=5.0, child_command=None):
-        self.timeout, self.reclaim_timeout = timeout, reclaim_timeout
+    def __init__(self, timeout=30.0, reclaim_timeout=5.0, child_command=None, idle_timeout=IDLE_TIMEOUT):
+        self.timeout, self.reclaim_timeout, self.idle_timeout = timeout, reclaim_timeout, idle_timeout
         self.command = child_command or [sys.executable, "-B", "-m", "src.orchestrator.room_query_process"]
         self.job = WindowsJob()
         self.slots = [Slot(source) for source, count in CAPACITY.items() for _ in range(count)]
+        # 跨用途共享空闲进程栈：尾部存放最近刚用过的健康子进程（MRU/LIFO 借用）。
+        self.idle_procs = []
         self.lock = threading.RLock()
         self.closing = threading.Event()
         self.close_lock = threading.Lock()
@@ -65,8 +69,8 @@ class QueryProcesses:
             slot.thread.start()
             return future
 
-    def _kill(self, slot):
-        proc = slot.proc
+    @staticmethod
+    def _kill_proc(proc):
         if proc is not None and proc.poll() is None:
             try:
                 proc.kill()
@@ -74,11 +78,57 @@ class QueryProcesses:
                 if proc.poll() is None:
                     raise
 
+    def _kill(self, slot):
+        self._kill_proc(slot.proc)
+
+    def _borrow_proc(self, slot):
+        dead = []
+        with self.lock:
+            if slot.expired_at is not None or self.closing.is_set():
+                return dead
+            while self.idle_procs:
+                proc, _ = self.idle_procs.pop()
+                if proc.poll() is None:
+                    slot.proc = proc
+                    return dead
+                dead.append(proc)
+        return dead
+
+    def _reap_idle_proc(self, proc):
+        with self.lock:
+            deadline = self.close_deadline or (time.monotonic() + self.reclaim_timeout)
+        if proc.poll() is None:
+            if not self.closing.is_set():
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+                grace_until = min(deadline, time.monotonic() + IDLE_CLOSE_GRACE)
+                while proc.poll() is None and time.monotonic() < grace_until:
+                    if self.closing.wait(min(0.02, max(0.0, grace_until - time.monotonic()))):
+                        break
+            if proc.poll() is None:
+                self._kill_proc(proc)
+        with self.lock:
+            deadline = self.close_deadline or deadline
+        self._reap(proc, deadline)
+
+    def _reap_idle_procs(self, procs):
+        for proc in procs:
+            try:
+                self._reap_idle_proc(proc)
+            except Exception as exc:
+                self.fatal_error = f"空闲查询进程回收失败: {exc}"
+
     def _exchange(self, slot, raw):
         result = QueryResult(ResolvedRoom(raw, RoomStatus.UNKNOWN), "live_query_failed")
         broken = False
         try:
+            self._reap_idle_procs(self._borrow_proc(slot))
             if slot.proc is None:
+                with self.lock:
+                    if slot.expired_at is not None or self.closing.is_set():
+                        raise RuntimeError("查询已取消")
                 proc = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL, cwd=Path(__file__).resolve().parents[2],
                     creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
@@ -113,7 +163,12 @@ class QueryProcesses:
         finally:
             with self.lock:
                 discard = broken or slot.expired_at is not None or self.closing.is_set()
-                proc = slot.proc if discard else None
+                proc = slot.proc
+                if proc is not None and not discard:
+                    # 健康空闲进程退回跨用途共享池尾部（MRU 复用），与原槽位解耦。
+                    slot.proc = None
+                    self.idle_procs.append((proc, time.monotonic()))
+                    proc = None
                 deadline = self.close_deadline or (time.monotonic() + self.reclaim_timeout)
             if proc is not None:
                 try:
@@ -136,6 +191,7 @@ class QueryProcesses:
     def _monitor(self):
         while not self.closing.wait(.02):
             now = time.monotonic()
+            to_reap = []
             with self.lock:
                 for slot in self.slots:
                     if slot.future is None:
@@ -152,6 +208,16 @@ class QueryProcesses:
                             self.fatal_error = f"查询终止失败: {exc}"
                         if now - slot.expired_at > self.reclaim_timeout:
                             self.fatal_error = "查询进程或 IPC 线程未在回收预算内退出"
+                if self.idle_procs:
+                    kept = []
+                    for proc, idle_since in self.idle_procs:
+                        if proc.poll() is not None or now - idle_since >= self.idle_timeout:
+                            to_reap.append(proc)
+                        else:
+                            kept.append((proc, idle_since))
+                    self.idle_procs = kept
+            # 在锁外回收已摘除的超时／早退空闲进程，避免阻塞新查询与活动超时监控。
+            self._reap_idle_procs(to_reap)
 
     @staticmethod
     def _reap(proc, deadline):
@@ -168,6 +234,7 @@ class QueryProcesses:
                 return
             deadline = time.monotonic() + self.reclaim_timeout
             errors = [self.fatal_error] if self.fatal_error else []
+            idle_to_reap = []
             try:
                 with self.lock:
                     self.close_deadline = deadline
@@ -177,6 +244,13 @@ class QueryProcesses:
                             self._kill(slot)
                         except Exception as exc:
                             errors.append(f"通知 {slot.source} 查询终止失败: {exc}")
+                    idle_to_reap = [proc for proc, _ in self.idle_procs]
+                    self.idle_procs.clear()
+                    for proc in idle_to_reap:
+                        try:
+                            self._kill_proc(proc)
+                        except Exception as exc:
+                            errors.append(f"通知空闲查询进程终止失败: {exc}")
                 for slot in self.slots:
                     with self.lock:
                         thread = slot.thread
@@ -200,6 +274,11 @@ class QueryProcesses:
                         else:
                             with self.lock:
                                 slot.proc = None
+                for proc in idle_to_reap:
+                    try:
+                        self._reap(proc, deadline)
+                    except Exception as exc:
+                        errors.append(f"共享池空闲查询进程回收失败: {exc}")
                 self.monitor.join(max(0, deadline - time.monotonic()))
                 if self.monitor.is_alive():
                     errors.append("查询监控线程超过共用回收预算")

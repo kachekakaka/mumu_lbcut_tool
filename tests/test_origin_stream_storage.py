@@ -802,3 +802,36 @@ def test_timeout_killed_retries_twice_preserves_code_on_cleanup_oserror_and_surf
     row = volume(store)
     assert row["work_owner"] is None and not work_dir.exists()
     assert row["error_detail"] is None and row["error_code"] == "timeout_killed"
+
+
+@pytest.mark.parametrize("reason,expected_delays", [
+    ("timeout_killed", [300, 300, 300, 300, 300]),
+    ("io_error", [15, 30, 60, 120, 300]),
+])
+def test_probe_timeout_uses_300s_backoff_while_io_error_keeps_io_delays(setup, monkeypatch, reason, expected_delays):
+    from src.origin_stream import finalization
+    store, session, key = setup
+    source(store, session)
+    now = 1_700_000_000.0
+    monkeypatch.setattr(finalization.time, "time", lambda: now)
+
+    def fail(manifest, check_cancel):
+        raise ProcessFailure(reason)
+
+    monkeypatch.setattr(finalization, "run_process", fail)
+    actual_delays = []
+    for attempt in range(len(expected_delays)):
+        assert finalization.prepare_next(store, key, False, lambda: None) is None
+        row = raw_row(store)
+        assert row["state"] == "ready"
+        assert row["probe_attempts"] == attempt + 1
+        assert row["error_detail"] == reason
+        actual_delays.append(round(row["probe_retry_at"] - now))
+        now = row["probe_retry_at"] + 1.0
+    assert actual_delays == expected_delays
+    # 第 6 次（已用尽 5 次重试预算）必须落入 probe_retry_exhausted 且保留原尝试数兼容百度局部损件白名单。
+    assert finalization.prepare_next(store, key, False, lambda: None) is None
+    final_row = raw_row(store)
+    assert final_row["state"] == "failed"
+    assert final_row["probe_attempts"] == 5
+    assert final_row["error_detail"] == f"probe_retry_exhausted:{reason}"

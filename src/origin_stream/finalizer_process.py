@@ -15,17 +15,16 @@ import psutil
 from src.mvp.windows_job import WindowsJob, close_process_handle
 from .space import error_code
 
+PROBE_OPTIONS = {"probesize": str(4 * 1024 * 1024), "analyzeduration": "3000000"}
+
 
 def _lower_priority():
     if os.name == "nt":
         api = ctypes.WinDLL("kernel32", use_last_error=True)
         api.GetCurrentProcess.restype = ctypes.c_void_p
         api.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint]
-        for mode in (subprocess.BELOW_NORMAL_PRIORITY_CLASS, 0x00100000):
-            if not api.SetPriorityClass(api.GetCurrentProcess(), mode):
-                if mode == 0x00100000 and ctypes.get_last_error() == 402:
-                    continue
-                raise ctypes.WinError(ctypes.get_last_error())
+        if not api.SetPriorityClass(api.GetCurrentProcess(), subprocess.BELOW_NORMAL_PRIORITY_CLASS):
+            raise ctypes.WinError(ctypes.get_last_error())
     else:
         os.nice(10)
 
@@ -124,7 +123,7 @@ def execute(manifest):
             for path in paths:
                 pulse("probe")
                 try:
-                    with av.open(str(path)) as source:
+                    with av.open(str(path), container_options=PROBE_OPTIONS) as source:
                         results.append(dict(signature=timeline.signature(source)))
                 except Exception as exc:
                     results.append(dict(error=error_code(exc)))

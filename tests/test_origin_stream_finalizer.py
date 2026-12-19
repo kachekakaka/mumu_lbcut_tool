@@ -541,3 +541,59 @@ def test_analyze_rejects_early_truncated_source_pos(tmp_path, media, monkeypatch
         child.run_process(manifest_for(tmp_path / "truncated", [padded]))
     assert "提前截断" in exc.value.detail
     assert "av" not in sys.modules
+
+
+def test_finalizer_keeps_normal_io_priority_and_probes_flv_and_ts(tmp_path, media, monkeypatch):
+    # 通过真实收尾子进程验证 Windows 仅降 CPU 优先级而不落入极低磁盘 I/O 优先级，且有限探测能正确提取 FLV/TS 双轨签名。
+    lock = tmp_path / "lock"
+    monkeypatch.setenv("MUMU_ORIGIN_LOCK_DIR", str(lock))
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1]))
+    files = [media / "base.flv", media / "segment.ts"]
+    probe_manifest = manifest_for(tmp_path / "probe", files, probe=True)
+    holder_dir = tmp_path / "holder"
+    holder_dir.mkdir()
+    script = """import sys,time
+from src.origin_stream.finalizer_process import global_lock
+sys.stdin.readline()
+with global_lock():
+    print('{"stage":"locked"}',flush=True)
+    while not __import__('pathlib').Path('release').exists(): time.sleep(.02)
+print('{"result":{"ok":true}}',flush=True)
+"""
+    locked = threading.Event()
+    waiting = threading.Event()
+    observed = {}
+
+    def on_stage(stage):
+        if stage == "waiting":
+            waiting.set()
+
+    with ThreadPoolExecutor(2) as pool:
+        holder = pool.submit(
+            child.run_process, holder_dir / "m.json",
+            command=[sys.executable, "-B", "-c", script],
+            cwd=holder_dir, progress=lambda _: locked.set(), idle=30,
+        )
+        try:
+            assert locked.wait(15)
+            probe_fut = pool.submit(child.run_process, probe_manifest, cwd=probe_manifest.parent,
+                                    progress=on_stage, idle=30, hard=60)
+            assert waiting.wait(15)
+            procs = [p for p in psutil.Process().children() if str(probe_manifest) in " ".join(p.cmdline())]
+            assert len(procs) == 1
+            if os.name == "nt":
+                observed["nice"] = procs[0].nice()
+                observed["ionice"] = procs[0].ionice()
+        finally:
+            (holder_dir / "release").touch()
+        assert holder.result()["ok"]
+        signatures = probe_fut.result()["signatures"]
+
+    if os.name == "nt":
+        assert observed["nice"] == psutil.BELOW_NORMAL_PRIORITY_CLASS
+        assert observed["ionice"] != psutil.IOPRIO_VERYLOW
+    assert len(signatures) == 2
+    assert all("error" not in item for item in signatures)
+    assert signatures[0]["signature"][0] == "h264" and signatures[0]["signature"][5] is True
+    assert signatures[1]["signature"][0] == "h264" and signatures[1]["signature"][5] is True
+    assert "av" not in sys.modules

@@ -204,3 +204,159 @@ def test_retry_upload_through_console_keeps_scheduler_running(tmp_path):
                 assert json.loads(settings.read_text(encoding="utf-8"))["upload_deployment"] == platform.deployment
                 assert runtime.thread is thread and thread.is_alive()
         assert calls == [("start", None), ("start", None), ("start", platform.deployment), ("stop", platform.deployment)]
+
+
+def test_launcher_start_and_check_blas_and_module_isolation(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    repo_root = str(Path(__file__).resolve().parents[1])
+    base_env = dict(os.environ, PYTHONPATH=repo_root, OPENBLAS_NUM_THREADS="16", OMP_NUM_THREADS="16")
+
+    start_script = """import json, os, sys
+from pathlib import Path
+from scripts.portable import launcher
+from src.orchestrator import cli
+
+root = Path(sys.argv[1])
+os.environ["LOCALAPPDATA"] = str(root / "local")
+os.environ["MUMU_LBCUT_INSTANCE_LOCK_DIR"] = str(root / "locks")
+launcher.sys.argv = ["launcher.py", "start"]
+launcher.check_tools = lambda: None
+launcher.workspace_for = lambda *a: (root, root, root)
+launcher.restore_console_priority = lambda: None
+captured = {}
+def fake_run(*a, **kw):
+    captured["numpy_loaded"] = "numpy" in sys.modules
+    captured["pil_image_loaded"] = "PIL.Image" in sys.modules
+    captured["worker_cli_loaded"] = "src.worker.cli" in sys.modules
+    captured["openblas"] = os.environ.get("OPENBLAS_NUM_THREADS")
+    captured["omp"] = os.environ.get("OMP_NUM_THREADS")
+    return 0
+cli.main = fake_run
+rc = launcher.main()
+print(json.dumps(dict(rc=rc, **captured)))
+"""
+    start_proc = subprocess.run(
+        [sys.executable, "-B", "-X", "utf8", "-c", start_script, str(tmp_path / "start")],
+        cwd=repo_root, env=base_env, capture_output=True, text=True, timeout=20, check=True,
+    )
+    start_info = json.loads(start_proc.stdout.splitlines()[-1])
+    assert start_info == {
+        "rc": 0,
+        "numpy_loaded": False,
+        "pil_image_loaded": False,
+        "worker_cli_loaded": False,
+        "openblas": "1",
+        "omp": "1",
+    }
+
+    missing_script = """import importlib.util, os, sys
+from scripts.portable import launcher
+
+launcher.sys.argv = ["launcher.py", "start"]
+launcher.check_tools = lambda: None
+orig = importlib.util.find_spec
+importlib.util.find_spec = lambda name, *a, **kw: None if name == "numpy" else orig(name, *a, **kw)
+raise SystemExit(launcher.main())
+"""
+    missing_proc = subprocess.run(
+        [sys.executable, "-B", "-X", "utf8", "-c", missing_script],
+        cwd=repo_root, env=base_env, capture_output=True, text=True, timeout=20,
+    )
+    assert missing_proc.returncode == 1
+    assert "numpy" in missing_proc.stderr
+
+    check_script = """import json, os, sys
+from scripts.portable import launcher
+
+launcher.sys.argv = ["launcher.py", "check"]
+launcher.check_tools = lambda: None
+launcher.check_origin_stream = lambda: None
+rc = launcher.main()
+print(json.dumps(dict(
+    rc=rc,
+    numpy_loaded="numpy" in sys.modules,
+    pil_image_loaded="PIL.Image" in sys.modules,
+    worker_cli_loaded="src.worker.cli" in sys.modules,
+    openblas=os.environ.get("OPENBLAS_NUM_THREADS"),
+    omp=os.environ.get("OMP_NUM_THREADS"),
+)))
+"""
+    check_proc = subprocess.run(
+        [sys.executable, "-B", "-X", "utf8", "-c", check_script],
+        cwd=repo_root, env=base_env, capture_output=True, text=True, timeout=20, check=True,
+    )
+    check_info = json.loads(check_proc.stdout.splitlines()[-1])
+    assert check_info == {
+        "rc": 0,
+        "numpy_loaded": True,
+        "pil_image_loaded": True,
+        "worker_cli_loaded": True,
+        "openblas": "1",
+        "omp": "1",
+    }
+
+
+def test_worker_and_orchestrator_entrypoints_pin_single_thread_blas(tmp_path, monkeypatch):
+    import os
+    import subprocess
+    import sys
+    from src.orchestrator.models import WorkerLaunchSpec
+    from src.orchestrator.worker_process import WorkerProcessHandle
+
+    repo_root = str(Path(__file__).resolve().parents[1])
+    polluted_env = dict(os.environ, PYTHONPATH=repo_root, OPENBLAS_NUM_THREADS="16", OMP_NUM_THREADS="16")
+
+    # 1. 直接导入 src.worker.cli 时，必须在导入 numpy 之前已锁定单线程 BLAS。
+    worker_script = """import json, os
+import src.worker.cli  # noqa: F401
+print(json.dumps(dict(
+    openblas=os.environ.get("OPENBLAS_NUM_THREADS"),
+    omp=os.environ.get("OMP_NUM_THREADS"),
+)))
+"""
+    worker_proc = subprocess.run(
+        [sys.executable, "-B", "-X", "utf8", "-c", worker_script],
+        cwd=repo_root, env=polluted_env, capture_output=True, text=True, timeout=20, check=True,
+    )
+    assert json.loads(worker_proc.stdout.splitlines()[-1]) == {"openblas": "1", "omp": "1"}
+
+    # 2. 源码模式直接启动 src.orchestrator.cli run 时，同样锁定单线程 BLAS 且主进程不加载 numpy。
+    orch_script = """import json, os, sys
+from src.orchestrator import cli, server
+
+captured = {}
+def fake_run_server(cfg):
+    captured["openblas"] = os.environ.get("OPENBLAS_NUM_THREADS")
+    captured["omp"] = os.environ.get("OMP_NUM_THREADS")
+    captured["numpy_loaded"] = "numpy" in sys.modules
+    return 0
+server.run_server = fake_run_server
+rc = cli.main(["run", "--data-dir", sys.argv[1], "--output-dir", sys.argv[2]])
+print(json.dumps(dict(rc=rc, **captured)))
+"""
+    orch_proc = subprocess.run(
+        [sys.executable, "-B", "-X", "utf8", "-c", orch_script, str(tmp_path / "data"), str(tmp_path / "out")],
+        cwd=repo_root, env=polluted_env, capture_output=True, text=True, timeout=20, check=True,
+    )
+    assert json.loads(orch_proc.stdout.splitlines()[-1]) == {
+        "rc": 0, "openblas": "1", "omp": "1", "numpy_loaded": False,
+    }
+
+    # 3. WorkerProcessHandle 派发子进程时，强制注入单线程 BLAS 环境变量。
+    monkeypatch.setenv("OPENBLAS_NUM_THREADS", "16")
+    monkeypatch.setenv("OMP_NUM_THREADS", "16")
+    seen_env = {}
+
+    def fake_popen(cmd, **kw):
+        seen_env.update(kw["env"])
+        raise RuntimeError("stop-before-spawn")
+
+    monkeypatch.setattr("src.orchestrator.worker_process.subprocess.Popen", fake_popen)
+    spec = WorkerLaunchSpec(vmindex=2, target="12345", output_dir=tmp_path / "rec")
+    with pytest.raises(RuntimeError, match="stop-before-spawn"):
+        WorkerProcessHandle(spec).start()
+    assert seen_env["OPENBLAS_NUM_THREADS"] == "1"
+    assert seen_env["OMP_NUM_THREADS"] == "1"

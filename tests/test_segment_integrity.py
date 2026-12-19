@@ -345,3 +345,33 @@ def test_aligned_corrupt_audio_falls_back_to_single_track_and_repairs(tmp_path, 
     # 经过 _managed_copy 时，精确定位「音频轨」从而触发音频修复或纯视频降级，而不是整片判死刑。
     repaired = prepare_recorded_mp4(raw, media_tools.ffprobe, work_path=work)
     assert repaired.is_valid and repaired.audio_action
+
+
+def test_prepare_recorded_mp4_uses_45s_probe_and_decode_timeouts_and_180s_remux(tmp_path, media_tools, monkeypatch):
+    from src.worker import segment_verifier as verifier
+
+    raw, work = tmp_path / "原片.mp4", tmp_path / "work.mp4"
+    subprocess.run([media_tools.ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc=s=96x64:r=8:d=4",
+                    "-f", "lavfi", "-i", "sine=duration=4", "-c:v", "libx264", "-g", "8",
+                    "-c:a", "aac", "-movflags", "+empty_moov+frag_keyframe", raw], check=True, timeout=15)
+    recorded = []
+    original = verifier.run_command
+
+    def spy(cmd, **kwargs):
+        exe = Path(cmd[0]).name.lower()
+        if "ffprobe" in exe:
+            kind = "probe"
+        elif "-progress" in cmd:
+            kind = "decode"
+        else:
+            kind = "remux"
+        recorded.append((kind, kwargs.get("timeout")))
+        return original(cmd, **kwargs)
+
+    monkeypatch.setattr(verifier, "run_command", spy)
+    result = verifier.prepare_recorded_mp4(raw, media_tools.ffprobe, work_path=work)
+    assert result.is_valid
+    assert [t for k, t in recorded if k == "probe"] == [45.0, 45.0]
+    assert [t for k, t in recorded if k == "remux"] == [180.0]
+    assert len([t for k, t in recorded if k == "decode"]) == 2
+    assert all(t == 45.0 for k, t in recorded if k == "decode")

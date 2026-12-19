@@ -92,7 +92,8 @@ class WorkerProcessHandle:
             path = Path(self.spec.event_log_path)
             path.parent.mkdir(parents=True, exist_ok=True)
             self._journal = path.open("x", encoding="utf-8", buffering=1)
-        env = dict(os.environ, PYTHONPATH=str(REPO_ROOT), PYTHONIOENCODING="utf-8")
+        env = dict(os.environ, PYTHONPATH=str(REPO_ROOT), PYTHONIOENCODING="utf-8",
+                   OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1")
         self.command = cmd
         try:
             self.proc = subprocess.Popen(cmd, cwd=str(REPO_ROOT), env=env,

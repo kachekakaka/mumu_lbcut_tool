@@ -10,7 +10,7 @@ from src.orchestrator.upload_platform import BridgeError
 from .finalizer_process import run_process, ProcessFailure
 from .recorder import _disk_call
 from .segments import KEY, PART, folder, recover_segments, verified_raw, _failed
-from .space import IO_DELAYS, error_code, same_disk
+from .space import IO_DELAYS, TIMEOUT_RETRY_DELAY, error_code, same_disk
 from .timeline import buckets, MAX_PARTS
 from .volumes import reserve, recover_volume, process_volume, _mark
 
@@ -33,7 +33,7 @@ def _retry_probe(store, key, row, code):
         _failed(store, (*key, row["run_seq"], row["part_seq"]), "probe_retry_exhausted", cause=code)
         row["state"] = "failed"
         return
-    delay = 300 if space else IO_DELAYS[attempts]
+    delay = 300 if space else (TIMEOUT_RETRY_DELAY if code == "timeout_killed" else IO_DELAYS[attempts])
     with store.transaction() as db:
         db.execute(f"""UPDATE origin_stream_segments SET probe_retry_at=?,probe_attempts=?,error_detail=?
             WHERE {PART} AND state='ready'""", (time.time() + delay, attempts + int(not space), code,
