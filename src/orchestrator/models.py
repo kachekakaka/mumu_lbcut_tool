@@ -68,3 +68,5 @@ class WorkerLaunchSpec:
     log_path: Path | None = None
     require_local_tools: bool = False
     session_key: str | None = None
+    capture_max_size: int = 1280
+    capture_bit_rate: str = "4M"

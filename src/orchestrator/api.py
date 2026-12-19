@@ -10,7 +10,14 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, model_validator
 from starlette.exceptions import HTTPException
 
+from src.orchestrator.companion_api import is_local_console_request
 from src.orchestrator.desktop import reveal_in_file_manager
+from src.orchestrator.emulator_config import (
+    capture_presets_payload,
+    load_emulator_config,
+    update_default_capture_quality,
+    update_idle_shutdown,
+)
 from src.orchestrator import recording_archive, recording_review
 from src.orchestrator.storage import ControlError
 from src.orchestrator.queries import Queries
@@ -43,19 +50,52 @@ class Update(StrictModel):
     priority: Annotated[int, Field(strict=True, ge=0, le=2)] | None = None
     bound_vmindex: Annotated[int, Field(strict=True, ge=0)] | None = None
     interrupt_current: StrictBool = False
+    simulator_quality_override: Literal["720p", "1080p"] | None = None
 
     @model_validator(mode="after")
     def at_least_one(self):
         has_bound = "bound_vmindex" in self.model_fields_set
+        has_quality = "simulator_quality_override" in self.model_fields_set
         if (
             self.auto_record is None
             and self.simulator_enabled is None
             and self.companion_enabled is None
             and self.priority is None
             and not has_bound
+            and not has_quality
         ):
             raise ValueError("至少提供一个待更新字段")
         return self
+
+
+class IdleShutdownPayload(StrictModel):
+    enabled: StrictBool
+    start_hour: Annotated[int, Field(strict=True, ge=0, le=23)]
+    end_hour: Annotated[int, Field(strict=True, ge=0, le=23)]
+    idle_minutes: Annotated[int, Field(strict=True, ge=5, le=1440)]
+
+
+class IdleShutdownResponse(StrictModel):
+    enabled: bool
+    start_hour: int
+    end_hour: int
+    idle_minutes: int
+    local_editable: bool
+    isolated_test_disabled: bool
+
+
+class CaptureQualityPresetResponse(StrictModel):
+    max_size: int
+    bit_rate: str
+
+
+class CaptureQualityPayload(StrictModel):
+    default_quality: Literal["720p", "1080p"]
+
+
+class CaptureQualityResponse(StrictModel):
+    default_quality: Literal["720p", "1080p"]
+    presets: dict[str, CaptureQualityPresetResponse]
 
 
 class InstanceUpdate(StrictModel):
@@ -215,6 +255,8 @@ class TargetResponse(StrictModel):
     bound_vmindex: int | None = None
     bound_instance_name: str | None = None
     bound_instance_status: str | None = None
+    simulator_quality_override: Literal["720p", "1080p"] | None = None
+    effective_simulator_quality: Literal["720p", "1080p"] = "720p"
     companion_enabled: bool = False
     companion_state: str | None = None
     origin_stream_enabled: bool
@@ -563,7 +605,50 @@ def install_api(app: FastAPI, runtime):
         logger.exception("HTTP 接口异常", exc_info=exc)
         return error("internal_error", "服务内部错误，请查看服务日志", 500)
 
+    @app.middleware("http")
+    async def protect_local_idle_shutdown(req, handler):
+        if req.url.path.rstrip("/") == "/api/local/instances/idle-shutdown":
+            if not is_local_console_request(req):
+                resp = error("local_only", "请在录制机打开 http://127.0.0.1:8000", 403)
+                resp.headers["Cache-Control"] = "no-store"
+                resp.headers["X-Content-Type-Options"] = "nosniff"
+                return resp
+            if req.method == "PUT":
+                content_type = req.headers.get("content-type", "").split(";")[0].strip().lower()
+                if content_type != "application/json":
+                    resp = error("invalid_request", "设置更新需要 JSON 请求", 415)
+                    resp.headers["Cache-Control"] = "no-store"
+                    resp.headers["X-Content-Type-Options"] = "nosniff"
+                    return resp
+        return await handler(req)
+
     router = APIRouter(prefix="/api")
+
+    def _emulator_data_dir():
+        return runtime.store.path.parent if runtime.store is not None else runtime.config.data_dir
+
+    def _idle_shutdown_response(cfg, request: Request):
+        scheduler = getattr(runtime, "scheduler", None)
+        isolated = bool(
+            getattr(runtime.config, "isolated_test", False)
+            or (scheduler is not None and getattr(scheduler, "observer", None) is not None)
+        )
+        body = IdleShutdownResponse(
+            enabled=cfg.idle_shutdown_enabled,
+            start_hour=cfg.idle_shutdown_start_hour,
+            end_hour=cfg.idle_shutdown_end_hour,
+            idle_minutes=cfg.idle_shutdown_idle_minutes,
+            local_editable=is_local_console_request(request),
+            isolated_test_disabled=isolated,
+        )
+        return JSONResponse(body.model_dump(), headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+
+    def _capture_quality_response(cfg):
+        body = CaptureQualityResponse(
+            default_quality=cfg.default_capture_quality,
+            presets=capture_presets_payload(),
+        )
+        return JSONResponse(body.model_dump(), headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 
     def query():
         if runtime.store is None:
@@ -685,12 +770,46 @@ def install_api(app: FastAPI, runtime):
     def update(key: str, body: Update, request: Request, idempotency_key: str | None = Header(default=None)):
         parameters(request, Empty)
         raw = body.model_dump(include=body.model_fields_set)
-        payload = {k: v for k, v in raw.items() if k == "bound_vmindex" or v is not None}
+        payload = {k: v for k, v in raw.items() if k in ("bound_vmindex", "simulator_quality_override") or v is not None}
         resp = submit("update", key, payload, idempotency_key)
         manager = getattr(app.state, "companion_manager", None)
         if manager is not None and ("companion_enabled" in payload or "auto_record" in payload):
             manager.wake()
         return resp
+
+    @router.get("/instances/idle-shutdown", response_model=IdleShutdownResponse)
+    def get_idle_shutdown(request: Request):
+        parameters(request, Empty)
+        cfg = load_emulator_config(_emulator_data_dir())
+        return _idle_shutdown_response(cfg, request)
+
+    @router.put("/local/instances/idle-shutdown", response_model=IdleShutdownResponse)
+    def put_idle_shutdown(body: IdleShutdownPayload, request: Request):
+        parameters(request, Empty)
+        if runtime.state != "running" or runtime.store is None:
+            raise ControlError("service_unavailable", "控制台尚未就绪或正在关闭", 503)
+        cfg = update_idle_shutdown(
+            _emulator_data_dir(),
+            enabled=body.enabled,
+            start_hour=body.start_hour,
+            end_hour=body.end_hour,
+            idle_minutes=body.idle_minutes,
+        )
+        return _idle_shutdown_response(cfg, request)
+
+    @router.get("/simulator/capture-quality", response_model=CaptureQualityResponse)
+    def get_capture_quality(request: Request):
+        parameters(request, Empty)
+        cfg = load_emulator_config(_emulator_data_dir())
+        return _capture_quality_response(cfg)
+
+    @router.put("/simulator/capture-quality", response_model=CaptureQualityResponse)
+    def put_capture_quality(body: CaptureQualityPayload, request: Request):
+        parameters(request, Empty)
+        if runtime.state != "running" or runtime.store is None:
+            raise ControlError("service_unavailable", "控制台尚未就绪或正在关闭", 503)
+        cfg = update_default_capture_quality(_emulator_data_dir(), body.default_quality)
+        return _capture_quality_response(cfg)
 
     @router.patch("/instances/{vmindex}")
     def update_instance(vmindex: Annotated[int, Path(ge=0)], body: InstanceUpdate, request: Request, idempotency_key: str | None = Header(default=None)):

@@ -70,7 +70,9 @@ class WorkerProcessHandle:
                "--segment-duration", str(self.spec.segment_duration_sec),
                "--stall-timeout", str(self.spec.stall_timeout_sec),
                "--heartbeat-interval", str(self.spec.heartbeat_interval_sec),
-               "--window-mode", self.spec.window_mode]
+               "--window-mode", self.spec.window_mode,
+               "--max-size", str(self.spec.capture_max_size),
+               "--bit-rate", self.spec.capture_bit_rate]
         if self.spec.total_duration_sec > 0:
             cmd += ["--total-duration", str(self.spec.total_duration_sec)]
         if self.spec.allow_unconfirmed_identity:

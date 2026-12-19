@@ -3,6 +3,7 @@ import argparse
 import logging
 import os
 from pathlib import Path
+import re
 import signal
 import sys
 
@@ -88,6 +89,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help="事件日志路径：stdout 断开（调度主控已退出）后事件改为追加到此文件，并平滑封口退出")
     parser.add_argument("--log-file", default=None,
                         help="运行日志另存路径（追加）；stderr 照常输出")
+    parser.add_argument("--max-size", type=int, default=1280,
+                        help="scrcpy 视频采集长边上限（360～4096 像素），默认 1280（720P）")
+    parser.add_argument("--bit-rate", type=str, default="4M",
+                        help="scrcpy 视频采集码率（如 4M、8M），默认 4M")
     return parser
 
 
@@ -127,6 +132,13 @@ def validate_args(args: argparse.Namespace) -> None:
     if args.heartbeat_interval <= 0:
         errors.append(f"--heartbeat-interval 必须为正数，当前为 {args.heartbeat_interval}")
 
+    if not (360 <= args.max_size <= 4096):
+        errors.append(f"--max-size 必须在 360 到 4096 之间，当前为 {args.max_size}")
+
+    bit_rate = (args.bit_rate or "").strip()
+    if not re.fullmatch(r"[1-9]\d*[KkMm]?", bit_rate):
+        errors.append(f"--bit-rate 格式非法（须为正整数，可选 K/M 后缀，如 4M、8M），当前为 {args.bit_rate!r}")
+
     if errors:
         for err in errors:
             sys.stderr.write(f"[参数错误] {err}\n")
@@ -163,6 +175,8 @@ def main(argv: list[str] | None = None) -> int:
         window_pos_y=args.window_pos_y,
         event_log_path=Path(args.event_log) if args.event_log else None,
         require_local_tools=args.require_local_tools,
+        capture_max_size=args.max_size,
+        capture_bit_rate=args.bit_rate.strip(),
     )
 
     controller = WorkerController(config=config)

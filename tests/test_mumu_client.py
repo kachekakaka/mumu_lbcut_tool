@@ -268,3 +268,67 @@ def test_launch_uses_remaining_budget_for_overall_deadline(monkeypatch, accept_o
     assert not client.launch_player(1, stop_event=stop)
     assert len(calls) == accept_on and all(0 < t <= 10 for t in calls)
     assert now[0] == expected_elapsed
+
+
+def test_shutdown_player_waits_for_offline_handles_timeout_and_never_touches_main(fake_client):
+    stop = threading.Event()
+    infos = iter([
+        {"is_android_started": True, "is_process_started": True},
+        {"is_android_started": False, "is_process_started": True},
+        {"is_android_started": False, "is_process_started": False},
+    ])
+    commands = []
+
+    def run_mgr(*args, **kwargs):
+        commands.append(args)
+        return '{"errcode": 0}'
+
+    with patch.object(fake_client, "get_player_info", side_effect=lambda *a, **kw: next(infos)), \
+         patch.object(fake_client, "_run_manager", side_effect=run_mgr), \
+         patch.object(stop, "wait", return_value=False):
+        assert fake_client.shutdown_player(2, timeout_sec=10, stop_event=stop) is True
+    assert commands == [("control", "-v", "2", "shutdown")]
+
+    # 已处于完全离线状态时直接返回 True，不发多余关机命令。
+    with patch.object(fake_client, "get_player_info", return_value={"is_android_started": False, "is_process_started": False}), \
+         patch.object(fake_client, "_run_manager") as mgr:
+        assert fake_client.shutdown_player(2, timeout_sec=10) is True
+        mgr.assert_not_called()
+
+    # 停服取消或关机接口报错均返回 False。
+    stop.set()
+    with patch.object(fake_client, "_run_manager") as mgr:
+        assert fake_client.shutdown_player(2, timeout_sec=10, stop_event=stop) is False
+        mgr.assert_not_called()
+
+    with patch.object(fake_client, "get_player_info", return_value={"is_android_started": True, "is_process_started": True}), \
+         patch.object(fake_client, "_run_manager", return_value='{"errcode": -1}'):
+        assert fake_client.shutdown_player(2, timeout_sec=5) is False
+
+    # 关机命令非零退出（check=True 抛 RuntimeError）返回 False。
+    with patch.object(fake_client, "get_player_info", return_value={"is_android_started": True, "is_process_started": True}), \
+         patch.object(fake_client, "_run_manager", side_effect=RuntimeError("exit 1")) as mgr:
+        assert fake_client.shutdown_player(2, timeout_sec=5) is False
+        assert mgr.call_args.kwargs.get("check") is True
+
+    # get_player_info 返回空字典（解析失败或异常响应缺键）绝不可误判为已关机，超时应返回 False。
+    now_mono = [100.0]
+
+    def fake_wait(sec):
+        now_mono[0] += sec
+        return False
+
+    stop_timeout = threading.Event()
+    with patch("src.mvp.mumu_client.time.monotonic", side_effect=lambda: now_mono[0]), \
+         patch.object(fake_client, "get_player_info", return_value={}), \
+         patch.object(fake_client, "_run_manager", return_value='{"errcode": 0}'), \
+         patch.object(stop_timeout, "wait", side_effect=fake_wait):
+        assert fake_client.shutdown_player(2, timeout_sec=3.0, stop_event=stop_timeout) is False
+
+    # 持续在线直至超限时返回 False。
+    now_mono[0] = 200.0
+    with patch("src.mvp.mumu_client.time.monotonic", side_effect=lambda: now_mono[0]), \
+         patch.object(fake_client, "get_player_info", return_value={"is_android_started": True, "is_process_started": True}), \
+         patch.object(fake_client, "_run_manager", return_value='{"errcode": 0}'), \
+         patch.object(stop_timeout, "wait", side_effect=fake_wait):
+        assert fake_client.shutdown_player(2, timeout_sec=3.0, stop_event=stop_timeout) is False

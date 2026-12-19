@@ -54,6 +54,27 @@ export interface Overview {
   alerts: Page<Alert>
 }
 
+export type CaptureQuality = '720p' | '1080p'
+
+export interface IdleShutdownSettings {
+  enabled: boolean
+  start_hour: number
+  end_hour: number
+  idle_minutes: number
+  local_editable: boolean
+  isolated_test_disabled: boolean
+}
+
+export interface CaptureQualityPreset {
+  max_size: number
+  bit_rate: string
+}
+
+export interface CaptureQualitySettings {
+  default_quality: CaptureQuality
+  presets: Record<CaptureQuality, CaptureQualityPreset>
+}
+
 export interface Instance {
   vmindex: number
   name: string
@@ -85,6 +106,8 @@ export interface Target {
   bound_vmindex?: number | null
   bound_instance_name?: string | null
   bound_instance_status?: string | null
+  simulator_quality_override?: CaptureQuality | null
+  effective_simulator_quality?: CaptureQuality
   companion_enabled?: boolean
   companion_state?: string | null
   origin_stream_enabled?: boolean

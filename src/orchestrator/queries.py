@@ -6,6 +6,7 @@ from pathlib import Path
 import time
 
 from src.companion.credentials import CredentialStore
+from src.orchestrator.emulator_config import load_emulator_config, resolve_capture_preset
 from src.orchestrator.storage import ACTIVE, NEEDS_FIX, ControlError
 from src.orchestrator.reasons import reason_object
 from src.orchestrator import recording_archive, recording_review
@@ -100,7 +101,7 @@ def fields(row, names):
     return {name: row[name] for name in names.split(",")}
 
 
-def target_object(row):
+def target_object(row, emulator_cfg=None):
     data = fields(row, "id,raw,nickname,created_at,updated_at,trusted_status,observed_status,observed_at,confirmed_at,auto_record,simulator_enabled,priority,bound_vmindex,bound_instance_name,bound_instance_status,companion_enabled,companion_state,room_id,anchor_uid,session_key,recording_intent,suppressed,needs_fix_reason,note,attempts,retry_at,is_retrying,last_failure_reason,active_job_id,active_job_status,active_job_vmindex,active_job_error_reason")
     data.update(fields(row, "origin_stream_enabled,origin_stream_min_tier,origin_stream_max_tier"))
     data["origin_stream"] = fields(row, "state,actual_label,actual_resolution,volume_count,reconnect_count,estimated_gap_sec") if row["state"] else None
@@ -109,6 +110,13 @@ def target_object(row):
     data["priority"] = int(data["priority"])
     for key in ("observed_at", "confirmed_at"):
         data[key] = data[key] or None
+    if emulator_cfg is not None:
+        override = emulator_cfg.target_capture_quality.get(row["id"])
+        effective, _, _ = resolve_capture_preset(emulator_cfg, row["id"])
+    else:
+        override, effective = None, "720p"
+    data["simulator_quality_override"] = override
+    data["effective_simulator_quality"] = effective
     data["needs_fix_reason"] = reason_object(data["needs_fix_reason"], "target_invalid")
     data["last_failure_reason"] = reason_object(data["last_failure_reason"])
     data["active_job_error_reason"] = reason_object(data["active_job_error_reason"])
@@ -445,7 +453,9 @@ class Queries:
             conditions.append(sql)
             values.append(value)
         if kind == "targets":
-            sql, order, convert = TARGET_VIEW, "created_at DESC,id DESC", target_object
+            emulator_cfg = load_emulator_config(self.store.path.parent)
+            sql, order = TARGET_VIEW, "created_at DESC,id DESC"
+            convert = lambda r: target_object(r, emulator_cfg)
             conditions.append("enabled=1")
             for key in ("trusted_status", "auto_record"):
                 if filters.get(key) is not None:

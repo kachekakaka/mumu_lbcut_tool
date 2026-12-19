@@ -13,7 +13,7 @@ export function disableInstanceReason(instance: Instance): string {
 /** 未启用实例保留宿主机真实开/关机状态提示，便于区分本机状态与纳管状态。 */
 export function hostPowerHint(instance: Instance): string {
   if (instance.status === 'idle') return '本机已开机'
-  if (instance.reason?.code === 'android_not_started') return '本机未开机'
+  if (instance.reason?.code === 'android_not_started' || instance.reason?.code === 'idle_shutdown') return '本机未开机'
   return instanceStatusLabel(instance.status)
 }
 

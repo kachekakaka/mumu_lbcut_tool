@@ -3,10 +3,10 @@ import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
-import type { Instance, Target } from '../api/types'
+import type { CaptureQuality, Instance, Target } from '../api/types'
 import { fmtClock, fmtTime } from '../format'
 import {
-  COMPANION_TERMINAL_STATES, companionStateLabel, companionStateType, jobStatusLabel, jobStatusType,
+  captureQualityLabel, COMPANION_TERMINAL_STATES, companionStateLabel, companionStateType, jobStatusLabel, jobStatusType,
   ORIGIN_ACTIVE_STATES, originStateLabel, originStateType, PRIORITY_LABELS, priorityLabel, reasonLabel,
   TRUSTED_STATUS, trustedStatusLabel, trustedStatusType,
 } from '../labels'
@@ -32,6 +32,8 @@ const filters = reactive({
 const focus = computed(() => String(route.query.focus ?? ''))
 const items = ref<Target[]>([])
 const instances = ref<Instance[]>([])
+const defaultQuality = ref<CaptureQuality>('720p')
+const savingDefaultQuality = ref(false)
 const addOpen = ref(false)
 const companionSettingsOpen = ref(false)
 const credentialOverride = ref<'unconfigured' | 'valid' | 'invalid' | null>(null)
@@ -63,8 +65,18 @@ async function loadInstances() {
   }
 }
 
+async function loadCaptureQuality() {
+  try {
+    const res = await api.captureQuality()
+    defaultQuality.value = res.default_quality
+  } catch {
+    // 清晰度配置读取失败不影响主播列表展示
+  }
+}
+
 onMounted(() => {
   void loadInstances()
+  void loadCaptureQuality()
 })
 
 watch(() => connection.system?.companion_credential_state, (next) => {
@@ -185,6 +197,42 @@ function submitBoundVm(t: Target, nextVm: number | null, interruptCurrent: boole
   ops.start('update', t.id, `${desc}：${name(t)}`, (key) => api.setBoundVmindex(t.id, nextVm, interruptCurrent, key))
 }
 
+async function changeDefaultQuality(event: Event) {
+  const select = event.target as HTMLSelectElement
+  const next = select.value as CaptureQuality
+  if (next !== '720p' && next !== '1080p') {
+    select.value = defaultQuality.value
+    return
+  }
+  if (next === defaultQuality.value) return
+  savingDefaultQuality.value = true
+  try {
+    const saved = await api.saveCaptureQuality(next)
+    defaultQuality.value = saved.default_quality
+    ElMessage.success(`已切换全局默认录制清晰度为 ${captureQualityLabel(saved.default_quality)}（仅对下次开录／续录生效）`)
+    void refreshNow()
+  } catch (err) {
+    select.value = defaultQuality.value
+    ElMessage.error(err instanceof Error ? err.message : '保存默认清晰度失败')
+  } finally {
+    savingDefaultQuality.value = false
+  }
+}
+
+function changeTargetQuality(t: Target, event: Event) {
+  const select = event.target as HTMLSelectElement
+  const raw = select.value
+  const current = t.simulator_quality_override ?? ''
+  select.value = current
+  const next: CaptureQuality | null = raw === '720p' || raw === '1080p' ? raw : null
+  if (next === (t.simulator_quality_override ?? null)) return
+  const desc = next ? `设置模拟器清晰度为 ${captureQualityLabel(next)}` : `恢复模拟器清晰度跟随全局(${captureQualityLabel(defaultQuality.value)})`
+  ops.start('update', t.id, `${desc}：${name(t)}`, (key) => api.setSimulatorQuality(t.id, next, key))
+  if (t.active_job_status === 'starting' || t.active_job_status === 'running') {
+    ElMessage.info('清晰度修改仅对下次开录或续录生效，不打断当前正在录制的场次')
+  }
+}
+
 function changeBoundVm(t: Target, event: Event) {
   const select = event.target as HTMLSelectElement
   const raw = select.value
@@ -281,6 +329,24 @@ async function remove(t: Target) {
       </el-select>
       <el-button type="primary" size="small" :disabled="!canControl" @click="addOpen = true">新增主播</el-button>
       <el-button size="small" @click="companionSettingsOpen = true">伴随与合场设置</el-button>
+      <el-tooltip
+        content="全局默认模拟器录制清晰度（720P：1280/4M，1080P：1920/8M）；仅对下次开录或续录生效，不打断当前在录；需模拟器本身分辨率不低于 1080P 才能录出原生 1080P"
+        placement="top"
+      >
+        <label class="quality-toolbar-control">
+          <span class="muted">默认清晰度</span>
+          <select
+            class="compact-select"
+            aria-label="全局默认清晰度"
+            :disabled="!canControl || savingDefaultQuality"
+            :value="defaultQuality"
+            @change="changeDefaultQuality($event)"
+          >
+            <option value="720p">720P</option>
+            <option value="1080p">1080P</option>
+          </select>
+        </label>
+      </el-tooltip>
     </div>
     <el-table :data="items" :row-class-name="rowClass" row-key="id" size="small" stripe empty-text="暂无主播">
       <el-table-column label="昵称" min-width="120">
@@ -342,6 +408,26 @@ async function remove(t: Target) {
             <option value="">自动分配</option>
             <option v-for="opt in instanceOptionsFor(row)" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
           </select>
+        </template>
+      </el-table-column>
+      <el-table-column label="清晰度" width="132">
+        <template #default="{ row }">
+          <el-tooltip
+            content="仅对下次开录或续录生效，不打断当前在录；需模拟器本身分辨率不低于 1080P 才能录出原生 1080P"
+            placement="top"
+          >
+            <select
+              class="compact-select"
+              aria-label="模拟器清晰度"
+              :disabled="!canControl || ops.busy(row.id, 'update')"
+              :value="row.simulator_quality_override ?? ''"
+              @change="changeTargetQuality(row, $event)"
+            >
+              <option value="">跟随全局({{ captureQualityLabel(defaultQuality) }})</option>
+              <option value="720p">720P</option>
+              <option value="1080p">1080P</option>
+            </select>
+          </el-tooltip>
         </template>
       </el-table-column>
       <el-table-column label="伴随采集" width="84">
@@ -447,6 +533,11 @@ async function remove(t: Target) {
 }
 .wide-select {
   max-width: 150px;
+}
+.quality-toolbar-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 .active-task-tags {
   display: flex;

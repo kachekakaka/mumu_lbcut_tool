@@ -17,6 +17,11 @@ import uuid
 import psutil
 from . import recording_archive, instance_priority, session_ledger
 from src.mvp.room_resolver import ResolvedRoom, RoomStatus
+from src.orchestrator.emulator_config import (
+    in_idle_shutdown_window,
+    load_emulator_config,
+    resolve_capture_preset,
+)
 from src.orchestrator.instance_pool import InstancePool
 from src.orchestrator.models import WorkerLaunchSpec
 from src.orchestrator.room_scanner import ObservationDispatcher
@@ -35,6 +40,7 @@ LOGIN_CHECK_WINDOW_SEC = 120.0
 LOGIN_REASONS = {"login_prompt_detected", "login_blocked"}
 EVENT_BATCH_SIZE = 200
 LOCK_PROBE_COOLDOWN_SEC = 1.5
+IDLE_SHUTDOWN_CHECK_INTERVAL_SEC = 5.0
 
 
 class HostLease:
@@ -166,14 +172,15 @@ class Scheduler:
                  scan_interval_sec: float = 30.0,
                  ended_interval_sec: float = 10.0, auto_scan: bool = True,
                  segment_duration_sec: int = 1800, navigation_timeout_sec: float = 300.0,
-                 require_local_tools: bool = False, daily_console=None, daily_lock_dir=None):
+                 require_local_tools: bool = False, daily_console=None, daily_lock_dir=None,
+                 local_time_fn=time.localtime):
         from src.worker.room_locator import validate_navigation_timeout
         validate_navigation_timeout(navigation_timeout_sec)
         self.navigation_timeout = navigation_timeout_sec
         self.require_local_tools = require_local_tools
         if instance_indices is not None and any(i < 0 for i in instance_indices):
             raise ValueError("实例索引不能为负数")
-        self.store, self.clock = store, clock
+        self.store, self.clock, self.local_time_fn = store, clock, local_time_fn
         self.output_dir = Path(output_dir).resolve()
         self.store.recording_root = self.output_dir
         self.preset = set(instance_indices) if instance_indices is not None else None
@@ -210,7 +217,13 @@ class Scheduler:
         self._next_refresh = 0.0
         self._force_refresh = False
         self._boots = {}
+        self._shutdowns = {}
+        self._idle_since: dict[int, float] = {}
+        self._shutdown_retry_at: dict[int, float] = {}
+        self._next_idle_check = 0.0
+        self._needs_idle_instance = False
         self._boot_stop = threading.Event()
+        self.store.is_shutting_down = self.is_shutting_down
         self._preempt_claims = {}
         self._lock_busy_until: dict[int, float] = {}
         self._demanded_locks: set[tuple[str, int]] = set()
@@ -779,10 +792,12 @@ class Scheduler:
                 logger.exception("实例查询失败，保留原状态")
             else:
                 self.store.sync_instances(slots, self.clock() if first else self._refresh_started,
-                                          preset=self.preset if first else None, clear_booting=first)
+                                          preset=self.preset if first else None, clear_booting=first,
+                                          skip_vms=self._shutdowns)
                 self.discovered_instance_count = len(slots)
             self._refresh_future = None
         self._collect_instance_futures(self._boots, self.store.finish_boot, "自动开机")
+        self._collect_idle_shutdowns()
         if self._shutdown or self.test_ended or self._refresh_future is not None:
             return
         due = self.clock() >= self._next_refresh
@@ -790,6 +805,97 @@ class Scheduler:
             due = self._force_refresh or (self.auto_scan and due)
         if due:
             self._start_instance_refresh()
+
+    def is_shutting_down(self, vmindex: int) -> bool:
+        return vmindex in self._shutdowns
+
+    def _collect_idle_shutdowns(self):
+        now = self.clock()
+        for vmindex, future in list(self._shutdowns.items()):
+            if not future.done():
+                continue
+            self._shutdowns.pop(vmindex)
+            self._next_idle_check = 0.0
+            try:
+                ok, reason = future.result()
+                ok, reason = bool(ok), str(reason)
+            except Exception:
+                logger.exception("实例 %s 闲时自动关机异常", vmindex)
+                ok, reason = False, "shutdown_failed"
+            if ok:
+                self._idle_since.pop(vmindex, None)
+                self._shutdown_retry_at.pop(vmindex, None)
+                self.store.finish_idle_shutdown(vmindex, now)
+                logger.info("实例 %s 已完成闲时自动关机", vmindex)
+            elif reason != "cancelled":
+                self._shutdown_retry_at[vmindex] = now + 1800.0
+                if reason == "lock_busy":
+                    self._idle_since.pop(vmindex, None)
+
+    def _idle_shutdown(self):
+        """在凌晨闲时窗口内，对连续空闲达阈值的已启用实例串行执行持锁关机。"""
+        if self.discovered_instance_count is None:
+            return
+        now = self.clock()
+        if now < self._next_idle_check:
+            return
+        self._next_idle_check = now + IDLE_SHUTDOWN_CHECK_INTERVAL_SEC
+        rows = self.store.rows("SELECT vmindex,enabled,status,job_id FROM instances ORDER BY vmindex")
+        active_vms = {
+            int(r["vmindex"])
+            for r in self.store.rows(
+                "SELECT DISTINCT vmindex FROM jobs WHERE vmindex IS NOT NULL AND status IN ('starting','running','stopping','needs_reconcile')"
+            )
+        }
+        eligible_vms: list[int] = []
+        seen_vms: set[int] = set()
+        for row in rows:
+            vm = int(row["vmindex"])
+            seen_vms.add(vm)
+            is_clean_idle = (
+                bool(row["enabled"])
+                and row["status"] == "idle"
+                and not row["job_id"]
+                and vm not in active_vms
+                and vm not in self._boots
+                and vm not in self._shutdowns
+                and vm not in self._preempt_claims
+            )
+            if is_clean_idle:
+                self._idle_since.setdefault(vm, now)
+                eligible_vms.append(vm)
+            else:
+                self._idle_since.pop(vm, None)
+        for vm in list(self._idle_since):
+            if vm not in seen_vms:
+                self._idle_since.pop(vm, None)
+        for vm in list(self._shutdown_retry_at):
+            if vm not in seen_vms:
+                self._shutdown_retry_at.pop(vm, None)
+        if (
+            self._shutdown
+            or self.test_ended
+            or self.observer is not None
+            or self._boots
+            or self._shutdowns
+            or self._needs_idle_instance
+            or not eligible_vms
+            or not hasattr(self.pool, "shutdown_instance")
+        ):
+            return
+        cfg = load_emulator_config(self.store.path.parent)
+        if not cfg.idle_shutdown_enabled:
+            return
+        local_hour = self.local_time_fn(now).tm_hour
+        if not in_idle_shutdown_window(local_hour, cfg.idle_shutdown_start_hour, cfg.idle_shutdown_end_hour):
+            return
+        idle_sec = cfg.idle_shutdown_idle_minutes * 60
+        for vm in eligible_vms:
+            if now < self._shutdown_retry_at.get(vm, 0.0):
+                continue
+            if now - self._idle_since.get(vm, now) >= idle_sec:
+                self._shutdowns[vm] = self._queries.submit(self.pool.shutdown_instance, vm, self._boot_stop)
+                return
 
     def _reconcile_targets(self):
         now = self.clock()
@@ -845,6 +951,7 @@ class Scheduler:
     def _claim_and_verify(self, job: dict, target: dict, vmindex: int, now: float) -> bool:
         if not self.store.claim(job["id"], vmindex, now):
             return False
+        self._idle_since.pop(vmindex, None)
         self._demanded_locks = {pair for pair in self._demanded_locks if pair[0] != job["id"]}
         if self.observations.dispatch("verify", target, job["id"]):
             self._verifying[job["id"]] = True
@@ -915,7 +1022,7 @@ class Scheduler:
         if not slot["enabled"]:
             self._set_pending_reason(job, "bound_instance_disabled")
             return True
-        if bound_vm in ctx["claimed_vms"] or bound_vm in self._preempt_claims:
+        if bound_vm in ctx["claimed_vms"] or bound_vm in self._preempt_claims or bound_vm in self._shutdowns:
             self._set_pending_reason(job, "bound_instance_busy")
             return True
         if slot["status"] == "idle" and not slot["job_id"]:
@@ -969,6 +1076,7 @@ class Scheduler:
             and vm not in claimed_vms
             and vm not in pending_bound_vms
             and vm not in self._preempt_claims
+            and vm not in self._shutdowns
             and (not self.observer or vm == self.observer.vmindex)
         ]
         idle_pool.sort(
@@ -1073,6 +1181,7 @@ class Scheduler:
                ORDER BY t.priority ASC, j.created_at ASC, j.rowid ASC"""
         )
         if not pending_rows:
+            self._needs_idle_instance = False
             self._preempt_claims.clear()
             self._demanded_locks.clear()
             return
@@ -1099,6 +1208,7 @@ class Scheduler:
         if self._demanded_locks:
             self._demanded_locks = {pair for pair in self._demanded_locks if pair[0] in pending_ids}
         if not ready_pending:
+            self._needs_idle_instance = False
             for vm, (waiter_id, expires_at) in list(self._preempt_claims.items()):
                 if now >= expires_at or waiter_id not in pending_ids:
                     self._preempt_claims.pop(vm, None)
@@ -1140,8 +1250,9 @@ class Scheduler:
                 and slot["status"] == "offline"
                 and not slot["job_id"]
                 and slot["boot_retry_at"] <= now
-                and slot["reason"] in ("android_not_started", "launch_failed")
+                and slot["reason"] in ("android_not_started", "launch_failed", "idle_shutdown")
                 and vm not in unavailable
+                and vm not in self._shutdowns
                 and (not self.observer or vm == self.observer.vmindex)
             )
 
@@ -1201,10 +1312,16 @@ class Scheduler:
             )
             if not ok:
                 return
+        # 仅当存在真正能使用空闲/可开机槽位的就绪 pending 任务时才阻断闲时关机（排除因绑定停用/失联/对账卡住的待派发项）。
+        self._needs_idle_instance = any(
+            job.get("error_reason") not in ("bound_instance_not_found", "bound_instance_disabled", "bound_instance_reconcile")
+            for job in ready_pending
+        )
 
-        if not self._boots and boot_candidates:
+        if not self._boots and not self._shutdowns and boot_candidates:
             vmindex = self.store.claim_boot(now, unavailable=unavailable, preferred_vms=boot_candidates)
             if vmindex is not None:
+                self._idle_since.pop(vmindex, None)
                 if self.observer and (vmindex != self.observer.vmindex or not self._daily_ready(force=True)):
                     self.store.finish_boot(vmindex, False, now, cancelled=True)
                     return
@@ -1246,13 +1363,16 @@ class Scheduler:
         except OSError as exc:
             self.store.defer_start(job_id, self.clock(), f"无法创建录像暂存目录 {staging}：{exc}")
             return
+        _, capture_max_size, capture_bit_rate = resolve_capture_preset(
+            load_emulator_config(self.store.path.parent), job["target_id"]
+        )
         spec = WorkerLaunchSpec(vmindex=job["vmindex"], target=room.room_id,
             output_dir=staging / job_id, target_kind="room_id",
             web_rid=room.web_rid, expected_anchor_uid=getattr(room, "anchor_uid", None),
             allow_unconfirmed_identity=bool(target["allow_unconfirmed"]), job_id=job_id,
             event_log_path=journal, log_path=journal.with_suffix(".log"), segment_duration_sec=self.segment_duration,
             navigation_timeout_sec=self.navigation_timeout, require_local_tools=self.require_local_tools,
-            session_key=job["session_key"])
+            session_key=job["session_key"], capture_max_size=capture_max_size, capture_bit_rate=capture_bit_rate)
         # 先保存启动意图和产物关联，覆盖 Popen 后写 PID 前的异常窗口。
         with self.store.transaction() as db:
             saved = db.execute("""UPDATE jobs SET room_id=?,event_log_path=?,launch_intent_at=?,recording_root=?
@@ -1573,6 +1693,7 @@ class Scheduler:
                     self._finish_orphan(self.store.row("SELECT * FROM jobs WHERE id=?", (job_id,)))
             self._reconcile_targets()
             self._dispatch()
+            self._idle_shutdown()
             # _collect 阶段进程状态可能刚发生变化，重置本轮快照避免复用早期进程表。
             self._tick_procs = None
             self._collect()
@@ -1676,6 +1797,24 @@ class Scheduler:
                     except Exception as exc:
                         shutdown_errors.append(str(exc))
                 self._boots.pop(vmindex)
+            for vmindex, future in list(self._shutdowns.items()):
+                future.cancel()
+                try:
+                    if future.cancelled():
+                        ok = False
+                    else:
+                        ok, _ = future.result(timeout=max(0, deadline-time.monotonic()))
+                        ok = bool(ok)
+                except Exception:
+                    logger.exception("停服收取实例 %s 闲时关机结果失败", vmindex)
+                    ok = False
+                if not preserve_ledger and ok:
+                    try:
+                        self.store.finish_idle_shutdown(vmindex, self.clock())
+                    except Exception as exc:
+                        shutdown_errors.append(str(exc))
+                self._shutdowns.pop(vmindex)
+            self.store.is_shutting_down = lambda _vm: False
             self._queries.shutdown(wait=False, cancel_futures=True)
             self._checks.close(deadline)
             self._archive_pool.shutdown(wait=False, cancel_futures=True)

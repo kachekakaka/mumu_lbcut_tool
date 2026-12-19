@@ -25,6 +25,7 @@ export const INSTANCE_REASON: Record<string, string> = {
   booting: '正在自动开机',
   launch_failed: '自动开机失败（冷却重试中）',
   boot_interrupted: '开机被停服中断，等待重新探测',
+  idle_shutdown: '闲时已自动关机',
   not_discovered: '未发现该实例',
 }
 
@@ -56,6 +57,11 @@ export const PRIORITY_LABELS: Record<string, string> = {
   '0': '特等',
   '1': '一等',
   '2': '二等',
+}
+
+export const CAPTURE_QUALITY_LABELS: Record<string, string> = {
+  '720p': '720P',
+  '1080p': '1080P',
 }
 
 export const STOP_REASON: Record<string, string> = {
@@ -182,6 +188,7 @@ export const ERROR_CODE: Record<string, string> = {
   target_not_found: '主播不存在或已删除',
   instance_not_found: '实例不存在',
   instance_busy: '实例正在占用中，请先停止对应录播任务后再停用',
+  instance_shutting_down: '实例正在闲时自动关机中，请稍候',
   job_not_found: '任务不存在',
   command_not_found: '命令不存在',
   invalid_target: '地址无效或不支持',
@@ -217,6 +224,7 @@ export const addOutcomeLabel = (v: unknown) => pick(ADD_OUTCOME, v)
 export const addOutcomeType = (v: unknown) => tag(ADD_TAG, v)
 export const errorCodeLabel = (v: unknown) => pick(ERROR_CODE, v)
 export const priorityLabel = (v: unknown) => pick(PRIORITY_LABELS, v)
+export const captureQualityLabel = (v: unknown) => pick(CAPTURE_QUALITY_LABELS, v)
 
 /** 后端以小写给出身份状态；大小写不同也按同一状态显示。 */
 export function identityLabel(v: unknown): string {

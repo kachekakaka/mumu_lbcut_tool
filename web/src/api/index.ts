@@ -1,7 +1,7 @@
 import { request, type Query } from './client'
 import type { DiagnosticState } from './types'
 import { newRequestId } from '../ids'
-import type { Command, Instance, Job, JobDetail, JobLog, OpenFolderResponse, OpenOriginFolderResponse, Overview, Page, Receipt, Segment, SegmentGroup, SessionTask, SessionTaskDetail, SystemInfo, Target } from './types'
+import type { CaptureQuality, CaptureQualitySettings, Command, IdleShutdownSettings, Instance, Job, JobDetail, JobLog, OpenFolderResponse, OpenOriginFolderResponse, Overview, Page, Receipt, Segment, SegmentGroup, SessionTask, SessionTaskDetail, SystemInfo, Target } from './types'
 
 const get = <T>(path: string, query?: Query) => request<T>('GET', path, { query }).then((r) => r.data)
 const id = (value: string) => encodeURIComponent(value)
@@ -14,6 +14,14 @@ export const api = {
   system: () => get<SystemInfo>('/api/system'),
   overview: (q: Query) => get<Overview>('/api/overview', q),
   instances: (q: Query) => get<Page<Instance>>('/api/instances', q),
+  idleShutdown: () => get<IdleShutdownSettings>('/api/instances/idle-shutdown'),
+  saveIdleShutdown: (body: { enabled: boolean; start_hour: number; end_hour: number; idle_minutes: number }) =>
+    request<IdleShutdownSettings>('PUT', '/api/local/instances/idle-shutdown', { body }).then((r) => r.data),
+  captureQuality: () => get<CaptureQualitySettings>('/api/simulator/capture-quality'),
+  saveCaptureQuality: (defaultQuality: CaptureQuality) =>
+    request<CaptureQualitySettings>('PUT', '/api/simulator/capture-quality', {
+      body: { default_quality: defaultQuality },
+    }).then((r) => r.data),
   targets: (q: Query) => get<Page<Target>>('/api/targets', q),
   setOrigin: (targetId: string, body: { enabled: boolean; min_tier: number; max_tier: number }) =>
     request<typeof body>('POST', '/api/origin-stream/settings/' + id(targetId), { body }).then(r => r.data),
@@ -52,6 +60,8 @@ export const api = {
       bound_vmindex: boundVmindex,
       ...(interruptCurrent ? { interrupt_current: true } : {}),
     }),
+  setSimulatorQuality: (targetId: string, override: CaptureQuality | null, requestId: string) =>
+    write('PATCH', `/api/targets/${id(targetId)}`, requestId, { simulator_quality_override: override }),
   setCompanionEnabled: (targetId: string, companionEnabled: boolean, requestId: string) =>
     write('PATCH', `/api/targets/${id(targetId)}`, requestId, { companion_enabled: companionEnabled }),
   setInstanceEnabled: (vmindex: number, enabled: boolean, requestId: string) =>

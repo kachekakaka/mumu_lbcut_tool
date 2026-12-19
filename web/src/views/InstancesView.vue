@@ -1,22 +1,50 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { api } from '../api'
-import type { Instance } from '../api/types'
+import type { IdleShutdownSettings, Instance } from '../api/types'
+import { onLocalConsole } from '../api/segmentUploads'
 import { fmtTime, shortId } from '../format'
 import { disableInstanceReason, hostPowerHint } from '../instances'
 import { INSTANCE_STATUS, instanceReasonLabel, instanceStatusLabel, instanceStatusType } from '../labels'
 import { ops } from '../operations'
 import { boolParam, PAGE_SIZES, usePager } from '../pager'
 import { canControl, connection, refreshNow, usePageLoader } from '../poller'
+import IdleShutdownSettingsDialog from '../components/IdleShutdownSettingsDialog.vue'
 
 const filters = reactive({ status: '', enabled: '' })
 const items = ref<Instance[]>([])
+const idlePolicy = ref<IdleShutdownSettings | null>(null)
+const idleDialogOpen = ref(false)
 const { page, size, total, query, fit } = usePager()
 const discovered = computed(() => connection.system?.discovered_instance_count)
 const waiting = computed(() => discovered.value === null)
 const emptyText = computed(() => {
   if (discovered.value == null) return '正在读取实例列表'
   return discovered.value === 0 ? '未发现实例' : '没有符合条件的实例'
+})
+const canEditIdleShutdown = computed(() => onLocalConsole() && (idlePolicy.value ? idlePolicy.value.local_editable : true))
+const idlePolicySummary = computed(() => {
+  const p = idlePolicy.value
+  if (!p) return ''
+  if (p.isolated_test_disabled) return '闲时关机：隔离测试模式已自动禁用'
+  if (!p.enabled) return '闲时关机：已关闭'
+  const hh = (h: number) => `${String(h).padStart(2, '0')}:00`
+  if (p.start_hour === p.end_hour) {
+    return `闲时关机：全天连续空闲满 ${p.idle_minutes} 分钟自动关闭`
+  }
+  return `闲时关机：每天 ${hh(p.start_hour)}～${hh(p.end_hour)} 连续空闲满 ${p.idle_minutes} 分钟自动关闭`
+})
+
+async function loadIdlePolicy() {
+  try {
+    idlePolicy.value = await api.idleShutdown()
+  } catch {
+    // 读取策略失败不影响实例列表展示
+  }
+}
+
+onMounted(() => {
+  void loadIdlePolicy()
 })
 
 usePageLoader(async () => {
@@ -71,6 +99,10 @@ function toggleLoggedIn(row: Instance) {
       <el-select v-model="filters.status" placeholder="全部状态" clearable size="small" style="width: 140px">
         <el-option v-for="(label, key) in INSTANCE_STATUS" :key="key" :label="label" :value="key" />
       </el-select>
+      <el-button v-if="canEditIdleShutdown" size="small" @click="idleDialogOpen = true">闲时关机设置</el-button>
+      <span v-if="idlePolicySummary" class="muted">
+        {{ idlePolicySummary }}<template v-if="!canEditIdleShutdown">（仅录制机本机可修改）</template>
+      </span>
       <span class="muted">勾选“参与录播”后调度器才会向该模拟器派发任务，修改立即持久化</span>
     </div>
     <el-table :data="items" row-key="vmindex" size="small" stripe :empty-text="emptyText">
@@ -132,5 +164,10 @@ function toggleLoggedIn(row: Instance) {
       </el-table-column>
     </el-table>
     <el-pagination v-model:current-page="page" v-model:page-size="size" :total="total" :page-sizes="PAGE_SIZES" layout="total, sizes, prev, pager, next" small />
+    <IdleShutdownSettingsDialog
+      v-model="idleDialogOpen"
+      :initial="idlePolicy"
+      @saved="(next) => { idlePolicy = next }"
+    />
   </div>
 </template>

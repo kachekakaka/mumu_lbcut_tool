@@ -258,11 +258,46 @@ class MuMuClient:
         except (TypeError, ValueError):
             return 0
 
-    def shutdown_player(self, vmindex: int) -> bool:
-        """关闭指定实例。"""
-        logger.info(f"正在关闭 MuMu 实例 {vmindex}...")
-        self._run_manager("control", "-v", str(vmindex), "shutdown")
-        return True
+    def shutdown_player(self, vmindex: int, timeout_sec: float = 30.0, *, stop_event=None) -> bool:
+        """有界关闭指定安卓实例并轮询确认离线；绝不关闭 MuMuNxMain 主程序。"""
+        stop_event = stop_event or threading.Event()
+        deadline = time.monotonic() + max(1.0, float(timeout_sec))
+
+        def remaining():
+            if stop_event.is_set():
+                raise InterruptedError("关机被停服中断")
+            budget = deadline - time.monotonic()
+            if budget <= 0:
+                raise TimeoutError("关机确认超时")
+            return min(MANAGER_TIMEOUT_SEC, budget)
+
+        def is_stopped(info: object) -> bool:
+            return (
+                isinstance(info, dict)
+                and info.get("is_android_started") is False
+                and info.get("is_process_started") is False
+            )
+
+        try:
+            if is_stopped(self.get_player_info(vmindex, timeout=remaining())):
+                return True
+            logger.info("正在关闭 MuMu 实例 %s...", vmindex)
+            output = self._run_manager("control", "-v", str(vmindex), "shutdown", timeout=remaining(), check=True)
+            if self._manager_errcode(output) != 0:
+                logger.warning("关闭 MuMu 实例 %s 返回失败: %s", vmindex, output)
+                return False
+            while True:
+                info = self.get_player_info(vmindex, timeout=remaining())
+                if is_stopped(info):
+                    return True
+                wait_sec = min(1.5, max(0.0, deadline - time.monotonic()))
+                if wait_sec <= 0:
+                    return False
+                if stop_event.wait(wait_sec):
+                    return False
+        except (InterruptedError, TimeoutError, subprocess.TimeoutExpired, OSError, ValueError, RuntimeError) as exc:
+            logger.warning("实例 %s 关机未完成: %s", vmindex, exc)
+            return False
 
     def mute_player(self, vmindex: int, mute: bool = True) -> bool:
         """设置模拟器自身声卡外放静音（拦截外放声音，不影响 Android 内部音频流捕获）。"""

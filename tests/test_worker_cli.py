@@ -160,3 +160,36 @@ def test_log_file_receives_worker_logs_and_handler_is_removed(tmp_path, caplog):
     assert root.handlers == before
     content = log_path.read_text(encoding="utf-8")
     assert "[INFO] (Worker) 切片封口完成 seg_001" in content
+
+
+def test_cli_capture_quality_defaults_passing_and_validation(tmp_path, capsys):
+    """验证 --max-size 与 --bit-rate 默认值、合规透传以及非法值以退出码 2 阻断。"""
+    with patch("src.worker.cli.WorkerController") as ctrl_cls:
+        ctrl_cls.return_value.run.return_value = 0
+        assert cli_main([*BASE_VALID_ARGS, "--output-dir", str(tmp_path / "out")]) == 0
+        cfg_default: WorkerConfig = ctrl_cls.call_args[1]["config"]
+        assert cfg_default.capture_max_size == 1280
+        assert cfg_default.capture_bit_rate == "4M"
+
+        assert cli_main([
+            *BASE_VALID_ARGS, "--output-dir", str(tmp_path / "out2"),
+            "--max-size", "1920", "--bit-rate", "8M",
+        ]) == 0
+        cfg_1080: WorkerConfig = ctrl_cls.call_args[1]["config"]
+        assert cfg_1080.capture_max_size == 1920
+        assert cfg_1080.capture_bit_rate == "8M"
+
+    parser = build_arg_parser()
+    for bad_args, expected_flag in (
+        (["--max-size", "359"], "--max-size"),
+        (["--max-size", "4097"], "--max-size"),
+        (["--bit-rate", "0M"], "--bit-rate"),
+        (["--bit-rate=-4M"], "--bit-rate"),
+        (["--bit-rate", "8G"], "--bit-rate"),
+        (["--bit-rate", "fast"], "--bit-rate"),
+    ):
+        parsed = parser.parse_args([*BASE_VALID_ARGS, *bad_args])
+        with pytest.raises(SystemExit) as exc_info:
+            validate_args(parsed)
+        assert exc_info.value.code == 2
+        assert expected_flag in capsys.readouterr().err

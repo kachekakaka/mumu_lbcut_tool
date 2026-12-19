@@ -16,6 +16,13 @@ from src.worker.room_locator import valid_identity_id
 from . import baidu_ledger, session_ledger
 from . import recording_archive
 from . import recording_tail, quality_decisions
+from .emulator_config import (
+    CAPTURE_QUALITY_PRESETS,
+    load_emulator_config,
+    prune_target_capture_quality,
+    resolve_capture_preset,
+    set_target_capture_quality,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -266,34 +273,54 @@ class Store:
         from .room_scanner import OriginCache
         self.origin_cache = OriginCache()
         self.recording_root = self.path.parent.parent / "recordings"
+        self.is_shutting_down = lambda _vm: False
         self.db.executescript(
             SCHEMA + session_ledger.SCHEMA + DELIVERY_SCHEMA + recording_archive.SCHEMA + recording_tail.SCHEMA + COMPANION_SCHEMA + CHECK_SCHEMA + PRIORITY_SCHEMA
             + ORIGIN_SCHEMA + VOLUME_SCHEMA
         )
         self.db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
+    def _after_commit(self, callback):
+        hooks = getattr(self._tx_local, "after_commit", None)
+        if hooks is not None:
+            hooks.append(callback)
+        else:
+            callback()
+
     @contextmanager
     def transaction(self):
+        post_commit = None
         with self._lock:
             nested = self.db.in_transaction
             savepoint = "s" + uuid.uuid4().hex
             self.db.execute("SAVEPOINT " + savepoint if nested else "BEGIN IMMEDIATE")
             self._tx_local.depth = getattr(self._tx_local, "depth", 0) + 1
+            if not nested:
+                self._tx_local.after_commit = []
+            saved_hooks = len(self._tx_local.after_commit) if getattr(self._tx_local, "after_commit", None) is not None else 0
             try:
                 yield self.db
                 if nested:
                     self.db.execute("RELEASE " + savepoint)
                 else:
                     self.db.commit()
+                    post_commit = self._tx_local.after_commit
             except BaseException:
                 if nested:
                     self.db.execute("ROLLBACK TO " + savepoint)
                     self.db.execute("RELEASE " + savepoint)
+                    if getattr(self._tx_local, "after_commit", None) is not None:
+                        del self._tx_local.after_commit[saved_hooks:]
                 else:
                     self.db.rollback()
                 raise
             finally:
                 self._tx_local.depth = max(0, getattr(self._tx_local, "depth", 1) - 1)
+                if not nested:
+                    self._tx_local.after_commit = None
+        if post_commit:
+            for callback in post_commit:
+                callback()
 
     def _open_reader(self) -> _ThreadReader:
         if self._closed:
@@ -675,13 +702,14 @@ class Store:
             (row["vmindex"],),
         ).fetchone())
 
-    def sync_instances(self, slots, observed_at: float, preset: set[int] | None = None, *, clear_booting: bool = False):
+    def sync_instances(self, slots, observed_at: float, preset: set[int] | None = None, *, clear_booting: bool = False, skip_vms=()):
         """按一次扫描结果同步全部探测实例，保留既有的启用配置，并清理已失联的未启用旧记录。
 
         传入 preset 时（仅启动时可选命令行预设），将预设列表启用并停用无占用的预设外实例；
-        有任务占用、正在开机（除非 clear_booting=True）、待对账、或扫描开始后状态又被改写的实例保持原状态。
+        有任务占用、正在开机（除非 clear_booting=True）、正在闲时关机、待对账、或扫描开始后状态又被改写的实例保持原状态。
         """
         found = {slot.vmindex: slot for slot in slots}
+        protected_vms = set(skip_vms)
         with self.transaction() as db:
             if preset is not None:
                 for row in list(db.execute("SELECT * FROM instances")):
@@ -691,7 +719,7 @@ class Store:
                             boot_attempts=CASE WHEN enabled=0 THEN 0 ELSE boot_attempts END,
                             boot_retry_at=CASE WHEN enabled=0 THEN 0 ELSE boot_retry_at END
                             WHERE vmindex=?""", (index,))
-                    elif not self._instance_busy_or_reconcile(db, row, allow_booting=clear_booting):
+                    elif index not in protected_vms and not self._instance_busy_or_reconcile(db, row, allow_booting=clear_booting):
                         db.execute("UPDATE instances SET enabled=0 WHERE vmindex=?", (index,))
 
             for index in sorted(found):
@@ -707,12 +735,13 @@ class Store:
                         (index, name, status, 1 if (preset is not None and index in preset) else 0, reason, observed_at),
                     )
                     continue
-                if existing["updated_at"] > observed_at or self._instance_busy_or_reconcile(db, existing, allow_booting=clear_booting):
+                if index in protected_vms or existing["updated_at"] > observed_at or self._instance_busy_or_reconcile(db, existing, allow_booting=clear_booting):
                     continue
                 is_idle = status == "idle"
-                # 开机失败冷却期内保留 launch_failed 原因码，避免周期刷新抹掉提示。
+                # 开机失败冷却期保留 launch_failed；闲时自动关机后离线期间保留 idle_shutdown，避免周期刷新抹掉提示。
                 keep_failed = not is_idle and existing["reason"] == "launch_failed" and existing["boot_attempts"] > 0
-                next_reason = "launch_failed" if keep_failed else reason
+                keep_idle_shutdown = not is_idle and existing["reason"] == "idle_shutdown"
+                next_reason = "launch_failed" if keep_failed else ("idle_shutdown" if keep_idle_shutdown else reason)
                 boot_attempts = 0 if is_idle else existing["boot_attempts"]
                 boot_retry_at = 0 if is_idle else existing["boot_retry_at"]
                 db.execute(
@@ -732,7 +761,7 @@ class Store:
 
             for row in list(db.execute("SELECT * FROM instances")):
                 index = row["vmindex"]
-                if index in found or self._instance_busy_or_reconcile(db, row, allow_booting=clear_booting):
+                if index in found or index in protected_vms or self._instance_busy_or_reconcile(db, row, allow_booting=clear_booting):
                     continue
                 if not row["enabled"]:
                     db.execute("DELETE FROM instances WHERE vmindex=?", (index,))
@@ -756,7 +785,7 @@ class Store:
                     continue
                 slot = db.execute(
                     "SELECT vmindex FROM instances WHERE vmindex=? AND enabled=1 AND status='offline' "
-                    "AND job_id IS NULL AND boot_retry_at<=? AND reason IN ('android_not_started','launch_failed')",
+                    "AND job_id IS NULL AND boot_retry_at<=? AND reason IN ('android_not_started','launch_failed','idle_shutdown')",
                     (candidate, now),
                 ).fetchone()
                 if slot:
@@ -770,6 +799,15 @@ class Store:
                 (now, vmindex),
             )
             return vmindex
+
+    def finish_idle_shutdown(self, vmindex: int, now: float):
+        """收尾一次闲时自动关机：确认离线后标记 offline/idle_shutdown 且清零开机冷却。"""
+        with self.transaction() as db:
+            db.execute(
+                "UPDATE instances SET status='offline',reason='idle_shutdown',boot_attempts=0,boot_retry_at=0,updated_at=? "
+                "WHERE vmindex=? AND status='idle' AND job_id IS NULL",
+                (now, vmindex),
+            )
 
     def finish_boot(self, vmindex: int, ok: bool, now: float, *, cancelled: bool = False):
         """收尾一次按需开机：成功进入空闲并清零冷却；失败回落 offline 并叠加退避冷却。"""
@@ -1336,6 +1374,8 @@ class Store:
             raise ControlError("reconcile_required", "实例关联待对账任务，请先对账后再停用")
         if slot["status"] == "booting":
             raise ControlError("instance_busy", "实例正在开机中，请稍后再停用")
+        if self.is_shutting_down(vmindex):
+            raise ControlError("instance_shutting_down", "实例正在闲时自动关机中，请稍候", 409)
         if slot["job_id"] or slot["status"] == "busy" or db.execute(
             "SELECT 1 FROM jobs WHERE vmindex=? AND status IN ('pending','starting','running','stopping')",
             (vmindex,),
@@ -1448,6 +1488,18 @@ class Store:
                 items.append(dict(input=raw, target_id=target_id, outcome=outcome, message={"created":"已新增监控", "existing":"已存在", "restored":"已恢复监控"}[outcome], code=None))
             return dict(items=items)
         if kind == "update":
+            if "priority" in payload and payload["priority"] is not None:
+                priority = payload["priority"]
+                if type(priority) is not int or priority not in (0, 1, 2):
+                    raise ControlError("invalid_parameters", "优先级必须为 0、1 或 2", 422)
+            if "bound_vmindex" in payload:
+                bound_vm = payload["bound_vmindex"]
+                if bound_vm is not None and (type(bound_vm) is not int or bound_vm < 0):
+                    raise ControlError("invalid_parameters", "绑定实例编号必须为非负整数或空", 422)
+            if "simulator_quality_override" in payload:
+                quality_val = payload["simulator_quality_override"]
+                if quality_val is not None and (not isinstance(quality_val, str) or quality_val not in CAPTURE_QUALITY_PRESETS):
+                    raise ControlError("invalid_parameters", "清晰度覆盖仅支持 720p、1080p 或空（跟随全局）", 422)
             if "auto_record" in payload and payload["auto_record"] is not None:
                 db.execute("UPDATE targets SET auto_record=?,updated_at=?,control_revision=control_revision+1 WHERE id=?",
                            (int(payload["auto_record"]), now, subject))
@@ -1471,14 +1523,9 @@ class Store:
                 else:
                     self._accept_recording(db, subject, now)
             if "priority" in payload and payload["priority"] is not None:
-                priority = payload["priority"]
-                if type(priority) is not int or priority not in (0, 1, 2):
-                    raise ControlError("invalid_parameters", "优先级必须为 0、1 或 2", 422)
-                db.execute("UPDATE targets SET priority=?,updated_at=? WHERE id=?", (priority, now, subject))
+                db.execute("UPDATE targets SET priority=?,updated_at=? WHERE id=?", (payload["priority"], now, subject))
             if "bound_vmindex" in payload:
                 bound_vm = payload["bound_vmindex"]
-                if bound_vm is not None and (type(bound_vm) is not int or bound_vm < 0):
-                    raise ControlError("invalid_parameters", "绑定实例编号必须为非负整数或空", 422)
                 db.execute("UPDATE targets SET bound_vmindex=?,updated_at=? WHERE id=?", (bound_vm, now, subject))
                 db.execute("""UPDATE jobs SET error_reason=NULL WHERE target_id=? AND status='pending'
                     AND error_reason IN ('bound_instance_not_found','bound_instance_disabled','bound_instance_reconcile','bound_instance_busy')""",
@@ -1500,6 +1547,23 @@ class Store:
                         AND phase='recording' AND companion=0""", (subject, subject))
                     self._accept_recording(db, subject, now)
                 db.execute("UPDATE targets SET updated_at=? WHERE id=?", (now, subject))
+            quality_extra: dict[str, str | None] = {}
+            if "simulator_quality_override" in payload:
+                next_override = payload["simulator_quality_override"]
+                db.execute("UPDATE targets SET updated_at=? WHERE id=?", (now, subject))
+                emu_cfg = load_emulator_config(self.path.parent)
+                effective_quality = next_override or emu_cfg.default_capture_quality
+                quality_extra = {
+                    "simulator_quality_override": next_override,
+                    "effective_simulator_quality": effective_quality,
+                }
+                data_dir = self.path.parent
+                def _persist_target_quality(d=data_dir, tid=subject, q=next_override):
+                    try:
+                        set_target_capture_quality(d, tid, q)
+                    except OSError as exc:
+                        logger.warning("保存主播 %s 录制清晰度配置失败: %s", tid, exc)
+                self._after_commit(_persist_target_quality)
             row_t = db.execute("""SELECT t.auto_record, t.simulator_enabled, t.priority, t.bound_vmindex,
                     COALESCE(cs.enabled, 0) AS companion_enabled
                 FROM targets t LEFT JOIN companion_settings cs ON cs.target_id=t.id WHERE t.id=?""", (subject,)).fetchone()
@@ -1510,6 +1574,7 @@ class Store:
                 priority=int(row_t["priority"]),
                 bound_vmindex=row_t["bound_vmindex"],
                 companion_enabled=bool(row_t["companion_enabled"]),
+                **quality_extra,
             )
         if kind == "remove":
             current = db.execute("SELECT session_key FROM targets WHERE id=?", (subject,)).fetchone()
@@ -1520,6 +1585,13 @@ class Store:
             jobs = self.rows("SELECT * FROM jobs WHERE target_id=? AND status IN ('pending','starting','running','stopping')", (subject,))
             for job in jobs:
                 self.request_stop(job["id"], "target_removed")
+            data_dir = self.path.parent
+            def _prune_target_quality(d=data_dir, tid=subject):
+                try:
+                    prune_target_capture_quality(d, tid)
+                except OSError as exc:
+                    logger.warning("清理已删除主播 %s 清晰度覆盖项失败: %s", tid, exc)
+            self._after_commit(_prune_target_quality)
             return dict(target_id=subject, changed=True, affected_job_ids=[j["id"] for j in jobs])
         if kind == "stop":
             job = self.row("SELECT * FROM jobs WHERE id=?", (subject,))
