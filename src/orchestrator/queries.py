@@ -30,7 +30,7 @@ TARGET_SQL = f"""SELECT t.*, COALESCE(cs.enabled,0) companion_enabled, cm.state 
  (SELECT f.id FROM jobs f WHERE f.target_id=t.id AND f.session_key=t.session_key
   AND (f.status IN ('failed','needs_reconcile') OR (f.status IN ('finished','finished_with_warnings') AND f.stop_reason IS NULL)) ORDER BY f.ended_at DESC,f.id DESC LIMIT 1) last_failure_job_id,
  (t.record_session_key IS NOT NULL AND t.record_session_key=t.session_key) recording_intent,
- (t.suppressed_session IS NOT NULL AND t.suppressed_session=t.session_key) suppressed,
+ (t.suppressed_session IS NOT NULL AND t.suppressed_session=t.session_key) session_suppressed,
  CASE WHEN t.note LIKE 'needs_fix: %' THEN substr(t.note,12)
       WHEN t.trusted_status='live' AND t.suppressed_session IS NOT t.session_key
       THEN (SELECT reason FROM recording_blocks WHERE target_id=t.id) END needs_fix_reason
@@ -41,8 +41,11 @@ TARGET_SQL = f"""SELECT t.*, COALESCE(cs.enabled,0) companion_enabled, cm.state 
  LEFT JOIN origin_stream_sessions o ON o.target_id=t.id AND o.session_key=t.session_key
  LEFT JOIN jobs j ON j.target_id=t.id AND j.status IN {ACTIVE_SQL}"""
 TARGET_VIEW = f"""WITH base AS ({TARGET_SQL}), targets_view AS (SELECT base.*,
+ (base.trusted_status='live' AND base.session_suppressed) suppressed,
  lf.error_reason last_failure_reason, lf.ended_at failure_at,
- (base.recording_intent AND base.attempts>0 AND lf.ended_at IS NOT NULL AND NOT base.suppressed AND base.needs_fix_reason IS NULL
+ (base.trusted_status='live' AND base.recording_intent AND base.attempts>0 AND lf.ended_at IS NOT NULL
+  AND NOT base.session_suppressed
+  AND base.needs_fix_reason IS NULL
   AND COALESCE(base.active_job_status,'') NOT IN ('running','stopping','needs_reconcile')) is_retrying
  FROM base LEFT JOIN jobs lf ON lf.id=base.last_failure_job_id)
  SELECT * FROM targets_view"""
@@ -672,10 +675,11 @@ class Queries:
             # 告警先形成全部匹配项再统一分页，时间只取持久记录；使用专用轻查询避免全量复用重视图。
             alerts = []
             for t in db.execute(f"""WITH t_fail AS (
-                    SELECT t.id, t.raw, t.nickname, t.attempts, t.retry_at, t.updated_at,
+                    SELECT t.id, t.raw, t.nickname, t.trusted_status, t.attempts, t.retry_at, t.updated_at,
                            j.id active_job_id, j.status active_job_status,
                            (t.record_session_key IS NOT NULL AND t.record_session_key=t.session_key) recording_intent,
-                           (t.suppressed_session IS NOT NULL AND t.suppressed_session=t.session_key) suppressed,
+                           -- 仅用于底层排除已抑制场次不报重试告警，不对外暴露抑制展示态。
+                           (t.suppressed_session IS NOT NULL AND t.suppressed_session=t.session_key) session_suppressed,
                            CASE WHEN t.note LIKE 'needs_fix: %' THEN substr(t.note,12)
                                 WHEN t.trusted_status='live' AND t.suppressed_session IS NOT t.session_key
                                 THEN (SELECT reason FROM recording_blocks WHERE target_id=t.id) END needs_fix_reason,
@@ -690,7 +694,7 @@ class Queries:
                            OR EXISTS (SELECT 1 FROM recording_blocks rb WHERE rb.target_id=t.id))
                 )
                 SELECT t_fail.*, lf.error_reason last_failure_reason, lf.ended_at failure_at,
-                       (t_fail.recording_intent AND t_fail.attempts>0 AND lf.ended_at IS NOT NULL AND NOT t_fail.suppressed
+                       (t_fail.trusted_status='live' AND t_fail.recording_intent AND t_fail.attempts>0 AND lf.ended_at IS NOT NULL AND NOT t_fail.session_suppressed
                         AND t_fail.needs_fix_reason IS NULL
                         AND COALESCE(t_fail.active_job_status,'') NOT IN ('running','stopping','needs_reconcile')) is_retrying
                 FROM t_fail LEFT JOIN jobs lf ON lf.id=t_fail.last_failure_job_id"""):

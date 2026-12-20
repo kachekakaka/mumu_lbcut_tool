@@ -909,7 +909,7 @@ def make_boot_env(tmp_path, vms, preset=(1, 2), auto_scan=False):
     )
     pool = InstancePool(mumu)
 
-    def boot_instance(vmindex, stop_event=None):
+    def boot_instance(vmindex, stop_event=None, *, enabled_vmindices=None):
         boot_calls.append(vmindex)
         gate = boot_gate.get(vmindex)
         if gate is not None:
@@ -1206,7 +1206,7 @@ def test_close_waits_for_boot_before_releasing_host_lease(tmp_path):
     e = make_boot_env(tmp_path, {1: False}, preset=[1])
     entered, cancelled, finish, closed = [e.threading.Event() for _ in range(4)]
     errors = []
-    def boot(vmindex, stop_event):
+    def boot(vmindex, stop_event, *, enabled_vmindices=None):
         entered.set()
         if stop_event.wait(3):
             cancelled.set()

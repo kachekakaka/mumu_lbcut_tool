@@ -32,8 +32,41 @@ class InstancePool:
                                       raw_info=inst.get("raw_info", {})))
         return slots
 
-    def boot_instance(self, vmindex: int, stop_event=None) -> bool:
-        """按需启动指定 MuMu 实例并等待 Android 就绪。"""
+    def prepare_recording_preset(
+        self,
+        vmindex: int,
+        *,
+        enabled_vmindices: list[int] | None = None,
+        force_window_layout: bool = False,
+        is_running: bool | None = None,
+        stop_event=None,
+    ) -> bool:
+        """为已启用实例静默写入录播预设；失败仅记告警返回 False，绝不阻断开机与录播。"""
+        try:
+            return bool(
+                self.mumu.apply_recording_preset(
+                    vmindex,
+                    enabled_vmindices=enabled_vmindices,
+                    force_window_layout=force_window_layout,
+                    is_running=is_running,
+                    stop_event=stop_event,
+                )
+            )
+        except Exception as exc:
+            logger.warning("实例 %s 写入静默录播预设异常（不影响开机录播）: %s", vmindex, exc)
+            return False
+
+    def boot_instance(self, vmindex: int, stop_event=None, *, enabled_vmindices: list[int] | None = None) -> bool:
+        """按需启动指定 MuMu 实例并等待 Android 就绪；离线开机前先静默保底写入录播预设。"""
+        self.prepare_recording_preset(
+            vmindex,
+            enabled_vmindices=enabled_vmindices,
+            force_window_layout=False,
+            is_running=False,
+            stop_event=stop_event,
+        )
+        if stop_event is not None and stop_event.is_set():
+            return False
         try:
             ok = bool(self.mumu.launch_player(vmindex, stop_event=stop_event))
         except Exception as exc:

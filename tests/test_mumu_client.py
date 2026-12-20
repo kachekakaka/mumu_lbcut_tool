@@ -1,5 +1,6 @@
 """MuMuClient 模块单元测试（隔离宿主机真实 MuMu 安装路径）。"""
 import ctypes
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -77,16 +78,41 @@ def test_apply_window_display_mode(fake_client):
         mock_hide.assert_called_with(2)
 
 
-def test_optimize_performance_window_modes_and_renderer(fake_client):
-    with patch.object(fake_client, "_run_manager") as mock_manager, \
-         patch.object(fake_client, "mute_player"), \
+def test_optimize_performance_window_modes_and_renderer(fake_client, tmp_path):
+    cfg2 = _make_customer_config(
+        tmp_path, 2, {"width": "600", "height": "1100", "left": "-800", "top": "30", "monitor": "0"}
+    )
+    before = cfg2.read_text(encoding="utf-8")
+    calls = []
+
+    def fake_run(*args, **kwargs):
+        calls.append(args)
+        return '{"errcode": 0}'
+
+    with patch.object(fake_client, "_run_manager", side_effect=fake_run), \
          patch.object(fake_client, "apply_window_display_mode") as mock_apply:
-        fake_client.optimize_performance_for_recording(2, disable_dynamic_fps=False, window_mode="bottom")
-        mock_manager.assert_called_once_with("setting", "-v", "2", "-k", "renderer_mode", "-val", "dx")
+        fake_client.optimize_performance_for_recording(2, mute=True, disable_dynamic_fps=False, window_mode="bottom")
         mock_apply.assert_called_with(2, window_mode="bottom", pos_x=None, pos_y=None)
 
-        fake_client.optimize_performance_for_recording(2, disable_dynamic_fps=False, window_mode="hidden")
+        fake_client.optimize_performance_for_recording(2, mute=False, disable_dynamic_fps=False, window_mode="hidden")
         mock_apply.assert_called_with(2, window_mode="hidden", pos_x=None, pos_y=None)
+
+    assert len(calls) == 2
+    first_kv = dict(zip(calls[0][4::4], calls[0][6::4]))
+    assert first_kv == {
+        "system_volume_close": "true",
+        "renderer_mode": "dx",
+        "resolution_mode": "phone.3",
+        "window_auto_rotate": "false",
+        "window_size_fixed": "false",
+        "window_save_rect": "true",
+    }
+    second_kv = dict(zip(calls[1][4::4], calls[1][6::4]))
+    assert "system_volume_close" not in second_kv
+    assert second_kv["resolution_mode"] == "phone.3"
+    assert second_kv["window_auto_rotate"] == "false"
+    # 开录调优绝不擅改 customer_config.json 里用户摆放的窗口坐标。
+    assert cfg2.read_text(encoding="utf-8") == before
 
 
 def test_launch_retries_while_main_service_not_ready(fake_client):
@@ -332,3 +358,179 @@ def test_shutdown_player_waits_for_offline_handles_timeout_and_never_touches_mai
          patch.object(fake_client, "_run_manager", return_value='{"errcode": 0}'), \
          patch.object(stop_timeout, "wait", side_effect=fake_wait):
         assert fake_client.shutdown_player(2, timeout_sec=3.0, stop_event=stop_timeout) is False
+
+
+def _make_customer_config(tmp_path, vmindex: int, window_vertical: dict | None = None, *, extra: dict | None = None) -> Path:
+    cfg_dir = tmp_path / "vms" / f"MuMuPlayer-15.0-{vmindex}" / "configs"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "vm_config.json").write_text("{}", encoding="utf-8")
+    player: dict = {"window": {"remember": "1"}}
+    if window_vertical is not None:
+        player["window_vertical"] = window_vertical
+    data: dict = {"customer": {"keep_me": "yes"}, "setting": {"player": player}}
+    if extra:
+        data.update(extra)
+    cfg_path = cfg_dir / "customer_config.json"
+    cfg_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    return cfg_path
+
+
+def test_apply_recording_preset_writes_base_settings_and_layouts_offline_windows(fake_client, tmp_path):
+    cfg2 = _make_customer_config(
+        tmp_path, 2, {"width": "1088", "height": "1964", "left": "0", "top": "0", "monitor": "0"}
+    )
+    cfg3 = _make_customer_config(tmp_path, 3)
+    calls = []
+
+    def fake_run(*args, **kwargs):
+        calls.append(args)
+        return '{"errcode": 0}'
+
+    work_area_2k = lambda: (0, 0, 2560, 1400)
+    with patch.object(fake_client, "_run_manager", side_effect=fake_run):
+        assert fake_client.apply_recording_preset(
+            2,
+            enabled_vmindices=[2, 3],
+            force_window_layout=True,
+            is_running=False,
+            work_area_provider=work_area_2k,
+        ) is True
+        assert fake_client.apply_recording_preset(
+            3,
+            enabled_vmindices=[2, 3],
+            force_window_layout=True,
+            is_running=False,
+            work_area_provider=work_area_2k,
+        ) is True
+
+    # 每次基础参数通过单次批量 setting 命令下发全部标准录播键。
+    assert len(calls) == 2
+    args2 = calls[0]
+    assert args2[:3] == ("setting", "-v", "2")
+    kv_pairs = {}
+    i = 3
+    while i < len(args2):
+        assert args2[i] == "-k" and args2[i + 2] == "-val"
+        kv_pairs[args2[i + 1]] = args2[i + 3]
+        i += 4
+    assert kv_pairs == {
+        "system_volume_close": "true",
+        "dynamic_adjust_frame_rate": "false",
+        "dynamic_low_frame_rate_limit": "30",
+        "max_frame_rate": "60",
+        "renderer_strategy": "perf",
+        "renderer_mode": "dx",
+        "resolution_mode": "phone.3",
+        "window_auto_rotate": "false",
+        "window_size_fixed": "false",
+        "window_save_rect": "true",
+    }
+
+    # 2K 工作区下两台实例均算得合规竖屏尺寸且保留无关配置字段，左右错位不重叠且不出屏。
+    data2 = json.loads(cfg2.read_text(encoding="utf-8"))
+    data3 = json.loads(cfg3.read_text(encoding="utf-8"))
+    assert data2["customer"]["keep_me"] == "yes"
+    wv2 = data2["setting"]["player"]["window_vertical"]
+    wv3 = data3["setting"]["player"]["window_vertical"]
+    for wv in (wv2, wv3):
+        assert all(isinstance(v, str) for v in wv.values())
+        w, h, left, top = int(wv["width"]), int(wv["height"]), int(wv["left"]), int(wv["top"])
+        assert 200 <= w < h <= 1400
+        assert 0 <= left and left + w <= 2560
+        assert 0 <= top and top + h <= 1400
+        # 扣除 MuMu 边框(约8x44)后接近 9:16 竖屏比例。
+        ratio = (w - 8) / (h - 44)
+        assert abs(ratio - 9 / 16) < 0.02
+    assert int(wv3["left"]) >= int(wv2["left"]) + int(wv2["width"])
+
+
+def test_apply_recording_preset_preserves_compliant_user_window_and_fixes_abnormal_ones(fake_client, tmp_path):
+    # 用户手动摆在副屏（left 为负数）的合规竖屏窗口，在非强制模式下必须原样保留。
+    custom_rect = {"width": "600", "height": "1100", "left": "-900", "top": "120", "monitor": "1"}
+    cfg2 = _make_customer_config(tmp_path, 2, custom_rect)
+    # 横屏异常窗口（宽大于高）在非强制模式下应被自动纠正。
+    cfg3 = _make_customer_config(tmp_path, 3, {"width": "1536", "height": "912", "left": "0", "top": "0", "monitor": "0"})
+    work_area_2k = lambda: (0, 0, 2560, 1400)
+    with patch.object(fake_client, "_run_manager", return_value='{"errcode": 0}'):
+        assert fake_client.apply_recording_preset(
+            2, enabled_vmindices=[2, 3], force_window_layout=False, is_running=False, work_area_provider=work_area_2k
+        ) is True
+        assert fake_client.apply_recording_preset(
+            3, enabled_vmindices=[2, 3], force_window_layout=False, is_running=False, work_area_provider=work_area_2k
+        ) is True
+
+    assert json.loads(cfg2.read_text(encoding="utf-8"))["setting"]["player"]["window_vertical"] == custom_rect
+    wv3 = json.loads(cfg3.read_text(encoding="utf-8"))["setting"]["player"]["window_vertical"]
+    assert 200 <= int(wv3["width"]) < int(wv3["height"]) <= 1400
+
+
+@pytest.mark.parametrize("work_area,vms", [
+    ((0, 0, 1920, 1040), [0, 1, 2, 3, 4]),
+    ((0, 0, 1536, 912), [2, 3, 5]),
+    ((0, 0, 3840, 2100), [1, 2, 3, 4]),
+])
+def test_apply_recording_preset_fits_all_multi_instances_inside_various_screens(fake_client, tmp_path, work_area, vms):
+    work_left, work_top, work_w, work_h = work_area
+    cfgs = {idx: _make_customer_config(tmp_path, idx) for idx in vms}
+    with patch.object(fake_client, "_run_manager", return_value='{"errcode": 0}'):
+        for idx in vms:
+            assert fake_client.apply_recording_preset(
+                idx,
+                enabled_vmindices=vms,
+                force_window_layout=True,
+                is_running=False,
+                work_area_provider=lambda wa=work_area: wa,
+            ) is True
+
+    lefts = []
+    for idx in vms:
+        wv = json.loads(cfgs[idx].read_text(encoding="utf-8"))["setting"]["player"]["window_vertical"]
+        w, h, left, top = int(wv["width"]), int(wv["height"]), int(wv["left"]), int(wv["top"])
+        assert 200 <= w < h <= work_h
+        assert work_left <= left and left + w <= work_left + work_w
+        assert work_top <= top and top + h <= work_top + work_h
+        lefts.append(left)
+    assert lefts == sorted(lefts) and len(set(lefts)) == len(vms)
+
+
+def test_apply_recording_preset_falls_back_to_single_key_and_isolates_timeout(fake_client, tmp_path):
+    cfg2 = _make_customer_config(tmp_path, 2)
+    before = cfg2.read_text(encoding="utf-8")
+    calls = []
+
+    def batch_fails_then_single_ok(*args, **kwargs):
+        calls.append(args)
+        if len(args) > 7:
+            raise RuntimeError("batch unsupported")
+        return '{"errcode": 0}'
+
+    with patch.object(fake_client, "_run_manager", side_effect=batch_fails_then_single_ok):
+        assert fake_client.apply_recording_preset(
+            2, enabled_vmindices=[2], force_window_layout=False, is_running=True, work_area_provider=lambda: (0, 0, 2560, 1400)
+        ) is True
+    # 1 次批量失败 + 10 次单键成功；运行中非强制模式绝不碰 customer_config.json。
+    assert len(calls) == 11
+    assert cfg2.read_text(encoding="utf-8") == before
+
+    # 超时或取消只返回 False，不抛异常阻塞开机。
+    with patch.object(fake_client, "_run_manager", side_effect=subprocess.TimeoutExpired("setting", 5)):
+        assert fake_client.apply_recording_preset(2, is_running=False) is False
+
+    # 实时探测（is_running=None）：确认在线或 info 缺键时绝不触碰 customer_config.json，也不调用窗口移动。
+    with patch.object(fake_client, "_run_manager", return_value='{"errcode": 0}'), \
+         patch.object(fake_client, "get_player_info", return_value={"is_android_started": True, "is_process_started": True}), \
+         patch.object(fake_client, "layout_player_window") as mock_layout:
+        assert fake_client.apply_recording_preset(2, enabled_vmindices=[2], force_window_layout=True, is_running=None) is True
+        mock_layout.assert_not_called()
+        assert cfg2.read_text(encoding="utf-8") == before
+
+    with patch.object(fake_client, "_run_manager", return_value='{"errcode": 0}'), \
+         patch.object(fake_client, "get_player_info", return_value={}):
+        assert fake_client.apply_recording_preset(2, enabled_vmindices=[2], force_window_layout=True, is_running=None) is True
+        assert cfg2.read_text(encoding="utf-8") == before
+
+    stop = threading.Event()
+    stop.set()
+    with patch.object(fake_client, "_run_manager") as mgr:
+        assert fake_client.apply_recording_preset(2, is_running=False, stop_event=stop) is False
+        mgr.assert_not_called()

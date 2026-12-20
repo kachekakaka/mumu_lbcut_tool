@@ -161,6 +161,9 @@ def test_scheduler_idle_shutdown_respects_window_duration_reboots_and_preserves_
             online[vmindex] = False
             return True
 
+        def apply_recording_preset(self, vmindex, **kwargs):
+            return True
+
         def launch_player(self, vmindex, *, stop_event=None):
             boot_calls.append(vmindex)
             online[vmindex] = True

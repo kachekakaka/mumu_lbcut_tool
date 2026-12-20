@@ -1,15 +1,19 @@
 """MuMu 模拟器管理与命令行客户端。"""
+import ctypes
 from pathlib import Path
 import json
 import logging
 import os
 import subprocess
+import tempfile
 import time
 import re
 import threading
+from typing import Callable, Iterable, NamedTuple
 
 from src.mvp.config import get_mumu_manager_exe, get_adb_exe
 from src.mvp.command import run_client
+from src.temp_cleanup import discard_temp
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +23,143 @@ MANAGER_TIMEOUT_SEC = 5
 LAUNCH_BUDGET_SEC = 120
 CONNECT_BUDGET_SEC = 20
 SETTINGS_BUDGET_SEC = 45
+PRESET_TIMEOUT_SEC = 12.0
+
+# MuMu 录播统一基础预设：外放静音、防降帧、60 帧、性能优先、DX 稳定、900×1600 竖屏(phone.3)与窗口防呆。
+_MUTE_SETTINGS: tuple[tuple[str, str], ...] = (
+    ("system_volume_close", "true"),
+)
+_PERF_SETTINGS: tuple[tuple[str, str], ...] = (
+    ("dynamic_adjust_frame_rate", "false"),
+    ("dynamic_low_frame_rate_limit", "30"),
+    ("max_frame_rate", "60"),
+    ("renderer_strategy", "perf"),
+)
+_DISPLAY_WINDOW_SETTINGS: tuple[tuple[str, str], ...] = (
+    ("renderer_mode", "dx"),
+    ("resolution_mode", "phone.3"),
+    ("window_auto_rotate", "false"),
+    ("window_size_fixed", "false"),
+    ("window_save_rect", "true"),
+)
+RECORDING_BASE_SETTINGS: tuple[tuple[str, str], ...] = (
+    *_MUTE_SETTINGS,
+    *_PERF_SETTINGS,
+    *_DISPLAY_WINDOW_SETTINGS,
+)
+_WINDOW_FRAME_W = 8
+_WINDOW_FRAME_H = 44
+_WINDOW_MIN_W = 200
+_WINDOW_MIN_H = 360
+
+
+class WorkArea(NamedTuple):
+    """主屏可用工作区逻辑像素坐标。"""
+
+    left: int
+    top: int
+    width: int
+    height: int
+
+
+_DEFAULT_WORK_AREA = WorkArea(0, 0, 1920, 1040)
+
+
+def _normalize_work_area(raw: WorkArea | tuple[int, int, int, int]) -> WorkArea:
+    if isinstance(raw, WorkArea):
+        return raw
+    left, top, width, height = raw
+    return WorkArea(int(left), int(top), int(width), int(height))
+
+
+def _get_primary_work_area() -> WorkArea:
+    """返回主屏可用工作区，采用逻辑像素坐标系。"""
+    if os.name == "nt":
+        try:
+            import ctypes.wintypes as wt
+
+            rect = wt.RECT()
+            if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):
+                w = int(rect.right - rect.left)
+                h = int(rect.bottom - rect.top)
+                if w >= 640 and h >= 480:
+                    return WorkArea(int(rect.left), int(rect.top), w, h)
+        except Exception:
+            logger.debug("读取主屏工作区失败，回退默认工作区", exc_info=True)
+    return _DEFAULT_WORK_AREA
+
+
+def _parse_int_field(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if text and re.fullmatch(r"-?\d+", text):
+            return int(text)
+    return None
+
+
+def _is_vertical_window_compliant(rect: object, work_area: WorkArea) -> bool:
+    """仅核验窗口尺寸是否合规（竖屏、非极小、不超主屏可用宽高）；不因用户拖至副屏或角落判异常。"""
+    if not isinstance(rect, dict):
+        return False
+    w = _parse_int_field(rect.get("width"))
+    h = _parse_int_field(rect.get("height"))
+    if w is None or h is None:
+        return False
+    return _WINDOW_MIN_W <= w < h and h >= _WINDOW_MIN_H and w <= work_area.width and h <= work_area.height
+
+
+def _compute_vertical_window_rect(
+    vmindex: int,
+    enabled_vmindices: Iterable[int] | None,
+    work_area: WorkArea,
+) -> WorkArea:
+    """按主屏工作区计算合规 9:16 竖屏窗口尺寸与多开错位并排坐标。"""
+    max_h = max(_WINDOW_MIN_H, min(work_area.height, work_area.height - 24))
+    target_h = min(max_h, max(_WINDOW_MIN_H, int(work_area.height * 0.90)))
+    content_h = max(160, target_h - _WINDOW_FRAME_H)
+    content_w = round(content_h * 9 / 16)
+    target_w = content_w + _WINDOW_FRAME_W
+    max_w = max(_WINDOW_MIN_W, min(work_area.width, work_area.width - 24))
+    if target_w > max_w:
+        target_w = max_w
+        content_w = max(90, target_w - _WINDOW_FRAME_W)
+        target_h = min(work_area.height, round(content_w * 16 / 9) + _WINDOW_FRAME_H)
+    # 偶数对齐，严格确保不越界且维持竖屏。
+    target_w = max(_WINDOW_MIN_W, min(work_area.width, target_w - (target_w % 2)))
+    target_h = max(_WINDOW_MIN_H, min(work_area.height, target_h - (target_h % 2)))
+    if target_w >= target_h:
+        target_w = max(_WINDOW_MIN_W, target_h - 2)
+
+    ordered = sorted({int(i) for i in (enabled_vmindices or (vmindex,))})
+    if vmindex not in ordered:
+        ordered = sorted({*ordered, int(vmindex)})
+    rank = ordered.index(int(vmindex))
+    count = len(ordered)
+
+    margin_x = min(24, max(0, (work_area.width - target_w) // 2))
+    gap = 16
+    base_top = work_area.top + max(0, min(work_area.height - target_h, (work_area.height - target_h) // 2))
+    if count <= 1:
+        left = work_area.left + margin_x
+        top = base_top
+    elif count * target_w + (count - 1) * gap + 2 * margin_x <= work_area.width:
+        left = work_area.left + margin_x + rank * (target_w + gap)
+        top = base_top
+    else:
+        span_x = max(0, work_area.width - 2 * margin_x - target_w)
+        step_x = span_x // (count - 1) if count > 1 else 0
+        left = work_area.left + margin_x + rank * step_x
+        slack_y = max(0, work_area.height - target_h)
+        step_y = min(24, slack_y // max(1, count - 1)) if slack_y > 0 else 0
+        top = work_area.top + min(slack_y, rank * step_y)
+
+    left = max(work_area.left, min(work_area.left + work_area.width - target_w, left))
+    top = max(work_area.top, min(work_area.top + work_area.height - target_h, top))
+    return WorkArea(int(left), int(top), int(target_w), int(target_h))
 
 
 class MuMuClient:
@@ -468,27 +609,188 @@ class MuMuClient:
         stop_event=None,
     ) -> bool:
         """为录播环境执行模拟器底层调优：
-        1. 拦截 Windows 声卡外放静音，避免杂音干扰电脑；
-        2. 禁用动态省电降频 (dynamic_adjust_frame_rate: false)，杜绝掉帧卡顿；
-        3. 视口控制：支持 foreground / bottom / offscreen / hidden 多种模式。
+        1. 统一应用录播基础预设（外放静音、禁用省电降频、60 帧、性能优先、DX 稳定、900×1600 竖屏与窗口防呆）；
+        2. 绝不覆写用户已摆放的桌面窗口坐标文件，仅按 window_mode 控制前台/置底/屏外/隐藏显示。
         """
         self.check_stop(stop_event)
+        pairs: list[tuple[str, str]] = []
         if mute:
-            self.mute_player(vmindex, mute=True)
+            pairs.extend(_MUTE_SETTINGS)
         if disable_dynamic_fps:
             logger.info(f"设置实例 {vmindex} 禁用省电降频: dynamic_adjust_frame_rate = false, max_frame_rate = 60")
-            for key, value in [('dynamic_adjust_frame_rate', 'false'), ('dynamic_low_frame_rate_limit', '30'),
-                               ('max_frame_rate', '60'), ('renderer_strategy', 'perf')]:
-                self.check_stop(stop_event)
-                self._run_manager('setting', '-v', str(vmindex), '-k', key, '-val', value)
-        # MuMu 把 dx 存为“稳定”渲染（OpenGL）；Vulkan 下两路录制曾多次显卡驱动崩溃。下次开机生效。
-        self.check_stop(stop_event)
-        self._run_manager("setting", "-v", str(vmindex), "-k", "renderer_mode", "-val", "dx")
+            pairs.extend(_PERF_SETTINGS)
+        # 复用统一基础录播参数（DX 稳定渲染、900×1600 竖屏与窗口防呆），下次开机完全生效。
+        pairs.extend(_DISPLAY_WINDOW_SETTINGS)
+        try:
+            self._apply_settings_batch(vmindex, pairs, timeout=SETTINGS_BUDGET_SEC, stop_event=stop_event)
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            logger.warning("实例 %s 写入录播调优参数异常（不影响继续录制）: %s", vmindex, exc)
 
         self.check_stop(stop_event)
         displayed = self.apply_window_display_mode(vmindex, window_mode=window_mode, pos_x=pos_x, pos_y=pos_y)
         self.check_stop(stop_event)
         return displayed
+
+    def _customer_config_path(self, vmindex: int) -> Path | None:
+        vms = self.manager_exe.parent.parent / "vms"
+        if not vms.is_dir():
+            return None
+        matches = [
+            p / "configs" / "customer_config.json"
+            for p in vms.glob("MuMuPlayer-*")
+            if re.fullmatch(r"MuMuPlayer-[0-9.]+-" + str(vmindex), p.name)
+            and (p / "configs" / "customer_config.json").is_file()
+        ]
+        return matches[0] if len(matches) == 1 else None
+
+    def _apply_settings_batch(
+        self,
+        vmindex: int,
+        pairs: Iterable[tuple[str, str]],
+        *,
+        timeout: float = PRESET_TIMEOUT_SEC,
+        stop_event=None,
+    ) -> bool:
+        items = list(pairs)
+        if not items:
+            return True
+        deadline = time.monotonic() + max(1.0, float(timeout))
+
+        def remaining() -> float:
+            self.check_stop(stop_event)
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("录播预设写入超时")
+            return min(MANAGER_TIMEOUT_SEC, left)
+
+        batch_args: list[str] = ["setting", "-v", str(vmindex)]
+        for k, v in items:
+            batch_args.extend(["-k", k, "-val", v])
+        try:
+            out = self._run_manager(*batch_args, timeout=remaining(), check=True)
+            if self._manager_errcode(out) == 0:
+                return True
+        except (InterruptedError, TimeoutError, subprocess.TimeoutExpired):
+            raise
+        except Exception as exc:
+            logger.debug("实例 %s 批量设置失败，尝试逐键写入: %s", vmindex, exc)
+
+        all_ok = True
+        for k, v in items:
+            try:
+                out = self._run_manager("setting", "-v", str(vmindex), "-k", k, "-val", v, timeout=remaining(), check=True)
+                if self._manager_errcode(out) != 0:
+                    all_ok = False
+            except (InterruptedError, TimeoutError, subprocess.TimeoutExpired):
+                raise
+            except Exception as exc:
+                logger.warning("实例 %s 写入设置 %s=%s 失败: %s", vmindex, k, v, exc)
+                all_ok = False
+        return all_ok
+
+    def _sync_offline_window_rect(
+        self,
+        vmindex: int,
+        *,
+        enabled_vmindices: Iterable[int] | None,
+        force: bool,
+        work_area: WorkArea,
+    ) -> bool:
+        cfg_path = self._customer_config_path(vmindex)
+        if cfg_path is None:
+            return True
+        try:
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            logger.warning("读取实例 %s 窗口配置失败: %s", vmindex, exc)
+            return False
+        if not isinstance(raw, dict):
+            return False
+        setting = raw.setdefault("setting", {})
+        if not isinstance(setting, dict):
+            return False
+        player = setting.setdefault("player", {})
+        if not isinstance(player, dict):
+            return False
+        existing = player.get("window_vertical")
+        if not force and _is_vertical_window_compliant(existing, work_area):
+            return True
+        rect = _compute_vertical_window_rect(vmindex, enabled_vmindices, work_area)
+        player["window_vertical"] = {
+            "height": str(rect.height),
+            "left": str(rect.left),
+            "monitor": "0",
+            "top": str(rect.top),
+            "width": str(rect.width),
+        }
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=cfg_path.parent,
+                prefix=f".{cfg_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as fp:
+                tmp_path = Path(fp.name)
+                json.dump(raw, fp, ensure_ascii=False, indent=2)
+                fp.flush()
+                os.fsync(fp.fileno())
+            os.replace(tmp_path, cfg_path)
+            tmp_path = None
+            return True
+        except OSError as exc:
+            logger.warning("写入实例 %s 竖屏窗口尺寸失败: %s", vmindex, exc)
+            return False
+        finally:
+            if tmp_path is not None:
+                discard_temp(tmp_path)
+
+    def apply_recording_preset(
+        self,
+        vmindex: int,
+        *,
+        enabled_vmindices: Iterable[int] | None = None,
+        force_window_layout: bool = False,
+        is_running: bool | None = None,
+        stop_event=None,
+        timeout_sec: float = PRESET_TIMEOUT_SEC,
+        work_area_provider: Callable[[], WorkArea | tuple[int, int, int, int]] | None = None,
+    ) -> bool:
+        """静默写入已启用实例的统一录播预设；失败仅记告警返回 False，绝不阻断开机与录播。"""
+        try:
+            self.check_stop(stop_event)
+            settings_ok = self._apply_settings_batch(
+                vmindex, RECORDING_BASE_SETTINGS, timeout=timeout_sec, stop_event=stop_event
+            )
+            self.check_stop(stop_event)
+            if is_running is None:
+                info = self.get_player_info(vmindex, timeout=min(MANAGER_TIMEOUT_SEC, timeout_sec))
+                # 仅在明确确认进程与安卓均未启动时按离线写窗口配置，缺键或运行中均不触碰窗口文件。
+                confirmed_offline = (
+                    isinstance(info, dict)
+                    and info.get("is_android_started") is False
+                    and info.get("is_process_started") is False
+                )
+            else:
+                confirmed_offline = not is_running
+            if confirmed_offline:
+                work_area = _normalize_work_area((work_area_provider or _get_primary_work_area)())
+                window_ok = self._sync_offline_window_rect(
+                    vmindex,
+                    enabled_vmindices=enabled_vmindices,
+                    force=force_window_layout,
+                    work_area=work_area,
+                )
+            else:
+                window_ok = True
+            return bool(settings_ok and window_ok)
+        except (InterruptedError, TimeoutError, subprocess.TimeoutExpired, OSError, ValueError, RuntimeError) as exc:
+            logger.warning("实例 %s 写入静默录播预设未完成（不影响开机录播）: %s", vmindex, exc)
+            return False
 
     def get_adb_serial(self, vmindex: int) -> str:
         """只接受管理查询确认的地址，不计算默认端口。"""

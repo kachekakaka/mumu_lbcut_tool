@@ -218,6 +218,7 @@ class Scheduler:
         self._force_refresh = False
         self._boots = {}
         self._shutdowns = {}
+        self._preset_inits = {}
         self._idle_since: dict[int, float] = {}
         self._shutdown_retry_at: dict[int, float] = {}
         self._next_idle_check = 0.0
@@ -490,6 +491,7 @@ class Scheduler:
             if self._shutdown:
                 break
             kind, subject = command["kind"], command["subject"]
+            preset_init_args = None
             try:
                 with self.store.transaction() as db:
                     db.execute("UPDATE commands SET status='running',started_at=? WHERE id=?", (self.clock(), command["id"]))
@@ -504,10 +506,25 @@ class Scheduler:
                                 raise ControlError("query_busy", "手动查询繁忙，请稍后重试")
                             continue
                     else:
+                        was_enabled = bool(
+                            kind == "instance"
+                            and (
+                                db.execute("SELECT enabled FROM instances WHERE vmindex=?", (int(subject),)).fetchone()
+                                or {"enabled": 0}
+                            )["enabled"]
+                        )
                         result = self.store.apply_control(command, self.clock())
+                        if kind == "instance":
+                            enabled_vms = self.store.instance_preset_init_targets(
+                                db, int(subject), was_enabled=was_enabled, result=result
+                            )
+                            if enabled_vms is not None:
+                                preset_init_args = (int(subject), enabled_vms)
                     self.store.complete_command(command["id"], result, now=self.clock())
             except ControlError as exc:
                 self.store.complete_command(command["id"], error_code=exc.code, message=str(exc), now=self.clock())
+            if preset_init_args is not None:
+                self._schedule_preset_init(*preset_init_args)
 
     def _query_results(self):
         for source, meta, subject, result in self.observations.collect():
@@ -798,6 +815,7 @@ class Scheduler:
             self._refresh_future = None
         self._collect_instance_futures(self._boots, self.store.finish_boot, "自动开机")
         self._collect_idle_shutdowns()
+        self._collect_preset_inits()
         if self._shutdown or self.test_ended or self._refresh_future is not None:
             return
         due = self.clock() >= self._next_refresh
@@ -808,6 +826,46 @@ class Scheduler:
 
     def is_shutting_down(self, vmindex: int) -> bool:
         return vmindex in self._shutdowns
+
+    def _run_preset_init(self, vmindex: int, enabled_vms: list[int]) -> bool:
+        """后台执行启用初始化前二次复核实例仍已启用且未进入开机/关机/录制态，避免竞态。"""
+        if (
+            self._boot_stop.is_set()
+            or vmindex in self._boots
+            or vmindex in self._shutdowns
+            or not self.store.can_init_instance_preset(vmindex)
+        ):
+            return False
+        return self.pool.prepare_recording_preset(
+            vmindex,
+            enabled_vmindices=enabled_vms,
+            force_window_layout=True,
+            is_running=None,
+            stop_event=self._boot_stop,
+        )
+
+    def _schedule_preset_init(self, vmindex: int, enabled_vms: list[int]) -> None:
+        if (
+            self._shutdown
+            or self.test_ended
+            or vmindex in self._boots
+            or vmindex in self._shutdowns
+            or vmindex in self._preset_inits
+        ):
+            return
+        self._preset_inits[vmindex] = self._queries.submit(self._run_preset_init, vmindex, enabled_vms)
+
+    def _collect_preset_inits(self) -> None:
+        for vmindex, future in list(self._preset_inits.items()):
+            if not future.done():
+                continue
+            self._preset_inits.pop(vmindex, None)
+            if future.cancelled():
+                continue
+            try:
+                future.result()
+            except Exception:
+                logger.warning("后台写入实例 %s 静默录播预设异常（不影响后续录播）", vmindex, exc_info=True)
 
     def _collect_idle_shutdowns(self):
         now = self.clock()
@@ -859,6 +917,7 @@ class Scheduler:
                 and vm not in active_vms
                 and vm not in self._boots
                 and vm not in self._shutdowns
+                and vm not in self._preset_inits
                 and vm not in self._preempt_claims
             )
             if is_clean_idle:
@@ -1022,7 +1081,12 @@ class Scheduler:
         if not slot["enabled"]:
             self._set_pending_reason(job, "bound_instance_disabled")
             return True
-        if bound_vm in ctx["claimed_vms"] or bound_vm in self._preempt_claims or bound_vm in self._shutdowns:
+        if (
+            bound_vm in ctx["claimed_vms"]
+            or bound_vm in self._preempt_claims
+            or bound_vm in self._shutdowns
+            or bound_vm in self._preset_inits
+        ):
             self._set_pending_reason(job, "bound_instance_busy")
             return True
         if slot["status"] == "idle" and not slot["job_id"]:
@@ -1077,6 +1141,7 @@ class Scheduler:
             and vm not in pending_bound_vms
             and vm not in self._preempt_claims
             and vm not in self._shutdowns
+            and vm not in self._preset_inits
             and (not self.observer or vm == self.observer.vmindex)
         ]
         idle_pool.sort(
@@ -1253,6 +1318,7 @@ class Scheduler:
                 and slot["reason"] in ("android_not_started", "launch_failed", "idle_shutdown")
                 and vm not in unavailable
                 and vm not in self._shutdowns
+                and vm not in self._preset_inits
                 and (not self.observer or vm == self.observer.vmindex)
             )
 
@@ -1325,7 +1391,10 @@ class Scheduler:
                 if self.observer and (vmindex != self.observer.vmindex or not self._daily_ready(force=True)):
                     self.store.finish_boot(vmindex, False, now, cancelled=True)
                     return
-                self._boots[vmindex] = self._queries.submit(self.pool.boot_instance, vmindex, self._boot_stop)
+                enabled_vms = [int(r["vmindex"]) for r in all_instances if r["enabled"]]
+                self._boots[vmindex] = self._queries.submit(
+                    self.pool.boot_instance, vmindex, self._boot_stop, enabled_vmindices=enabled_vms
+                )
 
     def _launch(self, job: dict, target: dict, room: ResolvedRoom, observed_at=None):
         if self._shutdown or not self._daily_ready(force=True):
@@ -1814,6 +1883,14 @@ class Scheduler:
                     except Exception as exc:
                         shutdown_errors.append(str(exc))
                 self._shutdowns.pop(vmindex)
+            for vmindex, future in list(self._preset_inits.items()):
+                future.cancel()
+                try:
+                    if not future.cancelled():
+                        future.result(timeout=max(0, deadline - time.monotonic()))
+                except Exception:
+                    logger.warning("停服回收实例 %s 静默预设任务异常", vmindex, exc_info=True)
+                self._preset_inits.pop(vmindex, None)
             self.store.is_shutting_down = lambda _vm: False
             self._queries.shutdown(wait=False, cancel_futures=True)
             self._checks.close(deadline)

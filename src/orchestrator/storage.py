@@ -1361,6 +1361,29 @@ class Store:
                 db.execute("UPDATE instances SET status=?,reason=?,updated_at=? WHERE job_id=?",
                            ("reconcile" if quarantine else "busy", reason, now, job_id))
 
+    def can_init_instance_preset(self, vmindex: int) -> bool:
+        """复核实例仍为已启用且非开机/录制/待对账态，避免异步初始化与在途任务竞态。"""
+        with self.read_snapshot() as db:
+            slot = db.execute("SELECT enabled, status, job_id FROM instances WHERE vmindex=?", (vmindex,)).fetchone()
+            if not slot or not slot["enabled"] or slot["job_id"] or slot["status"] in ("busy", "booting", "reconcile"):
+                return False
+            return db.execute(
+                "SELECT 1 FROM jobs WHERE vmindex=? AND status IN ('pending','starting','running','stopping','needs_reconcile')",
+                (vmindex,),
+            ).fetchone() is None
+
+    def instance_preset_init_targets(self, db, vmindex: int, *, was_enabled: bool, result: dict) -> list[int] | None:
+        """当实例由未启用切换为已启用且当前非录制/开机/待对账态时，返回有序已启用实例列表供后台初始化。"""
+        if was_enabled or not result.get("enabled") or result.get("cleaned"):
+            return None
+        slot = db.execute("SELECT status, job_id FROM instances WHERE vmindex=?", (vmindex,)).fetchone()
+        if not slot or slot["job_id"] or slot["status"] in ("busy", "booting", "reconcile"):
+            return None
+        return [
+            int(r["vmindex"])
+            for r in db.execute("SELECT vmindex FROM instances WHERE enabled=1 ORDER BY vmindex").fetchall()
+        ]
+
     def _check_instance_control(self, db, vmindex: int, enabled: bool):
         """校验实例是否存在，以及停用时是否处于占用、开机或待对账状态。"""
         slot = db.execute("SELECT * FROM instances WHERE vmindex=?", (vmindex,)).fetchone()
