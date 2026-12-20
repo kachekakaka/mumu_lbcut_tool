@@ -43,12 +43,15 @@ class RecoveryTimeout(TimeoutError):
     @classmethod
     def from_sample(cls, reason, detail, view, media, now, first,
                     last_seq=None, last_media=None, last_frame_advance=None,
-                    last_media_advance=None, last_valid=None):
+                    last_media_advance=None, last_valid=None,
+                    last_mux_frame_count=None):
         progress = dict(
             analyzer_available=view.available,
             frame_seq=view.frame_seq,
+            mux_frame_count=getattr(view, 'mux_frame_count', None),
             mux_seconds=media,
             last_frame_seq=last_seq,
+            last_mux_frame_count=last_mux_frame_count,
             last_mux_seconds=last_media,
             since_first_frame_sec=None if first is None else round(now - first, 3),
             since_frame_advance_sec=None if last_frame_advance is None else round(now - last_frame_advance, 3),
@@ -338,7 +341,7 @@ class ContinuousPipeline:
             raise
 
     def observe_restart(self, first_deadline, clock=time.monotonic, pause=time.sleep):
-        previous_seq = previous_media = None
+        previous_seq = previous_mux_frames = previous_media = None
         baseline = None
         last_frame_advance = last_media_advance = last_valid = None
 
@@ -346,13 +349,26 @@ class ContinuousPipeline:
             return RecoveryTimeout.from_sample(
                 reason, detail, view, media, now, first,
                 previous_seq, previous_media, last_frame_advance, last_media_advance, last_valid,
+                last_mux_frame_count=previous_mux_frames,
             )
+
+        def track_counter(current, previous, *, advance_on_first_positive=False):
+            nonlocal last_frame_advance
+            if previous is None:
+                if advance_on_first_positive and current > 0:
+                    last_frame_advance = now
+                return current
+            if current > previous:
+                last_frame_advance = now
+                return current
+            return previous
 
         while True:
             if self.wait_hook and self.wait_hook() is False:
                 raise InterruptedError("恢复观察期间收到停止请求")
             now = clock()
             view = self.monitor.view()
+            mux_frames = getattr(view, 'mux_frame_count', None)
             first = self.monitor.first_video_at
             media = self.media_time()
             if not self.is_recording():
@@ -362,19 +378,29 @@ class ContinuousPipeline:
                     raise failure('capture_first_media_timeout', '恢复采集未收到首个视频帧')
             elif baseline is None:
                 # 分装器首次报告可能晚于首帧。两路都有有效读数后才开始十秒观察。
-                if view.available and view.frame_seq > 0 and media is not None and media > 0:
+                has_video_reading = (view.available and view.frame_seq > 0) or (
+                    mux_frames is not None and mux_frames > 0
+                )
+                if has_video_reading and media is not None and media > 0:
                     baseline = last_frame_advance = last_media_advance = last_valid = now
-                    previous_seq, previous_media = view.frame_seq, media
+                    previous_seq = view.frame_seq if view.available else None
+                    previous_mux_frames = mux_frames
+                    previous_media = media
                 elif now >= first + RECOVERY_OBSERVATION_SEC:
                     raise failure('recovery_progress_unconfirmed', '恢复采集未取得有效的首笔分装与视频进度')
             else:
-                # 视频帧和分装时长分别计时，允许关键帧与 MKV Cluster 错峰刷新；两路均须持续推进至观察期满。
-                valid = view.available and media is not None and media >= previous_media
+                # 视频帧（分析器或存盘分装器视频帧任一推进）和分装时长分别计时，允许关键帧与 MKV Cluster 错峰刷新；
+                # 观察期内分析器失效但分装视频帧与时长仍推进时按 ADR 0013 降级放行，不再单点误杀健康录像。
+                has_video_source = bool(view.available or mux_frames is not None)
+                valid = has_video_source and media is not None and media >= previous_media
                 if valid:
                     last_valid = now
-                    if view.frame_seq > previous_seq:
-                        previous_seq = view.frame_seq
-                        last_frame_advance = now
+                    if view.available:
+                        previous_seq = track_counter(view.frame_seq, previous_seq)
+                    if mux_frames is not None:
+                        previous_mux_frames = track_counter(
+                            mux_frames, previous_mux_frames, advance_on_first_positive=True,
+                        )
                     if media > previous_media:
                         previous_media = media
                         last_media_advance = now
@@ -384,7 +410,7 @@ class ContinuousPipeline:
                 if now - last_valid > RECOVERY_STALL_SEC:
                     raise failure('recovery_progress_unconfirmed', '恢复观察期间无法确认有效视频与分装进度')
                 if now - last_frame_advance > RECOVERY_STALL_SEC:
-                    if not view.available:
+                    if not has_video_source:
                         raise failure('recovery_progress_unconfirmed', '恢复观察期间画面分析不可用，无法确认视频帧增长')
                     raise failure('video_frozen', '恢复观察期间视频帧已停止增长')
                 if now - last_media_advance > RECOVERY_STALL_SEC:

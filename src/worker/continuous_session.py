@@ -30,6 +30,7 @@ STATIC_RELOCATE_SEC=120.0
 EXIT_DEVICE_UNAVAILABLE=20
 SURFACE_INTERVAL = 20.0
 HOME_RECHECK_INTERVAL = 1.5
+RESUME_FORCE_STOP_FAILURES = 2
 ADB_PROBE_TRANSIENT_REASONS = frozenset({'identity_probe_timeout', 'identity_probe_failed'})
 
 
@@ -1073,7 +1074,7 @@ class ContinuousSession:
     def interrupted_candidates(self, since):
         return tuple(i for i, row in self.ledger.items() if row['epoch'] >= since and 'tail' in row)
 
-    def _prepare_resume(self, relocate):
+    def _prepare_resume(self, relocate, *, force_stop_app=False):
         c = self.c
         serial = c._wait_for_admission(c._device_manager, self.adb, on_poll=self.collect)
         if serial != self.serial:
@@ -1083,6 +1084,10 @@ class ContinuousSession:
             return False
         self.identity.suspect(self.clock(), 'startup_identity_recheck')
         if relocate:
+            if force_stop_app:
+                c.force_stop_douyin(reason="连续恢复失败重进房")
+            if c.stop_requested:
+                return False
             landing = c._locate_target_room()
             if not landing.success:
                 if not c.stop_requested and self.device_online():
@@ -1096,13 +1101,17 @@ class ContinuousSession:
         """只有 Worker 主线程可以消耗本轮放行并开采集。实例锁跨等待和观察期持有。"""
         c = self.c
         self.resuming = True
+        consecutive_failures = 0
         try:
             while not c.stop_requested:
                 remaining = self.remaining_duration()
                 if remaining is not None and remaining < 1:
                     self.limit_reached = True
                     return False
-                if not self._prepare_resume(relocate):
+                if not self._prepare_resume(
+                    relocate,
+                    force_stop_app=consecutive_failures >= RESUME_FORCE_STOP_FAILURES,
+                ):
                     continue
                 try:
                     if not self.start_epoch(local_restart=not relocate):
@@ -1114,6 +1123,7 @@ class ContinuousSession:
                     self.end_epoch(interrupted='device_offline')
                     continue
                 except (RuntimeError, TimeoutError) as exc:
+                    consecutive_failures += 1
                     reason = exc.reason if isinstance(exc, RecoveryTimeout) else str(exc) or 'capture_restart_failed'
                     c.emitter.emit(RecoveryAttemptFailedEvent(reason=reason,
                         progress=getattr(exc, 'progress', None),

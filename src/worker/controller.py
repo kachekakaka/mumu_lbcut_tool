@@ -497,6 +497,20 @@ class WorkerController:
             return EXIT_PREFLIGHT_STALL
         return EXIT_NAVIGATION_FAILED
 
+    def force_stop_douyin(self, *, verify_serial: bool = False, reason: str = "") -> None:
+        """强制关闭模拟器内抖音进程；失败仅记告警，不阻断后续恢复或收尾。"""
+        if not self._cleanup_device:
+            return
+        try:
+            if verify_serial and self._device_manager:
+                self._device_manager.verify_serial(self.config.vmindex, self._cleanup_device.current_serial)
+            self._cleanup_device.force_stop_package(DOUYIN_PACKAGE)
+        except Exception as exc:
+            prefix = f"（{reason}）" if reason else ""
+            logger.warning("实例 %s 关闭抖音失败%s，serial=%s: %s; stdout=%s; stderr=%s",
+                           self.config.vmindex, prefix, self._cleanup_device.current_serial, exc,
+                           getattr(exc, "stdout", ""), getattr(exc, "stderr", ""))
+
     def _cleanup(self, instance_lock):
         """依次停止资源、尝试关闭抖音、归还实例锁；不让关闭错误覆盖采集终态。"""
         if self._resources_stopped:
@@ -520,16 +534,8 @@ class WorkerController:
                 cleanup_step("停止采集管线", self._pipeline.teardown)
         finally:
             try:
-                if self._cleanup_device:
-                    try:
-                        if self._device_manager:
-                            self._device_manager.verify_serial(self.config.vmindex, self._cleanup_device.current_serial)
-                        self._cleanup_device.force_stop_package(DOUYIN_PACKAGE)
-                    except Exception as exc:
-                        # 关闭抖音失败允许复用实例；保留原任务退出码及完整错误详情。
-                        logger.warning("实例 %s 关闭抖音失败，serial=%s: %s; stdout=%s; stderr=%s",
-                                       self.config.vmindex, self._cleanup_device.current_serial, exc,
-                                       getattr(exc, "stdout", ""), getattr(exc, "stderr", ""))
+                # 关闭抖音失败允许复用实例；保留原任务退出码及完整错误详情。
+                self.force_stop_douyin(verify_serial=True)
             finally:
                 self._resources_stopped = True
                 try:

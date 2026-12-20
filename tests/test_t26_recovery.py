@@ -120,6 +120,85 @@ def test_observe_restart_reports_unconfirmed_when_analyzer_unavailable_after_pau
     assert error.value.progress['analyzer_available'] is False
 
 
+@pytest.mark.parametrize('analyzer_available', [True, False])
+def test_observe_restart_passes_with_mux_video_frames_even_if_analyzer_stalls_or_fails(analyzer_available):
+    """首帧验真后，分析器停帧或失效但分装视频帧数与媒体时长持续推进，应通过恢复观察不误杀健康录像。"""
+    clock = FakeClock()
+    start = clock.now
+    elapsed = lambda: clock.now - start
+    def media():
+        return 0.5 + elapsed()
+    def view():
+        t = elapsed()
+        return SimpleNamespace(
+            available=True if analyzer_available else t < 3.0,
+            frame_seq=1,
+            mux_frame_count=1 + int(t * 30),
+        )
+    monitor = SimpleNamespace(first_video_at=start, view=view)
+    pipe = SimpleNamespace(monitor=monitor, media_time=media, is_recording=lambda: True, wait_hook=None)
+    ContinuousPipeline.observe_restart(pipe, start + 25, clock.monotonic, clock.sleep)
+    assert 10 <= elapsed() <= 11
+
+
+@pytest.mark.parametrize('analyzer_available', [True, False])
+def test_observe_restart_catches_video_frozen_when_both_analyzer_and_mux_frames_stop(analyzer_available):
+    """分析器帧与分装器视频帧均停止增长、仅媒体时长推进（纯音频冻帧）时，仍须拦截并报 video_frozen。"""
+    clock = FakeClock()
+    start = clock.now
+    elapsed = lambda: clock.now - start
+    def media():
+        return 0.5 + elapsed()
+    def view():
+        t = elapsed()
+        frozen_t = min(t, 3.0)
+        return SimpleNamespace(
+            available=True if analyzer_available else t < 3.0,
+            frame_seq=1 + int(frozen_t * 2),
+            mux_frame_count=1 + int(frozen_t * 30),
+        )
+    monitor = SimpleNamespace(first_video_at=start, view=view)
+    pipe = SimpleNamespace(monitor=monitor, media_time=media, is_recording=lambda: True, wait_hook=None)
+    with pytest.raises(RecoveryTimeout) as error:
+        ContinuousPipeline.observe_restart(pipe, start + 25, clock.monotonic, clock.sleep)
+    assert error.value.reason == 'video_frozen'
+    assert error.value.progress['mux_frame_count'] == error.value.progress['last_mux_frame_count']
+    assert error.value.progress['since_frame_advance_sec'] > 6
+
+
+def test_observe_restart_still_requires_first_decoded_frame_even_with_mux_frames():
+    """首帧仍由分析器解码验真：未收到首帧时，即使分装器已报正帧数与时长也须报 capture_first_media_timeout。"""
+    clock = FakeClock()
+    start = clock.now
+    elapsed = lambda: clock.now - start
+    view = lambda: SimpleNamespace(available=True, frame_seq=0, mux_frame_count=1 + int(elapsed() * 30))
+    monitor = SimpleNamespace(first_video_at=None, view=view)
+    pipe = SimpleNamespace(monitor=monitor, media_time=lambda: 0.5 + elapsed(), is_recording=lambda: True, wait_hook=None)
+    with pytest.raises(RecoveryTimeout) as error:
+        ContinuousPipeline.observe_restart(pipe, start + 5, clock.monotonic, clock.sleep)
+    assert error.value.reason == 'capture_first_media_timeout'
+
+
+def test_observe_restart_refreshes_progress_on_late_first_positive_mux_frames():
+    """基线由分析器先锁定（此时分装帧数尚未到），随后分析器停帧且分装首笔正帧数迟到时应刷新推进计时。"""
+    clock = FakeClock()
+    start = clock.now
+    elapsed = lambda: clock.now - start
+    def view():
+        t = elapsed()
+        if t < 5.0:
+            mux = None
+        elif t < 6.5:
+            mux = 15
+        else:
+            mux = 15 + int((t - 6.0) * 30)
+        return SimpleNamespace(available=True, frame_seq=1, mux_frame_count=mux)
+    monitor = SimpleNamespace(first_video_at=start, view=view)
+    pipe = SimpleNamespace(monitor=monitor, media_time=lambda: 0.5 + elapsed(), is_recording=lambda: True, wait_hook=None)
+    ContinuousPipeline.observe_restart(pipe, start + 25, clock.monotonic, clock.sleep)
+    assert 10 <= elapsed() <= 11
+
+
 @pytest.mark.parametrize("outcome", ["首帧超时", "推进后停滞", "stop", "ended", "退出后停止", "退出后下播", "resume", "已离房"])
 def test_stall_recovery_keeps_task(monkeypatch, tmp_path, valid_media, outcome):
     from src.worker.naming_lock import WorkerInstanceLock, LockAcquisitionError

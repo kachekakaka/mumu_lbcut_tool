@@ -460,3 +460,98 @@ def test_login_activity_takes_priority_over_left_live_page():
         assert [a.action_type for a in actions] == [ActionType.IN_PLACE_HEAL, ActionType.FATAL_STOP]
         assert [a.reason for a in actions] == ['login_prompt_detected', 'login_blocked']
         assert recoveries == []
+
+
+def _run_with_navigator_diagnostics(job_id, clock_value, action):
+    import logging
+    from src.worker.diagnostics import TaskDiagnostics
+
+    lines = []
+    diag = TaskDiagnostics(job_id, 0, clock=lambda: clock_value, wall=lambda: clock_value, sink=lines.append)
+    nav_logger = logging.getLogger('src.worker.navigator')
+    old_level = nav_logger.level
+    nav_logger.setLevel(logging.INFO)
+    nav_logger.addHandler(diag)
+    try:
+        result = action()
+    finally:
+        nav_logger.removeHandler(diag)
+        nav_logger.setLevel(old_level)
+        diag.finish_task()
+    return result, lines
+
+
+@pytest.mark.parametrize('case', ['popup_window', 'focus_none', 'page_changed'])
+def test_identity_probe_logs_focus_warning_not_swallowed_by_info_summary(case):
+    """同分钟内先有正常身份探针 INFO 后，再遇失焦/变化，独立 WARNING 须完整保留实际焦点现场。"""
+    from src.worker.navigator import IDENTITY_SPLIT_1, IDENTITY_SPLIT_2
+
+    live_focus = displays('515af50')
+    popup_focus = displays('99aa11', title='PopupWindow:guest_guard')
+    empty_focus = displays(None)
+    other_app = 'ActivityRecord{999 u0 com.android.systemui/.RecentsActivity t99}'
+    other_focus = displays('cc3322', app=other_app, title='com.android.systemui/.RecentsActivity')
+    record_hex = format(233513554, 'x')
+    valid_top = (
+        'TASK 83 id=83\n'
+        f'  ACTIVITY com.ss.android.ugc.aweme/.live.LivePlayActivity {record_hex} userId=0 displayId=0\n'
+        '    mFragmentId=1\n'
+        '    mState=7\n'
+        '    mAdded=true mRemoving=false \n'
+        '    mHidden=false mDetached=false \n'
+        '    mArguments=Bundle[{live_backend_roomid=900, live.intent.extra.USER_ID=123, is_LiveRoomFragment=true}]\n'
+    )
+    ok_combo = f'{live_focus}{IDENTITY_SPLIT_1}{valid_top}{IDENTITY_SPLIT_2}{live_focus}'
+    if case == 'popup_window':
+        bad_combo = f'{popup_focus}{IDENTITY_SPLIT_1}{valid_top}{IDENTITY_SPLIT_2}{popup_focus}'
+    elif case == 'focus_none':
+        bad_combo = f'{empty_focus}{IDENTITY_SPLIT_1}{valid_top}{IDENTITY_SPLIT_2}{empty_focus}'
+    else:
+        bad_combo = f'{live_focus}{IDENTITY_SPLIT_1}{valid_top}{IDENTITY_SPLIT_2}{other_focus}'
+
+    replies = iter([ok_combo, bad_combo])
+    nav = WorkerNavigator.__new__(WorkerNavigator)
+    nav._operation_deadline = None
+    nav.capture_generation = 7
+    nav.adb_client = SimpleNamespace(run_adb=lambda *a, **kw: SimpleNamespace(exit_code=0, stdout=next(replies)))
+
+    (obs_ok, obs_bad), lines = _run_with_navigator_diagnostics(
+        'job1', 100.0,
+        lambda: (nav.inspect_live_identity(time.monotonic() + 5), nav.inspect_live_identity(time.monotonic() + 5)),
+    )
+
+    assert obs_ok.reason == ''
+    assert obs_bad.reason == ('page_changed' if case == 'page_changed' else 'page_probe_unavailable')
+    warnings = [line for line in lines if '[WARNING]' in line]
+    assert len(warnings) == 1, f'预期独立 WARNING 汇总行，实际输出: {lines}'
+    warning_line = warnings[0]
+    if case == 'popup_window':
+        assert 'page_probe_unavailable' in warning_line
+        assert 'com.ss.android.ugc.aweme/.live.LivePlayActivity' in warning_line
+        assert 'PopupWindow:guest_guard' in warning_line
+        assert 'owns_window=False' in warning_line
+    elif case == 'focus_none':
+        assert 'page_probe_unavailable' in warning_line
+        assert 'focus=none' in warning_line
+    else:
+        assert 'page_changed' in warning_line
+        assert 'com.android.systemui/.RecentsActivity' in warning_line
+
+
+def test_surface_probe_logs_unavailable_focus_warning_not_swallowed_by_info_summary():
+    """同分钟内先有正常页面探针 INFO 后，再遇窗口不可用，独立 WARNING 须保留实际焦点与 markers。"""
+    nav = navigator([
+        (displays('515af50'), CLEAN),
+        (displays('121eb68', app=LIVE_APP.replace('233513554', '111')), OPEN),
+    ])
+    nav.capture_generation = 3
+
+    (ok, bad), lines = _run_with_navigator_diagnostics(
+        'job2', 200.0, lambda: (nav.inspect_live_surface(), nav.inspect_live_surface()),
+    )
+
+    assert ok['ui_available'] is True and bad['ui_available'] is False
+    warnings = [line for line in lines if '[WARNING]' in line]
+    assert len(warnings) == 1, f'预期独立 WARNING 汇总行，实际输出: {lines}'
+    assert 'com.ss.android.ugc.aweme/.live.LivePlayActivity' in warnings[0]
+    assert 'focus_record_mismatch' in warnings[0]

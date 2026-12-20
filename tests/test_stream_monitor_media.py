@@ -164,3 +164,45 @@ def test_decoded_frame_rate_drives_low_frame_rate_flag():
     finally:
         monitor.stop()
         quality.close()
+
+
+def test_non_idr_i_frames_advance_stream_monitor_frames(tmp_path, media_tools):
+    """兼容 Android 编码器仅首帧为 IDR、后续为非 IDR I 帧（key_frame=0, pict_type=I）的码流。"""
+    cmd = [
+        FFMPEG, '-v', 'error',
+        '-f', 'lavfi', '-i', 'testsrc2=size=720x1280:rate=3:duration=1',
+        '-f', 'lavfi', '-i', 'smptebars=size=720x1280:rate=3:duration=1',
+        '-f', 'lavfi', '-i', 'rgbtestsrc=size=720x1280:rate=3:duration=1',
+        '-f', 'lavfi', '-i', 'testsrc=size=720x1280:rate=3:duration=1',
+        '-f', 'lavfi', '-i', 'pal75bars=size=720x1280:rate=3:duration=1',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:duration=5',
+        '-filter_complex', '[0:v][1:v][2:v][3:v][4:v]concat=n=5:v=1:a=0[v]',
+        '-map', '[v]', '-map', '5:a',
+        '-c:v', 'libx264', '-profile:v', 'baseline', '-preset', 'veryfast', '-crf', '22',
+        '-x264-params', 'keyint=300:min-keyint=300:scenecut=80:ref=1',
+        '-c:a', 'aac', '-f', 'matroska', 'pipe:1',
+    ]
+    data = subprocess.run(cmd, capture_output=True, check=True, timeout=60).stdout
+    assert len(data) > 65536
+    mkv_path = tmp_path / 'non_idr_intra.mkv'
+    mkv_path.write_bytes(data)
+    probe = subprocess.run(
+        [str(media_tools.ffprobe), '-v', 'error', '-select_streams', 'v:0',
+         '-show_entries', 'frame=key_frame,pict_type', '-of', 'csv=p=0', str(mkv_path)],
+        capture_output=True, text=True, check=True, timeout=30,
+    )
+    i_frames = [line.strip().split(',')[:2] for line in probe.stdout.splitlines() if ',I' in line]
+    non_idr_i = [row for row in i_frames if row == ['0', 'I']]
+    assert len(i_frames) >= 4 and len(non_idr_i) >= 3, f'样本未包含足够非 IDR I 帧: {i_frames}'
+
+    stderr_log = tmp_path / 'analysis.stderr.log'
+    monitor = StreamMonitor(FFMPEG, stderr_path=stderr_log)
+    monitor.start()
+    try:
+        feed_paced(monitor, data, 2.0)
+        assert wait_for(lambda: monitor.frame_seq >= len(i_frames), 10)
+        time.sleep(.2)
+        assert monitor.frame_seq == len(i_frames)
+    finally:
+        monitor.stop()
+    assert stderr_log.read_text(encoding='utf-8', errors='replace').strip() == ''

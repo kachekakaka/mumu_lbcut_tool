@@ -116,7 +116,9 @@ def build_command(ffmpeg_exe):
     return [str(ffmpeg_exe), '-hide_banner', '-loglevel', 'error', '-nostdin',
             # 低延迟解码：默认探测与帧线程会让输出滞后输入约半秒以上。
             # 不用 nobuffer：它会丢弃探测期缓存的包，接入后首个 GOP 全部丢失。
-            '-fflags', '+discardcorrupt', '-flags', 'low_delay', '-skip_frame', 'nokey',
+            # 必须用 nointra 而非 nokey：MuMu Android 15 的 OMX.google.h264.encoder 仅首帧为 IDR，
+            # 后续 I 帧均为非 IDR（key_frame=0, pict_type=I），nokey 会丢弃后续全部 I 帧导致分析器停在首帧。
+            '-fflags', '+discardcorrupt', '-flags', 'low_delay', '-skip_frame', 'nointra',
             '-probesize', '32768', '-analyzeduration', '0', '-f', 'matroska', '-i', 'pipe:0',
             '-map', '0:v:0', '-an', '-sn', '-dn', '-threads', '1',
             '-vf', f'scale={FRAME_W}:{FRAME_H}:flags=fast_bilinear,format=gray',
@@ -238,6 +240,7 @@ class MonitorView:
     frame: np.ndarray | None
     frame_at: float | None
     frozen_since: float | None
+    mux_frame_count: int | None = None
 
 
 class StreamMonitor:
@@ -515,8 +518,9 @@ class StreamMonitor:
     # ---- 查询 ----
     def view(self):
         with self._lock:
+            mux_count = self._mux_frames[-1][1] if self._mux_frames else None
             return MonitorView(not self.unavailable, self.frame_seq, self.latest_frame,
-                               self.last_frame_at, self.frozen_since)
+                               self.last_frame_at, self.frozen_since, mux_count)
 
     def record_mux_frame(self, frame_count, now=None):
         """记录存盘分装器上报的累计已写入视频帧数，供 fps() 与防误判冻结复用。"""

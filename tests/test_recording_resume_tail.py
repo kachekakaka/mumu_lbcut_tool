@@ -505,3 +505,106 @@ def test_file_and_confirmation_order(tmp_path, valid_media, newer, query_first):
             assert '末尾覆盖待核对' in rows[0]['reason']
     finally:
         store.close()
+
+
+def _setup_managed_resume_worker(monkeypatch, tmp_path, valid_media, *, total, crashes):
+    import time
+    h = build_worker(monkeypatch, tmp_path, valid_media, total=total, segment=30, crashes=crashes)
+    c = h.controller
+    c.config.session_key = '本场'
+    c._admission_replies = Queue()
+    h.clock.strftime, h.clock.localtime = time.strftime, time.localtime
+    monkeypatch.setattr('src.worker.controller.AdbDeviceClient.is_device_ready', lambda _: True)
+    send = c.emitter.emit
+    def admit(event, **fields):
+        send(event, **fields)
+        if event.event == 'adb_admission':
+            c._admission_replies.put([c.config.job_id, c.config.session_key, event.token])
+    monkeypatch.setattr(c.emitter, 'emit', admit)
+    return h
+
+
+def test_resume_force_stops_douyin_after_two_consecutive_failures_and_resets(monkeypatch, tmp_path, valid_media):
+    """原任务同次恢复连败 2 次后，第 3 次起重新进房前强关抖音且零长冷却；恢复成功后计数清零。"""
+    from src.worker.adb_client import AdbDeviceClient
+    from src.worker.navigator import DOUYIN_PACKAGE
+
+    # epoch 1 和 epoch 4 正常开录后各自崩溃触发一次恢复；第 1 次恢复内 epoch 2、3 连续观察失败，进入 epoch 4 前强关抖音并恢复成功；
+    # 第 2 次恢复内 epoch 5 仅失败 1 次后 epoch 6 恢复成功，验证第 2 次恢复不会因上轮连败而提前强关抖音。
+    h = _setup_managed_resume_worker(monkeypatch, tmp_path, valid_media, total=22, crashes=(1, 4))
+    c = h.controller
+
+    timeline = []
+    orig_locate = c._locate_target_room
+    def tracked_locate():
+        timeline.append(('locate', len(h.pipelines)))
+        return orig_locate()
+    monkeypatch.setattr(c, '_locate_target_room', tracked_locate)
+
+    orig_force_stop = AdbDeviceClient.force_stop_package
+    def tracked_force_stop(self, package, timeout=4.0):
+        timeline.append(('force_stop', len(h.pipelines), package))
+        return orig_force_stop(self, package, timeout=timeout)
+    monkeypatch.setattr(AdbDeviceClient, 'force_stop_package', tracked_force_stop)
+
+    opened = h.pipeline_type.start
+    def start(pipe):
+        opened(pipe)
+        if pipe.epoch in (2, 3, 5):
+            raise RecoveryTimeout('video_frozen', f'模拟 epoch {pipe.epoch} 恢复观察失败')
+    monkeypatch.setattr(h.pipeline_type, 'start', start)
+
+    before = h.clock.monotonic()
+    assert c.run() == 0
+    # 绝不增加长冷却退避
+    assert h.clock.monotonic() - before < 60
+    # 第 1 次恢复：epoch 2 败(1)、epoch 3 败(2) -> 进入 epoch 4 前（pipelines 已建 3 个）强关抖音且位于 locate 之前；
+    # epoch 4 恢复成功清零后崩溃 -> 第 2 次恢复 epoch 5 仅败(1)，进入 epoch 6 前（pipelines 已建 5 个）不得强关抖音；
+    # 末尾收尾时（pipelines 已建 6 个）执行 1 次正常收尾强关。
+    resume_force_stops = [item for item in timeline if item[0] == 'force_stop' and item[1] < 6]
+    assert resume_force_stops == [('force_stop', 3, DOUYIN_PACKAGE)]
+    fs_pos = timeline.index(('force_stop', 3, DOUYIN_PACKAGE))
+    loc_pos = timeline.index(('locate', 3))
+    assert fs_pos < loc_pos
+    assert len([e for e in h.events() if e['event'] == 'stall_healed']) == 2
+
+
+@pytest.mark.parametrize('mode', ['offline_not_counted', 'force_stop_error_nonblocking'])
+def test_resume_force_stop_offline_and_error_boundaries(monkeypatch, tmp_path, valid_media, mode):
+    """设备离线不计入在线连败；连败触发强关抖音出错时仅告警、不阻断后续重新进房。"""
+    from src.worker.adb_client import AdbDeviceClient
+    from src.worker.continuous_session import RecordingDeviceLost
+    from src.worker.navigator import DOUYIN_PACKAGE
+
+    h = _setup_managed_resume_worker(monkeypatch, tmp_path, valid_media, total=12, crashes=(1,))
+    c = h.controller
+
+    resume_force_stops = []
+    orig_force_stop = AdbDeviceClient.force_stop_package
+    def tracked_force_stop(self, package, timeout=4.0):
+        if len(h.pipelines) < 4:
+            resume_force_stops.append((len(h.pipelines), package))
+            if mode == 'force_stop_error_nonblocking':
+                raise RuntimeError('adb force-stop timeout')
+        return orig_force_stop(self, package, timeout=timeout)
+    monkeypatch.setattr(AdbDeviceClient, 'force_stop_package', tracked_force_stop)
+
+    opened = h.pipeline_type.start
+    def start(pipe):
+        opened(pipe)
+        if pipe.epoch == 2:
+            if mode == 'offline_not_counted':
+                raise RecordingDeviceLost('adb offline')
+            raise RecoveryTimeout('video_frozen', '模拟第 1 次在线失败')
+        if pipe.epoch == 3:
+            raise RecoveryTimeout('video_frozen', '模拟第 2 次在线失败')
+    monkeypatch.setattr(h.pipeline_type, 'start', start)
+
+    assert c.run() == 0
+    assert any(e['event'] == 'stall_healed' for e in h.events())
+    if mode == 'offline_not_counted':
+        # 1 次设备离线 + 1 次在线失败 = 仅 1 次在线连败，不触发强关抖音
+        assert resume_force_stops == []
+    else:
+        # 2 次在线失败触发第 3 次定位前强关，即使强关抛错也继续进房并恢复成功
+        assert resume_force_stops == [(3, DOUYIN_PACKAGE)]

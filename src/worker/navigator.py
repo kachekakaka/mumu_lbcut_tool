@@ -23,6 +23,12 @@ IDENTITY_SPLIT_2 = "__MUMU_ID_SPLIT_2__"
 FAST_IDENTITY_TRIES = 6
 FAST_IDENTITY_INTERVAL_SEC = 1.0
 
+def _focus_summary(focus):
+    if focus is None:
+        return "focus=none"
+    return f"component={focus.component} title={focus.title} owns_window={focus.owns_component_window}"
+
+
 class WorkerNavigator:
     """负责通过 ADB 执行抖音直播间的秒级唤起、原地自愈刷新及权限放行。"""
 
@@ -645,6 +651,14 @@ class WorkerNavigator:
         if ((surface.overlay and parse_focus(read('input')) != focus)
                 or revision != getattr(self, '_focus_revision', 0) or time.monotonic() > deadline):
             surface = classify_live_surface('', None)
+        if not surface.available:
+            # 独立 WARNING 行：避免在 TaskDiagnostics 按行号分钟汇总时被同分钟正常 INFO 探针吞掉失焦现场。
+            logger.warning(
+                "页面探针不可用 代次=%s %s markers=%s",
+                getattr(self, "capture_generation", 0),
+                _focus_summary(focus),
+                list(surface.markers),
+            )
         notify = getattr(self.adb_client, "on_account_expired", None)
         if (notify and surface.available and focus and focus.component.split("/", 1)[0] == DOUYIN_PACKAGE
                 and focus.owns_component_window and surface.activity.endswith((
@@ -674,6 +688,7 @@ class WorkerNavigator:
             return result.stdout or ''
 
         evidence, reason = None, 'room_evidence_unavailable'
+        before = after = None
         parse_ms = 0.
         try:
             # 合并 dumpsys input + activity + input 为单条复合 shell 命令，减少 ADB 进程启停与锁争抢。
@@ -716,6 +731,16 @@ class WorkerNavigator:
             evidence, reason = None, 'identity_probe_timeout'
         logger.info("身份探针 代次=%s 解析毫秒=%.1f 证据年龄毫秒=%.1f 结果=%s",
                     getattr(self,"capture_generation",0), parse_ms, (finished-started)*1000, reason or "有证据")
+        # 失焦与焦点变化各自走独立 WARNING 行，避免被同分钟正常 INFO 探针汇总覆盖正文。
+        if reason == 'page_probe_unavailable':
+            logger.warning("身份探针失焦 代次=%s 原因=page_probe_unavailable %s", generation, _focus_summary(before))
+        elif reason == 'page_changed':
+            logger.warning(
+                "身份探针焦点变化 代次=%s 原因=page_changed before=(%s) after=(%s)",
+                generation,
+                _focus_summary(before),
+                _focus_summary(after),
+            )
         return IdentityObservation(evidence, reason, started, finished, wall, time.time())
 
     def dismiss_live_overlay(self, deadline, stop_requested, *, require_observed_clear=False):

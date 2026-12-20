@@ -360,14 +360,24 @@ def test_visual_check_unavailable_flags_segments_until_recovered():
         session.close()
 
 
-def test_build_command_decodes_only_keyframes():
+def test_build_command_decodes_only_intra_frames():
     from src.worker.stream_monitor import build_command
 
     cmd = build_command('ffmpeg.exe')
     assert '-skip_frame' in cmd
     idx = cmd.index('-skip_frame')
-    assert cmd[idx + 1] == 'nokey'
+    assert cmd[idx + 1] == 'nointra'
     assert idx < cmd.index('-i')
+
+
+def test_monitor_view_exposes_latest_mux_frame_count():
+    rig = Rig()
+    assert rig.monitor.view().mux_frame_count is None
+    rig.monitor.record_mux_frame(45, rig.now)
+    assert rig.monitor.view().mux_frame_count == 45
+    rig.now += 0.5
+    rig.monitor.record_mux_frame(60, rig.now)
+    assert rig.monitor.view().mux_frame_count == 60
 
 
 def test_mux_frame_progress_overrides_keyframe_only_fps():
