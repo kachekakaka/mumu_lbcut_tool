@@ -16,7 +16,7 @@ import {
 } from '../api/rooms'
 import { onLocalConsole } from '../api/segmentUploads'
 import { fmtClock, fmtDuration, fmtTime } from '../format'
-import { companionStateLabel, companionStateType, reasonLabel } from '../labels'
+import { companionChannelModeLabel, companionStateLabel, companionStateType, reasonLabel } from '../labels'
 import { useMobile } from '../mobile'
 import { errorText } from '../poller'
 import type { ClickedBucketWindow, TrendSeriesKey } from '../rooms/chartOption'
@@ -514,7 +514,7 @@ watch(rankTab, (next) => {
   rankLoading.value = false
   rankData.value = null
   if (selectedRankSeq.value !== null) selectedRankSeq.value = null
-  else if (next === 'thousand' || next === 'audience34') void loadRanks()
+  else if (next === 'thousand' || next === 'audience34' || next === 'audience30') void loadRanks()
 })
 watch(visitorVisible, (visible) => {
   if (visible) void loadVisitors()
@@ -560,11 +560,33 @@ onBeforeUnmount(() => {
 
         <el-tag
           v-if="selectedRoomId"
-          :type="isCurrentLive ? 'success' : companionStateType(summary?.room.state ?? currentRoomMeta?.state)"
+          :type="
+            (summary?.room.state ?? currentRoomMeta?.state) === 'collecting_guest'
+              ? 'warning'
+              : isCurrentLive
+                ? 'success'
+                : companionStateType(summary?.room.state ?? currentRoomMeta?.state)
+          "
           size="small"
           effect="light"
         >
-          {{ isCurrentLive ? '在播' : isFinalizing ? '收尾中' : companionStateLabel(summary?.room.state ?? currentRoomMeta?.state) }}
+          {{
+            (summary?.room.state ?? currentRoomMeta?.state) === 'collecting_guest'
+              ? companionStateLabel('collecting_guest')
+              : isCurrentLive
+                ? '在播'
+                : isFinalizing
+                  ? '收尾中'
+                  : companionStateLabel(summary?.room.state ?? currentRoomMeta?.state)
+          }}
+        </el-tag>
+        <el-tag
+          v-if="selectedRoomId && summary?.room.channel_mode === 'guest_only'"
+          type="info"
+          size="small"
+          effect="plain"
+        >
+          {{ companionChannelModeLabel('guest_only') }}
         </el-tag>
         <span v-if="summary?.room.pending_segments" class="warn-text">
           剩余 {{ summary.room.pending_segments }} 片 · {{ summary.room.pending_reason }}
@@ -646,9 +668,9 @@ onBeforeUnmount(() => {
           <div class="kpi-sub">独立 {{ fmtNumber(summary.metrics.unique_member_users) }} 人 · 关注/团 {{ fmtNumber(summary.metrics.social_count + summary.metrics.fansclub_count) }}</div>
         </div>
         <div class="kpi-cell accent-indigo">
-          <div class="kpi-label">千钻 / 34 榜单</div>
-          <div class="kpi-value">{{ summary.metrics.thousand_count }} <span class="kpi-slash">/</span> {{ summary.metrics.audience34_count }}</div>
-          <div class="kpi-sub">千钻在线 {{ summary.metrics.thousand_online_count }}<span v-if="summary.metrics.thousand_supplement_count"> · 补录 {{ summary.metrics.thousand_supplement_count }}</span> · 变动 {{ summary.room.thousand_changes }}/{{ summary.room.audience34_changes }}</div>
+          <div class="kpi-label">千钻 / 34 / 30 榜单</div>
+          <div class="kpi-value">{{ summary.metrics.thousand_count }} <span class="kpi-slash">/</span> {{ summary.metrics.audience34_count }} <span class="kpi-slash">/</span> {{ summary.metrics.audience30_count ?? 0 }}</div>
+          <div class="kpi-sub">千钻在线 {{ summary.metrics.thousand_online_count }}<span v-if="summary.metrics.thousand_supplement_count"> · 补录 {{ summary.metrics.thousand_supplement_count }}</span> · 变动 {{ summary.room.thousand_changes }}/{{ summary.room.audience34_changes }}/{{ summary.room.audience30_changes ?? 0 }}</div>
         </div>
         <div class="kpi-cell accent-slate">
           <div class="kpi-label">切片与采集缺口</div>
@@ -919,6 +941,7 @@ onBeforeUnmount(() => {
           :visitors="visitors"
           :visitor-page="visitorPage"
           :visitor-error="visitorError"
+          :effective-items="summary?.room.effective_items ?? null"
           @visitor-page="loadVisitors"
           @select-seq="selectedRankSeq = $event"
           @select-user="handleSelectUser"

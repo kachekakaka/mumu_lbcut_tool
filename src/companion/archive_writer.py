@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
 import json
 import os
@@ -12,18 +13,48 @@ import threading
 import time
 from typing import Any, Callable
 
-from .parser import ParsedRank, format_bj_iso, rank_entries_changed
+from .parser import ParsedRank, _clean_id, format_bj_iso, rank_entries_changed
 from .message_log import count_messages, separate_partial_line
 from .raw_archive import RawArchiveWriter
 
 COMPANION_SUBDIR = "伴随数据"
 MESSAGES_FILE = "messages.jsonl"
+LIKE_VISITORS_FILE = "like_visitors.jsonl"
 THOUSAND_HISTORY_FILE = "rank_thousand_history.jsonl"
 THOUSAND_LATEST_FILE = "rank_thousand_latest.json"
 AUDIENCE34_HISTORY_FILE = "rank_34_history.jsonl"
 AUDIENCE34_LATEST_FILE = "rank_34_latest.json"
+AUDIENCE30_HISTORY_FILE = "rank_30_history.jsonl"
+AUDIENCE30_LATEST_FILE = "rank_30_latest.json"
 META_FILE = "meta.json"
 _WINDOWS = os.name == "nt"
+_LIKE_DEDUPE_MAX = 50_000
+_RANK_HISTORY_FILES = {
+    "thousand": THOUSAND_HISTORY_FILE,
+    "audience34": AUDIENCE34_HISTORY_FILE,
+    "audience30": AUDIENCE30_HISTORY_FILE,
+}
+_RANK_LATEST_FILES = {
+    "thousand": THOUSAND_LATEST_FILE,
+    "audience34": AUDIENCE34_LATEST_FILE,
+    "audience30": AUDIENCE30_LATEST_FILE,
+}
+
+
+def _like_visitor_dedupe_key(user: dict[str, Any]) -> str | None:
+    uid = _clean_id(user.get("uid"))
+    if uid:
+        return f"uid:{uid}"
+    sec = _clean_id(user.get("sec_uid"))
+    if sec:
+        return f"sec:{sec}"
+    wuid = _clean_id(user.get("webcast_uid"))
+    if wuid:
+        return f"wuid:{wuid}"
+    nick = str(user.get("nickname") or "").strip()
+    if nick:
+        return f"nick:{nick}"
+    return None
 
 
 def _replace_json(tmp_path: Path, path: Path, current: Callable[[], bool]) -> None:
@@ -149,6 +180,9 @@ class CompanionArchiveWriter:
         self._dir: Path | None = None
         self._msg_stream = None
         self._msg_stream_path: Path | None = None
+        self._like_stream = None
+        self._like_stream_path: Path | None = None
+        self._seen_like_visitors: OrderedDict[str, tuple[Any, ...]] = OrderedDict()
         self._raw_enabled = raw_enabled or (lambda: True)
         self._raw = RawArchiveWriter()
 
@@ -156,18 +190,23 @@ class CompanionArchiveWriter:
         self.ended_at: float | None = None
         self.state: str = "connecting"
         self.message_count: int = 0
+        self.like_visitor_count: int = 0
         self.thousand_checks: int = 0
         self.thousand_changes: int = 0
         self.thousand_updated_at: float | None = None
         self.audience34_checks: int = 0
         self.audience34_changes: int = 0
         self.audience34_updated_at: float | None = None
+        self.audience30_checks: int = 0
+        self.audience30_changes: int = 0
+        self.audience30_updated_at: float | None = None
         self.gaps: list[dict[str, Any]] = []
         self.segments: list[dict[str, Any]] = []
 
         self._prev_thousand_entries: list[dict[str, Any]] | None = None
         self._prev_audience34_entries: list[dict[str, Any]] | None = None
-        self._latest_written: dict[str, bool] = {"thousand": False, "audience34": False}
+        self._prev_audience30_entries: list[dict[str, Any]] | None = None
+        self._latest_written: dict[str, bool] = {"thousand": False, "audience34": False, "audience30": False}
         self._last_changed_at: dict[str, float] = {}
         self._dirty_latest: dict[str, dict[str, Any]] = {}
         self._has_written_data: bool = False
@@ -190,8 +229,10 @@ class CompanionArchiveWriter:
             return (
                 self._has_written_data
                 or self.message_count > 0
+                or self.like_visitor_count > 0
                 or self.thousand_checks > 0
                 or self.audience34_checks > 0
+                or self.audience30_checks > 0
             )
 
     def _load_existing_state(self) -> None:
@@ -199,11 +240,16 @@ class CompanionArchiveWriter:
         if meta:
             if meta.get("room_id") != self.room_id or (meta.get("anchor_uid") and meta["anchor_uid"] != self.anchor_uid):
                 raise ValueError("伴随档案归属不符")
-            self.extra_meta = {k: v for k, v in meta.items()
-                               if k.startswith(("visitor", "milestone_", "rank_health")) or k == "invalid_rows"}
+            self.extra_meta = {
+                k: v
+                for k, v in meta.items()
+                if k.startswith(("visitor", "milestone_", "rank_health"))
+                or k in ("invalid_rows", "channel_mode", "effective_items")
+            }
             if isinstance(meta.get("started_at"), (int, float)):
                 self.started_at = float(meta["started_at"])
             self.message_count = int(meta.get("message_count") or 0)
+            self.like_visitor_count = int(meta.get("like_visitor_count") or 0)
             self.thousand_checks = int(meta.get("thousand_checks") or 0)
             self.thousand_changes = int(meta.get("thousand_changes") or 0)
             if isinstance(meta.get("thousand_updated_at"), (int, float)):
@@ -212,12 +258,19 @@ class CompanionArchiveWriter:
             self.audience34_changes = int(meta.get("audience34_changes") or 0)
             if isinstance(meta.get("audience34_updated_at"), (int, float)):
                 self.audience34_updated_at = float(meta["audience34_updated_at"])
+            self.audience30_checks = int(meta.get("audience30_checks") or 0)
+            self.audience30_changes = int(meta.get("audience30_changes") or 0)
+            if isinstance(meta.get("audience30_updated_at"), (int, float)):
+                self.audience30_updated_at = float(meta["audience30_updated_at"])
             if isinstance(meta.get("gaps"), list):
                 self.gaps = [g for g in meta["gaps"] if isinstance(g, dict)]
             if isinstance(meta.get("segments"), list):
                 self.segments = [s for s in meta["segments"] if isinstance(s, dict)]
 
         self.message_count = count_messages(self._dir / MESSAGES_FILE)
+        like_lines = _count_jsonl_lines(self._dir / LIKE_VISITORS_FILE)
+        if like_lines > self.like_visitor_count:
+            self.like_visitor_count = like_lines
 
         t_latest = _read_json(self._dir / THOUSAND_LATEST_FILE)
         if t_latest and isinstance(t_latest.get("entries"), list):
@@ -245,7 +298,26 @@ class CompanionArchiveWriter:
             if a_hist > self.audience34_changes:
                 self.audience34_changes = a_hist
 
-        if self.message_count > 0 or self._prev_thousand_entries is not None or self._prev_audience34_entries is not None:
+        a30_latest = _read_json(self._dir / AUDIENCE30_LATEST_FILE)
+        if a30_latest and isinstance(a30_latest.get("entries"), list):
+            self._prev_audience30_entries = a30_latest["entries"]
+            self._latest_written["audience30"] = True
+            if isinstance(a30_latest.get("last_changed_at"), (int, float)):
+                self._last_changed_at["audience30"] = float(a30_latest["last_changed_at"])
+            if isinstance(a30_latest.get("last_checked_at"), (int, float)):
+                ts = float(a30_latest["last_checked_at"])
+                self.audience30_updated_at = max(self.audience30_updated_at, ts) if self.audience30_updated_at is not None else ts
+            a30_hist = _count_jsonl_lines(self._dir / AUDIENCE30_HISTORY_FILE)
+            if a30_hist > self.audience30_changes:
+                self.audience30_changes = a30_hist
+
+        if (
+            self.message_count > 0
+            or self.like_visitor_count > 0
+            or self._prev_thousand_entries is not None
+            or self._prev_audience34_entries is not None
+            or self._prev_audience30_entries is not None
+        ):
             self._has_written_data = True
 
     def _checked_directory(self, session_dir: Path) -> Path:
@@ -301,6 +373,39 @@ class CompanionArchiveWriter:
         self._msg_stream_path = path
         return stream
 
+    def _close_like_stream_locked(self) -> None:
+        stream = self._like_stream
+        self._like_stream = None
+        self._like_stream_path = None
+        if stream is not None:
+            try:
+                stream.flush()
+            except OSError:
+                pass
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    def _ensure_like_stream_locked(self, directory: Path):
+        path = directory / LIKE_VISITORS_FILE
+        if self._like_stream is not None and not self._like_stream.closed and self._like_stream_path == path:
+            return self._like_stream
+        self._close_like_stream_locked()
+        try:
+            stream = path.open("a+b")
+        except FileNotFoundError:
+            self._checked_directory(directory.parent).mkdir(parents=True, exist_ok=True)
+            stream = path.open("a+b")
+        try:
+            separate_partial_line(stream)
+        except BaseException:
+            stream.close()
+            raise
+        self._like_stream = stream
+        self._like_stream_path = path
+        return stream
+
     def flush_messages(self) -> None:
         with self._lock:
             if self._msg_stream is not None and not self._msg_stream.closed:
@@ -309,11 +414,18 @@ class CompanionArchiveWriter:
                 except OSError:
                     self._close_message_stream_locked()
                     raise
+            if self._like_stream is not None and not self._like_stream.closed:
+                try:
+                    self._like_stream.flush()
+                except OSError:
+                    self._close_like_stream_locked()
+                    raise
             self._raw.flush()
 
     def close(self) -> None:
         with self._lock:
             self._close_message_stream_locked()
+            self._close_like_stream_locked()
             self._raw.close()
 
     def record_raw_ws(self, kind: int, payload: bytes, received_at: float) -> bool:
@@ -336,19 +448,84 @@ class CompanionArchiveWriter:
         return written
 
     def __del__(self) -> None:
-        try:
-            stream = getattr(self, "_msg_stream", None)
-            if stream is not None and not stream.closed:
-                try:
-                    stream.flush()
-                except OSError:
-                    pass
-                stream.close()
-        except Exception:
-            pass
+        for attr in ("_msg_stream", "_like_stream"):
+            try:
+                stream = getattr(self, attr, None)
+                if stream is not None and not stream.closed:
+                    try:
+                        stream.flush()
+                    except OSError:
+                        pass
+                    stream.close()
+            except Exception:
+                pass
 
-    def append_messages(self, records: list[dict[str, Any]], *, timing: FrameTiming | None = None) -> int:
+    def _append_like_visitors_locked(self, directory: Path | None, records: list[dict[str, Any]]) -> int:
         if not records:
+            return 0
+        to_write: list[dict[str, Any]] = []
+        for rec in records:
+            user = rec.get("user") if isinstance(rec, dict) else None
+            if not isinstance(user, dict):
+                continue
+            key = _like_visitor_dedupe_key(user)
+            if not key:
+                continue
+            sig = (
+                user.get("nickname"),
+                user.get("pay_grade_level"),
+                user.get("fans_club_level"),
+                user.get("hidden"),
+                user.get("mystery_man"),
+            )
+            prev_sig = self._seen_like_visitors.get(key)
+            if prev_sig == sig:
+                self._seen_like_visitors.move_to_end(key)
+                continue
+            self._seen_like_visitors[key] = sig
+            self._seen_like_visitors.move_to_end(key)
+            if len(self._seen_like_visitors) > _LIKE_DEDUPE_MAX:
+                self._seen_like_visitors.popitem(last=False)
+            to_write.append(rec)
+        if not to_write:
+            return 0
+        lines = "".join(
+            json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n"
+            for rec in to_write
+        ).encode("utf-8")
+        if directory is None:
+            directory = self._dir
+        if directory is None:
+            directory = self._ensure_directory()
+        try:
+            stream = self._ensure_like_stream_locked(directory)
+            stream.write(lines)
+            stream.flush()
+        except OSError:
+            self._close_like_stream_locked()
+            raise
+        self.like_visitor_count += len(to_write)
+        self.revision += 1
+        self._has_written_data = True
+        return len(to_write)
+
+    def append_like_visitors(self, records: list[dict[str, Any]]) -> int:
+        """场内按稳定身份 LRU 去重写入 like_visitors.jsonl，绝不写入 messages.jsonl。"""
+        if not records:
+            return 0
+        with self._lock:
+            return self._append_like_visitors_locked(self._dir, records)
+
+    def append_messages(
+        self,
+        records: list[dict[str, Any]],
+        *,
+        timing: FrameTiming | None = None,
+        like_visitors: list[dict[str, Any]] | None = None,
+    ) -> int:
+        if not records:
+            if like_visitors:
+                self.append_like_visitors(like_visitors)
             return 0
         timing = timing or FrameTiming()
         encoding = time.perf_counter()
@@ -385,6 +562,8 @@ class CompanionArchiveWriter:
             self.message_count += len(records)
             self.revision += 1
             self._has_written_data = True
+            if like_visitors:
+                self._append_like_visitors_locked(directory, like_visitors)
             return len(records)
 
     def flush_ranks(self, *, current=lambda: True) -> None:
@@ -396,7 +575,7 @@ class CompanionArchiveWriter:
                 if not current():
                     return
                 latest = self._dirty_latest[source]
-                latest_file = self._dir / (THOUSAND_LATEST_FILE if source == "thousand" else AUDIENCE34_LATEST_FILE)
+                latest_file = self._dir / _RANK_LATEST_FILES[source]
                 replaced = [False]
                 _atomic_write_json(
                     latest_file,
@@ -406,6 +585,36 @@ class CompanionArchiveWriter:
                 )
                 if replaced[0]:
                     self._dirty_latest.pop(source, None)
+
+    def _get_rank_state(self, source: str):
+        if source == "thousand":
+            return self._prev_thousand_entries, self.thousand_changes
+        if source == "audience30":
+            return self._prev_audience30_entries, self.audience30_changes
+        return self._prev_audience34_entries, self.audience34_changes
+
+    def _update_rank_check(self, source: str, observed_at: float, *, changes: int | None = None, entries=None) -> None:
+        if source == "thousand":
+            self.thousand_checks += 1
+            self.thousand_updated_at = observed_at
+            if changes is not None:
+                self.thousand_changes = changes
+            if entries is not None:
+                self._prev_thousand_entries = entries
+        elif source == "audience30":
+            self.audience30_checks += 1
+            self.audience30_updated_at = observed_at
+            if changes is not None:
+                self.audience30_changes = changes
+            if entries is not None:
+                self._prev_audience30_entries = entries
+        else:
+            self.audience34_checks += 1
+            self.audience34_updated_at = observed_at
+            if changes is not None:
+                self.audience34_changes = changes
+            if entries is not None:
+                self._prev_audience34_entries = entries
 
     def record_rank(self, rank: ParsedRank, *, current=lambda: True, raw_body: bytes | None = None) -> bool:
         """榜单与摘要共用串行锁，慢速文件同步不持有消息锁。人员集合未变时跳过历史与 latest.json 空刷。"""
@@ -418,22 +627,16 @@ class CompanionArchiveWriter:
                         return False
                     self._ensure_directory()
             is_thousand = rank.source == "thousand"
-            prev = self._prev_thousand_entries if is_thousand else self._prev_audience34_entries
+            prev, changes = self._get_rank_state(rank.source)
             # 下播后补拉若平台已清空榜单（返回空列表），保留下播前最后一次非空有效快照，不覆盖清空。
             if rank.capture_phase == "after_end" and not rank.entries and prev:
                 self.revision += 1
-                if is_thousand:
-                    self.thousand_checks += 1
-                    self.thousand_updated_at = rank.observed_at
-                else:
-                    self.audience34_checks += 1
-                    self.audience34_updated_at = rank.observed_at
+                self._update_rank_check(rank.source, rank.observed_at)
                 return False
             changed = rank_entries_changed(prev, rank.entries)
 
-            changes = self.thousand_changes if is_thousand else self.audience34_changes
-            history_file = self._dir / (THOUSAND_HISTORY_FILE if is_thousand else AUDIENCE34_HISTORY_FILE)
-            latest_file = self._dir / (THOUSAND_LATEST_FILE if is_thousand else AUDIENCE34_LATEST_FILE)
+            history_file = self._dir / _RANK_HISTORY_FILES[rank.source]
+            latest_file = self._dir / _RANK_LATEST_FILES[rank.source]
             common = dict(capture_phase=rank.capture_phase, change_seq=changes+int(changed), entries=rank.entries)
             if is_thousand:
                 common.update(groups=rank.groups or [])
@@ -446,12 +649,7 @@ class CompanionArchiveWriter:
 
             # 榜单条目未变且 latest.json 已存在：跳过 tmp + fsync + replace，仅更新内存与检查时间，封口再补齐。
             if not changed and self._latest_written[rank.source]:
-                if is_thousand:
-                    self.thousand_checks += 1
-                    self.thousand_updated_at = rank.observed_at
-                else:
-                    self.audience34_checks += 1
-                    self.audience34_updated_at = rank.observed_at
+                self._update_rank_check(rank.source, rank.observed_at)
                 self._dirty_latest[rank.source] = latest
                 self.revision += 1
                 self._has_written_data = True
@@ -474,16 +672,12 @@ class CompanionArchiveWriter:
                             observed_at_bj=rank.observed_at_bj,
                             raw_body=raw_body,
                         )
-                if is_thousand:
-                    self.thousand_checks += 1
-                    self.thousand_updated_at = rank.observed_at
-                    self.thousand_changes = common["change_seq"]
-                    self._prev_thousand_entries = rank.entries
-                else:
-                    self.audience34_checks += 1
-                    self.audience34_updated_at = rank.observed_at
-                    self.audience34_changes = common["change_seq"]
-                    self._prev_audience34_entries = rank.entries
+                self._update_rank_check(
+                    rank.source,
+                    rank.observed_at,
+                    changes=common["change_seq"],
+                    entries=rank.entries,
+                )
                 self._latest_written[rank.source] = True
                 self._last_changed_at[rank.source] = latest["last_changed_at"]
                 self._dirty_latest.pop(rank.source, None)
@@ -505,6 +699,8 @@ class CompanionArchiveWriter:
                     **({"recovered": recovered} if recovered is not None else {}),
                 }
             )
+            # 保持按 started_at 单调不减，避免降级跨度延后闭环时与期间短缺口逆序导致网盘时间核对失败。
+            self.gaps.sort(key=lambda g: (g["started_at"], g["ended_at"] if g["ended_at"] is not None else g["started_at"]))
             self.revision += 1
 
     def update_segments(self, segments: list[dict[str, Any]]) -> None:
@@ -514,6 +710,7 @@ class CompanionArchiveWriter:
     def take_over(self, owner, session_key):
         with self._lock:
             self._close_message_stream_locked()
+            self._close_like_stream_locked()
             self._raw.reset_for_new_run()
             self.owner = owner
             self.session_key = session_key
@@ -561,12 +758,16 @@ class CompanionArchiveWriter:
                 "ended_at_bj": format_bj_iso(self.ended_at) if self.ended_at is not None else None,
                 "state": self.state,
                 "message_count": self.message_count,
+                "like_visitor_count": self.like_visitor_count,
                 "thousand_checks": self.thousand_checks,
                 "thousand_changes": self.thousand_changes,
                 "thousand_updated_at": self.thousand_updated_at,
                 "audience34_checks": self.audience34_checks,
                 "audience34_changes": self.audience34_changes,
                 "audience34_updated_at": self.audience34_updated_at,
+                "audience30_checks": self.audience30_checks,
+                "audience30_changes": self.audience30_changes,
+                "audience30_updated_at": self.audience30_updated_at,
                 "gaps": list(self.gaps),
                 "segments": list(self.segments),
             }

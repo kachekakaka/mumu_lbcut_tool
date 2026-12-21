@@ -5,6 +5,7 @@ import json
 from pathlib import Path as FilePath
 import time
 
+from src.companion.config import LEGACY_ITEMS
 from src.orchestrator import recording_archive
 from src.orchestrator.queries import ACTIVE_SQL
 from src.orchestrator.reasons import reason_object
@@ -12,12 +13,12 @@ from src.orchestrator.storage import ACTIVE, ControlError
 
 ORIGIN_ACTIVE_SESSION_SQL = "('queued','recording','finalizing')"
 ORIGIN_ACTIVE_VOLUME_SQL = "('preparing','deferred_space','retry_io')"
-COMPANION_ACTIVE_SQL = "('connecting','collecting','reconnecting','rate_limited','credential_invalid','closing')"
+COMPANION_ACTIVE_SQL = "('connecting','collecting','collecting_guest','reconnecting','rate_limited','credential_invalid','closing')"
 
 ORIGIN_ACTIVE_SESSION_SET = frozenset(("queued", "recording", "finalizing"))
 ORIGIN_ACTIVE_VOLUME_SET = frozenset(("preparing", "deferred_space", "retry_io"))
-COMPANION_ACTIVE_SET = frozenset(("connecting", "collecting", "reconnecting", "rate_limited", "credential_invalid", "closing"))
-COMPANION_ISSUE_SET = frozenset(("reconnecting", "rate_limited", "credential_invalid"))
+COMPANION_ACTIVE_SET = frozenset(("connecting", "collecting", "collecting_guest", "reconnecting", "rate_limited", "credential_invalid", "closing"))
+COMPANION_ISSUE_SET = frozenset(("collecting_guest", "reconnecting", "rate_limited", "credential_invalid"))
 ORIGIN_NON_ISSUE_ERRORS = frozenset(("stopped_by_user",))
 
 
@@ -148,6 +149,8 @@ def _issue_summary(sim_summary: dict | None, origin_summary: dict | None, comp_s
     if comp_summary:
         if comp_summary["state"] == "credential_invalid":
             parts.append("伴随凭据失效")
+        elif comp_summary["state"] == "collecting_guest":
+            parts.append("伴随已降级纯游客采集（缺少有效登录凭据）")
         elif comp_summary["state"] == "rate_limited":
             parts.append("伴随采集限流")
         elif comp_summary["state"] == "reconnecting":
@@ -482,10 +485,24 @@ def _hydrate_tasks(db, keys: list[tuple[str, str]], *, include_detail: bool = Fa
                 if orig and origin_summary
                 else None
             )
+            comp_meta = None
+            if comp and comp["directory"]:
+                try:
+                    raw_meta = json.loads((FilePath(comp["directory"]) / "meta.json").read_text(encoding="utf-8"))
+                    if isinstance(raw_meta, dict):
+                        comp_meta = raw_meta
+                except (OSError, ValueError):
+                    comp_meta = None
             item["companion_detail"] = (
                 dict(
                     **comp_summary,
                     enabled=comp_enabled_map.get(tid, False),
+                    channel_mode=comp_meta.get("channel_mode") if comp_meta else None,
+                    effective_items=(
+                        comp_meta.get("effective_items")
+                        if comp_meta and isinstance(comp_meta.get("effective_items"), dict)
+                        else (LEGACY_ITEMS.to_dict() if comp_meta else None)
+                    ),
                 )
                 if comp and comp_summary
                 else None
@@ -599,7 +616,7 @@ def list_tasks(db, filters: dict, limit: int = 50, offset: int = 0, now: float |
                 SELECT 1 FROM companion_sessions cm
                 WHERE cm.target_id=c.target_id AND cm.session_key=c.session_key
                   AND (
-                      cm.state IN ('reconnecting','rate_limited','credential_invalid')
+                      cm.state IN ('collecting_guest','reconnecting','rate_limited','credential_invalid')
                       OR cm.last_error_code IS NOT NULL
                   )
             )

@@ -6,6 +6,7 @@ from pathlib import Path
 import time
 
 from src.companion.credentials import CredentialStore
+from src.companion.config import DEFAULT_ITEMS, load_companion_config
 from src.orchestrator.emulator_config import load_emulator_config, resolve_capture_preset
 from src.orchestrator.storage import ACTIVE, NEEDS_FIX, ControlError
 from src.orchestrator.reasons import reason_object
@@ -104,7 +105,7 @@ def fields(row, names):
     return {name: row[name] for name in names.split(",")}
 
 
-def target_object(row, emulator_cfg=None):
+def target_object(row, emulator_cfg=None, companion_cfg=None):
     data = fields(row, "id,raw,nickname,created_at,updated_at,trusted_status,observed_status,observed_at,confirmed_at,auto_record,simulator_enabled,priority,bound_vmindex,bound_instance_name,bound_instance_status,companion_enabled,companion_state,room_id,anchor_uid,session_key,recording_intent,suppressed,needs_fix_reason,note,attempts,retry_at,is_retrying,last_failure_reason,active_job_id,active_job_status,active_job_vmindex,active_job_error_reason")
     data.update(fields(row, "origin_stream_enabled,origin_stream_min_tier,origin_stream_max_tier"))
     data["origin_stream"] = fields(row, "state,actual_label,actual_resolution,volume_count,reconnect_count,estimated_gap_sec") if row["state"] else None
@@ -120,6 +121,14 @@ def target_object(row, emulator_cfg=None):
         override, effective = None, "720p"
     data["simulator_quality_override"] = override
     data["effective_simulator_quality"] = effective
+    if companion_cfg is not None:
+        c_override = companion_cfg.target_items.get(row["id"])
+        c_effective = companion_cfg.resolve_items(row["id"])
+    else:
+        c_override, c_effective = None, DEFAULT_ITEMS
+    data["companion_items_override"] = c_override.to_dict() if c_override is not None else None
+    data["effective_companion_items"] = c_effective.to_dict()
+    data["companion_needs_login"] = c_effective.needs_login()
     data["needs_fix_reason"] = reason_object(data["needs_fix_reason"], "target_invalid")
     data["last_failure_reason"] = reason_object(data["last_failure_reason"])
     data["active_job_error_reason"] = reason_object(data["active_job_error_reason"])
@@ -457,8 +466,9 @@ class Queries:
             values.append(value)
         if kind == "targets":
             emulator_cfg = load_emulator_config(self.store.path.parent)
+            companion_cfg = load_companion_config(self.store.path.parent)
             sql, order = TARGET_VIEW, "created_at DESC,id DESC"
-            convert = lambda r: target_object(r, emulator_cfg)
+            convert = lambda r: target_object(r, emulator_cfg, companion_cfg)
             conditions.append("enabled=1")
             for key in ("trusted_status", "auto_record"):
                 if filters.get(key) is not None:
@@ -755,11 +765,16 @@ class Queries:
                     JOIN targets t ON t.id=cs.target_id
                     LEFT JOIN jobs j ON j.target_id=t.id AND j.session_key=cs.session_key AND j.status IN {ACTIVE_SQL}
                     WHERE t.enabled=1 AND t.trusted_status='live' AND t.session_key=cs.session_key
-                      AND cs.state IN ('credential_invalid','rate_limited','reconnecting')"""):
-                if c["state"] == "credential_invalid" and cred_state == "invalid":
+                      AND cs.state IN ('credential_invalid','collecting_guest','rate_limited','reconnecting')"""):
+                if (
+                    c["state"] in ("credential_invalid", "collecting_guest")
+                    and cred_state == "invalid"
+                    and c["last_error_code"] == "credential_invalid"
+                ):
                     continue
                 alert_type = {
                     "credential_invalid": "companion_credential_invalid",
+                    "collecting_guest": "companion_credential_invalid",
                     "rate_limited": "companion_rate_limited",
                     "reconnecting": "companion_disconnected",
                 }[c["state"]]

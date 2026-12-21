@@ -21,7 +21,10 @@ from src.orchestrator import recording_archive, playback
 from src.orchestrator.reasons import reason_object
 from src.orchestrator.storage import ControlError
 
+from .config import LEGACY_ITEMS
 from .archive_writer import (
+    AUDIENCE30_HISTORY_FILE,
+    AUDIENCE30_LATEST_FILE,
     AUDIENCE34_HISTORY_FILE,
     AUDIENCE34_LATEST_FILE,
     COMPANION_SUBDIR,
@@ -43,7 +46,7 @@ from .visitors import (MILESTONES, VISITORS, account, as_profile, book_path, con
                        profiles_for_batch, public_user, remove_book)
 from .parser import _clean_id
 
-LIVE_STATES = frozenset({"connecting", "collecting", "reconnecting", "rate_limited", "credential_invalid"})
+LIVE_STATES = frozenset({"connecting", "collecting", "collecting_guest", "reconnecting", "rate_limited", "credential_invalid"})
 MAX_DENSE_BUCKETS = 2000
 
 _COMPANION_ROOM_SELECT = """SELECT cs.*,
@@ -269,7 +272,7 @@ def _rank_order(row):
 def _rank_entries(entries, identities, source):
     """34 榜选择高分、名次靠前、先出现的原条目，保留它的位置，不改原档案。"""
     winners = {}
-    if source == "audience34":
+    if source in ("audience34", "audience30"):
         for index, row in enumerate(entries):
             if not isinstance(row, dict):
                 continue
@@ -979,8 +982,14 @@ class _RankIndex:
     """历史只存行偏移、涉及的身份与差异摘要。末版和最近回看的版本各留一份。"""
     def __init__(self, directory, source):
         self.source = source
-        self.history = directory / (THOUSAND_HISTORY_FILE if source == "thousand" else AUDIENCE34_HISTORY_FILE)
-        self.latest = directory / (THOUSAND_LATEST_FILE if source == "thousand" else AUDIENCE34_LATEST_FILE)
+        rank_files = {
+            "thousand": (THOUSAND_HISTORY_FILE, THOUSAND_LATEST_FILE),
+            "audience34": (AUDIENCE34_HISTORY_FILE, AUDIENCE34_LATEST_FILE),
+            "audience30": (AUDIENCE30_HISTORY_FILE, AUDIENCE30_LATEST_FILE),
+        }
+        hist_name, latest_name = rank_files[source]
+        self.history = directory / hist_name
+        self.latest = directory / latest_name
         self.side = directory / MILESTONES
         self.hstamp = self.lstamp = self.sstamp = None
         self.offset = self.side_offset = 0
@@ -2178,7 +2187,7 @@ class CompanionRoomReader:
         ident, segments, parsed = self._load_room_with_retry(target_id, room_id)
         meta = ident.archive_meta
         t_entries = []
-        audience_count = supplements = 0
+        audience_count = audience30_count = supplements = 0
         if parsed is not None:
             with parsed.lock:
                 thousand, latest = self._rank(parsed, "thousand", meta)
@@ -2186,6 +2195,8 @@ class CompanionRoomReader:
                 supplements = len(thousand.supplements)
                 _, audience = self._rank(parsed, "audience34", meta)
                 audience_count = len((audience or {}).get("entries", []))
+                _, audience30 = self._rank(parsed, "audience30", meta)
+                audience30_count = len((audience30 or {}).get("entries", []))
 
         gaps_raw = meta.get("gaps") if (meta and isinstance(meta.get("gaps"), list)) else []
         gaps: list[dict[str, Any]] = []
@@ -2259,6 +2270,15 @@ class CompanionRoomReader:
                 "data_updated_at": ident.updated_at,
                 "thousand_changes": ident.thousand_changes,
                 "audience34_changes": ident.audience34_changes,
+                "audience30_changes": int(meta.get("audience30_changes") or 0) if meta else 0,
+                "audience30_updated_at": meta.get("audience30_updated_at") if meta else None,
+                "like_visitor_count": int(meta.get("like_visitor_count") or 0) if meta else 0,
+                "channel_mode": meta.get("channel_mode") if meta else None,
+                "effective_items": (
+                    meta.get("effective_items")
+                    if (meta and isinstance(meta.get("effective_items"), dict))
+                    else (LEGACY_ITEMS.to_dict() if meta else None)
+                ),
                 "last_error": ident.last_error,
                 "has_partial_line_skipped": partial_skipped,
             },
@@ -2280,6 +2300,8 @@ class CompanionRoomReader:
                 "thousand_supplement_count": supplements,
                 "thousand_online_count": thousand_online,
                 "audience34_count": audience_count,
+                "audience30_count": audience30_count,
+                "like_visitor_count": int(meta.get("like_visitor_count") or 0) if meta else 0,
                 "gap_count": max(ident.gap_count, len(gaps)),
                 "gap_total_sec": round(gap_total_sec, 2),
                 "total_messages": total_msgs,
@@ -2352,7 +2374,7 @@ class CompanionRoomReader:
 
     @_read_batch
     def get_ranks(self, target_id, room_id, source, *, change_seq=None):
-        if source not in ("thousand", "audience34"):
+        if source not in ("thousand", "audience34", "audience30"):
             raise ControlError("invalid_parameters", "不支持的榜单类型", 422)
         result = dict(source=source, timeline=[], snapshot=None, latest_checked_at=None,
                       latest_changed_at=None, supplements=[], generated_at=self.clock())
@@ -2371,7 +2393,7 @@ class CompanionRoomReader:
                     if change_seq is None and index.supplements:
                         result["supplements"] = self._enrich(entry, meta, index.supplements, "milestones")
                     latest = index.latest_data
-                    meta_checked = (meta or {}).get("thousand_updated_at" if source == "thousand" else "audience34_updated_at")
+                    meta_checked = (meta or {}).get(f"{source}_updated_at")
                     file_checked = latest.get("last_checked_at", (index.last or {}).get("observed_at"))
                     checked_at = max((v for v in (meta_checked, file_checked) if isinstance(v, (int, float))), default=None)
                     return dict(result, timeline=index.timeline, supplement_pending=change_seq is None and index.pending,

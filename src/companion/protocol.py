@@ -11,6 +11,7 @@ import hashlib
 import inspect
 import json
 from pathlib import Path
+import random
 import threading
 from typing import Any, AsyncIterator, Protocol
 from urllib.parse import quote, urlencode
@@ -225,6 +226,27 @@ def audience34_rank_request(
     return signed_http(RANK_AUDIENCE_PATH, params, cookie, user_agent)
 
 
+def audience30_rank_request(
+    web_rid: str, room_id: str, anchor_uid: str, cookie: str, user_agent: str = USER_AGENT
+) -> PreparedRequest:
+    params = dict(
+        _live_params(),
+        web_rid=web_rid,
+        room_id_str=room_id,
+        room_id=room_id,
+        anchor_id=anchor_uid,
+        webcast_sdk_version="2450",
+        avatar_format="normal",
+        rank_type=30,
+    )
+    return signed_http(RANK_AUDIENCE_PATH, params, cookie, user_agent)
+
+
+def generate_guest_uid() -> str:
+    """生成纯游客直连 WS 所需的随机 19 位数字 user_unique_id。"""
+    return str(random.randint(7_000_000_000_000_000_000, 7_999_999_999_999_999_999))
+
+
 @lru_cache(maxsize=1)
 def _load_signature_js() -> str:
     return WEBCAST_SIGNATURE_JS_PATH.read_text(encoding="utf-8")
@@ -395,6 +417,12 @@ class DefaultCompanionTransport:
         client = await self._get_client()
         resp = await client.get(request.url, headers=request.headers, timeout=timeout)
         return HttpResponse(status=resp.status_code, headers=dict(resp.headers), body=resp.content)
+
+    def fetch_guest_ttwid(self) -> str:
+        """获取纯游客内存 ttwid（复用无状态匿名注册，不接触任何登录凭据）。"""
+        from src.mvp.room_resolver import register_guest_ttwid
+
+        return register_guest_ttwid()
 
     async def stream_enter(self, request: PreparedRequest, *, timeout: float) -> HttpResponse:
         """单次请求直接走传输层，不跟随跳转、不记录带签名的请求地址。"""

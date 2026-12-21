@@ -1,4 +1,5 @@
 import { request, type Query } from './client'
+import type { CompanionItems } from './companion'
 import type { DiagnosticState } from './types'
 import { newRequestId } from '../ids'
 import type { CaptureQuality, CaptureQualitySettings, Command, IdleShutdownSettings, Instance, Job, JobDetail, JobLog, OpenFolderResponse, OpenOriginFolderResponse, Overview, Page, Receipt, Segment, SegmentGroup, SessionTask, SessionTaskDetail, SystemInfo, Target } from './types'
@@ -64,6 +65,8 @@ export const api = {
     write('PATCH', `/api/targets/${id(targetId)}`, requestId, { simulator_quality_override: override }),
   setCompanionEnabled: (targetId: string, companionEnabled: boolean, requestId: string) =>
     write('PATCH', `/api/targets/${id(targetId)}`, requestId, { companion_enabled: companionEnabled }),
+  setCompanionItems: (targetId: string, override: CompanionItems | null, requestId: string) =>
+    write('PATCH', `/api/targets/${id(targetId)}`, requestId, { companion_items_override: override }),
   setInstanceEnabled: (vmindex: number, enabled: boolean, requestId: string) =>
     write('PATCH', `/api/instances/${vmindex}`, requestId, { enabled }),
   setInstanceLoggedIn: (vmindex: number, douyinLoggedIn: boolean, requestId: string) =>

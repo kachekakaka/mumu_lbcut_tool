@@ -259,13 +259,20 @@ def _platform_time_indexed(
 
 
 def parse_webcast_message(
-    raw_message: Any, *, room_id: str, received_at: float, anchor_uid: str | None = None
+    raw_message: Any,
+    *,
+    room_id: str,
+    received_at: float,
+    anchor_uid: str | None = None,
+    enabled_types: frozenset[str] | None = None,
 ) -> dict[str, Any] | None:
-    """解析单条 Response.messages 条目；显式过滤点赞与范围外消息。"""
+    """解析单条 Response.messages 条目；显式过滤点赞、未启用类型与范围外消息。"""
     method = str(getattr(raw_message, "method", "") or "")
     if method == "WebcastLikeMessage" or method not in SUPPORTED_METHODS:
         return None
     event_type, class_name = SUPPORTED_METHODS[method]
+    if enabled_types is not None and event_type not in enabled_types:
+        return None
     proto = load_webcast_proto()
     cls = proto.get(class_name)
     if cls is None:
@@ -398,6 +405,43 @@ def parse_webcast_message(
     }
 
 
+def parse_like_visitor(
+    raw_message: Any,
+    *,
+    received_at: float,
+    anchor_uid: str | None = None,
+) -> dict[str, Any] | None:
+    """仅提取 WebcastLikeMessage 发送者信息用于观众归档，绝不写入 messages.jsonl。"""
+    method = str(getattr(raw_message, "method", "") or "")
+    if method != "WebcastLikeMessage":
+        return None
+    payload = bytes(raw_message.payload)
+    if not payload:
+        return None
+    payload_idx = _index_wire_fields(payload)
+    user_wire = payload_idx[1].get(5)
+    user_obj = None
+    proto = load_webcast_proto()
+    like_cls = proto.get("LikeMessage")
+    if like_cls is not None:
+        try:
+            decoded = like_cls()
+            decoded.ParseFromString(payload)
+            user_obj = decoded.user
+        except Exception:
+            user_obj = None
+    user = _extract_user(user_obj, user_wire, anchor_uid)
+    if not user:
+        return None
+    if not any(user.get(k) for k in ("uid", "sec_uid", "webcast_uid", "nickname")):
+        return None
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "observed_at": received_at,
+        "user": user,
+    }
+
+
 @dataclass(frozen=True)
 class DecodedPushFrame:
     log_id: int
@@ -471,6 +515,7 @@ def _rank_entry(row: dict[str, Any], *, source: str, online: bool | None, anchor
         uid = _clean_id(user.get("id_str") if "id_str" in user else user.get("id"))
         sec_uid = _clean_id(user.get("sec_uid"))
         nickname = _scalar_str(user.get("nickname"))
+    strip_score = source == "audience30"
     entry: dict[str, Any] = {
         "rank": _scalar_str(row.get("rank")),
         "uid": uid,
@@ -479,10 +524,10 @@ def _rank_entry(row: dict[str, Any], *, source: str, online: bool | None, anchor
         "nickname": nickname,
         "hidden": _is_hidden(row, user),
         "mystery_man": _mystery_man(user),
-        "score": _scalar_str(row.get("score")),
-        "exactly_score": _scalar_str(row.get("exactly_score")),
-        "score_description": _scalar_str(row.get("score_description")),
-        "gap_description": _scalar_str(row.get("gap_description")),
+        "score": None if strip_score else _scalar_str(row.get("score")),
+        "exactly_score": None if strip_score else _scalar_str(row.get("exactly_score")),
+        "score_description": None if strip_score else _scalar_str(row.get("score_description")),
+        "gap_description": None if strip_score else _scalar_str(row.get("gap_description")),
     }
     if any(_scalar_str(user.get(k)) in PLACEHOLDERS for k in ("id", "id_str", "user_id", "sec_uid", "sec_id")):
         entry["id_placeholder"] = True
@@ -501,7 +546,7 @@ def _rank_entry(row: dict[str, Any], *, source: str, online: bool | None, anchor
 
 @dataclass(frozen=True)
 class ParsedRank:
-    source: str  # "thousand" | "audience34"
+    source: str  # "thousand" | "audience34" | "audience30"
     observed_at: float
     observed_at_bj: str
     capture_phase: str  # "live" | "after_end"
@@ -599,6 +644,29 @@ def parse_audience34_rank(body: bytes, *, observed_at: float, capture_phase: str
     has_more = data.get("has_more") if type(data.get("has_more")) is bool else None
     return ParsedRank(
         source="audience34",
+        observed_at=observed_at,
+        observed_at_bj=format_bj_iso(observed_at),
+        capture_phase=capture_phase,
+        entries=entries,
+        platform_total=_scalar_str(data.get("total")),
+        has_more=has_more,
+    )
+
+
+def parse_audience30_rank(body: bytes, *, observed_at: float, capture_phase: str = "live", anchor_uid=None) -> ParsedRank:
+    """解析 30 在线榜（纯游客、不取分值；score 等分值字段统一置 None）。"""
+    data = _decode_rank_json(body)
+    ranks = data.get("ranks")
+    if not isinstance(ranks, list):
+        raise RankParseError("30 在线榜缺少 ranks 列表")
+    entries = [
+        _rank_entry(row, source="audience30", online=None, anchor_uid=anchor_uid)
+        for row in ranks[:MAX_RANK_ROWS]
+        if isinstance(row, dict)
+    ]
+    has_more = data.get("has_more") if type(data.get("has_more")) is bool else None
+    return ParsedRank(
+        source="audience30",
         observed_at=observed_at,
         observed_at_bj=format_bj_iso(observed_at),
         capture_phase=capture_phase,

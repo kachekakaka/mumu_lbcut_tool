@@ -1,5 +1,5 @@
 import { request, type Query } from './client'
-import { localCompanionRequest } from './companion'
+import { localCompanionRequest, type CompanionItems } from './companion'
 import type { OpenFolderResponse, Page, Reason } from './types'
 
 export type CompanionEventType = 'chat' | 'emoji_chat' | 'gift' | 'light_gift' | 'member' | 'social' | 'fansclub' | 'thousand_milestone'
@@ -92,6 +92,11 @@ export interface RoomSummaryResponse {
     data_updated_at: number
     thousand_changes: number
     audience34_changes: number
+    audience30_changes?: number
+    audience30_updated_at?: number | null
+    like_visitor_count?: number
+    channel_mode?: string | null
+    effective_items?: CompanionItems | null
     last_error: Reason | null
     index_incomplete?: boolean
     has_partial_line_skipped: boolean
@@ -114,6 +119,8 @@ export interface RoomSummaryResponse {
     thousand_supplement_count?: number
     thousand_online_count: number
     audience34_count: number
+    audience30_count?: number
+    like_visitor_count?: number
     gap_count: number
     gap_total_sec: number
     total_messages: number
@@ -187,7 +194,7 @@ export interface RoomMessagesResponse {
   generated_at: number
 }
 
-export type RankSource = 'thousand' | 'audience34'
+export type RankSource = 'thousand' | 'audience34' | 'audience30'
 export type RankDiffStatus = 'initial' | 'new' | 'up' | 'down' | 'same'
 
 export interface RankTimelineItem {

@@ -208,7 +208,12 @@ async def test_real_archive_to_full_receipt_and_cleanup(case, valid_media, inclu
     sources = [p["path"] for p in manifest["assets"]["files"]]
     assert sources[0] == "001.mp4" and len(sources) == (9 if include else 1)
     if include:
-        assert {Path(p).name for p in sources[1:]} == set(evidence.ATOMIC + evidence.APPEND)
+        expected_companion = set(evidence.ATOMIC + evidence.APPEND) - {
+            "rank_30_history.jsonl",
+            "rank_30_latest.json",
+            "like_visitors.jsonl",
+        }
+        assert {Path(p).name for p in sources[1:]} == expected_companion
         assert not (path.parent / "伴随数据").exists()
         for rel in sources[1:]:
             dest = c.folder / rel

@@ -10,7 +10,14 @@ import time
 import uuid
 import weakref
 
-from src.companion.config import CONFIG_FILENAME, CompanionConfig, load_companion_config
+from src.companion.config import (
+    CONFIG_FILENAME,
+    CompanionConfig,
+    CompanionItems,
+    load_companion_config,
+    prune_target_companion_items,
+    set_target_companion_items,
+)
 from src.mvp.room_resolver import ResolvedRoom
 from src.worker.room_locator import valid_identity_id
 from . import baidu_ledger, session_ledger
@@ -245,6 +252,7 @@ class Store:
         self._tx_local = threading.local()
         self._wake_lock = threading.Lock()
         self._wake_listeners = []
+        self._companion_config_listeners = []
         self._blocked_until = {}
         self._readers_local = threading.local()
         self._readers_lock = threading.Lock()
@@ -411,6 +419,25 @@ class Store:
                 callback()
             except Exception:
                 logger.debug("后台唤醒回调执行失败", exc_info=True)
+
+    def add_companion_config_listener(self, callback):
+        with self._wake_lock:
+            if callback not in self._companion_config_listeners:
+                self._companion_config_listeners.append(callback)
+
+    def remove_companion_config_listener(self, callback):
+        with self._wake_lock:
+            if callback in self._companion_config_listeners:
+                self._companion_config_listeners.remove(callback)
+
+    def notify_companion_config_changed(self):
+        with self._wake_lock:
+            listeners = tuple(self._companion_config_listeners)
+        for callback in listeners:
+            try:
+                callback()
+            except Exception:
+                logger.debug("伴随配置变更回调执行失败", exc_info=True)
 
     def close(self):
         with self._readers_lock:
@@ -1523,6 +1550,19 @@ class Store:
                 quality_val = payload["simulator_quality_override"]
                 if quality_val is not None and (not isinstance(quality_val, str) or quality_val not in CAPTURE_QUALITY_PRESETS):
                     raise ControlError("invalid_parameters", "清晰度覆盖仅支持 720p、1080p 或空（跟随全局）", 422)
+            validated_comp_items: CompanionItems | None = None
+            has_comp_items_override = "companion_items_override" in payload
+            if has_comp_items_override:
+                raw_comp_items = payload["companion_items_override"]
+                if raw_comp_items is not None:
+                    try:
+                        validated_comp_items = (
+                            raw_comp_items.validate()
+                            if isinstance(raw_comp_items, CompanionItems)
+                            else CompanionItems.from_mapping(raw_comp_items, strict_keys=True)
+                        )
+                    except ValueError as exc:
+                        raise ControlError("invalid_parameters", str(exc), 422) from None
             if "auto_record" in payload and payload["auto_record"] is not None:
                 db.execute("UPDATE targets SET auto_record=?,updated_at=?,control_revision=control_revision+1 WHERE id=?",
                            (int(payload["auto_record"]), now, subject))
@@ -1587,6 +1627,25 @@ class Store:
                     except OSError as exc:
                         logger.warning("保存主播 %s 录制清晰度配置失败: %s", tid, exc)
                 self._after_commit(_persist_target_quality)
+            companion_items_extra: dict[str, object] = {}
+            if has_comp_items_override:
+                db.execute("UPDATE targets SET updated_at=? WHERE id=?", (now, subject))
+                comp_cfg = load_companion_config(self.path.parent)
+                effective_items = validated_comp_items if validated_comp_items is not None else comp_cfg.default_items
+                companion_items_extra = {
+                    "companion_items_override": validated_comp_items.to_dict() if validated_comp_items is not None else None,
+                    "effective_companion_items": effective_items.to_dict(),
+                    "companion_needs_login": effective_items.needs_login(),
+                }
+                data_dir = self.path.parent
+                def _persist_target_comp_items(d=data_dir, tid=subject, items_val=validated_comp_items):
+                    try:
+                        set_target_companion_items(d, tid, items_val)
+                    except OSError as exc:
+                        logger.warning("保存主播 %s 伴随采集项配置失败: %s", tid, exc)
+                        return
+                    self.notify_companion_config_changed()
+                self._after_commit(_persist_target_comp_items)
             row_t = db.execute("""SELECT t.auto_record, t.simulator_enabled, t.priority, t.bound_vmindex,
                     COALESCE(cs.enabled, 0) AS companion_enabled
                 FROM targets t LEFT JOIN companion_settings cs ON cs.target_id=t.id WHERE t.id=?""", (subject,)).fetchone()
@@ -1598,6 +1657,7 @@ class Store:
                 bound_vmindex=row_t["bound_vmindex"],
                 companion_enabled=bool(row_t["companion_enabled"]),
                 **quality_extra,
+                **companion_items_extra,
             )
         if kind == "remove":
             current = db.execute("SELECT session_key FROM targets WHERE id=?", (subject,)).fetchone()
@@ -1609,12 +1669,16 @@ class Store:
             for job in jobs:
                 self.request_stop(job["id"], "target_removed")
             data_dir = self.path.parent
-            def _prune_target_quality(d=data_dir, tid=subject):
+            def _prune_target_overrides(d=data_dir, tid=subject):
                 try:
                     prune_target_capture_quality(d, tid)
                 except OSError as exc:
                     logger.warning("清理已删除主播 %s 清晰度覆盖项失败: %s", tid, exc)
-            self._after_commit(_prune_target_quality)
+                try:
+                    prune_target_companion_items(d, tid)
+                except OSError as exc:
+                    logger.warning("清理已删除主播 %s 伴随采集项覆盖失败: %s", tid, exc)
+            self._after_commit(_prune_target_overrides)
             return dict(target_id=subject, changed=True, affected_job_ids=[j["id"] for j in jobs])
         if kind == "stop":
             job = self.row("SELECT * FROM jobs WHERE id=?", (subject,))

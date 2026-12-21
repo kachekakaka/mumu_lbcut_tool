@@ -61,7 +61,10 @@ def snapshot(store, spec):
 
 class RankHealth:
     def __init__(self, saved=None):
-        self.sources = {source: dict((saved or {}).get(source, {})) for source in ("thousand", "audience34")}
+        self.sources = {
+            source: dict((saved or {}).get(source, {}))
+            for source in ("thousand", "audience34", "audience30")
+        }
 
     def failure(self, source, code, detail, now):
         entry = self.sources[source]

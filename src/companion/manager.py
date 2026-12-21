@@ -18,28 +18,32 @@ from . import archive_repair, rank_health
 from .visitor_archive import LOCK_DELAYS, VisitorWorkbook, advance, lock_conflict, log_sqlite, stamp
 from .visitor_index import ingest_session as ingest_visitor_index
 from .visitors import VISITORS, book_path, remove_book
-from .account_gate import AccountGate, GateError
+from .account_gate import AccountGate, GateError, GuestGate, SharedRateLimiter
 from .archive_writer import (
     META_FILE, MESSAGES_FILE, CompanionArchiveWriter, FrameTiming, _atomic_write_json, _read_json,
 )
 from .message_log import count_messages
 from .raw_archive import RECORD_IM_FETCH, RECORD_WS_FRAME
-from .config import CompanionConfig, load_companion_config
+from .config import CompanionConfig, CompanionItems, load_companion_config
 from .credentials import CredentialStore
 from .parser import (
     RankParseError,
     format_bj_iso,
     decode_push_frame,
+    parse_audience30_rank,
     parse_audience34_rank,
+    parse_like_visitor,
     parse_thousand_rank,
     parse_webcast_message,
 )
 from .protocol import (
     CompanionTransport,
     DefaultCompanionTransport,
+    audience30_rank_request,
     audience34_rank_request,
     build_ack_frame,
     build_heartbeat_frame,
+    generate_guest_uid,
     im_fetch_request,
     parse_im_fetch_response,
     thousand_rank_request,
@@ -184,12 +188,95 @@ class _SessionRunner:
         self._visitor_book = VisitorWorkbook(manager.runtime.config.data_dir, self.token)
         self._last_meta_written_at: float | None = None
         self._last_meta_sig: tuple[Any, ...] | None = None
+        self._degraded: bool = False
+        self._degraded_code: str | None = None
+        self._degraded_detail: str | None = None
+        self._degraded_gap_started: float | None = None
+        self._sync_meta_channel(self._items())
         if resumed_gap is not None:
             now = manager.clock()
             self.writer.record_gap(resumed_gap[0], now, resumed_gap[1])
             if resumed_gap[1] == "session_reopened":
                 self._reopen_gap = (resumed_gap[0], now)
         self.task: asyncio.Task[None] | None = None
+
+    def _items(self) -> CompanionItems:
+        return self.manager.current_config().resolve_items(self.spec.target_id)
+
+    def _channel_mode(self, items: CompanionItems) -> str:
+        if not items.needs_login():
+            return "guest_only"
+        if self._degraded:
+            return "guest_degraded" if items.any_guest_capable() else "auth_waiting"
+        return "hybrid" if items.any_guest_capable() else "auth_only"
+
+    def _sync_meta_channel(self, items: CompanionItems | None = None) -> None:
+        resolved = items if items is not None else self._items()
+        self.writer.extra_meta["effective_items"] = resolved.to_dict()
+        self.writer.extra_meta["channel_mode"] = self._channel_mode(resolved)
+
+    async def _enter_degraded(self, code: str, detail: str, items: CompanionItems) -> None:
+        if not items.needs_login():
+            return
+        if not items.any_guest_capable():
+            self._degraded = False
+            self._sync_meta_channel(items)
+            state = "credential_invalid" if code == "credential_invalid" else "idle"
+            await self._set_state_async(state, code, detail)
+            return
+        if not self._degraded:
+            self._degraded = True
+            self._degraded_gap_started = self.manager.clock()
+        self._degraded_code = code
+        self._degraded_detail = detail
+        self._sync_meta_channel(items)
+        await self._set_state_async("collecting_guest", code, detail)
+
+    async def _exit_degraded(self, items: CompanionItems, *, record_recovered: bool = True) -> None:
+        if not self._degraded:
+            self._sync_meta_channel(items)
+            return
+        started = self._degraded_gap_started
+        self._degraded = False
+        self._degraded_code = None
+        self._degraded_detail = None
+        self._degraded_gap_started = None
+        self._sync_meta_channel(items)
+        if record_recovered and started is not None:
+            await _disk(self.writer.record_gap, started, self.manager.clock(), "credential_degraded", True)
+            self.summary_needed.set()
+
+    async def _mark_active_collecting(self) -> None:
+        items = self._items()
+        if self._degraded and not items.needs_login():
+            await self._exit_degraded(items, record_recovered=True)
+        self._sync_meta_channel(items)
+        if self._degraded and items.needs_login() and items.any_guest_capable():
+            await self._set_state_async("collecting_guest", self._degraded_code, self._degraded_detail)
+        else:
+            await self._set_state_async("collecting", None, None)
+
+    async def _wait_events(self, timeout: float | None, *events: asyncio.Event) -> bool:
+        """等待 stop_event、任一唤醒事件或超时；收到停止信号返回 False，否则 True。"""
+        if self.stop_event.is_set():
+            return False
+        stop_task = asyncio.create_task(self.stop_event.wait())
+        wait_tasks = [asyncio.create_task(ev.wait()) for ev in events]
+        all_tasks = {stop_task, *wait_tasks}
+        try:
+            done, pending = await asyncio.wait(
+                all_tasks,
+                timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            return not self.stop_event.is_set()
+        finally:
+            for task in all_tasks:
+                if not task.done():
+                    task.cancel()
 
     def current(self):
         return self.writer.owner is self
@@ -201,7 +288,6 @@ class _SessionRunner:
         self.stop_event.set()
         if self.final_rank and not self.final_rank.done():
             self.final_rank.cancel()
-        self._visitor_book.close()
 
     def _collect_segments(self) -> list[dict[str, Any]]:
         store = self.manager.store
@@ -279,6 +365,7 @@ class _SessionRunner:
             len(segments),
             bool(self.writer.extra_meta.get("visitors_sealed")),
             self.writer.extra_meta.get("visitor_generation"),
+            self.writer.extra_meta.get("channel_mode"),
             len(self.writer.gaps),
         )
         closing = ended_at is not None or state in ("finished", "stopped")
@@ -499,34 +586,34 @@ class _SessionRunner:
         return None
 
     async def _fetch_rank_once(self, source: str, *, capture_phase: str, timeout: float = 10.0, cred=None) -> bool:
+        if not self.spec.anchor_uid:
+            return False
+        if source in ("audience34", "audience30"):
+            return await self._fetch_guest_rank_once(source, capture_phase=capture_phase, timeout=timeout)
+
+        items = self._items()
         if cred is None:
             cred = await self._load_ready_credential()
         if cred is None or cred.state != "valid" or not cred.cookie or not cred.collector_uid or self.manager.gate.is_credential_invalid:
-            if self.manager.gate.is_credential_invalid or (cred and cred.state == "invalid"):
-                await self._set_state_async(
-                    "credential_invalid",
-                    "credential_invalid",
-                    (cred.last_error if cred and cred.last_error else "网页采集凭据已失效，请在本机更新"),
-                )
+            is_invalid = self.manager.gate.is_credential_invalid or (cred and cred.state == "invalid")
+            code = "credential_invalid" if is_invalid else "credential_unconfigured"
+            detail = (
+                cred.last_error
+                if cred and cred.last_error
+                else ("网页采集凭据已失效，请在本机更新" if is_invalid else "未配置本机网页采集凭据")
+            )
+            await self._enter_degraded(code, detail, items)
             return False
-        if not self.spec.anchor_uid:
-            return False
-        req = (
-            thousand_rank_request(self.spec.web_rid, self.spec.room_id, self.spec.anchor_uid, cred.cookie)
-            if source == "thousand"
-            else audience34_rank_request(self.spec.web_rid, self.spec.room_id, self.spec.anchor_uid, cred.cookie)
-        )
+
+        req = thousand_rank_request(self.spec.web_rid, self.spec.room_id, self.spec.anchor_uid, cred.cookie)
         try:
             resp = await asyncio.wait_for(self.manager.gate.http_get(req, timeout=timeout, version=cred.version), timeout=timeout)
             now = self.manager.clock()
-            parsed = (
-                parse_thousand_rank(resp.body, observed_at=now, capture_phase=capture_phase)
-                if source == "thousand"
-                else parse_audience34_rank(resp.body, observed_at=now, capture_phase=capture_phase,
-                                                anchor_uid=self.spec.anchor_uid)
-            )
+            parsed = parse_thousand_rank(resp.body, observed_at=now, capture_phase=capture_phase)
+
             def current():
                 return self.current() and cred.version == self.manager.gate.credential_version
+
             if not current():
                 return False
             had_error = bool(self.health.sources.get(source, {}).get("error"))
@@ -535,10 +622,11 @@ class _SessionRunner:
                 return False
             self.health.success(source)
             state_recovered = False
-            if self.state in ("rate_limited", "credential_invalid"):
-                self.state = "collecting"
-                self.last_error_code = None
-                self.last_error_detail = None
+            if self._degraded and not self.manager.gate.is_credential_invalid:
+                await self._exit_degraded(self._items(), record_recovered=True)
+                state_recovered = True
+            if self.state in ("connecting", "rate_limited", "credential_invalid", "collecting_guest"):
+                await self._mark_active_collecting()
                 state_recovered = True
             if changed or had_error or state_recovered:
                 await self._persist_summary_async()
@@ -546,15 +634,14 @@ class _SessionRunner:
         except TimeoutError:
             if not self.current() or cred.version != self.manager.gate.credential_version:
                 return False
-            self.health.failure(source, f"{source}_timeout", f"拉取榜单超过 {timeout:.0f} 秒上限",
-                                self.manager.clock())
+            self.health.failure(source, f"{source}_timeout", f"拉取榜单超过 {timeout:.0f} 秒上限", self.manager.clock())
             await self._persist_summary_async()
             return False
         except GateError as exc:
             if not self.current() or cred.version != self.manager.gate.credential_version or exc.code == "credential_changed":
                 return False
             if exc.code == "credential_invalid":
-                await self._set_state_async("credential_invalid", "credential_invalid", str(exc))
+                await self._enter_degraded("credential_invalid", str(exc), self._items())
             elif exc.code == "rate_limited":
                 await self._set_state_async("rate_limited", "rate_limited", str(exc))
             else:
@@ -562,10 +649,9 @@ class _SessionRunner:
                 await self._persist_summary_async()
             return False
         except (RankParseError, OSError, ValueError) as exc:
-            if cred.version != self.manager.gate.credential_version:
+            if cred.version != self.manager.gate.credential_version or not self.current():
                 return False
-            if not self.current():
-                return False
+            now = self.manager.clock()
             if isinstance(exc, RankParseError) and exc.status_code == 10014:
                 observed = await asyncio.to_thread(rank_health.snapshot, self.manager.store, self.spec)
                 if not self.current() or cred.version != self.manager.gate.credential_version:
@@ -574,42 +660,137 @@ class _SessionRunner:
                         and now >= observed["confirmed"]):
                     self.health.defer(source, now, observed, self.scan)
             else:
-                self.health.failure(source, f"{source}_parse_failed",
-                                    str(exc) if isinstance(exc, RankParseError) else type(exc).__name__,
-                                    self.manager.clock())
+                self.health.failure(
+                    source,
+                    f"{source}_parse_failed",
+                    str(exc) if isinstance(exc, RankParseError) else type(exc).__name__,
+                    now,
+                )
+            await self._persist_summary_async()
+            return False
+
+    async def _fetch_guest_rank_once(self, source: str, *, capture_phase: str, timeout: float = 10.0) -> bool:
+        """34 榜与 30 榜始终走纯游客通道（GuestGate），绝不接触登录 Cookie。"""
+        if not self.spec.anchor_uid:
+            return False
+
+        def build_req(cookie: str):
+            if source == "audience30":
+                return audience30_rank_request(self.spec.web_rid, self.spec.room_id, self.spec.anchor_uid, cookie)
+            return audience34_rank_request(self.spec.web_rid, self.spec.room_id, self.spec.anchor_uid, cookie)
+
+        try:
+            resp = await asyncio.wait_for(self.manager.guest_gate.http_get(build_req, timeout=timeout), timeout=timeout)
+            now = self.manager.clock()
+            parsed = (
+                parse_audience30_rank(resp.body, observed_at=now, capture_phase=capture_phase, anchor_uid=self.spec.anchor_uid)
+                if source == "audience30"
+                else parse_audience34_rank(resp.body, observed_at=now, capture_phase=capture_phase, anchor_uid=self.spec.anchor_uid)
+            )
+            if not self.current():
+                return False
+            had_error = bool(self.health.sources.get(source, {}).get("error"))
+            changed = await _disk(self.writer.record_rank, parsed, current=self.current, raw_body=resp.body)
+            if not self.current():
+                return False
+            self.health.success(source)
+            state_recovered = False
+            if self.state in ("connecting", "rate_limited") or (self.state == "idle" and self._items().any_guest_capable()):
+                await self._mark_active_collecting()
+                state_recovered = True
+            if changed or had_error or state_recovered:
+                await self._persist_summary_async()
+            return True
+        except TimeoutError:
+            if not self.current():
+                return False
+            self.health.failure(source, f"{source}_timeout", f"拉取榜单超过 {timeout:.0f} 秒上限", self.manager.clock())
+            await self._persist_summary_async()
+            return False
+        except GateError as exc:
+            if not self.current():
+                return False
+            if exc.code == "rate_limited":
+                await self._set_state_async("rate_limited", "rate_limited", str(exc))
+            else:
+                self.health.failure(source, exc.code, str(exc), self.manager.clock())
+                await self._persist_summary_async()
+            return False
+        except (RankParseError, OSError, ValueError) as exc:
+            if not self.current():
+                return False
+            now = self.manager.clock()
+            if isinstance(exc, RankParseError) and exc.status_code == 10014:
+                observed = await asyncio.to_thread(rank_health.snapshot, self.manager.store, self.spec)
+                if not self.current():
+                    return False
+                if not (observed.get("natural") and not self.shutdown_requested and not self.manual_disabled
+                        and now >= observed["confirmed"]):
+                    self.health.defer(source, now, observed, self.scan)
+            else:
+                self.health.failure(
+                    source,
+                    f"{source}_parse_failed",
+                    str(exc) if isinstance(exc, RankParseError) else type(exc).__name__,
+                    now,
+                )
             await self._persist_summary_async()
             return False
 
     async def _rank_loop(self, source: str) -> None:
         while not self.stop_event.is_set():
-            cred = await self._load_ready_credential()
-            if (
-                cred is None
-                or cred.state != "valid"
-                or not cred.cookie
-                or not cred.collector_uid
-                or self.manager.gate.is_credential_invalid
-            ):
-                if self.manager.gate.is_credential_invalid or (cred and cred.state == "invalid"):
-                    await self._set_state_async(
-                        "credential_invalid",
-                        "credential_invalid",
-                        (cred.last_error if cred and cred.last_error else "网页采集凭据已失效，暂停榜单轮询"),
-                    )
-                ready = await self.manager.gate.wait_until_credential_ready(self.stop_event)
-                if not ready:
+            cfg_evt = self.manager.config_changed
+            gate_evt = self.manager.gate.changed
+            cfg = await asyncio.to_thread(self.manager.current_config)
+            items = cfg.resolve_items(self.spec.target_id)
+
+            if not items.rank_enabled(source):
+                if source == "thousand" and not items.needs_login() and self._degraded:
+                    await self._exit_degraded(items, record_recovered=True)
+                    await self._mark_active_collecting()
+                if not await self._wait_events(None, cfg_evt):
                     break
                 continue
-            await self._fetch_rank_once(source, capture_phase="live", timeout=FINAL_RANK_TIMEOUT_SEC, cred=cred)
-            # 若本次拉取遇到 401/403 凭据失效，立即切回凭据就绪等待，确保本机更新后第一时间恢复。
-            if self.manager.gate.is_credential_invalid or cred.version != self.manager.gate.credential_version:
-                continue
-            cfg = await asyncio.to_thread(self.manager.current_config)
-            interval = cfg.thousand_interval_sec if source == "thousand" else cfg.audience34_interval_sec
-            try:
-                await asyncio.wait_for(self.manager.gate.changed.wait(), float(interval))
-            except TimeoutError:
-                pass
+
+            if source == "thousand":
+                cred = await self._load_ready_credential()
+                if (
+                    cred is None
+                    or cred.state != "valid"
+                    or not cred.cookie
+                    or not cred.collector_uid
+                    or self.manager.gate.is_credential_invalid
+                ):
+                    is_invalid = self.manager.gate.is_credential_invalid or (cred and cred.state == "invalid")
+                    code = "credential_invalid" if is_invalid else "credential_unconfigured"
+                    detail = (
+                        cred.last_error
+                        if cred and cred.last_error
+                        else ("网页采集凭据已失效，暂停千钻榜轮询" if is_invalid else "未配置本机网页采集凭据")
+                    )
+                    await self._enter_degraded(code, detail, items)
+                    await self.manager.gate.wait_until_credential_ready(self.stop_event, cfg_evt)
+                    if self.stop_event.is_set():
+                        break
+                    continue
+                await self._fetch_rank_once(source, capture_phase="live", timeout=FINAL_RANK_TIMEOUT_SEC, cred=cred)
+                if self.manager.gate.is_credential_invalid or cred.version != self.manager.gate.credential_version:
+                    continue
+                cfg = await asyncio.to_thread(self.manager.current_config)
+                interval = float(cfg.rank_interval(source))
+                if not await self._wait_events(interval, gate_evt, cfg_evt):
+                    break
+            else:
+                await self._fetch_rank_once(source, capture_phase="live", timeout=FINAL_RANK_TIMEOUT_SEC)
+                if self.manager.guest_gate.is_rate_limited:
+                    wait_sec = max(1.0, self.manager.guest_gate.cooldown_remaining())
+                    if not await self._wait_events(wait_sec, cfg_evt):
+                        break
+                    continue
+                cfg = await asyncio.to_thread(self.manager.current_config)
+                interval = float(cfg.rank_interval(source))
+                if not await self._wait_events(interval, cfg_evt):
+                    break
 
     async def _ws_heartbeat(self, ws: Any, conn_stop: asyncio.Event) -> None:
         seq = 0
@@ -628,17 +809,38 @@ class _SessionRunner:
                 await asyncio.wait_for(waiter, timeout=10.0)
 
     def _parse_and_append_messages(self, raw_messages: Any, now: float, timing: FrameTiming, *, parse_started: float) -> int:
+        items = self._items()
+        enabled_types = items.enabled_message_types()
+        want_likes = items.like_visitors
         parsed_batch: list[dict[str, Any]] = []
+        like_batch: list[dict[str, Any]] = []
         for raw in raw_messages:
             try:
-                item = parse_webcast_message(raw, room_id=self.spec.room_id, received_at=now,
-                                             anchor_uid=self.spec.anchor_uid)
+                method = str(getattr(raw, "method", "") or "")
+                if method == "WebcastLikeMessage" and want_likes:
+                    like_item = parse_like_visitor(raw, received_at=now, anchor_uid=self.spec.anchor_uid)
+                    if like_item is not None:
+                        like_batch.append(like_item)
+                    continue
+                if not enabled_types:
+                    continue
+                item = parse_webcast_message(
+                    raw,
+                    room_id=self.spec.room_id,
+                    received_at=now,
+                    anchor_uid=self.spec.anchor_uid,
+                    enabled_types=enabled_types,
+                )
                 if item is not None:
                     parsed_batch.append(item)
             except Exception:
                 logger.debug("单条互动消息解析失败，跳过", exc_info=True)
         timing.parse = time.perf_counter() - parse_started
-        return self.writer.append_messages(parsed_batch, timing=timing)
+        if parsed_batch:
+            return self.writer.append_messages(parsed_batch, timing=timing, like_visitors=like_batch)
+        if like_batch:
+            self.writer.append_like_visitors(like_batch)
+        return 0
 
     def _consume_messages(self, raw_messages: Any, queued_at: float, timing: FrameTiming) -> int:
         started = time.perf_counter()
@@ -646,7 +848,8 @@ class _SessionRunner:
         return self._parse_and_append_messages(raw_messages, self.manager.clock(), timing, parse_started=started)
 
     async def _append_batch(self, batch, version, timing):
-        self.manager.gate.check_version(version)
+        if version is not None:
+            self.manager.gate.check_version(version)
         added = await _disk(self._consume_messages, batch, time.perf_counter(), timing)
         if added and self._first_batch:
             self._first_batch = False
@@ -665,7 +868,7 @@ class _SessionRunner:
             self.writer.record_raw_ws(RECORD_WS_FRAME, frame_data, now)
         return decoded, added, unpacked - started
 
-    async def _prepare_ack(self, frame_data: bytes, version: int) -> bytes | None:
+    async def _prepare_ack(self, frame_data: bytes, version: int | None) -> bytes | None:
         """计时到回执就绪，不含网络发送。快帧不格式化日志，也不保留帧历史。"""
         timing = FrameTiming()
         started = time.perf_counter()
@@ -673,7 +876,8 @@ class _SessionRunner:
         added = 0
         decode_sec = 0.0
         try:
-            self.manager.gate.check_version(version)
+            if version is not None:
+                self.manager.gate.check_version(version)
             decoded, added, decode_sec = await _disk(self._process_ws_frame, frame_data, started, timing)
             if (added or self.writer.has_data) and self._first_batch:
                 self._first_batch = False
@@ -693,79 +897,199 @@ class _SessionRunner:
                     timing.io_open * 1000, timing.io_write * 1000, total * 1000,
                 )
 
+    def _compute_ws_mode(self, items: CompanionItems, cred_ready: bool) -> str:
+        if not items.needs_ws():
+            return "none"
+        if items.needs_auth_ws():
+            if cred_ready:
+                return "auth"
+            return "guest" if items.needs_guest_ws_if_degraded() else "none"
+        return "guest"
+
     async def _ws_loop(self) -> None:
         backoff = 1.0
         gap_started: float | None = None
         gap_reason: str | None = None
+        ws_was_disabled = False
 
         try:
             while not self.stop_event.is_set():
-                cred = await self._load_ready_credential()
-                if (
-                    cred is None
-                    or cred.state != "valid"
-                    or not cred.cookie
-                    or not cred.collector_uid
-                    or self.manager.gate.is_credential_invalid
-                ):
-                    if self.manager.gate.is_credential_invalid or (cred and cred.state == "invalid"):
-                        if gap_started is None:
-                            gap_started = self.manager.clock()
-                            gap_reason = "credential_invalid"
-                        await self._set_state_async(
-                            "credential_invalid",
-                            "credential_invalid",
-                            (cred.last_error if cred and cred.last_error else "网页采集凭据已失效，等待本机更新"),
-                        )
+                # 在读取配置、凭据与异步签名建连前先抓取事件句柄，避免建连途中触发的凭据回升或热更新边沿信号丢失。
+                cfg_evt = self.manager.config_changed
+                gate_evt = self.manager.gate.changed
+                items = self._items()
+                cred = None
+                cred_ready = False
+
+                if not items.needs_ws():
+                    ws_was_disabled = True
+                    if not items.needs_login() and self._degraded:
+                        await self._exit_degraded(items, record_recovered=True)
+                        await self._mark_active_collecting()
                     else:
-                        await self._set_state_async("idle", "credential_unconfigured", "未配置本机网页采集凭据")
-                    ready = await self.manager.gate.wait_until_credential_ready(self.stop_event)
-                    if not ready:
+                        self._sync_meta_channel(items)
+                    if not await self._wait_events(None, cfg_evt):
+                        break
+                    continue
+                if ws_was_disabled:
+                    ws_was_disabled = False
+                    if gap_started is None:
+                        gap_started = self.manager.clock()
+                        gap_reason = "ws_mode_switched"
+
+                if items.needs_auth_ws():
+                    cred = await self._load_ready_credential()
+                    cred_ready = bool(
+                        cred is not None
+                        and cred.state == "valid"
+                        and cred.cookie
+                        and cred.collector_uid
+                        and not self.manager.gate.is_credential_invalid
+                    )
+                    if cred_ready:
+                        await self._exit_degraded(items, record_recovered=True)
+                    else:
+                        is_invalid = self.manager.gate.is_credential_invalid or (cred and cred.state == "invalid")
+                        code = "credential_invalid" if is_invalid else "credential_unconfigured"
+                        detail = (
+                            cred.last_error
+                            if cred and cred.last_error
+                            else ("网页采集凭据已失效，等待本机更新" if is_invalid else "未配置本机网页采集凭据")
+                        )
+                        if not items.any_guest_capable():
+                            if is_invalid and gap_started is None:
+                                gap_started = self.manager.clock()
+                                gap_reason = "credential_invalid"
+                            await self._enter_degraded(code, detail, items)
+                            await self.manager.gate.wait_until_credential_ready(self.stop_event, cfg_evt)
+                            if self.stop_event.is_set():
+                                break
+                            continue
+                        await self._enter_degraded(code, detail, items)
+                        if not items.needs_guest_ws_if_degraded():
+                            # 仅开了礼物（无其他 WS 项）但仍有 34/30 榜走纯游客：暂不开 WS，等凭据或配置变化。
+                            await self.manager.gate.wait_until_credential_ready(self.stop_event, cfg_evt)
+                            if self.stop_event.is_set():
+                                break
+                            continue
+                else:
+                    if not items.needs_login() and self._degraded:
+                        await self._exit_degraded(items, record_recovered=True)
+
+                mode = self._compute_ws_mode(items, cred_ready)
+                if mode == "none":
+                    if not await self._wait_events(None, cfg_evt, gate_evt):
                         break
                     continue
 
-                await self._set_state_async("connecting")
+                if self.state != "collecting_guest":
+                    await self._set_state_async("connecting")
+                immediate_reconnect = False
                 try:
-                    fetch_req = im_fetch_request(self.spec.room_id, cred.collector_uid, cred.cookie)
-                    resp = await self.manager.gate.http_get(fetch_req, timeout=10.0, version=cred.version)
-                    cursor, internal_ext, init_messages = parse_im_fetch_response(resp.body, self.spec.room_id)
-                    if resp.body:
-                        await _disk(self.writer.record_raw_ws, RECORD_IM_FETCH, resp.body, self.manager.clock())
-                    if init_messages:
-                        await self._append_batch(init_messages, cred.version, FrameTiming())
-                    sig = await asyncio.to_thread(self.manager.sign_ws, self.spec.room_id, cred.collector_uid)
-                    ws_req = websocket_request(
-                        self.spec.room_id, cred.collector_uid, cursor, internal_ext, sig, cred.cookie
-                    )
+                    cred_version: int | None = None
+                    if mode == "auth":
+                        assert cred is not None and cred.collector_uid is not None
+                        cred_version = cred.version
+                        fetch_req = im_fetch_request(self.spec.room_id, cred.collector_uid, cred.cookie)
+                        resp = await self.manager.gate.http_get(fetch_req, timeout=10.0, version=cred_version)
+                        cursor, internal_ext, init_messages = parse_im_fetch_response(resp.body, self.spec.room_id)
+                        if resp.body:
+                            await _disk(self.writer.record_raw_ws, RECORD_IM_FETCH, resp.body, self.manager.clock())
+                        if init_messages:
+                            if await self._append_batch(init_messages, cred_version, FrameTiming()):
+                                self.summary_needed.set()
+                        sig = await asyncio.to_thread(self.manager.sign_ws, self.spec.room_id, cred.collector_uid)
+                        ws_req = websocket_request(
+                            self.spec.room_id, cred.collector_uid, cursor, internal_ext, sig, cred.cookie
+                        )
+                        self.manager.gate.check_version(cred_version)
+                    else:
+                        # 纯游客直连 WS：跳过 /webcast/im/fetch/，仅携带内存 ttwid 与随机 19 位 user_unique_id。
+                        guest_cookie = await self.manager.guest_gate.guest_cookie()
+                        guest_uid = generate_guest_uid()
+                        sig = await asyncio.to_thread(self.manager.sign_ws, self.spec.room_id, guest_uid)
+                        if items.needs_auth_ws() and gate_evt.is_set() and not self.manager.gate.is_credential_invalid:
+                            immediate_reconnect = True
+                            continue
+                        ws_req = websocket_request(
+                            self.spec.room_id, guest_uid, "", "", sig, guest_cookie
+                        )
 
-                    self.manager.gate.check_version(cred.version)
                     async with self.manager.transport.ws_connect(ws_req, timeout=15.0) as ws:
-                        self.manager.gate.check_version(cred.version)
+                        if cred_version is not None:
+                            self.manager.gate.check_version(cred_version)
                         if gap_started is not None:
-                            await _disk(self.writer.record_gap, gap_started, self.manager.clock(),
-                                        gap_reason or "ws_reconnected", True)
+                            await _disk(
+                                self.writer.record_gap,
+                                gap_started,
+                                self.manager.clock(),
+                                gap_reason or "ws_reconnected",
+                                True,
+                            )
                             self.summary_needed.set()
                             gap_started = None
                             gap_reason = None
                         backoff = 1.0
-                        await self._set_state_async("collecting")
+                        await self._mark_active_collecting()
                         conn_stop = asyncio.Event()
                         hb_task = asyncio.create_task(self._ws_heartbeat(ws, conn_stop))
                         recv_task: asyncio.Task[Any] | None = None
                         stop_task = asyncio.create_task(self.stop_event.wait())
-                        changed = asyncio.create_task(self.manager.gate.changed.wait())
+                        cfg_task = asyncio.create_task(cfg_evt.wait())
+                        cred_task: asyncio.Task[Any] | None = (
+                            asyncio.create_task(gate_evt.wait())
+                            if (mode == "auth" or self._degraded or items.needs_auth_ws())
+                            else None
+                        )
                         try:
                             while not self.stop_event.is_set():
                                 if recv_task is None:
                                     recv_task = asyncio.create_task(ws.recv())
-                                done, _ = await asyncio.wait(
-                                    {recv_task, hb_task, stop_task, changed},
-                                    return_when=asyncio.FIRST_COMPLETED,
-                                )
-                                if changed in done:
-                                    raise GateError("credential_changed", "采集凭据已变化")
+                                watch = {recv_task, hb_task, stop_task, cfg_task}
+                                if cred_task is not None:
+                                    watch.add(cred_task)
+                                done, _ = await asyncio.wait(watch, return_when=asyncio.FIRST_COMPLETED)
                                 if stop_task in done and recv_task not in done:
                                     break
+                                if cred_task is not None and cred_task in done:
+                                    if mode == "auth":
+                                        raise GateError("credential_changed", "采集凭据已变化")
+                                    # 处于降级纯游客 WS 时凭据发生更新：立即平滑退出重估并回升至登录态。
+                                    if self._items().needs_auth_ws() and not self.manager.gate.is_credential_invalid:
+                                        immediate_reconnect = True
+                                        break
+                                    cred_task = asyncio.create_task(self.manager.gate.changed.wait())
+                                if cfg_task in done:
+                                    new_items = self._items()
+                                    now_cred_ready = self.manager.gate.credential_ready.is_set() and not self.manager.gate.is_credential_invalid
+                                    if new_items.needs_login() and not now_cred_ready:
+                                        is_invalid = self.manager.gate.is_credential_invalid
+                                        deg_code = "credential_invalid" if is_invalid else "credential_unconfigured"
+                                        deg_detail = (
+                                            "网页采集凭据已失效，等待本机更新"
+                                            if is_invalid
+                                            else "未配置本机网页采集凭据"
+                                        )
+                                        await self._enter_degraded(deg_code, deg_detail, new_items)
+                                    elif not new_items.needs_login() and self._degraded:
+                                        await self._exit_degraded(new_items, record_recovered=True)
+                                        await self._mark_active_collecting()
+                                    else:
+                                        self._sync_meta_channel(new_items)
+                                    new_mode = self._compute_ws_mode(new_items, now_cred_ready)
+                                    if new_mode != mode:
+                                        now_ts = self.manager.clock()
+                                        if new_mode == "none":
+                                            await _disk(self.writer.record_gap, now_ts, now_ts, "ws_mode_switched", True)
+                                            self.summary_needed.set()
+                                        elif gap_started is None:
+                                            gap_started = now_ts
+                                            gap_reason = "ws_mode_switched"
+                                        immediate_reconnect = True
+                                        break
+                                    cfg_task = asyncio.create_task(self.manager.config_changed.wait())
+                                    if cred_task is None and (self._degraded or new_items.needs_auth_ws()):
+                                        cred_task = asyncio.create_task(self.manager.gate.changed.wait())
                                 if hb_task in done:
                                     hb_exc = hb_task.exception()
                                     if hb_exc is not None:
@@ -776,34 +1100,43 @@ class _SessionRunner:
                                     recv_task = None
                                     if isinstance(frame_data, str):
                                         frame_data = frame_data.encode("utf-8")
-                                    ack = await self._prepare_ack(frame_data, cred.version)
+                                    ack = await self._prepare_ack(frame_data, cred_version)
                                     if ack is not None:
                                         await ws.send(ack)
                         finally:
                             conn_stop.set()
-                            for task in (recv_task, hb_task, stop_task, changed):
+                            for task in (recv_task, hb_task, stop_task, cfg_task, cred_task):
                                 if task is not None and not task.done():
                                     task.cancel()
                             await asyncio.gather(
-                                *(t for t in (recv_task, hb_task, stop_task, changed) if t is not None),
+                                *(t for t in (recv_task, hb_task, stop_task, cfg_task, cred_task) if t is not None),
                                 return_exceptions=True,
                             )
                 except GateError as exc:
-                    if gap_started is None:
-                        gap_started = self.manager.clock()
-                        gap_reason = exc.code
                     if exc.code == "credential_changed":
+                        immediate_reconnect = True
                         continue
                     if exc.code == "credential_invalid":
-                        await self._set_state_async("credential_invalid", "credential_invalid", str(exc))
-                        ready = await self.manager.gate.wait_until_credential_ready(self.stop_event)
-                        if not ready:
+                        cur_items = self._items()
+                        if cur_items.any_guest_capable():
+                            await self._enter_degraded("credential_invalid", str(exc), cur_items)
+                            immediate_reconnect = True
+                            continue
+                        if gap_started is None:
+                            gap_started = self.manager.clock()
+                            gap_reason = "credential_invalid"
+                        await self._enter_degraded("credential_invalid", str(exc), cur_items)
+                        await self.manager.gate.wait_until_credential_ready(self.stop_event, self.manager.config_changed)
+                        if self.stop_event.is_set():
                             break
                         continue
+                    if gap_started is None:
+                        gap_started = self.manager.clock()
+                        gap_reason = exc.code if exc.code in ("network_error", "http_error", "rate_limited") else "ws_disconnected"
                     if exc.code == "rate_limited":
                         await self._set_state_async("rate_limited", "rate_limited", str(exc))
-                        wait_sec = max(backoff, self.manager.gate.cooldown_remaining())
-                        if not await self._sleep_or_stop(wait_sec):
+                        wait_sec = max(backoff, self.manager.rate_limiter.cooldown_remaining())
+                        if not await self._wait_events(wait_sec, self.manager.config_changed):
                             break
                         continue
                     await self._set_state_async("reconnecting", exc.code, str(exc))
@@ -815,15 +1148,46 @@ class _SessionRunner:
                     if gap_started is None:
                         gap_started = self.manager.clock()
                         gap_reason = "ws_disconnected"
+                    if mode == "guest":
+                        # 游客 WS 连接异常时下次重连刷新一次游客 ttwid，绝不回退登录 Cookie。
+                        try:
+                            await self.manager.guest_gate.guest_cookie(force_refresh=True)
+                        except GateError:
+                            pass
                     await self._set_state_async("reconnecting", "ws_disconnected", type(exc).__name__)
 
-                if not await self._sleep_or_stop(backoff):
-                    break
+                if immediate_reconnect:
+                    backoff = 1.0
+                    continue
+                sleep_task = asyncio.create_task(self._sleep_or_stop(backoff))
+                cfg_wake = asyncio.create_task(cfg_evt.wait())
+                cred_wake = asyncio.create_task(gate_evt.wait())
+                try:
+                    done, pending = await asyncio.wait(
+                        {sleep_task, cfg_wake, cred_wake},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for task in pending:
+                        task.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+                    if sleep_task in done and not sleep_task.result():
+                        break
+                    if self.stop_event.is_set():
+                        break
+                finally:
+                    for task in (sleep_task, cfg_wake, cred_wake):
+                        if not task.done():
+                            task.cancel()
                 backoff = min(30.0, backoff * 2)
         finally:
             if gap_started is not None:
-                await _disk(self.writer.record_gap, gap_started, self.manager.clock(),
-                            gap_reason or "session_ended_during_gap", False)
+                await _disk(
+                    self.writer.record_gap,
+                    gap_started,
+                    self.manager.clock(),
+                    gap_reason or "session_ended_during_gap",
+                    False,
+                )
 
     async def _supervise(self, name, work, *args):
         delay = 1
@@ -846,6 +1210,7 @@ class _SessionRunner:
             asyncio.create_task(self._supervise("ws_disconnected", self._ws_loop)),
             asyncio.create_task(self._supervise("thousand_failed", self._rank_loop, "thousand")),
             asyncio.create_task(self._supervise("audience34_failed", self._rank_loop, "audience34")),
+            asyncio.create_task(self._supervise("audience30_failed", self._rank_loop, "audience30")),
             asyncio.create_task(self._supervise("summary_failed", self._summary_loop)),
         ]
         try:
@@ -856,42 +1221,53 @@ class _SessionRunner:
                 if not task.done():
                     task.cancel()
             await asyncio.gather(*children, return_exceptions=True)
-        if not self.current():
-            return
-        self.state = "closing"
         try:
-            await _disk(self._persist_summary)
-        except Exception as exc:
-            await self._report_error("summary_failed", exc)
-        if self.natural_end and self.current():
-            latest = await asyncio.to_thread(rank_health.snapshot, self.manager.store, self.spec)
-            self.natural_end = bool(latest.get("natural"))
-        if self.natural_end and not self.manual_disabled and not self.shutdown_requested and self.current():
-            self.final_rank = asyncio.create_task(self._fetch_rank_once(
-                "audience34", capture_phase="after_end", timeout=FINAL_RANK_TIMEOUT_SEC))
+            if not self.current():
+                return
+            if self._degraded_gap_started is not None:
+                started = self._degraded_gap_started
+                self._degraded_gap_started = None
+                await _disk(self.writer.record_gap, started, self.manager.clock(), "credential_degraded", False)
+            self.state = "closing"
             try:
-                await self.final_rank
-            except asyncio.CancelledError:
-                if self.current() and not self.shutdown_requested:
-                    raise
-            finally:
-                self.final_rank = None
-        if self.current():
-            obs = await asyncio.to_thread(rank_health.snapshot, self.manager.store, self.spec)
-            if not self.natural_end or self.manual_disabled or self.shutdown_requested:
-                obs["natural"] = False
-            self.health.reconcile(obs, self.manager.clock(), self.scan, closing=True)
-        if not self.current():
-            return
-        end_state = "stopped" if (self.manual_disabled or self.shutdown_requested) else "finished"
-        self.state = end_state
-        if self.shutdown_requested:
-            self.last_error_code = "scheduler_shutdown"
-            self.last_error_detail = "主控服务关闭中断伴随采集"
-        try:
+                await _disk(self._persist_summary)
+            except Exception as exc:
+                await self._report_error("summary_failed", exc)
+            if self.natural_end and self.current():
+                latest = await asyncio.to_thread(rank_health.snapshot, self.manager.store, self.spec)
+                self.natural_end = bool(latest.get("natural"))
+            if (
+                self.natural_end
+                and not self.manual_disabled
+                and not self.shutdown_requested
+                and self.current()
+                and self._items().rank_34
+            ):
+                self.final_rank = asyncio.create_task(
+                    self._fetch_rank_once("audience34", capture_phase="after_end", timeout=FINAL_RANK_TIMEOUT_SEC)
+                )
+                try:
+                    await self.final_rank
+                except asyncio.CancelledError:
+                    if self.current() and not self.shutdown_requested:
+                        raise
+                finally:
+                    self.final_rank = None
+            if self.current():
+                obs = await asyncio.to_thread(rank_health.snapshot, self.manager.store, self.spec)
+                if not self.natural_end or self.manual_disabled or self.shutdown_requested:
+                    obs["natural"] = False
+                self.health.reconcile(obs, self.manager.clock(), self.scan, closing=True)
+            if not self.current():
+                return
+            end_state = "stopped" if (self.manual_disabled or self.shutdown_requested) else "finished"
+            self.state = end_state
+            if self.shutdown_requested:
+                self.last_error_code = "scheduler_shutdown"
+                self.last_error_detail = "主控服务关闭中断伴随采集"
             await _disk(self._persist_summary, self.manager.clock())
         finally:
-            self._visitor_book.close()
+            await _disk(self.close_resources)
             if self.current():
                 await _disk(self.writer.close)
 
@@ -905,6 +1281,7 @@ class CompanionManager:
         *,
         transport: CompanionTransport | None = None,
         sign_ws: Callable[[str, str], str] = websocket_signature,
+        ttwid_provider: Callable[[], Any] | None = None,
         clock: Callable[[], float] = time.time,
         monotonic: Callable[[], float] = time.perf_counter,
         poll_interval_sec: float = 1.0,
@@ -924,12 +1301,22 @@ class CompanionManager:
         self._last_sync_idle = False
         self._last_repair_worked = False
         self.credentials = CredentialStore(runtime.config.data_dir)
+        self.rate_limiter = SharedRateLimiter(monotonic=monotonic)
         self.gate = AccountGate(
             self.credentials,
             self.transport,
+            rate_limiter=self.rate_limiter,
             min_interval_provider=lambda: self.current_config().http_min_interval_sec,
             monotonic=monotonic,
         )
+        self.guest_gate = GuestGate(
+            self.transport,
+            rate_limiter=self.rate_limiter,
+            ttwid_provider=ttwid_provider,
+            min_interval_sec=0.5,
+            monotonic=monotonic,
+        )
+        self.config_changed = asyncio.Event()
         self._runners: dict[tuple[str, str], _SessionRunner] = {}
         self._retired = set()
         self._retry_after = {}
@@ -960,6 +1347,23 @@ class CompanionManager:
         self._wake.set()
 
     def wake(self) -> None:
+        self._set_wake_threadsafe()
+
+    def notify_config_updated(self) -> None:
+        """配置或单主播采集项更新落盘后立刻唤醒活跃伴随协程热生效。"""
+        event, self.config_changed = self.config_changed, asyncio.Event()
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            try:
+                current = asyncio.get_running_loop()
+            except RuntimeError:
+                current = None
+            if current is not loop:
+                loop.call_soon_threadsafe(event.set)
+            else:
+                event.set()
+        else:
+            event.set()
         self._set_wake_threadsafe()
 
     def notify_credential_updated(self) -> None:
@@ -1092,7 +1496,7 @@ class CompanionManager:
                 prev_state = prev_row["state"]
                 prev_time = float(prev_row["updated_at"] or self.clock())
                 if (
-                    prev_state in ("connecting", "collecting", "reconnecting", "rate_limited", "credential_invalid")
+                    prev_state in ("connecting", "collecting", "collecting_guest", "reconnecting", "rate_limited", "credential_invalid")
                     or (prev_state == "stopped" and prev_row["last_error_code"] == "scheduler_shutdown")
                 ):
                     resumed_gap = (prev_time, "host_restart")
@@ -1302,7 +1706,7 @@ class CompanionManager:
                 db.execute("""UPDATE companion_sessions SET last_error_code=?,last_error_detail=?
                     WHERE target_id=? AND session_key=? AND (last_error_code IS NULL
                     OR last_error_code='visitor_archive_failed' OR last_error_code LIKE 'thousand_%'
-                    OR last_error_code LIKE 'audience34_%')""", (code, detail, key[0], row["session_key"]))
+                    OR last_error_code LIKE 'audience34_%' OR last_error_code LIKE 'audience30_%')""", (code, detail, key[0], row["session_key"]))
             db.execute("DELETE FROM companion_refresh WHERE target_id=? AND room_id=? AND version=?", (*key, work.version))
             if work.token is not None:
                 db.execute("DELETE FROM companion_visitor_work WHERE target_id=? AND room_id=? AND token=?",
@@ -1335,19 +1739,23 @@ class CompanionManager:
         registered_store = self.store
         if registered_store is not None:
             registered_store.add_wake_listener(self.wake)
+            registered_store.add_companion_config_listener(self.notify_config_updated)
         try:
             while not stop.is_set():
+                # 先清唤醒标记再巡检，避免 sync_once 执行期间新到达的唤醒信号被误清而多等一个空闲周期。
+                self._wake.clear()
                 if self.store is not None:
                     if registered_store is not self.store:
                         if registered_store is not None:
                             registered_store.remove_wake_listener(self.wake)
+                            registered_store.remove_companion_config_listener(self.notify_config_updated)
                         registered_store = self.store
                         registered_store.add_wake_listener(self.wake)
+                        registered_store.add_companion_config_listener(self.notify_config_updated)
                     try:
                         await self.sync_once()
                     except Exception:
                         logger.exception("伴随采集巡检异常（不影响录播主链）")
-                self._wake.clear()
                 wait_timeout = self.idle_poll_interval_sec if self._last_sync_idle else self.poll_interval_sec
                 wait_stop = asyncio.create_task(stop.wait())
                 wait_wake = asyncio.create_task(self._wake.wait())
@@ -1365,6 +1773,7 @@ class CompanionManager:
         finally:
             if registered_store is not None:
                 registered_store.remove_wake_listener(self.wake)
+                registered_store.remove_companion_config_listener(self.notify_config_updated)
             await self.shutdown()
 
     async def shutdown(self) -> None:

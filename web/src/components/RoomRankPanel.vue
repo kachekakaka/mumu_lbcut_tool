@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import type { CompanionItems } from '../api/companion'
 import type { RankEntry, RankSource, RoomRanksResponse, RoomVisitorsResponse, TopGifter, Visitor } from '../api/rooms'
 import { fmtClock, fmtTime } from '../format'
 import { fmtLevels, fmtNumber, fmtRankDiff, fmtUserDisplay, rankDiffRowClass, rankDiffTagType, stableHistoryKey } from '../rooms/formatting'
@@ -16,6 +17,7 @@ const props = defineProps<{
   visitors?: RoomVisitorsResponse | null
   visitorPage?: number
   visitorError?: string
+  effectiveItems?: CompanionItems | null
 }>()
 
 const emit = defineEmits<{
@@ -63,6 +65,21 @@ const displayedEntries = computed(() => {
   return allEntries.value
 })
 
+const isCurrentRankDisabled = computed(() => {
+  const items = props.effectiveItems
+  if (!items) return false
+  if (props.tab === 'thousand') return items.rank_thousand === false
+  if (props.tab === 'audience34') return items.rank_34 === false
+  if (props.tab === 'audience30') return items.rank_30 === false
+  return false
+})
+
+const currentRankTitle = computed(() => {
+  if (props.tab === 'thousand') return '千钻排行'
+  if (props.tab === 'audience30') return '30 榜单'
+  return '34 榜单'
+})
+
 function scoreText(row: RankEntry): string {
   return row.exactly_score || row.score || row.score_description || '—'
 }
@@ -108,6 +125,14 @@ function lookupHistory(row: Partial<Visitor>) {
           @click="$emit('update:tab', 'audience34')"
         >
           34 榜单
+        </button>
+        <button
+          type="button"
+          class="seg-pill"
+          :class="{ active: tab === 'audience30' }"
+          @click="$emit('update:tab', 'audience30')"
+        >
+          30 榜单
         </button>
         <button
           type="button"
@@ -267,7 +292,7 @@ function lookupHistory(row: Partial<Visitor>) {
       <div class="wb-pane-scroll">
         <div v-if="loading && !data" class="wb-empty muted">榜单加载中…</div>
         <div v-else-if="!displayedEntries.length && !(onlineFilter === 'all' && supplements.length)" class="wb-empty muted">
-          暂无{{ tab === 'thousand' ? '千钻排行' : '34 榜单' }}数据
+          {{ isCurrentRankDisabled ? `本场未开启${currentRankTitle}采集` : `暂无${currentRankTitle}数据` }}
         </div>
         <div v-else class="rank-feed">
           <div
@@ -309,9 +334,9 @@ function lookupHistory(row: Partial<Visitor>) {
             </div>
 
             <div class="rank-score-col">
-              <span class="rank-score-val">{{ scoreText(row) }}</span>
+              <span v-if="tab !== 'audience30'" class="rank-score-val">{{ scoreText(row) }}</span>
               <el-tag
-                v-if="row.diff_status !== 'same' || row.score_changed"
+                v-if="row.diff_status !== 'same' || (tab !== 'audience30' && row.score_changed)"
                 :type="rankDiffTagType(row.diff_status)"
                 size="small"
                 effect="light"

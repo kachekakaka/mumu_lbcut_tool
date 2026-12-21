@@ -113,6 +113,7 @@ export const COMPANION_STATE: Record<string, string> = {
   idle: '待命',
   connecting: '连接中',
   collecting: '采集中',
+  collecting_guest: '纯游客降级采集中',
   reconnecting: '重连中',
   credential_invalid: '凭据失效',
   rate_limited: '限流冷却',
@@ -124,6 +125,7 @@ const COMPANION_TAG: Record<string, TagType> = {
   idle: 'info',
   connecting: 'warning',
   collecting: 'success',
+  collecting_guest: 'warning',
   reconnecting: 'warning',
   credential_invalid: 'danger',
   rate_limited: 'warning',
@@ -131,6 +133,15 @@ const COMPANION_TAG: Record<string, TagType> = {
   finished: 'success',
   stopped: 'info',
 }
+
+export const COMPANION_CHANNEL_MODE: Record<string, string> = {
+  guest_only: '纯游客模式',
+  guest_degraded: '纯游客降级模式',
+  hybrid: '登录 + 游客混合',
+  auth_only: '仅登录模式',
+  auth_waiting: '等待登录凭据',
+}
+export const companionChannelModeLabel = (v: unknown) => (typeof v === 'string' && v in COMPANION_CHANNEL_MODE ? COMPANION_CHANNEL_MODE[v] : '')
 
 export const EVENT: Record<string, string> = {
   room_identity_check: '运行期身份核验',
@@ -320,6 +331,9 @@ export const WORKER_REASON: Record<string, string> = {
   target_invalid: '目标无效',
   credential_invalid: '抖音网页凭据无效或已过期',
   credential_unconfigured: '未配置本机网页采集凭据',
+  credential_degraded: '凭据失效，已自动降级纯游客采集',
+  ws_mode_switched: '采集项变更平滑切换连接',
+  guest_ttwid_failed: '纯游客会话获取失败',
   rate_limited: '触发抖音接口限流',
   ws_disconnected: '弹幕连接断开',
   timeout_killed: '原始流处理超时',

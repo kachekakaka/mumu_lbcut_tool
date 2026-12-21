@@ -172,7 +172,7 @@ def install_companion_rooms_api(app, runtime) -> CompanionRoomReader:
         request: Request,
         target_id: str = Path(min_length=1, max_length=128),
         room_id: str = Path(min_length=1, max_length=128),
-        source: Literal["thousand", "audience34"] = Path(...),
+        source: Literal["thousand", "audience34", "audience30"] = Path(...),
     ):
         q = _parse_query(request, RankQuery)
         return await asyncio.to_thread(reader.get_ranks, target_id, room_id, source, change_seq=q.change_seq)

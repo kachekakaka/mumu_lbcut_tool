@@ -227,11 +227,15 @@ _Avoid_: 外部运维面板, 前端直连数据库
 ### 场次互动与榜单伴随采集
 
 **Session Companion Capture (场次伴随采集)**:
-按主播独立开关启用、绑定直播场次并在调度侧旁路运行的网页数据采集，跨单次任务重试持续记录本场聊天、礼物、进场、关注/分享、粉丝团通知（不含点赞）及千钻排行、34 榜单，随场次目录落盘结构化伴随档案；其异常或凭据失效只记告警与缺口，绝不中断视频录制或阻断自动投稿。
-_Avoid_: 录制主链路, 单次任务绑定, 重型复盘系统, 跨场人物画像库
+按主播独立总开关启用、并支持全局默认与单主播覆盖按项开关的旁路网页数据采集，绑定直播场次跨单次任务重试运行，涵盖公屏互动（弹幕、进场、礼物／千钻里程碑、关注/分享、粉丝团）、千钻排行、34 榜单、30 在线榜（纯游客、不取分值）及仅写入观众归档的点赞游客提取（不写入公屏消息流）；按接口能力自动分流纯游客通道与登录通道（34 榜与 30 榜始终走纯游客），异常或凭据失效只记告警与缺口，绝不中断视频录制或阻断自动投稿。[伴随按项开关与游客登录分流决定](docs/adr/0033-companion-selective-collection-and-guest-auth-routing.md)
+_Avoid_: 录制主链路, 单次任务绑定, 把点赞写入公屏消息流, 重型复盘系统, 跨场人物画像库
+
+**Guest Fallback Capture (纯游客降级采集 / `collecting_guest`)**:
+本场伴随配置启用了需登录项（礼物／千钻里程碑或千钻排行），但本机缺少有效网页采集凭据或凭据失效时自动切入的保底采集状态：暂停需登录项并改用纯游客通道续采其余互动、点赞游客、34 榜与 30 在线榜，保留凭据告警与 `credential_degraded` 缺口，凭据恢复后自动回升；与主动关闭全部需登录项后正常处于 `collecting`（「纯游客模式」、零凭据告警）相区分。[伴随按项开关与游客登录分流决定](docs/adr/0033-companion-selective-collection-and-guest-auth-routing.md)
+_Avoid_: 主动纯游客模式, 凭据失效全停伴随, 游客通道静默借用登录凭据
 
 **Rank Change Snapshot (榜单变更快照)**:
-定期拉取千钻排行（`paygrade_seats`）或 34 榜单（`audience`）时，仅在**去重后的上榜人员名单集合**相比上次成功结果发生变化时（包括 1 进 1 出换人，忽略名次、分值文案和在线状态波动，因榜单不带真实分值且排名无效）追加保存历史记录及对应原始 HTTP 响应，与记录最近有效结果的「最新榜单」分别维护；「最新榜单」仅在首次落盘、人员集合变化或场次封口时重写文件，拉取失败保留上次成功结果，快照不代表完整在线名单或精确消费金额。[第 4 批伴随演进决定](docs/adr/0032-companion-raw-archive-annual-visitor-index-and-direct-baidu-delivery.md)
+定期拉取千钻排行（`paygrade_seats`）、34 榜单（`audience` `rank_type=34`）或 30 在线榜（`audience` `rank_type=30`，纯游客且不取分值）时，仅在**去重后的上榜人员名单集合**相比上次成功结果发生变化时（包括 1 进 1 出换人，忽略名次、分值文案和在线状态波动，因榜单不带真实分值且排名无效）追加保存历史记录及对应原始 HTTP 响应，与记录最近有效结果的「最新榜单」分别维护；「最新榜单」仅在首次落盘、人员集合变化或场次封口时重写文件，拉取失败保留上次成功结果，快照不代表完整在线名单或精确消费金额。[第 4 批伴随演进决定](docs/adr/0032-companion-raw-archive-annual-visitor-index-and-direct-baidu-delivery.md) / [伴随按项开关与游客登录分流决定](docs/adr/0033-companion-selective-collection-and-guest-auth-routing.md)
 _Avoid_: 无脑定时覆盖, 按分值或名次微调刷屏, 全量在线名单, 礼物消息累加代替榜单
 
 **Companion Raw Archive (伴随原始报文归档)**:
@@ -239,8 +243,8 @@ _Avoid_: 无脑定时覆盖, 按分值或名次微调刷屏, 全量在线名单,
 _Avoid_: 保存本机 Cookie 或请求头, 覆盖或向已封口旧段追加, 写入失败阻断录制
 
 **Web Collector Credential (网页采集凭据)**:
-仅在录制机本机配置并保存于工作目录（不进 Git）的抖音网页登录 Cookie，支持本机粘贴、导入或只读引用同机 `douyin_live_lab` 凭据 YAML。专供场次伴随采集调用弹幕与榜单接口，原始流旁路录制不再借用，和模拟器内抖音登录状态彼此独立。
-_Avoid_: 模拟器登录态, 游客 ttwid, 主播账号, 原始流登录凭据, 进 Git 配置
+仅在录制机本机配置并保存于工作目录（不进 Git）的抖音网页登录 Cookie，支持本机粘贴、导入或只读引用同机 `douyin_live_lab` 凭据 YAML。仅在场次伴随采集启用需登录项（礼物／千钻里程碑或千钻排行）时使用；34 榜、30 在线榜（不取分值）与纯游客直连 WS 均不携带登录凭据且绝不静默回退登录，仅在进程内与游客通道双向共享 `429`/`503` 冷却；原始流旁路录制不借用，和模拟器内抖音登录状态彼此独立。[伴随按项开关与游客登录分流决定](docs/adr/0033-companion-selective-collection-and-guest-auth-routing.md)
+_Avoid_: 模拟器登录态, 游客 ttwid, 主播账号, 原始流登录凭据, 34 榜或 30 榜默认使用登录凭据, 进 Git 配置
 
 **Session Merge Grace Window (合场静默等待期)**:
 确认自然下播且本场切片归档完成后，整场自动投稿暂缓交单的时间。到期可开始核对，能否合投仍取决于投稿清单是否已冻结，详见 [ADR 0025](docs/adr/0025-room-id-session-directory-and-merge-grace-window.md)。
@@ -251,7 +255,7 @@ _Avoid_: 下播确认等待, 阻塞释放模拟器实例, 延迟归档录像
 _Avoid_: 等待期满, 开始核对, 上传平台已受理
 
 **Room Companion View (房间数据视图)**:
-控制台用于只读可视化查看「场次伴随采集」档案及通过 `Annual Visitor Index (自然年观众索引库)` 执行轻量跨场观众检索的页面视图：单场视角按 `(target_id, room_id)` 归口呈现互动趋势、去重折叠连击后的估算互动明细、千钻/34 榜单变更对比与切片时间区间对照；列表页对已封口历史场次直接复用台账记录而不逐条扫盘，跨场视角可按昵称、曾用名或稳定账号键反查某观众出现过的全部场次并一键跳入对应单场；支持局域网只读查看，展示的估算钻数不等同平台结算报表。[房间数据读模型决定](docs/adr/0026-room-companion-visualization-read-model.md) / [第 4 批伴随演进决定](docs/adr/0032-companion-raw-archive-annual-visitor-index-and-direct-baidu-delivery.md)
+控制台用于只读可视化查看「场次伴随采集」档案及通过 `Annual Visitor Index (自然年观众索引库)` 执行轻量跨场观众检索的页面视图：单场视角按 `(target_id, room_id)` 归口呈现互动趋势、去重折叠连击后的估算互动明细、千钻/34/30 榜单变更对比（30 榜纯游客采集，隐藏无意义分值）与切片时间区间对照；列表页对已封口历史场次直接复用台账记录而不逐条扫盘，跨场视角可按昵称、曾用名或稳定账号键反查某观众出现过的全部场次并一键跳入对应单场；支持局域网只读查看，展示的估算钻数不等同平台结算报表。[房间数据读模型决定](docs/adr/0026-room-companion-visualization-read-model.md) / [第 4 批伴随演进决定](docs/adr/0032-companion-raw-archive-annual-visitor-index-and-direct-baidu-delivery.md) / [伴随按项开关与游客登录分流决定](docs/adr/0033-companion-selective-collection-and-guest-auth-routing.md)
 _Avoid_: 重型跨场营收统计库, 主播历史总榜, 平台精确营收报表, 单次任务视图
 
 **Annual Visitor Index (自然年观众索引库)**:

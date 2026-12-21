@@ -175,7 +175,7 @@ class RawArchiveWriter:
         raw_body: bytes,
     ) -> bool:
         """在榜单人员集合变动时写入原始 HTTP JSON 响应体；独立 gzip member 即时刷盘。"""
-        if not raw_body or source not in ("thousand", "audience34"):
+        if not raw_body or source not in ("thousand", "audience34", "audience30"):
             return False
         with self._lock:
             if not self._check_space_locked(companion_dir):
@@ -184,7 +184,7 @@ class RawArchiveWriter:
                 pair = self._rank_streams.get(source)
                 if pair is None:
                     raw_dir = companion_dir / RAW_SUBDIR
-                    prefix = "rank_thousand" if source == "thousand" else "rank_34"
+                    prefix = {"thousand": "rank_thousand", "audience34": "rank_34", "audience30": "rank_30"}[source]
                     pair = _open_next_immutable_part(raw_dir, prefix, ".jsonl.gz")
                     self._rank_streams[source] = pair
                 stream, _ = pair

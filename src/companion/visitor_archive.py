@@ -20,12 +20,24 @@ logger = logging.getLogger(__name__)
 LOCK_DELAYS = (5, 15, 60)
 BATCH_BYTES = 512 * 1024
 BATCH_ROWS = 512
-SOURCES = ("messages.jsonl", "rank_thousand_history.jsonl", "rank_34_history.jsonl")
-LATEST = ("rank_thousand_latest.json", "rank_34_latest.json")
+SOURCES = (
+    "messages.jsonl",
+    "rank_thousand_history.jsonl",
+    "rank_34_history.jsonl",
+    "rank_30_history.jsonl",
+    "like_visitors.jsonl",
+)
+LATEST = (
+    "rank_thousand_latest.json",
+    "rank_34_latest.json",
+    "rank_30_latest.json",
+)
 _LATEST_TO_HISTORY = {
     LATEST[0]: SOURCES[1],
     LATEST[1]: SOURCES[2],
+    LATEST[2]: SOURCES[3],
 }
+_LINE_SOURCES = frozenset(("messages.jsonl", "like_visitors.jsonl"))
 MAX_ALLOWED_INVALID_ROWS = 5
 MAX_ALLOWED_INVALID_RATIO = 0.001
 
@@ -35,29 +47,26 @@ class VisitorWorkbook:
 
     def __init__(self, data_dir: Path, token: str):
         self.path = book_path(data_dir, token)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
 
-    def open_for_batch(self) -> sqlite3.Connection:
-        """返回已打开的复用连接；首次打开在 WRITE_BATCH 保护下建表并允许跨线程池复用与主线程关闭。"""
+    @contextmanager
+    def borrow(self):
+        """在持锁期间独占复用连接，杜绝并发 close() 在 sqlite3 C 层触发访问冲突。"""
         with self._lock:
-            if self._conn is not None:
-                return self._conn
-        with _batch("connect"):
-            with self._lock:
-                if self._conn is None:
-                    self._conn = connect(self.path, check_same_thread=False)
-                return self._conn
+            if self._conn is None:
+                self._conn = connect(self.path, check_same_thread=False)
+            yield self._conn
 
     def close(self) -> None:
         with self._lock:
             conn = self._conn
             self._conn = None
-        if conn is not None:
-            try:
-                conn.close()
-            except sqlite3.Error:
-                pass
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
 
     def __enter__(self) -> "VisitorWorkbook":
         return self
@@ -200,20 +209,21 @@ def _advance(db, root, state, anchor, room, final, current):
                 files[name] = actual
                 continue
         offset = 0 if latest else old[1]
+        is_line_source = name in _LINE_SOURCES
         with (root / name).open("rb") as stream:
             stream.seek(offset)
-            for _ in range(BATCH_ROWS if name == SOURCES[0] else 1):
+            for _ in range(BATCH_ROWS if is_line_source else 1):
                 start = stream.tell()
                 if start >= actual[1]:
                     break
-                limit = BATCH_BYTES if name == SOURCES[0] else 8 * 1024 * 1024
+                limit = BATCH_BYTES if is_line_source else 8 * 1024 * 1024
                 size = min(actual[1] - start, limit + 1)
                 line = stream.read(size) if latest else stream.readline(size)
                 if len(line) > limit:
                     raise ValueError("伴随单行过大，尚未封口")
                 if not line.endswith(b"\n"):
                     if final:
-                        if name == SOURCES[0]:
+                        if is_line_source:
                             # 异常断电留下的半截尾行按 1 条无效行纳入阈值，不无条件阻断封口。
                             state["invalid_rows"] = state.get("invalid_rows", 0) + 1
                             break
@@ -223,7 +233,7 @@ def _advance(db, root, state, anchor, room, final, current):
                 if start > offset and stream.tell() - offset > BATCH_BYTES:
                     stream.seek(start)
                     break
-                if name == SOURCES[0]:
+                if name == "messages.jsonl":
                     record = parse_line(line)
                     if not record or record.get("room_id") not in (None, room):
                         state["invalid_rows"] = state.get("invalid_rows", 0) + 1
@@ -239,6 +249,21 @@ def _advance(db, root, state, anchor, room, final, current):
                         if observation not in seen_batch:
                             seen_batch.add(observation)
                             state["visitor_count"] += observe(db, user, record["received_at"], anchor)
+                elif name == "like_visitors.jsonl":
+                    try:
+                        record = json.loads(line)
+                    except (ValueError, UnicodeError):
+                        record = None
+                    user = record.get("user") if isinstance(record, dict) else None
+                    at = record.get("observed_at") if isinstance(record, dict) else None
+                    if not isinstance(user, dict) or type(at) not in (int, float):
+                        state["invalid_rows"] = state.get("invalid_rows", 0) + 1
+                        continue
+                    state["valid_rows"] = state.get("valid_rows", 0) + 1
+                    observation = (at, *user.items())
+                    if observation not in seen_batch:
+                        seen_batch.add(observation)
+                        state["visitor_count"] += observe(db, user, at, anchor)
                 else:
                     rank = json.loads(line)
                     if not isinstance(rank, dict):
@@ -314,75 +339,80 @@ def _save(db, state):
     db.execute("INSERT OR REPLACE INTO progress VALUES(1,?)", (json.dumps(state),))
 
 
+@contextmanager
+def _noop_db(db):
+    yield db
+
+
 def advance(directory, data_dir, token, anchor, room, *, final=False, current=lambda: True, single=False,
             before_publish=None, workbook: VisitorWorkbook | None = None):
     """每批释放写权。直播时可复用工作库连接并主动让位，封口只处理已确认归属的本场文件。"""
     path = book_path(data_dir, token)
     reusable = workbook is not None and workbook.path == path
-    if reusable:
-        db = workbook.open_for_batch()
-    else:
+    owned_db = None
+    if not reusable:
         with _batch("connect"):
-            db = connect(path)
+            owned_db = connect(path)
     try:
         while True:
             with _batch("transaction") as mark:
-                if not current():
-                    raise ValueError("写者已切换")
-                raw = db.execute("SELECT state FROM progress WHERE id=1").fetchone()
-                state = json.loads(raw[0]) if raw else {}
-                sources = {name: stamp(directory / name) for name in (*SOURCES, *LATEST)}
-                with db:
-                    again = _advance(db, directory, state, anchor, room, final, sources)
+                with (workbook.borrow() if reusable else _noop_db(owned_db)) as db:
                     if not current():
                         raise ValueError("写者已切换")
-                    if not raw or json.dumps(state) != raw[0]:
-                        _save(db, state)
-                    mark("commit")
-                if again and (not single or final):
-                    continue
-                if not again and state.get("rebuild"):
-                    tmp = _side_path(directory, state)
-                    dest = directory / MILESTONES
-                    if not current() or stamp(dest) != state["old_side"]:
-                        raise ValueError("副档已换代")
-                    if not tmp.exists():
-                        tmp.touch(exist_ok=False)
-                    if before_publish:
-                        before_publish()
-                    os.replace(tmp, dest)
-                    state.pop("rebuild")
-                    state.pop("old_side")
-                    state["side"] = stamp(dest)
-                    mark("milestone")
+                    raw = db.execute("SELECT state FROM progress WHERE id=1").fetchone()
+                    state = json.loads(raw[0]) if raw else {}
+                    sources = {name: stamp(directory / name) for name in (*SOURCES, *LATEST)}
                     with db:
-                        _save(db, state)
-                        mark("milestone_commit")
-                count = state["visitor_count"]
-                invalid = int(state.get("invalid_rows") or 0)
-                valid = int(state.get("valid_rows") or 0)
-                allowed_invalid = invalid_rows_allowed(invalid, valid)
-                if final:
-                    if not allowed_invalid:
-                        raise ValueError(f"伴随数据无效行过多（跳过 {invalid} 行），请核对原档")
-                    mark("export")
-                    _export(db, directory, state, current, before_publish, mark)
-                side = [0, 0, 0] if state.get("rebuild") else state["side"]
-                return dict(visitor_generation=token, visitors_sealed=final, visitor_count=count,
-                            visitor_pending=bool(again), visitor_incomplete=bool((not allowed_invalid) or
-                                (not again and any(state["sources"].get(n, [0, 0, 0]) != v for n, v in sources.items()))),
-                            visitor_sources=state["sources"],
-                            invalid_rows=invalid,
-                            milestone_count=state.get("milestone_count", 0) if side[1] else 0,
-                            milestone_length=side[1], milestone_stamp=side, visitor_stamp=state.get("published"))
+                        again = _advance(db, directory, state, anchor, room, final, sources)
+                        if not current():
+                            raise ValueError("写者已切换")
+                        if not raw or json.dumps(state) != raw[0]:
+                            _save(db, state)
+                        mark("commit")
+                    if again and (not single or final):
+                        continue
+                    if not again and state.get("rebuild"):
+                        tmp = _side_path(directory, state)
+                        dest = directory / MILESTONES
+                        if not current() or stamp(dest) != state["old_side"]:
+                            raise ValueError("副档已换代")
+                        if not tmp.exists():
+                            tmp.touch(exist_ok=False)
+                        if before_publish:
+                            before_publish()
+                        os.replace(tmp, dest)
+                        state.pop("rebuild")
+                        state.pop("old_side")
+                        state["side"] = stamp(dest)
+                        mark("milestone")
+                        with db:
+                            _save(db, state)
+                            mark("milestone_commit")
+                    count = state["visitor_count"]
+                    invalid = int(state.get("invalid_rows") or 0)
+                    valid = int(state.get("valid_rows") or 0)
+                    allowed_invalid = invalid_rows_allowed(invalid, valid)
+                    if final:
+                        if not allowed_invalid:
+                            raise ValueError(f"伴随数据无效行过多（跳过 {invalid} 行），请核对原档")
+                        mark("export")
+                        _export(db, directory, state, current, before_publish, mark)
+                    side = [0, 0, 0] if state.get("rebuild") else state["side"]
+                    return dict(visitor_generation=token, visitors_sealed=final, visitor_count=count,
+                                visitor_pending=bool(again), visitor_incomplete=bool((not allowed_invalid) or
+                                    (not again and any(state["sources"].get(n, [0, 0, 0]) != v for n, v in sources.items()))),
+                                visitor_sources=state["sources"],
+                                invalid_rows=invalid,
+                                milestone_count=state.get("milestone_count", 0) if side[1] else 0,
+                                milestone_length=side[1], milestone_stamp=side, visitor_stamp=state.get("published"))
     except BaseException:
         if reusable:
             workbook.close()
-        else:
-            db.close()
+        elif owned_db is not None:
+            owned_db.close()
         raise
     finally:
         if final and reusable:
             workbook.close()
-        elif not reusable:
-            db.close()
+        elif not reusable and owned_db is not None:
+            owned_db.close()

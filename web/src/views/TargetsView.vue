@@ -15,7 +15,9 @@ import { canControl, connection, refreshNow, usePageLoader } from '../poller'
 import { ops } from '../operations'
 import { useMobile } from '../mobile'
 import AddTargetsDialog from '../components/AddTargetsDialog.vue'
+import CompanionItemsDialog from '../components/CompanionItemsDialog.vue'
 import CompanionSettingsDialog from '../components/CompanionSettingsDialog.vue'
+import type { CompanionItems } from '../api/companion'
 import SessionPostingDialog from '../components/SessionPostingDialog.vue'
 import OriginStreamSettings from '../components/OriginStreamSettings.vue'
 import { onLocalConsole } from '../api/segmentUploads'
@@ -36,6 +38,8 @@ const defaultQuality = ref<CaptureQuality>('720p')
 const savingDefaultQuality = ref(false)
 const addOpen = ref(false)
 const companionSettingsOpen = ref(false)
+const companionItemsOpen = ref(false)
+const companionItemsTarget = ref<Target | null>(null)
 const credentialOverride = ref<'unconfigured' | 'valid' | 'invalid' | null>(null)
 const companionCredentialState = computed<'unconfigured' | 'valid' | 'invalid'>(
   () => credentialOverride.value ?? connection.system?.companion_credential_state ?? 'unconfigured',
@@ -265,13 +269,25 @@ function confirmRebind(interruptCurrent: boolean) {
   submitBoundVm(target, nextVm, interruptCurrent)
 }
 
+function openCompanionItems(t: Target) {
+  companionItemsTarget.value = t
+  companionItemsOpen.value = true
+}
+
+function saveCompanionItems(payload: { target: Target; override: CompanionItems | null }) {
+  const { target, override } = payload
+  const desc = override ? '自定义伴随采集项' : '恢复伴随采集项跟随全局'
+  ops.start('update', target.id, `${desc}：${name(target)}`, (key) => api.setCompanionItems(target.id, override, key))
+}
+
 function toggleCompanion(t: Target) {
   const next = !t.companion_enabled
   ops.start('update', t.id, `${next ? '开启' : '关闭'}伴随采集：${name(t)}`, (key) => api.setCompanionEnabled(t.id, next, key))
-  if (next && companionCredentialState.value !== 'valid') {
+  const needsLogin = t.companion_needs_login !== false
+  if (next && needsLogin && companionCredentialState.value !== 'valid') {
     const tip = onLocalConsole()
-      ? '已保存伴随采集开关；当前网页采集凭据未就绪，请点击右上角“伴随与合场设置”配置并核验凭据'
-      : '已保存伴随采集开关；当前网页采集凭据未就绪，请在录制机本机 http://127.0.0.1:8000 配置凭据'
+      ? '已保存伴随采集开关；当前网页采集凭据未就绪，礼物与千钻榜将暂走纯游客降级保底，可点击右上角“伴随与合场设置”配置凭据'
+      : '已保存伴随采集开关；当前网页采集凭据未就绪，礼物与千钻榜将暂走纯游客降级保底，可在录制机本机配置凭据'
     ElMessage.warning(tip)
   }
   return false
@@ -430,15 +446,23 @@ async function remove(t: Target) {
           </el-tooltip>
         </template>
       </el-table-column>
-      <el-table-column label="伴随采集" width="84">
+      <el-table-column label="伴随采集" width="142">
         <template #default="{ row }">
-          <el-switch
-            :model-value="Boolean(row.companion_enabled)"
-            :loading="ops.busy(row.id, 'update')"
-            :disabled="!canControl"
-            aria-label="伴随采集"
-            :before-change="() => toggleCompanion(row)"
-          />
+          <div class="companion-cell">
+            <el-switch
+              :model-value="Boolean(row.companion_enabled)"
+              :loading="ops.busy(row.id, 'update')"
+              :disabled="!canControl"
+              aria-label="伴随采集"
+              :before-change="() => toggleCompanion(row)"
+            />
+            <el-button size="small" link type="primary" @click="openCompanionItems(row)">
+              {{ row.companion_items_override ? '自定义' : '采集项' }}
+            </el-button>
+          </div>
+          <div v-if="row.companion_enabled && row.companion_needs_login === false" class="muted companion-sub">
+            纯游客免登录
+          </div>
         </template>
       </el-table-column>
       <el-table-column label="原始流录制" min-width="207">
@@ -503,6 +527,13 @@ async function remove(t: Target) {
     <el-pagination v-model:current-page="page" v-model:page-size="size" :total="total" :page-sizes="PAGE_SIZES" layout="total, sizes, prev, pager, next" small />
     <p class="muted">“停止本场”在存在本场录制意图且主播在播／状态未确认、存在活跃或重试任务，或原始流／伴随尚未结束时可用；彻底下播且三路结束后自动置灰。</p>
     <AddTargetsDialog v-model="addOpen" />
+    <CompanionItemsDialog
+      v-model="companionItemsOpen"
+      :target="companionItemsTarget"
+      :writable="canControl"
+      :busy="Boolean(companionItemsTarget && ops.busy(companionItemsTarget.id, 'update'))"
+      @save="saveCompanionItems"
+    />
     <CompanionSettingsDialog
       v-model="companionSettingsOpen"
       @updated="(status) => { credentialOverride = status.state; void refreshNow() }"
@@ -543,5 +574,15 @@ async function remove(t: Target) {
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
+}
+.companion-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.companion-sub {
+  font-size: 11px;
+  line-height: 1.3;
+  margin-top: 2px;
 }
 </style>

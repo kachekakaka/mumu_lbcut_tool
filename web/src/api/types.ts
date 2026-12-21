@@ -1,5 +1,7 @@
 // 字段与枚举以后端方案第 6 节为唯一契约；状态类字段保持 string，未知值由界面原样显示。
 
+import type { CompanionItems } from './companion'
+
 export interface Page<T> {
   items: T[]
   total: number
@@ -110,6 +112,9 @@ export interface Target {
   effective_simulator_quality?: CaptureQuality
   companion_enabled?: boolean
   companion_state?: string | null
+  companion_items_override?: CompanionItems | null
+  effective_companion_items?: CompanionItems
+  companion_needs_login?: boolean
   origin_stream_enabled?: boolean
   origin_stream_min_tier?: number
   origin_stream_max_tier?: number
@@ -403,6 +408,8 @@ export interface TaskOriginDetail extends TaskOriginSummary {
 
 export interface TaskCompanionDetail extends TaskCompanionSummary {
   enabled: boolean
+  channel_mode?: string | null
+  effective_items?: CompanionItems | null
 }
 
 export interface SessionTaskDetail extends SessionTask {

@@ -30,6 +30,20 @@ usePageLoader(async () => {
 const counts = computed(() => overview.value?.instance_counts ?? {})
 const visibleInstances = computed(() => visibleOverviewInstances(instances.value))
 const disabledCount = computed(() => disabledInstanceCount(instances.value))
+const hasDegradedCredentialAlert = computed(() =>
+  (overview.value?.alerts?.items ?? []).some((a) => a.type === 'companion_credential_invalid'),
+)
+const showCredentialBanner = computed(
+  () => overview.value?.companion_credential_state === 'invalid' || hasDegradedCredentialAlert.value,
+)
+const credentialBannerType = computed<'error' | 'warning'>(() =>
+  overview.value?.companion_credential_state === 'invalid' ? 'error' : 'warning',
+)
+const credentialBannerTitle = computed(() =>
+  overview.value?.companion_credential_state === 'invalid'
+    ? '抖音网页采集凭据已失效，需登录的礼物与千钻榜已暂停，其余项目已自动降级纯游客采集（视频录制与自动投稿不受影响）'
+    : '本机尚未配置抖音网页采集凭据，开启礼物或千钻榜的场次当前处于纯游客降级采集中（视频录制与自动投稿不受影响）',
+)
 
 function objectName(a: Alert): string {
   if (a.object_type === 'companion') return a.nickname ? `网页采集账号 · ${a.nickname}` : '网页采集凭据'
@@ -68,16 +82,16 @@ function open(a: Alert) {
 <template>
   <div>
     <el-alert
-      v-if="overview?.companion_credential_state === 'invalid'"
-      type="error"
+      v-if="showCredentialBanner"
+      :type="credentialBannerType"
       :closable="false"
       show-icon
-      title="抖音网页采集凭据已失效，伴随采集已暂停重试（视频录制与自动投稿不受影响）"
+      :title="credentialBannerTitle"
     >
       <el-button v-if="onLocalConsole()" size="small" type="primary" @click="companionSettingsOpen = true">
-        更新网页采集凭据
+        {{ overview?.companion_credential_state === 'invalid' ? '更新网页采集凭据' : '配置网页采集凭据' }}
       </el-button>
-      <span v-else class="muted">请在录制机本机 http://127.0.0.1:8000 更新凭据</span>
+      <span v-else class="muted">请在录制机本机 http://127.0.0.1:8000 配置或更新凭据</span>
     </el-alert>
     <div class="cards">
       <el-card shadow="never"><div class="metric-label">正在录制</div><div class="metric">{{ overview?.recording_count ?? '—' }}</div></el-card>

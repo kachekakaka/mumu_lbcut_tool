@@ -117,9 +117,10 @@ def check_gaps(info, meta):
                 pauses.append((start, end))
             warnings.append("伴随曾手动停采后恢复" if reason == "manual_resumed" else "伴随曾因主控重启中断")
         else:
-            require(reason in ("ws_disconnected", "ws_reconnected", "network_error", "http_error", "rate_limited",
-                               "credential_invalid", "session_ended_during_gap", "thousand_failed",
-                               "audience34_failed", "summary_failed")
+            require(reason in ("ws_disconnected", "ws_reconnected", "ws_mode_switched", "network_error", "http_error",
+                               "rate_limited", "credential_invalid", "credential_degraded",
+                               "session_ended_during_gap", "thousand_failed", "audience34_failed",
+                               "audience30_failed", "summary_failed")
                     and type(gap.get("recovered")) is bool and (end is not None or not gap["recovered"]),
                     "伴随缺口原因或恢复记录异常")
             disconnected |= not gap["recovered"] and (end is None or end >= info["ended"])
@@ -127,6 +128,8 @@ def check_gaps(info, meta):
                 seconds.append(end - start)
             if reason == "credential_invalid":
                 warnings.append("伴随采集凭据曾失效")
+            elif reason == "credential_degraded":
+                warnings.append("伴随采集凭据曾缺失或失效，期间已自动降级纯游客采集（可能缺礼物／千钻榜）")
     count = sum(g["reason"] not in ("manual_resumed", "host_restart", "session_reopened") for g in gaps)
     if count:
         duration = f"，已知累计 {sum(seconds):.3f} 秒，最长 {max(seconds):.3f} 秒" if seconds else ""

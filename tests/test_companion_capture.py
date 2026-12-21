@@ -27,7 +27,7 @@ from src.companion.archive_writer import (
     THOUSAND_HISTORY_FILE,
     THOUSAND_LATEST_FILE,
 )
-from src.companion.config import CompanionConfig, save_companion_config
+from src.companion.config import CompanionConfig, CompanionItems, save_companion_config
 from src.companion.credentials import CredentialStore
 from src.companion.manager import CompanionManager
 from src.companion.parser import parse_audience34_rank, parse_thousand_rank, rank_entries_changed
@@ -313,6 +313,9 @@ class SyntheticTransport:
         self.ws_hold_open: bool = True
         self.sockets: list[FakeWebSocket] = []
 
+    def fetch_guest_ttwid(self) -> str:
+        return "guest-ttwid-synthetic"
+
     async def http_get(self, request: PreparedRequest, *, timeout: float = 10.0) -> HttpResponse:
         self.http_calls.append(request)
         if self.http_handler is not None:
@@ -346,6 +349,7 @@ def _capture_env(tmp_path):
     runtime = SimpleNamespace(store=store, config=ServerConfig(data_dir=tmp_path, output_dir=tmp_path/"录像"))
     manager = CompanionManager(runtime, transport=tx, sign_ws=lambda *_: "test")
     manager.gate.min_interval_provider = lambda: 0
+    manager.guest_gate.min_interval_sec = 0.0
     _set_account(manager, "777001")
     return manager, target, tx
 
@@ -493,6 +497,8 @@ def test_handoff_respects_cooldown_and_leaves_other_room_queued(tmp_path, new_ke
         try:
             mgr.gate.monotonic = lambda: now[0]
             mgr.gate._sleep = wait
+            mgr.guest_gate.monotonic = lambda: now[0]
+            mgr.guest_gate._sleep = wait
             await mgr.sync_once()
             old = next(iter(mgr._runners.values()))
             await _until(lambda: tx.sockets and tx.sockets[0].sent and old.writer.audience34_changes
@@ -824,6 +830,17 @@ def test_no_credential_or_valid_data_keeps_ledger_without_creating_directory(tmp
         try:
             if video_first:
                 formal = archive.resolve_room_directory(store, root, "9001", "1200", "测试主播", STARTED, "room:1200")
+            # 仅启用需登录项且无凭据时（无可降级纯游客项），零请求且不建伴随目录。
+            save_companion_config(
+                manager.runtime.config.data_dir,
+                CompanionConfig(
+                    default_items=CompanionItems(
+                        chat=False, member=False, social=False, fansclub=False,
+                        rank_34=False, rank_30=False, like_visitors=False,
+                        gift=True, rank_thousand=True,
+                    )
+                ),
+            )
             manager.credentials.clear()
             manager.notify_credential_updated()
             await manager.sync_once()
@@ -975,6 +992,10 @@ def test_frame_diagnostics_exact_threshold_and_private_stage_times(tmp_path, mon
     from src.companion import archive_writer, manager as capture_manager
 
     mgr, _, tx = _capture_env(tmp_path)
+    save_companion_config(
+        mgr.runtime.config.data_dir,
+        CompanionConfig(default_items=CompanionItems(like_visitors=False)),
+    )
     try:
         runner = capture_manager._SessionRunner(mgr, next(iter(mgr._discover_active_targets().values())))
         ticks = [0]
@@ -1480,8 +1501,9 @@ def test_local_companion_api_security_yaml_import_external_ref_and_401_recovery(
             assert client.get("/api/local/companion/settings", headers={"Host": "192.168.1.5:8000"}).status_code == 403
             assert client.get("/api/local/companion/settings", headers={**LOCAL_HEADERS, "X-Forwarded-For": "127.0.0.1"}).status_code == 403
             assert client.get("/api/local/companion/settings", headers={**LOCAL_HEADERS, "Origin": "http://evil.local"}).status_code == 403
-            with TestClient(app, base_url="http://127.0.0.1:8000", client=("192.168.1.9", 50000)) as lan_client:
-                assert lan_client.get("/api/local/companion/settings", headers=LOCAL_HEADERS).status_code == 403
+            # 非本机回环来源拒绝（不重入 lifespan，避免同 app 重复启停清除主客户端唤醒监听）
+            lan_client = TestClient(app, base_url="http://127.0.0.1:8000", client=("192.168.1.9", 50000))
+            assert lan_client.get("/api/local/companion/settings", headers=LOCAL_HEADERS).status_code == 403
 
             # 2) 默认配置与未配置凭据状态
             res = client.get("/api/local/companion/settings", headers=LOCAL_HEADERS)

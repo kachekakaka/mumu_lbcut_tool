@@ -10,7 +10,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, model_validator
 from starlette.exceptions import HTTPException
 
-from src.orchestrator.companion_api import is_local_console_request
+from src.companion.config import DEFAULT_ITEMS
+from src.orchestrator.companion_api import CompanionItemsPayload, is_local_console_request
 from src.orchestrator.desktop import reveal_in_file_manager
 from src.orchestrator.emulator_config import (
     capture_presets_payload,
@@ -51,11 +52,13 @@ class Update(StrictModel):
     bound_vmindex: Annotated[int, Field(strict=True, ge=0)] | None = None
     interrupt_current: StrictBool = False
     simulator_quality_override: Literal["720p", "1080p"] | None = None
+    companion_items_override: CompanionItemsPayload | None = None
 
     @model_validator(mode="after")
     def at_least_one(self):
         has_bound = "bound_vmindex" in self.model_fields_set
         has_quality = "simulator_quality_override" in self.model_fields_set
+        has_comp_items = "companion_items_override" in self.model_fields_set
         if (
             self.auto_record is None
             and self.simulator_enabled is None
@@ -63,6 +66,7 @@ class Update(StrictModel):
             and self.priority is None
             and not has_bound
             and not has_quality
+            and not has_comp_items
         ):
             raise ValueError("至少提供一个待更新字段")
         return self
@@ -259,6 +263,9 @@ class TargetResponse(StrictModel):
     effective_simulator_quality: Literal["720p", "1080p"] = "720p"
     companion_enabled: bool = False
     companion_state: str | None = None
+    companion_items_override: dict[str, bool] | None = None
+    effective_companion_items: dict[str, bool] = Field(default_factory=lambda: DEFAULT_ITEMS.to_dict())
+    companion_needs_login: bool = True
     origin_stream_enabled: bool
     origin_stream_min_tier: int
     origin_stream_max_tier: int
@@ -512,6 +519,8 @@ class TaskOriginDetail(TaskOriginSummary):
 
 class TaskCompanionDetail(TaskCompanionSummary):
     enabled: bool
+    channel_mode: str | None = None
+    effective_items: dict[str, bool] | None = None
 
 
 class TaskDetailResponse(TaskResponse):
@@ -714,7 +723,6 @@ def install_api(app: FastAPI, runtime):
 
     @router.post("/tasks/origin-folder", response_model=OpenOriginFolderResponse)
     def open_origin_folder(body: OriginFolderRequest, request: Request):
-        from src.orchestrator.companion_api import is_local_console_request
         from src.orchestrator.task_queries import resolve_origin_folder
 
         parameters(request, Empty)
@@ -770,7 +778,11 @@ def install_api(app: FastAPI, runtime):
     def update(key: str, body: Update, request: Request, idempotency_key: str | None = Header(default=None)):
         parameters(request, Empty)
         raw = body.model_dump(include=body.model_fields_set)
-        payload = {k: v for k, v in raw.items() if k in ("bound_vmindex", "simulator_quality_override") or v is not None}
+        payload = {
+            k: v
+            for k, v in raw.items()
+            if k in ("bound_vmindex", "simulator_quality_override", "companion_items_override") or v is not None
+        }
         resp = submit("update", key, payload, idempotency_key)
         manager = getattr(app.state, "companion_manager", None)
         if manager is not None and ("companion_enabled" in payload or "auto_record" in payload):

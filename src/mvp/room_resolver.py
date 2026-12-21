@@ -73,6 +73,24 @@ def _room_params(web_rid: str) -> dict[str, object]:
                 web_rid=web_rid, room_id_str="")
 
 
+def register_guest_ttwid(timeout: int = 8) -> str:
+    """无状态注册并返回一个纯游客内存 ttwid（不持有长连接会话，不接触任何登录凭据）。"""
+    resp = requests.post(
+        TTWID_URL,
+        data=TTWID_BODY,
+        timeout=timeout,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Content-Type": "application/json; charset=utf-8",
+        },
+    )
+    resp.raise_for_status()
+    ttwid = resp.cookies.get("ttwid")
+    if not ttwid:
+        raise RuntimeError(f"游客 ttwid 注册未返回 Cookie（HTTP {resp.status_code}）")
+    return ttwid
+
+
 class RoomResolver:
     """从用户输入的 URL/短链/文本中提取 web_rid，并通过签名接口查询开播状态。
 
@@ -118,15 +136,8 @@ class RoomResolver:
             # 并发线程同时发现旧 ttwid 失效时只重新注册一次。
             if self._ttwid and self._ttwid != stale:
                 return self._ttwid
-            resp = requests.post(TTWID_URL, data=TTWID_BODY, timeout=self.timeout,
-                                 headers={"User-Agent": USER_AGENT,
-                                          "Content-Type": "application/json; charset=utf-8"})
-            resp.raise_for_status()
-            ttwid = resp.cookies.get("ttwid")
-            if not ttwid:
-                raise RuntimeError(f"游客 ttwid 注册未返回 Cookie（HTTP {resp.status_code}）")
-            self._ttwid = ttwid
-            return ttwid
+            self._ttwid = register_guest_ttwid(timeout=self.timeout)
+            return self._ttwid
 
     def _enter(self, web_rid: str, ttwid: str) -> requests.Response:
         query = urlencode(list(_room_params(web_rid).items()), quote_via=quote, safe="")

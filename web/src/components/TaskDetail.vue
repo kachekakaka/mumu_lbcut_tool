@@ -7,7 +7,7 @@ import { onLocalConsole } from '../api/segmentUploads'
 import type { SessionTaskDetail } from '../api/types'
 import { fmtDuration, fmtTime, shortId } from '../format'
 import {
-  companionStateLabel, companionStateType, jobStatusLabel, jobStatusType,
+  companionChannelModeLabel, companionStateLabel, companionStateType, jobStatusLabel, jobStatusType,
   ORIGIN_TIER_LABELS, originStateLabel, originStateType, originVolumeStateLabel, originVolumeStateType,
   reasonLabel, taskStatusLabel, taskStatusType,
 } from '../labels'
@@ -332,10 +332,27 @@ watch(actionTick, () => {
             </el-button>
           </div>
         </div>
+        <el-alert
+          v-if="detail.companion_detail.state === 'collecting_guest'"
+          type="warning"
+          show-icon
+          :closable="false"
+          style="margin-bottom: 10px"
+          title="当前处于纯游客降级采集中（暂缺需登录的礼物与千钻排行），请在本机「主播 → 伴随与凭据」配置或核验抖音网页凭据，恢复后将自动无感切回登录态。"
+        />
         <el-descriptions :column="2" size="small" border>
           <el-descriptions-item label="采集状态">
             <el-tag :type="companionStateType(detail.companion_detail.state)" size="small">
               {{ companionStateLabel(detail.companion_detail.state) }}
+            </el-tag>
+            <el-tag
+              v-if="companionChannelModeLabel(detail.companion_detail.channel_mode)"
+              :type="detail.companion_detail.channel_mode === 'guest_degraded' ? 'warning' : 'info'"
+              size="small"
+              effect="plain"
+              class="gap-left"
+            >
+              {{ companionChannelModeLabel(detail.companion_detail.channel_mode) }}
             </el-tag>
             <span v-if="!detail.companion_detail.enabled" class="muted gap-left">（主播开关已关闭）</span>
           </el-descriptions-item>

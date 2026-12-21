@@ -12,7 +12,11 @@ from fastapi import APIRouter, Body, Path as ApiPath
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from src.companion.config import CompanionConfig, load_companion_config, save_companion_config
+from src.companion.config import (
+    CompanionItems,
+    load_companion_config,
+    update_global_companion_config,
+)
 from src.companion.visitor_index import rebuild_index as rebuild_visitor_index
 from src.companion.credentials import (
     CredentialError,
@@ -42,12 +46,32 @@ class OriginSettingsPayload(_StrictDTO):
     max_tier: int = Field(strict=True, ge=1, le=5)
 
 
+class CompanionItemsPayload(_StrictDTO):
+    chat: bool = Field(strict=True)
+    member: bool = Field(strict=True)
+    gift: bool = Field(strict=True)
+    social: bool = Field(strict=True)
+    fansclub: bool = Field(strict=True)
+    rank_thousand: bool = Field(strict=True)
+    rank_34: bool = Field(strict=True)
+    rank_30: bool = Field(strict=True)
+    like_visitors: bool = Field(strict=True)
+
+    @model_validator(mode="after")
+    def _at_least_one_enabled(self) -> "CompanionItemsPayload":
+        if not any(self.model_dump().values()):
+            raise ValueError("至少保留一项伴随采集内容，如需完全停止请关闭伴随采集总开关")
+        return self
+
+
 class CompanionSettingsPayload(_StrictDTO):
     thousand_interval_sec: int = Field(strict=True, ge=15, le=3600)
     audience34_interval_sec: int = Field(strict=True, ge=30, le=3600)
+    audience30_interval_sec: int = Field(default=30, strict=True, ge=10, le=3600)
     http_min_interval_sec: float = Field(ge=0.5, le=60.0)
     merge_grace_sec: int = Field(strict=True, ge=0, le=3600)
     save_raw_archive: bool = Field(default=True, strict=True)
+    default_items: CompanionItemsPayload | None = None
 
 
 class VisitorIndexRebuildPayload(_StrictDTO):
@@ -154,15 +178,19 @@ def install_companion_api(app, config, manager):
 
     @router.put("/settings")
     async def put_settings(body: CompanionSettingsPayload):
-        updated = CompanionConfig(
+        items = CompanionItems(**body.default_items.model_dump()) if body.default_items is not None else None
+        await asyncio.to_thread(
+            update_global_companion_config,
+            config.data_dir,
             thousand_interval_sec=body.thousand_interval_sec,
             audience34_interval_sec=body.audience34_interval_sec,
+            audience30_interval_sec=body.audience30_interval_sec,
             http_min_interval_sec=float(body.http_min_interval_sec),
             merge_grace_sec=body.merge_grace_sec,
             save_raw_archive=body.save_raw_archive,
+            default_items=items,
         )
-        await asyncio.to_thread(save_companion_config, config.data_dir, updated)
-        manager.wake()
+        manager.notify_config_updated()
         return await asyncio.to_thread(_settings_view)
 
     @router.post("/credential")

@@ -2,8 +2,13 @@
 import { computed, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
+  COMPANION_ITEM_META,
+  cloneCompanionItems,
   companionApi,
+  companionItemsAnyEnabled,
+  companionItemsNeedLogin,
   type CompanionCredentialStatus,
+  type CompanionItems,
   type CompanionSettingsResponse,
 } from '../api/companion'
 import { onLocalConsole } from '../api/segmentUploads'
@@ -31,9 +36,18 @@ const credential = ref<CompanionCredentialStatus>({
 
 const thousandIntervalSec = ref<number>(60)
 const audience34IntervalSec = ref<number>(120)
+const audience30IntervalSec = ref<number>(30)
 const httpMinIntervalSec = ref<number>(1.5)
 const mergeGraceSec = ref<number>(300)
 const saveRawArchive = ref<boolean>(true)
+const defaultItems = ref<CompanionItems>(cloneCompanionItems())
+
+const chatMeta = COMPANION_ITEM_META.filter((i) => i.group === 'chat')
+const rankMeta = COMPANION_ITEM_META.filter((i) => i.group === 'rank')
+const visitorMeta = COMPANION_ITEM_META.filter((i) => i.group === 'visitor')
+
+const anyItemEnabled = computed(() => companionItemsAnyEnabled(defaultItems.value))
+const defaultNeedsLogin = computed(() => companionItemsNeedLogin(defaultItems.value))
 
 const credMode = ref<'inline' | 'import_yaml' | 'external_yaml'>('inline')
 const cookieInput = ref('')
@@ -60,9 +74,11 @@ const graceHint = computed(() => {
 function applyResponse(res: CompanionSettingsResponse) {
   thousandIntervalSec.value = res.thousand_interval_sec
   audience34IntervalSec.value = res.audience34_interval_sec
+  audience30IntervalSec.value = res.audience30_interval_sec ?? 30
   httpMinIntervalSec.value = res.http_min_interval_sec
   mergeGraceSec.value = res.merge_grace_sec
   saveRawArchive.value = res.save_raw_archive ?? true
+  defaultItems.value = cloneCompanionItems(res.default_items)
   credential.value = res.credential
 }
 
@@ -81,18 +97,24 @@ async function load(preserveError = false) {
 }
 
 async function saveConfig() {
+  if (!anyItemEnabled.value) {
+    error.value = '至少保留一项全局默认采集内容，如需完全停止请关闭各主播的伴随总开关'
+    return
+  }
   savingSettings.value = true
   error.value = ''
   try {
     const res = await companionApi.saveSettings({
       thousand_interval_sec: Number(thousandIntervalSec.value),
       audience34_interval_sec: Number(audience34IntervalSec.value),
+      audience30_interval_sec: Number(audience30IntervalSec.value),
       http_min_interval_sec: Number(httpMinIntervalSec.value),
       merge_grace_sec: Number(mergeGraceSec.value),
       save_raw_archive: Boolean(saveRawArchive.value),
+      default_items: cloneCompanionItems(defaultItems.value),
     })
     applyResponse(res)
-    ElMessage.success('已保存伴随采集与合场参数')
+    ElMessage.success('已保存伴随采集与合场参数（在播场次将立即生效）')
   } catch (err) {
     error.value = err instanceof Error ? err.message : '保存参数失败'
   } finally {
@@ -173,7 +195,7 @@ watch(
 </script>
 
 <template>
-  <el-dialog v-model="model" title="伴随采集与合场设置（本机）" width="min(680px, 96vw)">
+  <el-dialog v-model="model" title="伴随采集与合场设置（本机）" width="min(740px, 96vw)">
     <el-alert
       v-if="!isLocal"
       type="warning"
@@ -255,8 +277,7 @@ watch(
           />
         </el-form-item>
         <p class="muted">
-          凭据仅保存在录制机本机工作目录，绝不向前端或局域网回传明文；不修改模拟器抖音无登录基线。若同机同时运行
-          douyin_live_lab，请勿共用同一账号，建议错开运行或使用独立/备用账号。
+          凭据仅保存在录制机本机工作目录且不回传前端，切勿与 douyin_live_lab 共用同一登录号同时采集相同房间。仅「礼物与千钻里程碑」及「千钻排行」需要登录凭据；34 榜单、30 在线榜与其余互动始终可走纯游客通道，凭据缺失或失效时会自动降级纯游客保底续采。
         </p>
         <el-button
           native-type="submit"
@@ -269,8 +290,53 @@ watch(
         </el-button>
       </el-form>
 
-      <h3>榜单采集周期与自然下播合场静默等待</h3>
+      <h3>全局默认采集项（单主播可在主播页单独覆盖）</h3>
       <el-form label-position="top" @submit.prevent="saveConfig">
+        <div class="items-mode-bar">
+          <el-tag :type="defaultNeedsLogin ? 'warning' : 'success'" size="small">
+            {{ defaultNeedsLogin ? '需登录凭据（缺凭据时自动降级纯游客保底）' : '纯游客免登录模式（零 Cookie 依赖、零凭据告警）' }}
+          </el-tag>
+          <span v-if="!anyItemEnabled" class="warn-text">至少保留一项采集内容</span>
+        </div>
+
+        <div class="item-group">
+          <div class="item-group-title">公屏互动（写入 messages.jsonl）</div>
+          <div class="item-checks">
+            <el-tooltip v-for="item in chatMeta" :key="item.key" :content="item.hint" placement="top">
+              <el-checkbox v-model="defaultItems[item.key]">
+                {{ item.label }}
+                <el-tag v-if="item.needsLogin" size="small" type="warning" effect="plain" class="login-pill">需登录</el-tag>
+              </el-checkbox>
+            </el-tooltip>
+          </div>
+        </div>
+
+        <div class="item-group">
+          <div class="item-group-title">HTTP 榜单（按去重人员集合变化留快照）</div>
+          <div class="item-checks">
+            <el-tooltip v-for="item in rankMeta" :key="item.key" :content="item.hint" placement="top">
+              <el-checkbox v-model="defaultItems[item.key]">
+                {{ item.label }}
+                <el-tag v-if="item.needsLogin" size="small" type="warning" effect="plain" class="login-pill">需登录</el-tag>
+                <el-tag v-else size="small" type="success" effect="plain" class="login-pill">纯游客</el-tag>
+              </el-checkbox>
+            </el-tooltip>
+          </div>
+        </div>
+
+        <div class="item-group">
+          <div class="item-group-title">观众档案补充</div>
+          <div class="item-checks">
+            <el-tooltip v-for="item in visitorMeta" :key="item.key" :content="item.hint" placement="top">
+              <el-checkbox v-model="defaultItems[item.key]">
+                {{ item.label }}
+                <el-tag size="small" type="info" effect="plain" class="login-pill">不写公屏</el-tag>
+              </el-checkbox>
+            </el-tooltip>
+          </div>
+        </div>
+
+        <h3>榜单采集周期与自然下播合场静默等待</h3>
         <div class="cards">
           <el-form-item label="千钻排行周期（秒，15～3600）">
             <el-input-number v-model="thousandIntervalSec" :min="15" :max="3600" :step="15" :precision="0" />
@@ -278,7 +344,10 @@ watch(
           <el-form-item label="34 榜单周期（秒，30～3600）">
             <el-input-number v-model="audience34IntervalSec" :min="30" :max="3600" :step="30" :precision="0" />
           </el-form-item>
-          <el-form-item label="单账号最小间隔（秒，0.5～60）">
+          <el-form-item label="30 在线榜周期（秒，10～3600，纯游客）">
+            <el-input-number v-model="audience30IntervalSec" :min="10" :max="3600" :step="10" :precision="0" />
+          </el-form-item>
+          <el-form-item label="登录账号最小间隔（秒，0.5～60）">
             <el-input-number v-model="httpMinIntervalSec" :min="0.5" :max="60" :step="0.5" :precision="1" />
           </el-form-item>
           <el-form-item label="自然下播合场等待（秒，0～3600）">
@@ -290,12 +359,40 @@ watch(
           <el-switch v-model="saveRawArchive" active-text="留存压缩原始报文（用于后续补提点赞或新字段）" />
         </el-form-item>
         <p class="muted">
-          仅留存下行 WebSocket 原始帧与上榜人员变化时的榜单 HTTP 响应体，按轮次编号只读压缩，绝不保存任何 Cookie、请求头或签名地址。
+          仅留存实际收到的下行 WebSocket 原始帧与上榜人员变化时的榜单 HTTP 响应体，按轮次编号只读压缩，绝不保存任何 Cookie、请求头或签名地址。
         </p>
-        <el-button native-type="submit" type="primary" size="small" :loading="savingSettings">
+        <el-button native-type="submit" type="primary" size="small" :loading="savingSettings" :disabled="!anyItemEnabled">
           保存参数
         </el-button>
       </el-form>
     </div>
   </el-dialog>
 </template>
+
+<style scoped>
+.items-mode-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.item-group {
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 6px;
+}
+.item-group-title {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  margin-bottom: 6px;
+}
+.item-checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+}
+.login-pill {
+  margin-left: 4px;
+}
+</style>

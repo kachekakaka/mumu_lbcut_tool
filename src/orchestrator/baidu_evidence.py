@@ -247,8 +247,8 @@ def _capture(info, meta):
     if manual or credential:
         when = datetime.fromtimestamp(end, timezone(timedelta(hours=8))).strftime("%m-%d %H:%M:%S")
         warnings.append(("仅停伴随" if manual else "伴随凭据失效") + f"，采集截至 {when}（北京时间）")
-    elif row["last_error_code"] == "credential_invalid":
-        warnings.append("伴随采集凭据曾失效，可能缺部分互动")
+    elif row["last_error_code"] in ("credential_invalid", "credential_unconfigured"):
+        warnings.append("伴随采集凭据曾缺失或失效，可能缺部分需登录互动或千钻榜")
     elif row["last_error_code"] in ("network_error", "http_error", "ws_disconnected", "rate_limited") and not warnings:
         warnings.append("伴随收尾有网络异常，可能缺部分互动")
     invalid_rows = meta.get("invalid_rows")
@@ -261,15 +261,17 @@ def _rank_warnings(meta, warnings):
     health = meta.get("rank_health")
     if not isinstance(health, dict):
         return False
-    for rank, title in (("thousand", "千钻榜"), ("audience34", "34 榜")):
+    for rank, title, optional in (("thousand", "千钻榜", False), ("audience34", "34 榜", False), ("audience30", "30 榜", True)):
         entry = health.get(rank)
+        if entry is None and optional:
+            continue
         if not isinstance(entry, dict) or "pending" in entry:
             return False
         failures, code = entry.get("failures", 0), entry.get("error")
         if type(failures) is not int or failures < 0:
             return False
         if code:
-            if code not in ("network_error", "http_error", "rate_limited", rank + "_timeout", rank + "_parse_failed"):
+            if code not in ("network_error", "http_error", "rate_limited", "guest_ttwid_failed", rank + "_timeout", rank + "_parse_failed"):
                 return False
             if not failures or not positive(entry.get("at")) or entry["at"] > meta["ended_at"]:
                 return False

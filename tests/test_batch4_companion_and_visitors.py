@@ -189,6 +189,9 @@ def test_companion_raw_archive_immutable_parts_no_credentials_and_switch(tmp_pat
         ws_round = [0]
 
         class FakeTransport:
+            def fetch_guest_ttwid(self) -> str:
+                return "guest-ttwid-synthetic"
+
             async def http_get(self, request: PreparedRequest, *, timeout: float = 10.0) -> HttpResponse:
                 if "/webcast/im/fetch/" in request.url:
                     return HttpResponse(200, {}, im_body)
