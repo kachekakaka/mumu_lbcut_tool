@@ -25,7 +25,7 @@ CONNECT_BUDGET_SEC = 20
 SETTINGS_BUDGET_SEC = 45
 PRESET_TIMEOUT_SEC = 12.0
 
-# MuMu 录播统一基础预设：外放静音、防降帧、60 帧、性能优先、DX 稳定、900×1600 竖屏(phone.3)与窗口防呆。
+# MuMu 录播统一基础预设：外放静音、防降帧、60 帧、性能优先、DX 稳定、900×1600 竖屏(custom 900×1600@320，避免 phone.N 随显示器分辨率漂移)与窗口防呆。
 _MUTE_SETTINGS: tuple[tuple[str, str], ...] = (
     ("system_volume_close", "true"),
 )
@@ -37,7 +37,10 @@ _PERF_SETTINGS: tuple[tuple[str, str], ...] = (
 )
 _DISPLAY_WINDOW_SETTINGS: tuple[tuple[str, str], ...] = (
     ("renderer_mode", "dx"),
-    ("resolution_mode", "phone.3"),
+    ("resolution_width.custom", "900"),
+    ("resolution_height.custom", "1600"),
+    ("resolution_dpi.custom", "320"),
+    ("resolution_mode", "custom"),
     ("window_auto_rotate", "false"),
     ("window_size_fixed", "false"),
     ("window_save_rect", "true"),
