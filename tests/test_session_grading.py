@@ -273,7 +273,7 @@ def test_nine_of_ten_manual_choice_restart(delivery,valid_media):
         row=ledger.row("SELECT * FROM deliveries")
         manifest=yaml.safe_load(Path(row["manifest_path"]).read_bytes())
         assert [Path(i["path"]).stem for i in manifest["assets"]["videos"]]==[f"{n:03d}" for n in body["selected"]]
-        assert len(ledger.rows("SELECT * FROM delivery_segments"))==9
+        assert len(ledger.rows("SELECT * FROM delivery_assets"))==9
 
 
 @pytest.mark.parametrize("change",["仅保留","停投","换文件","旧页面","迟到冲突","普通提示"])

@@ -164,8 +164,12 @@ class Runtime:
     def system(self):
         from src.companion.credentials import CredentialStore
         cred_state = CredentialStore(self.config.data_dir).public_status()["state"]
+        raw_mode = getattr(self.scheduler, "mumu_mode", None) if self.scheduler else None
+        raw_detail = getattr(self.scheduler, "mumu_status_detail", None) if self.scheduler else None
         return dict(scheduler_running=self.state == "running" and bool(self.thread and self.thread.is_alive()),
                     discovered_instance_count=self.scheduler.discovered_instance_count if self.scheduler else None,
+                    mumu_mode=raw_mode if isinstance(raw_mode, str) else "ready",
+                    mumu_status_detail=raw_detail if isinstance(raw_detail, str) else "",
                     service_state=self.state, last_tick_at=self.last_tick_at, server_time=time.time(),
                     upload_retry_available=self.config.retry_upload is not None,
                     companion_credential_state=cred_state,

@@ -214,6 +214,8 @@ class Scheduler:
         self._next_scan = 0.0
         self._refresh_future, self._refresh_started = None, 0.0
         self.discovered_instance_count: int | None = None
+        self.mumu_mode: str = "ready"
+        self.mumu_status_detail: str = ""
         self._next_refresh = 0.0
         self._force_refresh = False
         self._boots = {}
@@ -735,9 +737,14 @@ class Scheduler:
                         message=('主播在播，但身份标识未齐，等待重新查询后开录' if admission == 'target_identity_incomplete'
                                  else '身份信息已过期，等待重新查询后开录'), now=self.clock())
                     return
-                if not self.store._has_any_channel(db, t["id"]):
+                sim_on, origin_on, comp_on = self.store._channel_flags(db, t["id"], t)
+                if not (sim_on or origin_on or comp_on):
                     self.store.complete_command(command_id, error_code="no_capture_channel_enabled",
                         message="请至少开启模拟器录制、原始流录制或伴随采集中的一项后再开录", now=self.clock())
+                    return
+                if self.is_bypass_only() and not (origin_on or comp_on):
+                    self.store.complete_command(command_id, error_code="mumu_not_installed",
+                        message="本机未安装 MuMu，请先开启原始流或伴随采集后再开录", now=self.clock())
                     return
                 db.execute("UPDATE targets SET record_session_key=session_key,suppressed_session=NULL,note=CASE WHEN note LIKE ? THEN NULL ELSE note END,attempts=0,retry_at=0,updated_at=?,control_revision=control_revision+1 WHERE id=?", (NEEDS_FIX + "%", self.clock(), t["id"]))
                 self.store._accept_recording(db, t["id"], self.clock(), origin_request=True)
@@ -747,7 +754,7 @@ class Scheduler:
                                (t["id"], job_id))
                 else:
                     job_id = None
-            if not active and t["simulator_enabled"]:
+            if not active and t["simulator_enabled"] and not self.is_bypass_only():
                 job_id = self.store.create_pending(t["id"], self.clock())
             self.store.complete_command(command_id, dict(target_id=t["id"], job_id=job_id,
                 outcome="queued" if job_id else "waiting"), now=self.clock())
@@ -793,12 +800,26 @@ class Scheduler:
         self._force_refresh = False
         self._next_refresh = self._refresh_started + self.scan_interval
 
+    def is_bypass_only(self) -> bool:
+        return self.mumu_mode == "bypass_only"
+
     def _instances(self):
         """收取实例刷新和自动开机结果，按需刷新掉线实例状态。"""
+        from .instance_pool import MumuNotInstalledError
         if self._refresh_future and self._refresh_future.done():
             first = self.discovered_instance_count is None
             try:
                 slots = self._refresh_future.result()
+            except MumuNotInstalledError as exc:
+                self.mumu_mode = "bypass_only"
+                self.mumu_status_detail = str(exc)
+                self.store.bypass_only = True
+                self.store.sync_instances([], self.clock() if first else self._refresh_started,
+                                          preset=self.preset if first else None, clear_booting=first,
+                                          skip_vms=self._shutdowns)
+                self.discovered_instance_count = 0
+                if first:
+                    logger.info("进入无模拟器运行态：%s", exc)
             except subprocess.TimeoutExpired:
                 if first:
                     self._next_refresh = self.clock() + INSTANCE_STARTUP_RETRY_SEC
@@ -808,6 +829,9 @@ class Scheduler:
                     raise
                 logger.exception("实例查询失败，保留原状态")
             else:
+                self.mumu_mode = "ready"
+                self.mumu_status_detail = ""
+                self.store.bypass_only = False
                 self.store.sync_instances(slots, self.clock() if first else self._refresh_started,
                                           preset=self.preset if first else None, clear_booting=first,
                                           skip_vms=self._shutdowns)
@@ -817,6 +841,8 @@ class Scheduler:
         self._collect_idle_shutdowns()
         self._collect_preset_inits()
         if self._shutdown or self.test_ended or self._refresh_future is not None:
+            return
+        if self.is_bypass_only() and not self._force_refresh:
             return
         due = self.clock() >= self._next_refresh
         if self.discovered_instance_count is not None:
@@ -892,7 +918,7 @@ class Scheduler:
 
     def _idle_shutdown(self):
         """在凌晨闲时窗口内，对连续空闲达阈值的已启用实例串行执行持锁关机。"""
-        if self.discovered_instance_count is None:
+        if self.discovered_instance_count is None or self.is_bypass_only():
             return
         now = self.clock()
         if now < self._next_idle_check:
@@ -991,6 +1017,7 @@ class Scheduler:
             if self._shutdown or self.test_ended or not target["enabled"]:
                 continue
             ready = (target["trusted_status"] == "live" and target["observed_status"] == "live"
+                     and not self.is_bypass_only()
                      and bool(target["simulator_enabled"])
                      and self._identity_reason(target) is None
                      and (target["auto_record"] or (target["record_session_key"] and target["record_session_key"] == target["session_key"]))

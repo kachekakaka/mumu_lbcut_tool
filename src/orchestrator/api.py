@@ -173,6 +173,11 @@ class SegmentGroups(Segments):
     include_segments: bool = True
 
 
+class OriginVolumesQuery(Timed):
+    target_id: str | None = Field(default=None, max_length=128)
+    state: Literal["preparing", "deferred_space", "retry_io", "published", "failed"] | None = None
+
+
 class TasksQuery(Timed):
     active: bool = True
     target_id: str | None = Field(default=None, max_length=128)
@@ -509,6 +514,24 @@ class OriginVolumeResponse(StrictModel):
     cleanup_warning: bool
 
 
+class OriginVolumeGroupResponse(StrictModel):
+    target_id: str
+    session_key: str
+    room_id: str | None
+    nickname: str | None
+    target_raw: str | None
+    started_at: float | None
+    updated_at: float
+    session_state: str
+    actual_label: str | None
+    actual_resolution: str | None
+    directory: str | None
+    volume_count: int
+    published_count: int
+    failed_count: int
+    volumes: list[OriginVolumeResponse]
+
+
 class TaskOriginDetail(TaskOriginSummary):
     target_min_tier: int
     target_max_tier: int
@@ -693,7 +716,13 @@ def install_api(app: FastAPI, runtime):
 
     @router.get("/overview")
     def overview(request: Request):
-        return query().overview(**parameters(request, Pagination))
+        data = query().overview(**parameters(request, Pagination))
+        scheduler = getattr(runtime, "scheduler", None)
+        raw_mode = getattr(scheduler, "mumu_mode", None) if scheduler is not None else None
+        raw_detail = getattr(scheduler, "mumu_status_detail", None) if scheduler is not None else None
+        data["mumu_mode"] = raw_mode if isinstance(raw_mode, str) else "ready"
+        data["mumu_status_detail"] = raw_detail if isinstance(raw_detail, str) else ""
+        return data
 
     def list_route(kind, model, response):
         def listing(request: Request):
@@ -705,6 +734,51 @@ def install_api(app: FastAPI, runtime):
     for kind, model, response in (("targets", Targets, TargetResponse), ("instances", Instances, InstanceResponse), ("jobs", Jobs, JobResponse), ("segments", Segments, SegmentResponse)):
         list_route(kind, model, response)
     list_route("segment-groups", SegmentGroups, SegmentGroupResponse)
+
+    @router.get("/origin-volumes", response_model=PageResponse[OriginVolumeGroupResponse])
+    def origin_volumes(request: Request):
+        params = parameters(request, OriginVolumesQuery)
+        limit, offset = params.pop("limit"), params.pop("offset")
+        return query().origin_volume_groups(params, limit=limit, offset=offset)
+
+    @router.post("/origin-volumes/{target_id}/{session_key}/{volume_index}/open-folder", response_model=OpenFolderResponse)
+    def open_origin_volume_folder(
+        target_id: Annotated[str, Path(pattern=r"^[0-9a-f]{32}$")],
+        session_key: Annotated[str, Path(min_length=1, max_length=200)],
+        volume_index: Annotated[int, Path(ge=1)],
+        request: Request,
+        body: Empty | None = Body(default=None),
+    ):
+        parameters(request, Empty)
+        if not is_local_console_request(request):
+            raise ControlError("local_only", "请在录制机打开 http://127.0.0.1:8000", 403)
+        if runtime.store is None:
+            raise ControlError("service_unavailable", "服务尚未就绪", 503)
+        row = runtime.store.row("""SELECT v.*, s.directory FROM origin_stream_volumes v
+            JOIN origin_stream_sessions s ON s.target_id=v.target_id AND s.session_key=v.session_key
+            WHERE v.target_id=? AND v.session_key=? AND v.volume_index=?""", (target_id, session_key, volume_index))
+        if not row:
+            raise ControlError("segment_not_found", "原始流分卷记录不存在", 404)
+        if not row["file_path"] or not row["recording_root"] or not row["directory"]:
+            raise ControlError("segment_file_not_ready", "原始流分卷文件尚不可用", 404)
+        root = FilePath(row["recording_root"])
+        directory = FilePath(row["directory"])
+        file_path = FilePath(row["file_path"])
+        expected = directory / "原始流" / f"{int(volume_index):03d}.mp4"
+        if not root.is_dir():
+            raise ControlError("folder_not_found", f"原录像根不可用：{root}", 404)
+        if (directory.parent.parent != root or file_path != expected
+                or not recording_archive.stable(root) or not recording_archive.stable(directory)
+                or not recording_archive.stable(file_path)):
+            raise ControlError("path_forbidden", "原始流分卷路径与场次登记不符", 403)
+        if not file_path.is_file():
+            raise ControlError("folder_not_found", f"原始流分卷文件不可用：{file_path}", 404)
+        try:
+            reveal_in_file_manager(file_path, is_file=True)
+        except Exception as exc:
+            logger.warning("拉起宿主机文件管理器失败: %s", exc, exc_info=True)
+            raise ControlError("desktop_open_failed", "无法启动录制机文件管理器，请查看服务日志", 500) from exc
+        return OpenFolderResponse(status="succeeded", file_path=str(file_path), folder_path=str(file_path.parent), revealed=True)
 
     @router.get("/tasks", response_model=PageResponse[TaskResponse])
     def tasks(request: Request):

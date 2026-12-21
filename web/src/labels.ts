@@ -180,6 +180,7 @@ export const STOP_JOB_OUTCOME: Record<string, string> = {
 
 export const ERROR_CODE: Record<string, string> = {
   no_capture_channel_enabled: '请至少开启一个录制或采集通道',
+  mumu_not_installed: '本机未安装 MuMu，请先开启原始流或伴随采集后再开录',
   bound_instance_not_found: '绑定的实例未发现',
   bound_instance_disabled: '绑定的实例未启用',
   bound_instance_reconcile: '绑定的实例待对账',
@@ -415,6 +416,13 @@ export const TERMINAL_JOB_STATUSES = new Set(['finished', 'finished_with_warning
 export const ORIGIN_ACTIVE_STATES = new Set(['queued', 'recording', 'finalizing'])
 export const COMPANION_TERMINAL_STATES = new Set(['idle', 'finished', 'stopped'])
 export const ORIGIN_TIER_LABELS = ['', '标清', '540P', '720P', '1080P', '原画']
+
+export const MEDIA_SOURCE_LABELS: Record<string, string> = {
+  simulator: '模拟器录像',
+  origin_stream: '原始流',
+  both: '都传（模拟器 + 原始流）',
+}
+export const mediaSourceLabel = (v: unknown) => pick(MEDIA_SOURCE_LABELS, v)
 
 export const taskStatusLabel = (v: unknown) => pick(TASK_OVERALL_STATUS, v)
 export const taskStatusType = (v: unknown) => tag(TASK_OVERALL_TAG, v)

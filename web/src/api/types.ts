@@ -13,6 +13,8 @@ export interface Page<T> {
 export interface SystemInfo {
   scheduler_running: boolean
   discovered_instance_count: number | null
+  mumu_mode?: 'ready' | 'bypass_only'
+  mumu_status_detail?: string
   service_state: string
   last_tick_at: number | null
   server_time: number
@@ -52,6 +54,8 @@ export interface Overview {
   today_finished_segments: number
   statistics_timezone: string
   generated_at: number
+  mumu_mode?: 'ready' | 'bypass_only'
+  mumu_status_detail?: string
   companion_credential_state?: 'unconfigured' | 'valid' | 'invalid'
   alerts: Page<Alert>
 }
@@ -396,6 +400,24 @@ export interface OriginVolume {
   error: Reason | null
   published_at: number | null
   cleanup_warning: boolean
+}
+
+export interface OriginVolumeGroup {
+  target_id: string
+  session_key: string
+  room_id: string | null
+  nickname: string | null
+  target_raw: string | null
+  started_at: number | null
+  updated_at: number
+  session_state: string
+  actual_label: string | null
+  actual_resolution: string | null
+  directory: string | null
+  volume_count: number
+  published_count: number
+  failed_count: number
+  volumes: OriginVolume[]
 }
 
 export interface TaskOriginDetail extends TaskOriginSummary {

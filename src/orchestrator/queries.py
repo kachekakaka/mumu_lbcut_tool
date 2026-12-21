@@ -546,6 +546,91 @@ class Queries:
                 return dict(items=items, total=total, limit=limit, offset=offset, generated_at=self.clock())
             return page(db, sql + where, values, order, convert, limit, offset, self.clock())
 
+    def origin_volume_groups(self, filters, limit=50, offset=0):
+        """按场次分页列出原始流分卷，供「切片」页「原始流分卷」页签只读展示与操作。"""
+        with self.store.read_snapshot() as db:
+            conds, values = [], []
+            if filters.get("target_id"):
+                conds.append("v.target_id=?")
+                values.append(filters["target_id"])
+            if filters.get("state"):
+                conds.append("v.state=?")
+                values.append(filters["state"])
+            if filters.get("from_time") is not None:
+                conds.append("COALESCE(v.published_at, s.started_at, s.updated_at)>=?")
+                values.append(filters["from_time"])
+            if filters.get("to_time") is not None:
+                conds.append("COALESCE(v.published_at, s.started_at, s.updated_at)<?")
+                values.append(filters["to_time"])
+            where = (" WHERE " + " AND ".join(conds)) if conds else ""
+            base = (
+                " FROM origin_stream_volumes v"
+                " JOIN origin_stream_sessions s ON s.target_id=v.target_id AND s.session_key=v.session_key"
+                " LEFT JOIN targets t ON t.id=v.target_id"
+                " LEFT JOIN recording_sessions rs ON rs.target_id=v.target_id AND rs.session_key=v.session_key"
+            )
+            total = db.execute(
+                f"SELECT COUNT(*) FROM (SELECT 1 {base}{where} GROUP BY v.target_id, v.session_key)",
+                values,
+            ).fetchone()[0]
+            group_rows = db.execute(
+                f"""SELECT v.target_id, v.session_key, s.room_id, s.state AS session_state,
+                    COALESCE(rs.started_at, s.started_at, s.updated_at) AS started_at,
+                    s.updated_at, s.actual_label, s.actual_resolution, s.directory,
+                    COALESCE(t.nickname, rs.nickname) AS nickname, t.raw AS target_raw,
+                    COUNT(*) AS volume_count,
+                    SUM(v.state='published' AND v.sources_cleaned=1 AND v.error_code IS NULL) AS published_count,
+                    SUM(v.state='failed') AS failed_count
+                    {base}{where}
+                    GROUP BY v.target_id, v.session_key
+                    ORDER BY COALESCE(rs.started_at, s.started_at, s.updated_at) DESC, v.session_key DESC
+                    LIMIT ? OFFSET ?""",
+                (*values, limit, offset),
+            ).fetchall()
+            from .task_queries import _volume_object
+
+            vols_by_session: dict[tuple[str, str], list[dict]] = {}
+            if group_rows:
+                pair_placeholders = ",".join("(?,?)" for _ in group_rows)
+                v_conds = [f"(v.target_id, v.session_key) IN (VALUES {pair_placeholders})"]
+                v_vals = [item for g in group_rows for item in (g["target_id"], g["session_key"])]
+                if filters.get("state"):
+                    v_conds.append("v.state=?")
+                    v_vals.append(filters["state"])
+                for v in db.execute(
+                    f"""SELECT v.* FROM origin_stream_volumes v
+                        WHERE {' AND '.join(v_conds)}
+                        ORDER BY v.target_id, v.session_key, v.volume_index""",
+                    v_vals,
+                ):
+                    vols_by_session.setdefault((v["target_id"], v["session_key"]), []).append(dict(v))
+            items = []
+            for g in group_rows:
+                volumes = []
+                for v in vols_by_session.get((g["target_id"], g["session_key"]), ()):
+                    vol_obj = _volume_object(v)
+                    if not vol_obj["actual_label"]:
+                        vol_obj["actual_label"] = g["actual_label"]
+                    volumes.append(vol_obj)
+                items.append(dict(
+                    target_id=g["target_id"],
+                    session_key=g["session_key"],
+                    room_id=g["room_id"],
+                    nickname=g["nickname"],
+                    target_raw=g["target_raw"],
+                    started_at=g["started_at"],
+                    updated_at=g["updated_at"],
+                    session_state=g["session_state"],
+                    actual_label=g["actual_label"],
+                    actual_resolution=g["actual_resolution"],
+                    directory=g["directory"],
+                    volume_count=g["volume_count"],
+                    published_count=g["published_count"] or 0,
+                    failed_count=g["failed_count"] or 0,
+                    volumes=volumes,
+                ))
+            return dict(items=items, total=total, limit=limit, offset=offset, generated_at=self.clock())
+
     def tasks(self, filters, limit=50, offset=0):
         from .task_queries import list_tasks
         with self.store.read_snapshot() as db:

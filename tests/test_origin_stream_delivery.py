@@ -120,10 +120,12 @@ async def test_pure_to_receipt(case, media, monkeypatch, companion, queue, wrong
     if queue:
         with c.store.transaction() as db:
             db.execute("UPDATE jobs SET status='cancelled',stop_reason='anchor_offline'")
-    assert current(c.store, c.target)["status"] == "only_record"
+    # T112：原始流尚在收尾未封卷时，场次状态保持 waiting_archive；发布收尾后才转为 only_record。
+    assert current(c.store, c.target)["status"] == "waiting_archive"
     assert c.store.row("SELECT ended_at FROM session_end_times")["ended_at"] == STARTED+60
     assert not c.store.row("SELECT * FROM session_merge_windows")
     path = await publish(c)
+    assert current(c.store, c.target)["status"] == "only_record"
     assert not raw.exists() and path.parent.name == "原始流"
     assert c.row()["due"] == c.now - 1
     if companion:
@@ -132,14 +134,14 @@ async def test_pure_to_receipt(case, media, monkeypatch, companion, queue, wrong
         assert json.loads((c.archive / "meta.json").read_text("utf-8"))["segments"] == []
     async with local(c) as client:
         row = (await client.get(c.route)).json()["items"][0]
-        assert row["origin_only"] and not row["can_choose"] and row["origin_volumes"] == 1
+        # T112：纯原始流场次在收尾后可通过「最近场次」手动选择分卷合投 B 站，未手动确认前不会触发任何平台提交。
+        assert row["origin_only"] and row["can_choose"] and row["origin_volumes"] == 1
         assert row["origin_state"] == "finished"
-        assert (await client.get(c.route + "/clips", params={"session_key":c.key[1]})).json()["code"] == "no_simulator_clips"
-        choice = dict(session_key=c.key[1], request_id=uuid4().hex, action="keep", selected=[], version=0, snapshot="[]")
-        assert (await client.post(c.route + "/choice", json=choice)).json()["code"] == "no_simulator_clips"
-        choice.update(action="submit", selected=[1], deployment=BIND["deployment"], account_id="abc",
-                      remote_user_id="321", category_id=1)
-        assert (await client.post(c.route + "/choice", json=choice)).json()["code"] == "no_simulator_clips"
+        clips_resp = await client.get(c.route + "/clips", params={"session_key": c.key[1]})
+        assert clips_resp.status_code == 200
+        clips_body = clips_resp.json()
+        assert clips_body["items"] == []
+        assert len(clips_body["origin_items"]) == 1 and clips_body["origin_items"][0]["selectable"] is True
         assert not c.sim.calls
     row = await advance(c, "prepared")
     cm = yaml.safe_load(Path(json.loads(row["request"])["manifest_path"]).read_bytes())

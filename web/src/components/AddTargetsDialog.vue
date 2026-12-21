@@ -5,7 +5,7 @@ import type { Operation } from '../commands'
 import { describeOperation, isActiveOperation } from '../commands'
 import { addOutcomeLabel, addOutcomeType, commandStatusLabel, commandStatusType } from '../labels'
 import { useMobile } from '../mobile'
-import { canControl } from '../poller'
+import { canControl, connection } from '../poller'
 import { ops } from '../operations'
 
 defineProps<{ modelValue: boolean }>()
@@ -19,6 +19,7 @@ const op = ref<Operation | null>(null)
 const lines = computed(() => text.value.split(/\r?\n/).map((l) => l.trim()).filter(Boolean))
 const tooLong = computed(() => lines.value.some((l) => l.length > 2048))
 const busy = computed(() => !!op.value && isActiveOperation(op.value))
+const bypassOnly = computed(() => connection.system?.mumu_mode === 'bypass_only')
 const levelType = { success: 'success', info: 'info', warning: 'warning', error: 'error' } as const
 
 function submit() {
@@ -43,6 +44,14 @@ function reset() {
     @update:model-value="emit('update:modelValue', $event)"
   >
     <template v-if="!op">
+      <el-alert
+        v-if="bypassOnly"
+        type="info"
+        :closable="false"
+        show-icon
+        title="本机未安装 MuMu，新增主播将默认开启原始流录制并关闭模拟器录制"
+        style="margin-bottom: 10px"
+      />
       <el-input
         v-model="text"
         type="textarea"

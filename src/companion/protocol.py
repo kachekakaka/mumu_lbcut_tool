@@ -402,6 +402,9 @@ class DefaultCompanionTransport:
             except Exception:
                 pass
         context = await shared_context()
+        # 并发冷启动等待证书初始化后再次检查，避免重复创建并遗漏旧连接池。
+        if self._client is not None and not self._client.is_closed and self._client_loop is loop:
+            return self._client
         self._client = httpx.AsyncClient(follow_redirects=False, trust_env=False, verify=context)
         self._client_loop = loop
         return self._client

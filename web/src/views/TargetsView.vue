@@ -44,6 +44,7 @@ const credentialOverride = ref<'unconfigured' | 'valid' | 'invalid' | null>(null
 const companionCredentialState = computed<'unconfigured' | 'valid' | 'invalid'>(
   () => credentialOverride.value ?? connection.system?.companion_credential_state ?? 'unconfigured',
 )
+const bypassOnly = computed(() => connection.system?.mumu_mode === 'bypass_only')
 const postingOpen = ref(false)
 const postingTarget = ref<Target>()
 const rebindDialog = reactive<{ open: boolean; target: Target | null; nextVm: number | null }>({
@@ -162,6 +163,10 @@ function instanceOptionsFor(t: Target): { value: string; label: string }[] {
 
 function record(t: Target) {
   const sim = t.simulator_enabled ?? true
+  if (bypassOnly.value && !t.origin_stream_enabled && !t.companion_enabled) {
+    ElMessage.warning('本机未安装 MuMu，请先开启原始流录制或伴随采集后再开录')
+    return
+  }
   if (!sim && !t.origin_stream_enabled && !t.companion_enabled) {
     ElMessage.warning('请先至少开启模拟器录制、原始流录制或伴随采集中的一项')
     return
@@ -387,7 +392,7 @@ async function remove(t: Target) {
           />
         </template>
       </el-table-column>
-      <el-table-column label="模拟器" width="76">
+      <el-table-column label="模拟器" width="104">
         <template #default="{ row }">
           <el-switch
             :model-value="row.simulator_enabled ?? true"
@@ -396,6 +401,9 @@ async function remove(t: Target) {
             aria-label="模拟器录制"
             :before-change="() => toggleSimulator(row)"
           />
+          <div v-if="bypassOnly && (row.simulator_enabled ?? true)" class="muted companion-sub">
+            未装 MuMu，已跳过
+          </div>
         </template>
       </el-table-column>
       <el-table-column label="优先级" width="90">

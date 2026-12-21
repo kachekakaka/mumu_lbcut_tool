@@ -750,9 +750,11 @@ def test_shared_ssl_context_keeps_verification_and_isolates_clients(monkeypatch)
     import ssl
     from src.companion import protocol
     seen = []
+    clients = []
     orig = httpx.AsyncClient.__init__
     def init(self, *args, **kw):
         seen.append(kw["verify"])
+        clients.append(self)
         orig(self, *args, **kw)
         assert not self.cookies
         self.cookies.set("test", "test")
@@ -762,11 +764,96 @@ def test_shared_ssl_context_keeps_verification_and_isolates_clients(monkeypatch)
     monkeypatch.setattr(httpx.AsyncClient, "get", get)
     async def run():
         transport = protocol.DefaultCompanionTransport()
+        transport2 = protocol.DefaultCompanionTransport()
         request = PreparedRequest("https://example.test", {})
-        results = await asyncio.gather(*(transport.http_get(request) for _ in range(5)), return_exceptions=True)
-        assert all(isinstance(exc, ssl.SSLCertVerificationError) for exc in results)
-        assert len(set(seen)) == 1 and seen[0].check_hostname and seen[0].verify_mode == ssl.CERT_REQUIRED
+        try:
+            results = await asyncio.gather(*(transport.http_get(request) for _ in range(5)), return_exceptions=True)
+            assert all(isinstance(exc, ssl.SSLCertVerificationError) for exc in results)
+            # 同一传输对象并发冷启动仅创建一个共享连接池，不覆盖泄漏旧客户端。
+            assert len(clients) == 1
+            with pytest.raises(ssl.SSLCertVerificationError):
+                await transport2.http_get(request)
+            assert len(clients) == 2
+            assert len(set(seen)) == 1 and seen[0].check_hostname and seen[0].verify_mode == ssl.CERT_REQUIRED
+        finally:
+            await transport.aclose()
+            await transport2.aclose()
+        assert all(c.is_closed for c in clients)
     asyncio.run(run())
+
+
+def test_verify_cookie_live_closes_owned_default_transport(monkeypatch):
+    import httpx
+    from src.companion.credentials import CredentialError, verify_cookie_live
+
+    clients = []
+    orig_init = httpx.AsyncClient.__init__
+
+    def init(self, *args, **kw):
+        clients.append(self)
+        orig_init(self, *args, **kw)
+
+    async def get(self, url, **kw):
+        return httpx.Response(200, content=_me_ok_json("777001", "测试号"))
+
+    async def fail_get(self, url, **kw):
+        raise httpx.ConnectError("boom")
+
+    monkeypatch.setattr(httpx.AsyncClient, "__init__", init)
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    account = asyncio.run(verify_cookie_live("sessionid=abc"))
+    assert account.collector_uid == "777001"
+    assert len(clients) == 1 and clients[0].is_closed
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", fail_get)
+    with pytest.raises(CredentialError):
+        asyncio.run(verify_cookie_live("sessionid=abc"))
+    assert len(clients) == 2 and all(c.is_closed for c in clients)
+
+
+def test_store_notify_wake_defers_until_outer_transaction_commits(tmp_path):
+    import threading
+
+    store = Store(tmp_path / "orchestrator.sqlite3")
+    try:
+        events: list[tuple[str, str | None]] = []
+
+        def read_trusted_from_reader_thread(target_id: str) -> str | None:
+            box: list[str | None] = []
+            def _worker():
+                row = store.row("SELECT trusted_status FROM targets WHERE id=?", (target_id,))
+                box.append(row["trusted_status"] if row else None)
+            t = threading.Thread(target=_worker)
+            t.start()
+            t.join()
+            return box[0]
+
+        target = store.add_target("live-a", auto_record=True)
+        store.add_wake_listener(lambda: events.append(("wake", read_trusted_from_reader_thread(target))))
+
+        # 回滚的外层事务不应触发唤醒
+        with pytest.raises(RuntimeError):
+            with store.transaction():
+                store.notify_wake()
+                raise RuntimeError("abort")
+        assert events == []
+
+        # 外层事务内嵌套调用 notify_wake（以及子保存点回滚），只在最外层提交后触发一次，且只读连接立即可见新快照
+        meta = store.begin_observation(target, STARTED)
+        with store.transaction():
+            assert store.apply_observation(meta, room(number="1200"), 1)
+            # 事务尚未提交，不应提前唤醒
+            assert events == []
+            try:
+                with store.transaction():
+                    store.notify_wake()
+                    raise RuntimeError("inner rollback")
+            except RuntimeError:
+                pass
+            assert events == []
+        assert events == [("wake", "live")]
+    finally:
+        store.close()
 
 
 @pytest.mark.parametrize("block", ["meta.json", "rank_34_latest.json", "database", "visitors"])

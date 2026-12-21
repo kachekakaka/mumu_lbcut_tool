@@ -17,8 +17,10 @@ const idlePolicy = ref<IdleShutdownSettings | null>(null)
 const idleDialogOpen = ref(false)
 const { page, size, total, query, fit } = usePager()
 const discovered = computed(() => connection.system?.discovered_instance_count)
-const waiting = computed(() => discovered.value === null)
+const bypassOnly = computed(() => connection.system?.mumu_mode === 'bypass_only')
+const waiting = computed(() => !bypassOnly.value && discovered.value === null)
 const emptyText = computed(() => {
+  if (bypassOnly.value) return '无模拟器运行态（本机未安装 MuMu 模拟器）'
   if (discovered.value == null) return '正在读取实例列表'
   return discovered.value === 0 ? '未发现实例' : '没有符合条件的实例'
 })
@@ -86,7 +88,10 @@ function toggleLoggedIn(row: Instance) {
 
 <template>
   <div>
-    <el-alert v-if="waiting" type="info" :closable="false"
+    <el-alert v-if="bypassOnly" type="info" :closable="false" show-icon
+      title="本机未安装 MuMu 模拟器，当前以无模拟器运行态运行"
+      :description="connection.system?.mumu_status_detail || '仅支持原始流录制、伴随采集与上传平台；不拉起模拟器且不执行闲时关机。'" />
+    <el-alert v-else-if="waiting" type="info" :closable="false"
       title="正在等待 MuMu 响应，将自动重试。"
       :description="items.length ? '下表为上次记录，取得本次实例列表后才会分配录制任务。' : undefined" />
     <el-alert v-else-if="discovered === 0 && items.length" type="info" :closable="false"

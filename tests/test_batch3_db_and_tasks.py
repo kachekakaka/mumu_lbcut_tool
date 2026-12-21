@@ -63,15 +63,15 @@ def _make_runtime_app(tmp_path: Path):
 
 
 def test_v11_schema_rejects_v10_and_index_plans(tmp_path):
-    assert SCHEMA_VERSION == 11
+    assert SCHEMA_VERSION == 12
     old = tmp_path / "v10.sqlite3"
     with sqlite3.connect(old) as raw:
         raw.executescript("CREATE TABLE legacy(id INT); PRAGMA user_version=10;")
     with pytest.raises(ValueError, match="拒绝覆盖或自动迁移"):
         Store(old)
 
-    with closing(Store(tmp_path / "v11.sqlite3")) as store:
-        assert store.row("PRAGMA user_version")["user_version"] == 11
+    with closing(Store(tmp_path / "v12.sqlite3")) as store:
+        assert store.row("PRAGMA user_version")["user_version"] == 12
         now = 1_797_600_000.0
         checks = {
             "events_job_recent_filtered": (
@@ -290,7 +290,7 @@ def test_segment_upload_draft_and_confirm_io_outside_write_transaction(tmp_path,
         uploads = segment_uploads.SegmentUploads(rt, core=None, output_dir=rec)
         tx_states = []
         orig_save = segment_uploads.save_manifest
-        orig_clip = uploads.clip
+        orig_clip = uploads.asset_clip
 
         def spy_save(*a, **kw):
             tx_states.append(("save_manifest", store.db.in_transaction))
@@ -301,10 +301,10 @@ def test_segment_upload_draft_and_confirm_io_outside_write_transaction(tmp_path,
             return orig_clip(*a, **kw)
 
         monkeypatch.setattr(segment_uploads, "save_manifest", spy_save)
-        monkeypatch.setattr(uploads, "clip", spy_clip)
+        monkeypatch.setattr(uploads, "asset_clip", spy_clip)
 
-        clip = orig_clip("j902", 1)
-        ticket = uploads.begin_preview(("j902", 1), "dep-1")
+        clip = orig_clip("simulator", ("j902", 1))
+        ticket = uploads.begin_preview("simulator", ("j902", 1), "dep-1")
         frozen = {
             "recording_root": str(rec),
             "asset_root": str(sdir),
@@ -312,8 +312,9 @@ def test_segment_upload_draft_and_confirm_io_outside_write_transaction(tmp_path,
             "account": {"id": "acc1", "remote_user_id": "mid1"},
             "parameters": {"title": "测试", "description": "", "tags": ["回放"], "source": "转载", "copyright": 2, "publish_mode": "self_only", "category_id": 21},
         }
-        work_id, path, rev, _ = uploads.draft("j902", 1, "dep-1", frozen, None, ticket)
+        work_id, path, rev, _ = uploads.draft("simulator", ("j902", 1), "dep-1", frozen, None, ticket)
         preview = {
+            "asset_kind": "simulator",
             "part": ("j902", 1),
             "deployment": "dep-1",
             "work_id": work_id,

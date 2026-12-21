@@ -3,7 +3,28 @@ import type { QualityFlag, Segment } from './types'
 export const CONSOLE_ORIGIN = 'http://127.0.0.1:8000'
 export const PLATFORM_ORIGIN = 'http://127.0.0.1:8765'
 export const onLocalConsole = () => window.location.origin === CONSOLE_ORIGIN
-export const segmentKey = (row: Pick<Segment, 'job_id' | 'segment_index'>) => row.job_id + ':' + row.segment_index
+
+export type MediaSource = 'simulator' | 'origin_stream' | 'both'
+
+export interface OriginVolumeTarget {
+  asset_kind: 'origin_stream'
+  target_id: string
+  session_key: string
+  volume_index: number
+  file_name?: string
+  file_path?: string | null
+}
+
+export type UploadAssetTarget = Segment | OriginVolumeTarget
+
+export const isOriginVolumeTarget = (row: UploadAssetTarget): row is OriginVolumeTarget =>
+  'asset_kind' in row && row.asset_kind === 'origin_stream'
+
+export const segmentKey = (row: { job_id?: string; segment_index?: number }) =>
+  (row.job_id ?? '') + ':' + (row.segment_index ?? 0)
+
+export const originVolumeKey = (row: { target_id?: string; session_key?: string; volume_index?: number }) =>
+  `${row.target_id ?? ''}|${row.session_key ?? ''}|${row.volume_index ?? 0}`
 
 export interface UploadAccount {
   id: string
@@ -48,8 +69,12 @@ export interface Arrangement {
   id: string
   work_id: string
   task_id: string | null
-  job_id: string
-  segment_index: number
+  asset_kind?: 'simulator' | 'origin_stream'
+  job_id?: string
+  segment_index?: number
+  target_id?: string
+  session_key?: string
+  volume_index?: number
   automatic: boolean
   rejected: boolean
   can_continue: boolean
@@ -93,6 +118,28 @@ export const segmentUploads = {
   },
   detail(id: string) { return request<Arrangement>(base + '/' + encodeURIComponent(id)) },
   resume(id: string) { return request<Arrangement>(base + '/' + encodeURIComponent(id) + '/continue', {}) },
+}
+
+const originBase = '/origin-volumes'
+const originPartPath = (row: Pick<OriginVolumeTarget, 'target_id' | 'session_key' | 'volume_index'>) =>
+  '/' + encodeURIComponent(row.target_id) + '/' + encodeURIComponent(row.session_key) + '/' + row.volume_index
+export const originVolumeUploads = {
+  list(rows: Pick<OriginVolumeTarget, 'target_id' | 'session_key' | 'volume_index'>[]) {
+    const query = new URLSearchParams()
+    for (const row of rows) query.append('keys', originVolumeKey(row))
+    return request<{items: Arrangement[]}>(originBase + '?' + query)
+  },
+  context(row: Pick<OriginVolumeTarget, 'target_id' | 'session_key' | 'volume_index'>, revise?: string) {
+    return request<UploadContext>(originBase + '/context' + originPartPath(row) + (revise ? '?revise=' + encodeURIComponent(revise) : ''))
+  },
+  preview(row: Pick<OriginVolumeTarget, 'target_id' | 'session_key' | 'volume_index'>, deployment: string, account: UploadAccount, parameters: Parameters, revise?: string) {
+    return request<Preview>(originBase + '/preview' + originPartPath(row), {
+      deployment, account_id: account.id, remote_user_id: account.remote_user_id, parameters, revise,
+    }, 180000)
+  },
+  confirm: segmentUploads.confirm,
+  detail: segmentUploads.detail,
+  resume: segmentUploads.resume,
 }
 
 export function arrangementStatus(record: Arrangement) {

@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import type { QualityFlag, Segment } from '../api/types'
-import { arrangementStatus, segmentUploads } from '../api/segmentUploads'
-import type { Arrangement, Parameters, Preview, UploadContext } from '../api/segmentUploads'
+import type { QualityFlag } from '../api/types'
+import { arrangementStatus, isOriginVolumeTarget, originVolumeUploads, segmentUploads } from '../api/segmentUploads'
+import type { Arrangement, Parameters, Preview, UploadAssetTarget, UploadContext } from '../api/segmentUploads'
 import { qualityFlagLabel } from '../labels'
 import { formatBiliCategory } from '../bilibiliCategories'
 import BiliCategorySelect from './BiliCategorySelect.vue'
@@ -13,7 +13,7 @@ const router = useRouter()
 const open = ref(false)
 const busy = ref(false)
 const error = ref('')
-const segment = ref<Segment>()
+const segment = ref<UploadAssetTarget>()
 const context = ref<UploadContext>()
 const detail = ref<Arrangement>()
 const preview = ref<Preview>()
@@ -43,7 +43,7 @@ async function run(action: (current: number) => Promise<void>) {
   }
 }
 
-function show(row: Segment, existing?: Arrangement, edit?: string) {
+function show(row: UploadAssetTarget, existing?: Arrangement, edit?: string) {
   if (existing?.task_id) {
     void router.push('/uploads/tasks/' + existing.task_id)
     return
@@ -61,7 +61,9 @@ function show(row: Segment, existing?: Arrangement, edit?: string) {
       const record = await segmentUploads.detail(existing.id)
       if (current === generation) handleRecord(record)
     } else {
-      const data = await segmentUploads.context(row, edit)
+      const data = await (isOriginVolumeTarget(row)
+        ? originVolumeUploads.context(row, edit)
+        : segmentUploads.context(row, edit))
       if (current !== generation) return
       context.value = data
       params.value = { ...data.defaults }
@@ -88,10 +90,13 @@ function makePreview() {
   const deployment = context.value?.deployment
   if (!row || !form || !account || !deployment) return
   void run(async current => {
-    const data = await segmentUploads.preview(row, deployment, account, {
+    const cleanParams = {
       ...form, source: form.copyright === 1 ? '' : form.source,
       tags: tags.value.split(/[,，]/).map(tag => tag.trim()).filter(Boolean),
-    }, revise.value)
+    }
+    const data = await (isOriginVolumeTarget(row)
+      ? originVolumeUploads.preview(row, deployment, account, cleanParams, revise.value)
+      : segmentUploads.preview(row, deployment, account, cleanParams, revise.value))
     if (current === generation) {
       preview.value = data
       quality.value = false

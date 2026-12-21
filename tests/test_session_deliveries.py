@@ -400,7 +400,7 @@ def test_probe_timeout_rechecks_whole_session_before_freeze(delivery,change):
     if change=="retry":
         assert service.prepare(item)
         assert len(store.rows("SELECT * FROM deliveries"))==1
-        assert len(store.rows("SELECT * FROM delivery_segments"))==3
+        assert len(store.rows("SELECT * FROM delivery_assets"))==3
         assert identities == [recording_archive.identity(p) for p in paths]
     elif change=="replace":
         # prepare() 去掉原地二次循环后，探测期间替换首片仍由发单前 preflight 拦截，绝不提交平台
@@ -797,7 +797,7 @@ def test_switch_during_media_check_rejects_late_result(delivery, replace):
     service.verify_media = change
     asyncio.run(service.deliver(old))
     assert not store.rows("SELECT * FROM deliveries")
-    assert json.loads(current(store, target)["binding"]) == other
+    assert json.loads(current(store, target)["binding"]) == (other | {"media_source": "simulator"})
     observe_room(store, target, room(number="1300"), STARTED+500)
     from src.orchestrator.storage import ControlError
     with pytest.raises(ControlError, match="重新确认"):

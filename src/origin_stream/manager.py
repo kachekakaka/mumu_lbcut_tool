@@ -209,8 +209,13 @@ class OriginStreamManager:
                 return
             if not db.execute(f"SELECT 1 FROM origin_stream_volumes WHERE {KEY} AND state='published'", key).fetchone():
                 fault(db, key, "no_media")
+            now = time.time()
             db.execute(f"UPDATE origin_stream_sessions SET state='finished',updated_at=? WHERE {KEY}",
-                       (time.time(), *key))
+                       (now, *key))
+            from src.orchestrator import session_ledger
+            session_ledger.invalidate_check(db, key)
+            session_ledger.close_session(db, *key, now=now, merge_grace_sec=self.store.merge_grace_sec(),
+                                         new_archive=True, bypass_only=self.store.bypass_only)
             delivery = baidu_ledger.delivery(db, key)
             if delivery and not delivery["request_key"] and json.loads(delivery["binding"]).get("include_origin_stream", True):
                 baidu_ledger.schedule(db, key, None, new_archive=True)

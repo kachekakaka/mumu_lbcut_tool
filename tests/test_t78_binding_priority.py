@@ -101,7 +101,7 @@ def live_room(raw, room_id, uid, nickname=None):
 
 
 def test_schema_v11_and_rejects_v10(tmp_path):
-    assert SCHEMA_VERSION == 11
+    assert SCHEMA_VERSION == 12
     old_path = tmp_path / "old.sqlite3"
     with sqlite3.connect(old_path) as raw:
         raw.executescript("CREATE TABLE legacy(id INT); PRAGMA user_version=10;")
@@ -109,7 +109,7 @@ def test_schema_v11_and_rejects_v10(tmp_path):
         Store(old_path)
 
     with closing(Store(tmp_path / "fresh.sqlite3")) as store:
-        assert store.row("PRAGMA user_version")["user_version"] == 11
+        assert store.row("PRAGMA user_version")["user_version"] == 12
         tid = store.add_target("alpha")
         row = store.row("SELECT auto_record,simulator_enabled,priority,bound_vmindex FROM targets WHERE id=?", (tid,))
         assert row == dict(auto_record=1, simulator_enabled=1, priority=2, bound_vmindex=None)

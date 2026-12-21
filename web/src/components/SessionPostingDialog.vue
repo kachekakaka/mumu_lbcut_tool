@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { originState } from '../labels'
+import { mediaSourceLabel, originState } from '../labels'
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { request } from '../api/segmentUploads'
-import type { UploadAccount } from '../api/segmentUploads'
+import type { MediaSource, UploadAccount } from '../api/segmentUploads'
 import { fmtTime } from '../format'
 import { formatBiliCategory } from '../bilibiliCategories'
 import BiliCategorySelect from './BiliCategorySelect.vue'
@@ -13,10 +13,12 @@ import BaiduSettings from './BaiduSettings.vue'
 
 interface Settings {
   enabled: boolean
-  saved: { deployment: string; category_id: number; account: UploadAccount } | null
+  media_source?: MediaSource
+  default_media_source?: MediaSource
+  saved: { deployment: string; category_id: number; media_source?: MediaSource; account: UploadAccount } | null
   deployment: string | null
   accounts: UploadAccount[]
-  preview: { session_key: string | null; frozen: boolean; cancelled: boolean; clip_count: number }
+  preview?: { session_key: string | null; frozen: boolean; cancelled: boolean; clip_count: number; origin_volume_count?: number }
   problem?: string
 }
 interface BaiduDelivery {
@@ -49,7 +51,7 @@ interface Session {
   origin_only: boolean
   origin_state: string | null
   origin_volumes: number
-  excluded?: {number: number; reason: string}[]
+  excluded?: {asset_kind?: string; number: number; reason: string}[]
   retry_at?: number | null
   first_at?: number | null
   recovered?: number | null
@@ -65,6 +67,7 @@ const hasMore = ref(false)
 const settings = ref<Settings>()
 const sessions = ref<Session[]>([])
 const enabled = ref(false)
+const mediaSource = ref<MediaSource>('simulator')
 const account = ref('')
 const selectedAccount = computed(() => settings.value?.accounts.find(item => item.id === account.value))
 const category = ref<number>()
@@ -172,6 +175,7 @@ async function open() {
     if (current !== generation) return
     settings.value = data
     enabled.value = data.enabled
+    mediaSource.value = data.saved?.media_source ?? data.media_source ?? data.default_media_source ?? 'simulator'
     account.value = data.saved?.deployment === data.deployment ? data.saved?.account.id ?? '' : ''
     category.value = data.saved?.category_id
   } catch (cause) {
@@ -192,7 +196,7 @@ async function save() {
   try {
     await request(path.value + '/settings', next ? {
       enabled: true, deployment: settings.value.deployment, account_id: account.value, category_id: category.value,
-      remote_user_id: selected?.remote_user_id, preview: settings.value.preview,
+      remote_user_id: selected?.remote_user_id, media_source: mediaSource.value, preview: settings.value.preview,
     } : { enabled: false, preview: settings.value.preview })
     ElMessage.success(next ? '已保存自动投稿' : '已关闭自动投稿')
     if (current === generation) await open()
@@ -250,6 +254,17 @@ onUnmounted(() => { clearInterval(timer); generation++ })
           <el-form-item v-if="settings.saved" label="已保存设置">
             {{ settings.saved.account.display_name }}（MID {{ settings.saved.account.remote_user_id }}）
             · {{ formatBiliCategory(settings.saved.category_id) }}
+            · {{ mediaSourceLabel(settings.saved.media_source ?? 'simulator') }}
+          </el-form-item>
+          <el-form-item v-if="enabled && settings.deployment" label="投稿视频源">
+            <el-radio-group v-model="mediaSource" :disabled="saving">
+              <el-radio value="simulator">模拟器录像</el-radio>
+              <el-radio value="origin_stream">原始流</el-radio>
+              <el-radio value="both">都传</el-radio>
+            </el-radio-group>
+            <div class="muted" style="width: 100%; line-height: 1.5; margin-top: 4px">
+              选择「都传」时按“模拟器在前、原始流在后”合为同一份多 P 投稿，并自动收录本场实际开启的通道。
+            </div>
           </el-form-item>
           <el-form-item v-if="enabled && settings.deployment" label="投稿账号">
             <el-select v-model="account" :disabled="saving" placeholder="选择当前部署的可用账号">
@@ -264,12 +279,12 @@ onUnmounted(() => { clearInterval(timer); generation++ })
             {{ settings.preview.cancelled ? '原单已取消，未发出，请人工核对。' : '本场原单已冻结，保留原账号与片单。' }}
             同场补录片请人工核对，新设置从下一场生效。
           </p>
-          <p v-else-if="enabled && settings.preview?.session_key && !settings.preview.clip_count">
-            本场还没有模拟器录像。纯原始流场次不会投稿到 B 站。
+          <p v-else-if="enabled && settings.preview?.session_key && !settings.preview.clip_count && !(settings.preview.origin_volume_count ?? 0)">
+            本场暂未产出可投稿录像（模拟器 0 片、原始流 0 卷），后续录出后将按当前所选视频源核对交付。
           </p>
           <p v-else-if="enabled && selectedAccount && settings.preview?.session_key">
             本场将使用账号 {{ selectedAccount.display_name }} 投稿，包含此前已录的片段和后续录像。
-            本场已开始录制 {{ settings.preview.clip_count }} 片，交付前还会核对完整性。
+            本场已开始录制模拟器 {{ settings.preview.clip_count }} 片、原始流 {{ settings.preview.origin_volume_count ?? 0 }} 卷，交付前还会核对完整性。
           </p>
           <p class="muted">发布范围为仅自己可见。保存关闭会取消本主播未派发的整场安排，已发出的请求只查回原单。录制继续。</p>
           <p v-if="settings.problem" class="muted">{{ settings.problem }}</p>
@@ -294,13 +309,15 @@ onUnmounted(() => { clearInterval(timer); generation++ })
       <el-table-column label="开录时间 / 标题" min-width="120">
         <template #default="{ row }">{{ fmtTime(row.started_at) }}<div>{{ row.title }}</div>
           <div v-if="row.origin_state" class="muted">原始流 {{ originState[row.origin_state] }} · {{ row.origin_volumes }} 卷</div>
-          <el-button v-if="!row.origin_only && row.can_choose" link type="primary" @click="choosing = row.session_key">选择录像</el-button>
+          <el-button v-if="row.can_choose" link type="primary" @click="choosing = row.session_key">选择录像</el-button>
         </template>
       </el-table-column>
       <el-table-column label="B 站交付结果" min-width="150">
         <template #default="{ row }">
-          <div v-if="row.origin_only">纯原始流，不投稿</div>
-          <div v-else>{{ sessionStatusLabel(row) }}<template v-if="row.observed === 'UNCERTAIN'"> · 平台待核验</template></div>
+          <div>
+            {{ sessionStatusLabel(row) }}<template v-if="row.observed === 'UNCERTAIN'"> · 平台待核验</template>
+            <el-tag v-if="row.origin_only" size="small" type="info" style="margin-left: 6px">纯原始流</el-tag>
+          </div>
           <router-link v-if="row.task_id" :to="'/uploads/tasks/' + row.task_id">查看任务</router-link>
           <div v-if="row.problem" class="muted">{{ row.problem }}</div>
           <div v-if="row.can_choose && row.status === 'review'">等待选择录像</div>
@@ -308,7 +325,9 @@ onUnmounted(() => { clearInterval(timer); generation++ })
             {{ row.stage }} · 仍在自动重试，下次 {{ fmtTime(row.retry_at) }}
           </div>
           <details v-if="row.excluded?.length"><summary>查看未选录像</summary>
-            <div v-for="item in row.excluded" :key="item.number">{{ String(item.number).padStart(3, '0') }} · {{ item.reason }}</div>
+            <div v-for="item in row.excluded" :key="(item.asset_kind ?? 'simulator') + '-' + item.number">
+              {{ item.asset_kind === 'origin_stream' ? '原始流-' : '' }}{{ String(item.number).padStart(3, '0') }} · {{ item.reason }}
+            </div>
           </details>
         </template>
       </el-table-column>

@@ -105,7 +105,7 @@ def test_edit_account_before_confirmation_and_freeze_one_delivery(host, reopen):
         elif reopen == '重开窗口':
             # 另一个未确认过的账号曾因旧清单冲突留下空版本。
             with store.transaction() as db:
-                db.execute('INSERT INTO upload_drafts VALUES(?,?,?,?,?,NULL)', (job, 1, platform.deployment,
+                db.execute('INSERT INTO upload_drafts VALUES(?,?,?,?,?,NULL)', ('simulator', f'{job}:1', platform.deployment,
                                                                                b['account_id'], str(uuid4())))
             choose_b(browser, first)
     if reopen == '重启服务':
@@ -172,7 +172,7 @@ def test_preview_only_writes_yaml_and_repeat_confirmation_links_one_task(host):
         second = preview(browser, platform, job, FIELDS | {"description": "同一安排重新预览"}).json()
         assert first["work"]["id"] == second["work"]["id"]
         assert not platform.tasks
-        assert store.rows("SELECT * FROM delivery_segments") == []
+        assert store.rows("SELECT * FROM delivery_assets") == []
         assert browser.get(second["media_url"], headers={"Range": "bytes=0-3"}).content == clip.read_bytes()[:4]
         assert confirm(browser, first).json()["code"] == "version_conflict"
         accepted = confirm(browser, second).json()
@@ -506,11 +506,12 @@ def test_upload_cold_start_shares_worker_and_survives_cancel(monkeypatch):
         monkeypatch.setattr(httpx.AsyncClient, "__init__", new_client)
         monkeypatch.setattr(httpx.AsyncClient, "send", reply)
         core = UploadPlatform()
+        transport = DefaultCompanionTransport()
         first = asyncio.create_task(core.panel("overview"))
         try:
             await asyncio.wait_for(started.wait(), 3)
             other = asyncio.create_task(core.panel("accounts"))
-            companion = asyncio.create_task(DefaultCompanionTransport().http_get(
+            companion = asyncio.create_task(transport.http_get(
                 PreparedRequest("https://example.test/", {})))
             await asyncio.sleep(0)
             first.cancel()
@@ -524,6 +525,7 @@ def test_upload_cold_start_shares_worker_and_survives_cancel(monkeypatch):
         await core.panel("overview")
         assert len(loads) == 1 and len(clients) == 2
         await core.aclose()
+        await transport.aclose()
         assert all(client.is_closed for client in clients)
         assert not http_context._loading
 

@@ -174,12 +174,17 @@ async def verify_cookie_live(
 ) -> VerifiedAccount:
     """调用 /webcast/user/me/ 实时核验抖音网页 Cookie 登录状态。"""
     clean_cookie = sanitize_cookie(cookie)
-    tx = transport or DefaultCompanionTransport()
+    owns_transport = transport is None
+    tx = DefaultCompanionTransport() if owns_transport else transport
     req = account_me_request(clean_cookie)
     try:
-        resp = await tx.http_get(req, timeout=timeout)
-    except Exception as exc:
-        raise CredentialError("network_error", f"无法连接抖音账号核验接口：{type(exc).__name__}", status=409) from exc
+        try:
+            resp = await tx.http_get(req, timeout=timeout)
+        except Exception as exc:
+            raise CredentialError("network_error", f"无法连接抖音账号核验接口：{type(exc).__name__}", status=409) from exc
+    finally:
+        if owns_transport:
+            await tx.aclose()
 
     if resp.status in (401, 403):
         raise CredentialError("credential_invalid", "抖音网页凭据无效或已过期，请重新获取 Cookie", status=422)

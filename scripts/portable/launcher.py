@@ -98,20 +98,20 @@ def choose_directory(title):
 
 
 def check_tools():
-    from src.mvp.config import get_mumu_install_path, get_adb_exe, get_mumu_manager_exe
+    from src.mvp.config import detect_mumu_environment
     from src.mvp.dep_manager import DependencyManager
-    install = get_mumu_install_path()
-    if not install:
-        raise FileNotFoundError("找不到 MuMu 安装目录。请安装 MuMu，或设置 MUMU_HOME 指向安装目录。")
-    for lookup, name in ((get_mumu_manager_exe, "MuMuManager.exe"), (get_adb_exe, "adb.exe")):
-        if not lookup():
-            raise FileNotFoundError(f"缺少 MuMu 文件 {install / 'nx_main' / name}")
+    env = detect_mumu_environment()
+    if env.status == "invalid":
+        raise FileNotFoundError(env.message)
     dep = DependencyManager()
-    scrcpy = dep.require_scrcpy()
-    version = subprocess.run([str(scrcpy), "--version"], cwd=scrcpy.parent, timeout=10,
-                             capture_output=True, encoding="utf-8", errors="replace")
-    if version.returncode or not re.match(r"scrcpy 5\.0\.1(?:\s|$)", version.stdout):
-        raise ValueError(f"请重新解压完整的 scrcpy 5.0.1 及配套 DLL：{scrcpy}")
+    if env.status == "ready":
+        scrcpy = dep.require_scrcpy()
+        version = subprocess.run([str(scrcpy), "--version"], cwd=scrcpy.parent, timeout=10,
+                                 capture_output=True, encoding="utf-8", errors="replace")
+        if version.returncode or not re.match(r"scrcpy 5\.0\.1(?:\s|$)", version.stdout):
+            raise ValueError(f"请重新解压完整的 scrcpy 5.0.1 及配套 DLL：{scrcpy}")
+    else:
+        print(env.message, flush=True)
     dep.get_media_tools()
     index = WEB / "index.html"
     if not index.is_file():
@@ -123,6 +123,7 @@ def check_tools():
         file = WEB / asset.lstrip("/")
         if not file.is_file():
             raise FileNotFoundError(f"缺少网页资源 {file}")
+    return "ready" if env.status == "ready" else "bypass_only"
 
 
 def check_origin_stream():
@@ -396,7 +397,7 @@ def main():
         os.environ["OMP_NUM_THREADS"] = "1"
         # 生产独立进程进入前未加载 numpy；记录初态以兼容同进程单测夹具，同时拦截 start 路径新增导入。
         had_numpy = "numpy" in sys.modules
-        check_tools()
+        mumu_mode = check_tools()
         from src.orchestrator.cli import main as run
         from src.orchestrator.scheduler import HostLease
         from src.orchestrator import server
@@ -407,7 +408,10 @@ def main():
             for module in worker_modules:
                 import_module(module)
             check_origin_stream()
-            print(f"环境自检通过。控制台 {server.SERVICE_VERSION}，采集工具和网页就绪。")
+            if mumu_mode == "bypass_only":
+                print(f"环境自检通过（无模拟器运行态）。控制台 {server.SERVICE_VERSION}，原始流、伴随采集、媒体工具和网页就绪。")
+            else:
+                print(f"环境自检通过。控制台 {server.SERVICE_VERSION}，采集工具和网页就绪。")
             return 0
         for module in worker_modules:
             if importlib.util.find_spec(module) is None:

@@ -1,5 +1,7 @@
 """MVP 核心配置与路径解析模块。"""
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 import os
 import winreg
 
@@ -13,24 +15,41 @@ SCRCPY_DIR = (TOOLS_DIR / "scrcpy").resolve()
 FFMPEG_BUILD = "9.0.2-full_build-www.gyan.dev"
 FFMPEG_DIR = (TOOLS_DIR / "ffmpeg-9.0.2-full_build").resolve()
 
-
+_COMMON_MUMU_PATHS = (
+    Path(r"D:\soft\MuMuPlayer"),
+    Path(r"C:\Program Files\Netease\MuMuPlayer-12.0"),
+    Path(r"C:\Program Files\MuMuPlayer"),
+)
 _MUMU_INSTALL_CACHE: tuple[str | None, Path | None] | None = None
+
+
+@dataclass(frozen=True)
+class MumuEnvironment:
+    """本机 MuMu 模拟器环境三态探测结果（严格区分未安装与安装损坏／路径配错）。"""
+    status: Literal["ready", "not_installed", "invalid"]
+    install_dir: Path | None
+    manager_exe: Path | None
+    adb_exe: Path | None
+    message: str
 
 
 def get_mumu_install_path() -> Path | None:
     """自动获取或探测 MuMu 模拟器安装路径，保证返回绝对路径。"""
     global _MUMU_INSTALL_CACHE
-    env_path = os.environ.get("MUMU_HOME")
+    env_path = (os.environ.get("MUMU_HOME") or "").strip() or None
     if _MUMU_INSTALL_CACHE is not None and _MUMU_INSTALL_CACHE[0] == env_path:
         cached = _MUMU_INSTALL_CACHE[1]
         if cached is None or cached.exists():
             return cached
 
-    # 1. 优先读取环境变量
-    if env_path and Path(env_path).exists():
-        resolved = Path(env_path).resolve()
-        _MUMU_INSTALL_CACHE = (env_path, resolved)
-        return resolved
+    # 1. 优先读取环境变量（若显式设置了无效路径，不再静默回退到系统探测）
+    if env_path:
+        if Path(env_path).is_dir():
+            resolved = Path(env_path).resolve()
+            _MUMU_INSTALL_CACHE = (env_path, resolved)
+            return resolved
+        _MUMU_INSTALL_CACHE = (env_path, None)
+        return None
 
     # 2. 查询 Windows 注册表
     reg_keys = [
@@ -58,12 +77,7 @@ def get_mumu_install_path() -> Path | None:
                 continue
 
     # 3. 常见默认路径兜底
-    common_paths = [
-        Path(r"D:\soft\MuMuPlayer"),
-        Path(r"C:\Program Files\Netease\MuMuPlayer-12.0"),
-        Path(r"C:\Program Files\MuMuPlayer"),
-    ]
-    for path in common_paths:
+    for path in _COMMON_MUMU_PATHS:
         if path.exists():
             resolved = path.resolve()
             _MUMU_INSTALL_CACHE = (env_path, resolved)
@@ -71,6 +85,51 @@ def get_mumu_install_path() -> Path | None:
 
     _MUMU_INSTALL_CACHE = (env_path, None)
     return None
+
+
+def detect_mumu_environment() -> MumuEnvironment:
+    """区分 MuMu 就绪、未安装（无模拟器运行态）与安装损坏／MUMU_HOME 错配三态。"""
+    env_raw = (os.environ.get("MUMU_HOME") or "").strip()
+    if env_raw:
+        env_dir = Path(env_raw)
+        if not env_dir.is_dir():
+            return MumuEnvironment(
+                status="invalid",
+                install_dir=None,
+                manager_exe=None,
+                adb_exe=None,
+                message=f"MUMU_HOME 指向的 MuMu 安装目录不存在：{env_raw}",
+            )
+        install = env_dir.resolve()
+    else:
+        install = get_mumu_install_path()
+        if not install:
+            return MumuEnvironment(
+                status="not_installed",
+                install_dir=None,
+                manager_exe=None,
+                adb_exe=None,
+                message="未检测到 MuMu 模拟器，当前以无模拟器运行态运行（仅支持原始流、伴随采集与上传平台）。",
+            )
+
+    manager = install / "nx_main" / "MuMuManager.exe"
+    adb = install / "nx_main" / "adb.exe"
+    missing = [p for p in (manager, adb) if not p.is_file()]
+    if missing:
+        return MumuEnvironment(
+            status="invalid",
+            install_dir=install,
+            manager_exe=manager.resolve() if manager.is_file() else None,
+            adb_exe=adb.resolve() if adb.is_file() else None,
+            message=f"缺少 MuMu 文件 {missing[0]}",
+        )
+    return MumuEnvironment(
+        status="ready",
+        install_dir=install,
+        manager_exe=manager.resolve(),
+        adb_exe=adb.resolve(),
+        message="",
+    )
 
 
 def get_mumu_manager_exe() -> Path | None:

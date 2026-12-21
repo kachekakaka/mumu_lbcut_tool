@@ -96,18 +96,39 @@ def baidu_manifest(root, work_id, binding, videos, companions, origin=(), compan
     return content, paths
 
 
+def _part_title(clip, *, is_dual: bool, multipart: bool) -> str | None:
+    """多 P 投稿时为分 P 生成清晰标题；单 P（independent）不写 video.metadata.title，避免覆盖 work.title。"""
+    if not multipart:
+        return None
+    if clip.get("part_title"):
+        return str(clip["part_title"])
+    kind = clip.get("asset_kind", "simulator")
+    if kind == "origin_stream":
+        return f"原始流-{int(clip['volume_index']):03d}"
+    if is_dual:
+        suffix = "-中断" if clip.get("interrupted") or Path(clip["file"]["path"]).stem.endswith("-中断") else ""
+        return f"模拟器-{int(clip['session_index']):03d}{suffix}"
+    return None
+
+
 def manifest_for(root, work_id, frozen):
     params = frozen["parameters"]
-    videos = [
-        {"id": f"p{position}", "path": Path(clip["file"]["path"]).relative_to(root).as_posix()}
-        for position, clip in enumerate(frozen["clips"], 1)
-    ]
+    clips = frozen["clips"]
+    multipart = len(clips) > 1
+    is_dual = len({clip.get("asset_kind", "simulator") for clip in clips}) > 1
+    videos = []
+    for position, clip in enumerate(clips, 1):
+        entry = {"id": f"p{position}", "path": Path(clip["file"]["path"]).relative_to(root).as_posix()}
+        title = _part_title(clip, is_dual=is_dual, multipart=multipart)
+        if title:
+            entry["metadata"] = {"title": title}
+        videos.append(entry)
     return {
         "version": 1,
         "work": {"id": work_id, "ready": True, **{k: params[k] for k in ("title", "description", "tags")}},
         "assets": {"videos": videos},
         "upload_units": [{
-            "id": "recording", "mode": "multipart" if len(videos) > 1 else "independent",
+            "id": "recording", "mode": "multipart" if multipart else "independent",
             "videos": [video["id"] for video in videos],
             "targets": [{
                 "platform": "bilibili", "account": frozen["account"]["id"], "enabled": True,
@@ -117,8 +138,13 @@ def manifest_for(root, work_id, frozen):
     }
 
 
-def manifest_path(root, segment=None):
-    path = (root / "投稿" / f"{segment:03d}" if segment is not None else root) / "upload.yaml"
+def manifest_path(root, segment=None, *, kind="simulator"):
+    if segment is None:
+        path = root / "upload.yaml"
+    elif kind == "origin_stream":
+        path = root / "投稿" / f"原始流-{segment:03d}" / "upload.yaml"
+    else:
+        path = root / "投稿" / f"{segment:03d}" / "upload.yaml"
     if root.drive.startswith("\\\\") or path.resolve() != path or path.is_symlink():
         raise BridgeError("invalid_path", "作品目录越界或包含重解析路径")
     return path
@@ -134,8 +160,8 @@ def read_yaml(path):
     return content
 
 
-def save_manifest(root, manifest, previous=None, *, segment=None):
-    path = manifest_path(root, segment)
+def save_manifest(root, manifest, previous=None, *, segment=None, kind="simulator"):
+    path = manifest_path(root, segment, kind=kind)
     content = yaml.safe_dump(manifest, allow_unicode=True, sort_keys=False).encode("utf-8")
     revision = version(content)
     if len(content) > 1024 * 1024:
@@ -154,7 +180,7 @@ def save_manifest(root, manifest, previous=None, *, segment=None):
         if not same_work or version(original) != previous:
             raise BridgeError("version_conflict", "现有作品 YAML 属于其他作品或已被修改，已保留文件供核对")
     path.parent.mkdir(parents=True, exist_ok=True)
-    if manifest_path(root, segment) != path:
+    if manifest_path(root, segment, kind=kind) != path:
         raise BridgeError("invalid_path", "作品目录已变化")
     with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as handle:
         temp = Path(handle.name)

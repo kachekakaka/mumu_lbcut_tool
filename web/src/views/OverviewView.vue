@@ -28,6 +28,11 @@ usePageLoader(async () => {
 })
 
 const counts = computed(() => overview.value?.instance_counts ?? {})
+const bypassOnly = computed(() => overview.value?.mumu_mode === 'bypass_only')
+const bypassBannerTitle = computed(() =>
+  overview.value?.mumu_status_detail
+    || '本机未安装 MuMu 模拟器，当前以无模拟器运行态运行：原始流录制、伴随采集与上传平台均可正常使用',
+)
 const visibleInstances = computed(() => visibleOverviewInstances(instances.value))
 const disabledCount = computed(() => disabledInstanceCount(instances.value))
 const hasDegradedCredentialAlert = computed(() =>
@@ -82,6 +87,14 @@ function open(a: Alert) {
 <template>
   <div>
     <el-alert
+      v-if="bypassOnly"
+      type="info"
+      :closable="false"
+      show-icon
+      :title="bypassBannerTitle"
+      style="margin-bottom: 12px"
+    />
+    <el-alert
       v-if="showCredentialBanner"
       :type="credentialBannerType"
       :closable="false"
@@ -131,6 +144,7 @@ function open(a: Alert) {
         <template v-if="disabledCount">
           暂无已启用实例 · <router-link to="/instances">去实例页启用</router-link>
         </template>
+        <template v-else-if="bypassOnly">无模拟器运行态（不依赖 MuMu 实例）</template>
         <template v-else>暂无实例</template>
       </span>
     </div>

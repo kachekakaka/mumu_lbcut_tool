@@ -94,22 +94,24 @@ class SessionDeliveries:
 
     def prepare(self, session):
         key = session["target_id"], session["session_key"]
+        media_source = session_ledger.media_source_of(session["binding"])
         with self.ledger.read_snapshot() as db:
             session.setdefault("check_version", session_ledger.check_version(db, key))
-            if session["check_version"] != session_ledger.check_version(db,key):
+            if session["check_version"] != session_ledger.check_version(db, key):
                 return
-            if session_ledger.unresolved(db, key):
-                self.update(session,"checking",problem="等待切片归档",retry_at=self.clock()+15)
+            if session_ledger.unresolved(db, key, media_source, bypass_only=self.ledger.bypass_only):
+                self.update(session, "checking", problem="等待素材收尾", retry_at=self.clock() + 15)
                 return
-            if reason := session_ledger.manual_reason(db, session):
-                self.update(session,"review",problem=reason)
+            want_sim, _ = session_ledger.effective_channels(db, session, media_source, bypass_only=self.ledger.bypass_only)
+            if reason := session_ledger.manual_reason(db, session, include_simulator=want_sim):
+                self.update(session, "review", problem=reason)
                 return
             setting = db.execute("SELECT * FROM posting_settings WHERE target_id=?", (key[0],)).fetchone()
             if not setting or not setting["enabled"] or session["stopped"]:
-                self.update(session,"only_record",problem="本场已停止自动投稿")
+                self.update(session, "only_record", problem="本场已停止自动投稿")
                 return
             if not session["binding"] or session["binding"] != setting["binding"]:
-                self.update(session,"review",problem="本场原账号或分区与当前设置不符，请核对原绑定")
+                self.update(session, "review", problem="本场原账号、分区或投稿源与当前设置不符，请核对原绑定")
                 return
         evidence = json.loads(session["evidence"])
         binding = json.loads(session["binding"])
@@ -117,26 +119,44 @@ class SessionDeliveries:
         clips, problems = [], []
         seen = set()
         for clip in evidence:
+            kind = clip.get("asset_kind", "simulator")
             try:
-                current = self.uploads.session_clip(clip["job_id"], clip["segment_index"])
-                info = current["file"]
-                path = Path(info["path"])
-                if current["recording_root"] != root or current["asset_root"] != asset_root or (
-                    info["path"], current["session_index"]) != (clip["file_path"], clip["session_index"]):
-                    raise BridgeError("invalid_path", "文件与本场归档记录不符")
-                if path in seen:
-                    raise BridgeError("invalid_path", "同一录像被多次引用")
-                seen.add(path)
-                self.verify(clip,path)
-                clips.append(current)
+                if kind == "origin_stream":
+                    current = self.uploads.session_origin_volume(
+                        clip["target_id"], clip["session_key"], clip["volume_index"]
+                    )
+                    info = current["file"]
+                    path = Path(info["path"])
+                    if current["recording_root"] != root or current["asset_root"] != asset_root or (
+                        info["path"], current["volume_index"]) != (clip["file_path"], clip["volume_index"]):
+                        raise BridgeError("invalid_path", "原始流分卷与本场归档记录不符")
+                    if path in seen:
+                        raise BridgeError("invalid_path", "同一录像被多次引用")
+                    seen.add(path)
+                    # 原始流分卷发布时已由独立 PyAV 子进程完成核验，仅核对印记避免重复全片解码 3 GiB。
+                    clips.append(current)
+                else:
+                    current = self.uploads.session_clip(clip["job_id"], clip["segment_index"])
+                    info = current["file"]
+                    path = Path(info["path"])
+                    if current["recording_root"] != root or current["asset_root"] != asset_root or (
+                        info["path"], current["session_index"]) != (clip["file_path"], clip["session_index"]):
+                        raise BridgeError("invalid_path", "文件与本场归档记录不符")
+                    if path in seen:
+                        raise BridgeError("invalid_path", "同一录像被多次引用")
+                    seen.add(path)
+                    self.verify(clip, path)
+                    clips.append(current)
             except (TimeoutError, OSError) as exc:
-                self.retry(session,"投稿前媒体核对",exc)
+                self.retry(session, "投稿前媒体核对", exc)
                 return
             except BridgeError as exc:
                 if exc.status >= 500:
-                    self.retry(session,"读取归档文件",exc)
+                    self.retry(session, "读取归档文件", exc)
                     return
-                problems.append(f"任务 {clip['job_id']} 第 {clip['segment_index']} 片：{exc.message}")
+                label = (f"原始流第 {clip['volume_index']} 卷" if kind == "origin_stream"
+                         else f"任务 {clip['job_id']} 第 {clip['segment_index']} 片")
+                problems.append(f"{label}：{exc.message}")
         if problems:
             self.update(session, "review", problem="；".join(problems))
             return
@@ -144,7 +164,7 @@ class SessionDeliveries:
             with self.ledger.read_snapshot() as db:
                 if session["check_version"] != session_ledger.check_version(db, key):
                     return
-                frozen = frozen_session(db,session,binding,clips,evidence)
+                frozen = frozen_session(db, session, binding, clips, evidence)
         except (OverflowError, OSError, ValueError):
             self.update(session, "review", problem="首片开录时间无效")
             return
@@ -272,7 +292,9 @@ class SessionDeliveries:
             expired = list(db.execute("SELECT w.target_id, w.session_key " + due +
                                       " ORDER BY w.grace_until, s.started_at", (now,)))
             for row in expired:
-                session_ledger.promote_merge_window(db, row["target_id"], row["session_key"], now=now)
+                session_ledger.promote_merge_window(
+                    db, row["target_id"], row["session_key"], now=now, bypass_only=self.ledger.bypass_only,
+                )
 
     async def run(self, stop):
         try:

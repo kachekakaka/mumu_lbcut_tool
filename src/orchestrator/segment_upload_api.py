@@ -19,6 +19,8 @@ CONSOLE_ORIGIN = "http://127.0.0.1:8000"
 JobId = Annotated[str, Path(pattern=r"^[0-9a-f]{32}$")]
 Index = Annotated[int, Path(ge=1, le=2**31 - 1)]
 SegmentKey = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}:[0-9]{1,10}$")]
+SessionKey = Annotated[str, Path(min_length=1, max_length=200)]
+OriginVolumeKey = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}\|[^|]{1,200}\|[1-9][0-9]{0,9}$")]
 
 
 class Parameters(DTO):
@@ -135,6 +137,31 @@ def install_uploads(app, config, runtime, platform=None):
         parts = [(job, int(index)) for job, index in (key.split(":") for key in keys)]
         rows = await asyncio.to_thread(service.store.for_segments, parts)
         return {"items": [public(row) for row in rows]}
+
+    @router.get("/origin-volumes")
+    async def origin_summaries(keys: Annotated[list[OriginVolumeKey], Query(min_length=1, max_length=200)]):
+        parts = [(tid, sk, int(vol)) for tid, sk, vol in (key.split("|") for key in keys)]
+        rows = await asyncio.to_thread(service.store.for_origin_volumes, parts)
+        return {"items": [public(row) for row in rows]}
+
+    @router.get("/origin-volumes/context/{target_id}/{session_key}/{volume_index}")
+    async def origin_context(target_id: JobId, session_key: SessionKey, volume_index: Index, revise: UUID | None = None):
+        return await service.origin_context(target_id, session_key, volume_index, str(revise) if revise else None)
+
+    @router.post("/origin-volumes/preview/{target_id}/{session_key}/{volume_index}")
+    async def origin_preview(target_id: JobId, session_key: SessionKey, volume_index: Index, body: PreviewRequest):
+        params = body.parameters.model_dump()
+        for key in ("title", "description", "source"):
+            params[key] = params[key].strip()
+        params["tags"] = [tag.strip() for tag in params["tags"]]
+        return await service.origin_preview(target_id, session_key, volume_index, body.deployment, {
+            "id": body.account_id, "remote_user_id": body.remote_user_id,
+        }, params, body.revise)
+
+    @router.get("/origin-volumes/media/{target_id}/{session_key}/{volume_index}")
+    def origin_media(target_id: JobId, session_key: SessionKey, volume_index: Index):
+        path = service.playable_origin_volume_path(target_id, session_key, volume_index)
+        return FileResponse(path, media_type="video/mp4")
 
     @router.get("/segment-uploads/context/{job_id}/{segment_index}")
     async def context(job_id: JobId, segment_index: Index, revise: UUID | None = None):

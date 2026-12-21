@@ -129,6 +129,16 @@ def _sources(store, pk, row):
         yield verified_raw(session, part), json.loads(part["file_identity"])
 
 
+def _notify_session_closed(db, key, store):
+    """原始流分卷清源完成或转终态失败时刷新场次核对版本并触发收尾判定。"""
+    from src.orchestrator import session_ledger
+    session_ledger.invalidate_check(db, key)
+    session_ledger.close_session(
+        db, *key, now=time.time(), merge_grace_sec=store.merge_grace_sec(),
+        new_archive=True, bypass_only=store.bypass_only,
+    )
+
+
 def _clean_published(store, pk, row):
     _cleanup_work(row)
     session = store.row(f"SELECT * FROM origin_stream_sessions WHERE {KEY}", pk[:2])
@@ -142,6 +152,7 @@ def _clean_published(store, pk, row):
         db.execute(f"""UPDATE origin_stream_volumes SET sources_cleaned=1,work_dir_used_bytes=0,
             work_owner=NULL,retry_at=NULL,error_code=NULL,error_detail=NULL
             WHERE {VOL} AND state='published'""", pk)
+        _notify_session_closed(db, pk[:2], store)
 
 
 def _try_cleanup(store, pk, row):
@@ -157,6 +168,7 @@ def _try_cleanup(store, pk, row):
             db.execute(f"""UPDATE origin_stream_volumes SET error_code='sources_cleanup_anomaly',retry_at=NULL
                 WHERE {VOL} AND state='published'""", pk)
             fault(db, pk[:2], "sources_cleanup_anomaly")
+            _notify_session_closed(db, pk[:2], store)
 
 
 def _published(store, pk, row, info):
@@ -204,6 +216,7 @@ def _mark(store, pk, code, detail="", now=None):
         if state == "failed":
             fault(db, pk[:2], code, detail)
             db.execute(f"UPDATE origin_stream_segments SET state='failed' WHERE {VOL} AND state!='published'", pk)
+            _notify_session_closed(db, pk[:2], store)
 
 
 def _target_info(row):

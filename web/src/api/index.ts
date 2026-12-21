@@ -2,7 +2,7 @@ import { request, type Query } from './client'
 import type { CompanionItems } from './companion'
 import type { DiagnosticState } from './types'
 import { newRequestId } from '../ids'
-import type { CaptureQuality, CaptureQualitySettings, Command, IdleShutdownSettings, Instance, Job, JobDetail, JobLog, OpenFolderResponse, OpenOriginFolderResponse, Overview, Page, Receipt, Segment, SegmentGroup, SessionTask, SessionTaskDetail, SystemInfo, Target } from './types'
+import type { CaptureQuality, CaptureQualitySettings, Command, IdleShutdownSettings, Instance, Job, JobDetail, JobLog, OpenFolderResponse, OpenOriginFolderResponse, OriginVolumeGroup, Overview, Page, Receipt, Segment, SegmentGroup, SessionTask, SessionTaskDetail, SystemInfo, Target } from './types'
 
 const get = <T>(path: string, query?: Query) => request<T>('GET', path, { query }).then((r) => r.data)
 const id = (value: string) => encodeURIComponent(value)
@@ -44,6 +44,9 @@ export const api = {
   jobLog: (jobId: string, lines: number) => get<JobLog>(`/api/jobs/${id(jobId)}/log`, { lines }),
   segments: (q: Query) => get<Page<Segment>>('/api/segments', q),
   segmentGroups: (q: Query) => get<Page<SegmentGroup>>('/api/segment-groups', q),
+  originVolumes: (q: Query) => get<Page<OriginVolumeGroup>>('/api/origin-volumes', q),
+  openOriginVolumeFolder: (targetId: string, sessionKey: string, volumeIndex: number) =>
+    request<OpenFolderResponse>('POST', `/api/origin-volumes/${id(targetId)}/${id(sessionKey)}/${volumeIndex}/open-folder`, { timeoutMs: 10000 }).then((r) => r.data),
   command: (commandId: string, signal?: AbortSignal) =>
     request<Command>('GET', `/api/commands/${id(commandId)}`, { signal }).then((r) => r.data),
 

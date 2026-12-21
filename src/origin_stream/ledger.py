@@ -24,13 +24,16 @@ def opened(db, target, root, now):
     if not config["enabled"] or db.execute("SELECT 1 FROM isolated_test WHERE ended IS NOT NULL").fetchone():
         return
     db.execute("""INSERT OR IGNORE INTO recording_sessions(target_id,session_key,started_at,room_id,
-        anchor_uid,nickname,web_rid,recording_root) VALUES(?,?,?,?,?,?,?,?)""",
-        (*key, now, target["room_id"], target["anchor_uid"], target["nickname"], target["canonical"], str(root)))
+        anchor_uid,nickname,web_rid,recording_root,title_step,title_deadline) VALUES(?,?,?,?,?,?,?,?,'opening_wait',?)""",
+        (*key, now, target["room_id"], target["anchor_uid"], target["nickname"], target["canonical"], str(root), now + 30))
     row = db.execute(f"SELECT * FROM recording_sessions WHERE {KEY}", key).fetchone()
     if (row["room_id"], row["anchor_uid"]) != (target["room_id"], target["anchor_uid"]):
         return
-    db.execute(f"UPDATE recording_sessions SET recording_root=coalesce(recording_root,?) WHERE {KEY}",
-               (str(root), *key))
+    db.execute(f"""UPDATE recording_sessions SET recording_root=coalesce(recording_root,?),
+        title_step=CASE WHEN title_step='none' THEN 'opening_wait' ELSE title_step END,
+        title_deadline=CASE WHEN title_step='none' THEN ? ELSE title_deadline END
+        WHERE {KEY}""",
+               (str(root), now + 30, *key))
     db.execute("""INSERT INTO origin_stream_sessions(target_id,session_key,stage_id,recording_root,
         room_id,anchor_uid,web_rid,epoch,target_min_tier,target_max_tier,state,directory,started_at,updated_at)
         VALUES(?,?,?,?,?,?,?,1,?,?,'recording',?,?,?)
@@ -69,6 +72,8 @@ def configure(store, target_id, *, enabled, min_tier, max_tier, now=None):
             if db.execute(f"""UPDATE origin_stream_sessions SET state='finalizing',updated_at=?
                     WHERE {KEY} AND state IN ('recording','queued')""", (now, *key)).rowcount:
                 fault(db, key, "stopped_by_user")
+                from src.orchestrator import session_ledger
+                session_ledger.invalidate_check(db, key)
                 row = baidu_ledger.delivery(db, key)
                 if (row and row["phase"] not in ("cancelled", "closed", "paused")
                         and (row["request_key"] or row["phase"] != "review")

@@ -81,7 +81,7 @@ def test_history_busy_backoff_survives_restart(history, monkeypatch):
 def test_missing_silent_for_an_hour_and_recovers_once(history, monkeypatch, caplog):
     h = history
     version = h.store.row("PRAGMA user_version")["user_version"]
-    assert version == 11
+    assert version == 12
     caplog.set_level(logging.INFO)
     visitor(h)
     h.path.unlink()

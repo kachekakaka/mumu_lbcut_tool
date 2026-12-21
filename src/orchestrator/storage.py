@@ -49,7 +49,7 @@ ACTIVE = ("pending", "starting", "running", "stopping", "needs_reconcile")
 NEEDS_FIX = "needs_fix: "          # 目标无效，直到显式 record 查询确认 LIVE 后解除
 RETRY_BASE_SEC, RETRY_MAX_SEC = 5, 300
 BOOT_RETRY_BASE_SEC, BOOT_RETRY_MAX_SEC = 30, 300
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 # 这些停止原因已由目标状态或调度控制决定后续（移除、下播、换场、停服、让位、抢占、换绑、关闭模拟器），无需失败退避。
 SETTLED_STOPS = (
     "target_removed", "anchor_offline", "live_session_changed", "scheduler_shutdown",
@@ -282,6 +282,7 @@ class Store:
         self.origin_cache = OriginCache()
         self.recording_root = self.path.parent.parent / "recordings"
         self.is_shutting_down = lambda _vm: False
+        self.bypass_only = False
         self.db.executescript(
             SCHEMA + session_ledger.SCHEMA + DELIVERY_SCHEMA + recording_archive.SCHEMA + recording_tail.SCHEMA + COMPANION_SCHEMA + CHECK_SCHEMA + PRIORITY_SCHEMA
             + ORIGIN_SCHEMA + VOLUME_SCHEMA
@@ -411,7 +412,7 @@ class Store:
             if callback in self._wake_listeners:
                 self._wake_listeners.remove(callback)
 
-    def notify_wake(self):
+    def _fire_wake(self):
         with self._wake_lock:
             listeners = tuple(self._wake_listeners)
         for callback in listeners:
@@ -419,6 +420,15 @@ class Store:
                 callback()
             except Exception:
                 logger.debug("后台唤醒回调执行失败", exc_info=True)
+
+    def notify_wake(self):
+        # 在事务内调用时推迟到最外层事务提交后执行，避免只读连接抢先读到未提交的旧快照并白等空闲周期。
+        hooks = getattr(self._tx_local, "after_commit", None)
+        if hooks is not None:
+            if self._fire_wake not in hooks:
+                hooks.append(self._fire_wake)
+            return
+        self._fire_wake()
 
     def add_companion_config_listener(self, callback):
         with self._wake_lock:
@@ -430,7 +440,7 @@ class Store:
             if callback in self._companion_config_listeners:
                 self._companion_config_listeners.remove(callback)
 
-    def notify_companion_config_changed(self):
+    def _fire_companion_config_changed(self):
         with self._wake_lock:
             listeners = tuple(self._companion_config_listeners)
         for callback in listeners:
@@ -438,6 +448,14 @@ class Store:
                 callback()
             except Exception:
                 logger.debug("伴随配置变更回调执行失败", exc_info=True)
+
+    def notify_companion_config_changed(self):
+        hooks = getattr(self._tx_local, "after_commit", None)
+        if hooks is not None:
+            if self._fire_companion_config_changed not in hooks:
+                hooks.append(self._fire_companion_config_changed)
+            return
+        self._fire_companion_config_changed()
 
     def close(self):
         with self._readers_lock:
@@ -520,10 +538,19 @@ class Store:
         order = session_ledger.prior_order(db, target)
         count = db.execute("""SELECT COUNT(*) FROM segments s JOIN jobs j ON j.id=s.job_id
             WHERE j.target_id=? AND j.session_key=? AND s.started=1""", (target_id, target["session_key"])).fetchone()[0]
+        origin_count = db.execute("""SELECT COUNT(*) FROM origin_stream_volumes
+            WHERE target_id=? AND session_key=? AND state='published'""", (target_id, target["session_key"])).fetchone()[0]
         return dict(session_key=target["session_key"], frozen=bool(order), clip_count=count,
+                    origin_volume_count=origin_count,
                     cancelled=bool(order and order["stopped"] and not order["sent"]))
 
     def save_posting_settings(self, target_id, enabled, binding=None, *, now=None, preview=None):
+        media_source = None
+        if binding is not None:
+            media_source = binding.get("media_source") or "simulator"
+            if media_source not in ("simulator", "origin_stream", "both"):
+                raise ControlError("invalid_parameters", "投稿视频源仅支持 simulator、origin_stream 或 both", 422)
+            binding = {**binding, "media_source": media_source}
         with self.transaction() as db:
             current = self._posting_preview(db, target_id)
             if preview is not None and preview != current:
@@ -534,10 +561,13 @@ class Store:
             for item in db.execute("""SELECT target_id,session_key FROM recording_sessions WHERE target_id=?
                     AND session_key IS NOT ? AND arrangement_id IS NULL AND status IN ('review','checking','only_record')""",key):
                 session_ledger.invalidate_check(db,tuple(item))
-            db.execute("""INSERT INTO posting_settings VALUES(?,?,?)
+            existing_row = db.execute("SELECT media_source FROM posting_settings WHERE target_id=?", (target_id,)).fetchone()
+            effective_source = media_source or (existing_row["media_source"] if existing_row else "simulator")
+            db.execute("""INSERT INTO posting_settings(target_id,enabled,media_source,binding) VALUES(?,?,?,?)
                 ON CONFLICT(target_id) DO UPDATE SET enabled=excluded.enabled,
+                media_source=excluded.media_source,
                 binding=COALESCE(excluded.binding,posting_settings.binding)""",
-                       (target_id, int(enabled), json.dumps(binding) if binding else None))
+                       (target_id, int(enabled), effective_source, json.dumps(binding) if binding else None))
             if not enabled:
                 db.execute("""UPDATE deliveries SET stopped=1,problem='原单已取消，未发出，请人工核对',
                     problem_code='posting_stopped' WHERE auto_target=? AND sent=0 AND task_id IS NULL""", (target_id,))
@@ -552,15 +582,16 @@ class Store:
             elif key[1] and not current["frozen"]:
                 db.execute("""UPDATE recording_sessions SET stopped=0,status='recording',binding=NULL,evidence=NULL,retry_at=0
                     WHERE target_id=? AND session_key=? AND arrangement_id IS NULL""", key)
-                session_ledger.close_session(db, *key, now=now, merge_grace_sec=self.merge_grace_sec())
+                session_ledger.close_session(db, *key, now=now, merge_grace_sec=self.merge_grace_sec(),
+                                             bypass_only=self.bypass_only)
 
     def add_target(self, raw: str, auto_record=True, allow_unconfirmed=False, now=None) -> str:
         with self.transaction() as db:
-            key, _ = self._add_target(db, raw, auto_record, allow_unconfirmed, now)
+            key, _ = self._add_target(db, raw, auto_record, allow_unconfirmed, now, bypass_only=self.bypass_only)
             return key
 
     @staticmethod
-    def _add_target(db, raw, auto_record, allow_unconfirmed, now):
+    def _add_target(db, raw, auto_record, allow_unconfirmed, now, *, bypass_only=False):
         raw = raw.strip()
         if not raw:
             raise ValueError("监控目标不能为空")
@@ -583,8 +614,14 @@ class Store:
                        (int(auto_record), now, old["id"]))
             return old["id"], "restored"
         key = uuid.uuid4().hex
-        db.execute("INSERT INTO targets(id,raw,canonical,auto_record,allow_unconfirmed,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
-                   (key, raw, canonical, int(auto_record), int(allow_unconfirmed), now, now))
+        sim_default = 0 if bypass_only else 1
+        db.execute("INSERT INTO targets(id,raw,canonical,auto_record,simulator_enabled,allow_unconfirmed,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+                   (key, raw, canonical, int(auto_record), sim_default, int(allow_unconfirmed), now, now))
+        if bypass_only:
+            db.execute(
+                "INSERT OR REPLACE INTO origin_stream_settings(target_id,enabled,min_tier,max_tier,updated_at) VALUES(?,1,5,5,?)",
+                (key, now),
+            )
         return key, "created"
 
     def begin_observation(self, target_id, now):
@@ -623,7 +660,8 @@ class Store:
             canonical = room.web_rid or t["canonical"]
             duplicate = db.execute("SELECT id FROM targets WHERE canonical=? AND id<>?", (canonical, target_id)).fetchone()
             if duplicate:
-                session_ledger.close_session(db, target_id, t["session_key"], "target_removed", now=now)
+                session_ledger.close_session(db, target_id, t["session_key"], "target_removed", now=now,
+                                             bypass_only=self.bypass_only)
                 self.origin_cache.clear(target_id)
                 db.execute("UPDATE targets SET enabled=0,record_session_key=NULL,note=?,updated_at=?,control_revision=control_revision+1 WHERE id=?", ("duplicate_of:" + duplicate[0], now, target_id))
                 return
@@ -667,12 +705,14 @@ class Store:
                             ('pending','starting','running','stopping','needs_reconcile','archive_failed')""",
                                    (target_id, session))
                         session_ledger.close_session(db, target_id, session, "live_session_changed",
-                                                     now=now, merge_grace_sec=self.merge_grace_sec())
+                                                     now=now, merge_grace_sec=self.merge_grace_sec(),
+                                                     bypass_only=self.bypass_only)
                     for waiting in db.execute(
                         "SELECT session_key FROM recording_sessions WHERE target_id=? AND status='waiting_merge' AND room_id<>?",
                         (target_id, room_id),
                     ).fetchall():
-                        session_ledger.promote_merge_window(db, target_id, waiting["session_key"], now=now)
+                        session_ledger.promote_merge_window(db, target_id, waiting["session_key"], now=now,
+                                                            bypass_only=self.bypass_only)
                     reusable = db.execute("""SELECT session_key FROM recording_sessions
                         WHERE target_id=? AND room_id=? AND anchor_uid=?
                         ORDER BY started_at DESC, rowid DESC LIMIT 1""", (target_id, room_id, uid)).fetchone()
@@ -713,7 +753,8 @@ class Store:
                         attempts=0,retry_at=0,control_revision=control_revision+1 WHERE id=?""", (now, target_id))
                     db.execute("DELETE FROM recording_blocks WHERE target_id=?", (target_id,))
                     session_ledger.close_session(db, target_id, t["session_key"], "anchor_offline",
-                                                 now=now, merge_grace_sec=self.merge_grace_sec())
+                                                 now=now, merge_grace_sec=self.merge_grace_sec(),
+                                                 bypass_only=self.bypass_only)
                     self.origin_cache.clear(target_id)
                     should_wake = True
         if should_wake:
@@ -888,9 +929,10 @@ class Store:
         from src.origin_stream import ledger as origin
         has_intent = t["suppressed_session"] != session and (t["auto_record"] or t["record_session_key"] == session)
         sim_on, origin_on, comp_on = self._channel_flags(db, target_id, t)
-        simulator = has_intent and sim_on
+        effective_sim = sim_on and not self.bypass_only
+        simulator = has_intent and effective_sim
         bypass = has_intent and (observation or origin_request) and origin_on
-        any_channel = has_intent and (sim_on or origin_on or comp_on)
+        any_channel = has_intent and (effective_sim or origin_on or comp_on)
         if (not t["enabled"] or not session or t["trusted_status"] != "live" or identity_admission(t, now)
                 or not any_channel
                 or db.execute("SELECT 1 FROM isolated_test WHERE ended IS NOT NULL").fetchone()
@@ -997,7 +1039,8 @@ class Store:
                            (job["session_key"], time.time(), job["target_id"], job["session_key"]))
             if job["status"] == "needs_reconcile":
                 if reason == "manual_stop":
-                    session_ledger.close_session(db, job["target_id"], job["session_key"], reason)
+                    session_ledger.close_session(db, job["target_id"], job["session_key"], reason,
+                                             bypass_only=self.bypass_only)
                 return
             if job["status"] == "pending":
                 db.execute("DELETE FROM instance_demand WHERE job_id=?", (job_id,))
@@ -1005,7 +1048,8 @@ class Store:
             else:
                 db.execute("UPDATE jobs SET status='stopping',stop_reason=COALESCE(stop_reason,?) WHERE id=?", (reason, job_id))
             if reason == "manual_stop":
-                session_ledger.close_session(db, job["target_id"], job["session_key"], reason)
+                session_ledger.close_session(db, job["target_id"], job["session_key"], reason,
+                                             bypass_only=self.bypass_only)
 
     def record_event(self, job_id: str, event: dict, now: float, *, replay=False):
         with self.transaction() as db:
@@ -1298,7 +1342,8 @@ class Store:
                 db.execute("UPDATE instances SET status='idle',job_id=NULL,reason=NULL,updated_at=? WHERE job_id=?",
                            (now, job_id))
                 session_ledger.close_session(db, updated["target_id"], updated["session_key"],
-                                             now=now, merge_grace_sec=self.merge_grace_sec())
+                                             now=now, merge_grace_sec=self.merge_grace_sec(),
+                                             bypass_only=self.bypass_only)
 
     def finish_job(self, job_id: str, code: int, now: float, collection_complete: bool,
                    reason: str = "", hold_instance: bool = False, ended_at: float | None = None,
@@ -1376,7 +1421,8 @@ class Store:
                 db.execute("UPDATE targets SET retry_at=?,attempts=MAX(1,attempts),updated_at=? WHERE id=? AND session_key=?", (now + retry_delay(attempts), now, job["target_id"], job["session_key"]))
             session_ledger.close_session(db, job["target_id"], job["session_key"],
                                          "manual_stop" if duration_stop else None,
-                                         now=now, merge_grace_sec=self.merge_grace_sec())
+                                         now=now, merge_grace_sec=self.merge_grace_sec(),
+                                         bypass_only=self.bypass_only)
 
     def mark_waiting_exit(self, job_id, now, *, deadline=None, reason="waiting_old_worker_exit", quarantine=False):
         with self.transaction() as db:
@@ -1462,8 +1508,11 @@ class Store:
                 if source_problem:
                     raise ControlError("source_unavailable", source_problem)
             if kind == "record":
-                if not self._has_any_channel(db, subject):
+                sim_on, origin_on, comp_on = self._channel_flags(db, subject)
+                if not (sim_on or origin_on or comp_on):
                     raise ControlError("no_capture_channel_enabled", "请至少开启模拟器录制、原始流录制或伴随采集中的一项后再开录")
+                if self.bypass_only and not (origin_on or comp_on):
+                    raise ControlError("mumu_not_installed", "本机未安装 MuMu，请先开启原始流或伴随采集后再开录")
                 self.existing_record(subject)
             elif kind == "stop" and self.row("SELECT status FROM jobs WHERE id=?", (subject,))["status"] == "needs_reconcile":
                 raise ControlError("reconcile_required", "任务需对账，不向未知进程发送信号")
@@ -1534,7 +1583,7 @@ class Store:
                         re.search(r"https?://(?:live\.douyin\.com/[\w.~-]+|v\.douyin\.com/[a-zA-Z0-9]+)", raw)):
                     items.append(dict(input=raw, target_id=None, outcome="error", message="地址为空或不支持", code="invalid_target"))
                     continue
-                target_id, outcome = self._add_target(db, raw, not payload["manual_only"], payload["allow_unconfirmed_identity"], now)
+                target_id, outcome = self._add_target(db, raw, not payload["manual_only"], payload["allow_unconfirmed_identity"], now, bypass_only=self.bypass_only)
                 items.append(dict(input=raw, target_id=target_id, outcome=outcome, message={"created":"已新增监控", "existing":"已存在", "restored":"已恢复监控"}[outcome], code=None))
             return dict(items=items)
         if kind == "update":
@@ -1662,7 +1711,8 @@ class Store:
         if kind == "remove":
             current = db.execute("SELECT session_key FROM targets WHERE id=?", (subject,)).fetchone()
             if current and current[0]:
-                session_ledger.close_session(db, subject, current[0], "target_removed", now=now)
+                session_ledger.close_session(db, subject, current[0], "target_removed", now=now,
+                                             bypass_only=self.bypass_only)
             self.origin_cache.clear(subject)
             db.execute("UPDATE targets SET enabled=0,record_session_key=NULL,updated_at=?,control_revision=control_revision+1 WHERE id=?", (now, subject))
             jobs = self.rows("SELECT * FROM jobs WHERE target_id=? AND status IN ('pending','starting','running','stopping')", (subject,))
@@ -1704,7 +1754,8 @@ class Store:
             for job in jobs:
                 if job["status"] != "needs_reconcile":
                     self.request_stop(job["id"], "manual_stop")
-            session_ledger.close_session(db, subject, session, "manual_stop", now=now)
+            session_ledger.close_session(db, subject, session, "manual_stop", now=now,
+                                         bypass_only=self.bypass_only)
             return dict(target_id=subject, session_key=session, outcome="already_stopped" if already else "stop_requested" if affected else "intent_cancelled", affected_job_ids=affected, reconcile_job_ids=reconcile)
         if kind == "reconcile":
             jobs = self.rows("""SELECT id FROM jobs WHERE (status IN ('needs_reconcile','archive_failed')
