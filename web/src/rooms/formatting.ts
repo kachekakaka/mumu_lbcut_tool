@@ -79,16 +79,27 @@ export function fmtSegmentOffset(ref: SegmentRef | null | undefined): string {
 export function fmtUserDisplay(user: Partial<RoomUserInfo> | null | undefined): string {
   if (!user) return '未知观众'
   const name = user.nickname?.trim()
-  const display = user.display_name?.trim() || (user.mystery_man === 2 ? '神秘人' : '')
+  const display = user.display_name?.trim() || (user.mystery_man === 2 ? '神秘人' : (user.is_anonymous ? '匿名用户' : ''))
   if (display) {
     const masked = /[*＊]{2,}|^[*＊]+$|^匿名用户$|^神秘人(?:[一二三四五六七]阶|[0-9]+)?$/.test(display)
-      || (/^dou[0-9]+$/.test(display) && (user.id_placeholder || user.hidden || user.mystery_man === 2))
-    return name && name !== display && (masked || user.mystery_man === 2 || user.hidden)
+      || (/^dou[0-9]+$/.test(display) && (user.id_placeholder || user.hidden || user.rank_hidden || user.mystery_man === 2 || user.is_anonymous))
+    const hiddenMask = Boolean(user.hidden && !user.rank_hidden)
+    return name && name !== display && (masked || user.mystery_man === 2 || user.is_anonymous || hiddenMask)
       ? `${display}（${name}）` : display
   }
   const uid = user.uid?.trim()
   return name || user.desensitized_nickname?.trim() ||
     (uid && /^[0-9]+$/.test(uid) && !/^0+$|^111111$/.test(uid) ? `UID:${uid}` : '未知观众')
+}
+
+export function rankPrivacyBadge(
+  row: Partial<Pick<RoomUserInfo, 'mystery_man' | 'is_anonymous' | 'rank_hidden' | 'hidden'>> | null | undefined,
+): '神秘人' | '匿名' | '榜隐' | null {
+  if (!row) return null
+  if (row.mystery_man === 2) return '神秘人'
+  if (row.is_anonymous === true) return '匿名'
+  if (row.rank_hidden === true || row.hidden === true) return '榜隐'
+  return null
 }
 
 export function fmtLevels(user?: Partial<RoomUserInfo> | null): string {
@@ -147,13 +158,20 @@ export function rankDiffRowClass(status: RankDiffStatus): string {
   return RANK_DIFF_META[status]?.rowClass ?? ''
 }
 
+function isValidAccountId(value: string | null | undefined): value is string {
+  const text = value?.trim()
+  return Boolean(text && !/^0+$|^-1$|^111111$|^[*＊]+$/.test(text))
+}
+
 export function stableHistoryKey(
   user?: (Partial<RoomUserInfo> & { user_key?: string | null }) | null,
   fallbackUserKey?: string | null,
 ): string | null {
-  if (user?.uid && !user.id_placeholder) return `uid:${user.uid}`
-  if (user?.sec_uid && !user.id_placeholder) return `sec:${user.sec_uid}`
+  if (isValidAccountId(user?.uid)) return `uid:${user.uid.trim()}`
+  if (isValidAccountId(user?.sec_uid)) return `sec:${user.sec_uid.trim()}`
   const key = fallbackUserKey ?? user?.user_key
-  if (key && (key.startsWith('uid:') || key.startsWith('sec:'))) return key
+  if (key && (key.startsWith('uid:') || key.startsWith('sec:')) && isValidAccountId(key.slice(4))) {
+    return `${key.slice(0, 4)}${key.slice(4).trim()}`
+  }
   return null
 }

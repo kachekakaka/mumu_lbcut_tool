@@ -10,7 +10,7 @@ from functools import wraps
 import heapq
 import sys
 import sqlite3
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 from pathlib import Path
 import threading
@@ -44,7 +44,15 @@ from .visitor_index import (
 )
 from .visitors import (MILESTONES, VISITORS, account, as_profile, book_path, connect, profile_for,
                        profiles_for_batch, public_user, remove_book)
-from .parser import _clean_id
+from .parser import (
+    _clean_id,
+    _parse_rank_num,
+    _parse_score_num,
+    _positive,
+    consolidate_rank_entries,
+    is_anonymous_or_mystery,
+    valid_name,
+)
 
 LIVE_STATES = frozenset({"connecting", "collecting", "collecting_guest", "reconnecting", "rate_limited", "credential_invalid"})
 MAX_DENSE_BUCKETS = 2000
@@ -202,32 +210,6 @@ def _public_message(rec, gift_summary, location) -> dict[str, Any]:
     }
 
 
-def _parse_rank_num(value: Any) -> int | None:
-    if value is None or isinstance(value, bool):
-        return None
-    text = str(value).strip()
-    return int(text) if text.isdigit() else None
-
-
-def _parse_score_num(entry: dict[str, Any]) -> int | float | None:
-    for key in ("exactly_score", "score"):
-        raw = entry.get(key)
-        if raw is None or isinstance(raw, bool):
-            continue
-        text = str(raw).strip().replace(",", "")
-        if not text:
-            continue
-        if text.isdigit():
-            return int(text)
-        try:
-            num = float(text)
-            if num == num:
-                return int(num) if num.is_integer() else num
-        except ValueError:
-            continue
-    return None
-
-
 def _rank_score_text(entry: dict[str, Any]) -> str | None:
     for key in ("exactly_score", "score", "score_description"):
         val = entry.get(key)
@@ -243,7 +225,9 @@ class _RankIdentity:
     uid: str | None = None
     sec_uid: str | None = None
     conflict: bool = False
-    hidden: bool = False
+    pay_grade_level: int | None = None
+    fans_club_level: int | None = None
+    nickname: str | None = None
 
     def include(self, row):
         uid, sec = _clean_id(row.get("uid")), _clean_id(row.get("sec_uid"))
@@ -251,7 +235,13 @@ class _RankIdentity:
             self.conflict = True
         self.uid = self.uid or uid
         self.sec_uid = self.sec_uid or sec
-        self.hidden |= row.get("hidden") is True or row.get("mystery_man") == 2
+        if pay := _positive(row.get("pay_grade_level")):
+            self.pay_grade_level = pay if self.pay_grade_level is None else max(self.pay_grade_level, pay)
+        if fan := _positive(row.get("fans_club_level")):
+            self.fans_club_level = fan if self.fans_club_level is None else max(self.fans_club_level, fan)
+        if not self.conflict:
+            if real := valid_name(row):
+                self.nickname = real
 
 
 def _rank_user_key(row, identity):
@@ -263,40 +253,34 @@ def _rank_user_key(row, identity):
     return canonical_user_key(row)
 
 
-def _rank_order(row):
-    score = _parse_score_num(row)
-    rank = _parse_rank_num(row.get("rank"))
-    return (score if score is not None else float("-inf"), -rank if rank is not None else float("-inf"))
-
-
 def _rank_entries(entries, identities, source):
-    """34 榜选择高分、名次靠前、先出现的原条目，保留它的位置，不改原档案。"""
-    winners = {}
+    """34/30 榜复用共享无冲突 webcast_uid 整合逻辑，兼容历史未合并旧档并执行跨快照身份/等级/真名回填。"""
     if source in ("audience34", "audience30"):
-        for index, row in enumerate(entries):
-            if not isinstance(row, dict):
-                continue
-            wuid = _clean_id(row.get("webcast_uid"))
-            if not wuid or identities[wuid].conflict:
-                continue
-            if wuid not in winners or _rank_order(row) > _rank_order(entries[winners[wuid]]):
-                winners[wuid] = index
-
+        source_rows = consolidate_rank_entries(entries, source=source, cross_identities=identities)
+        owns_row = True
+    else:
+        source_rows = entries
+        owns_row = False
     result = []
-    for index, row in enumerate(entries):
+    for row in source_rows:
         if not isinstance(row, dict):
             continue
         wuid = _clean_id(row.get("webcast_uid"))
-        if wuid in winners and winners[wuid] != index:
-            continue
         identity = identities.get(wuid)
-        item = dict(row, webcast_uid=wuid, uid=_clean_id(row.get("uid")), sec_uid=_clean_id(row.get("sec_uid")))
-        if wuid in winners:
-            item.update(uid=identity.uid, sec_uid=identity.sec_uid)
-        item["hidden"] = bool(row.get("hidden"))
+        item = row if owns_row else dict(row)
+        item["webcast_uid"] = wuid
+        item["uid"] = _clean_id(item.get("uid"))
+        item["sec_uid"] = _clean_id(item.get("sec_uid"))
+        is_anon = item.get("is_anonymous") is True
+        item["is_anonymous"] = is_anon
+        if isinstance(item.get("rank_hidden"), bool):
+            rank_hid = item["rank_hidden"]
+        else:
+            rank_hid = bool(item.get("hidden") is True and not is_anonymous_or_mystery(item))
+        item["rank_hidden"] = rank_hid
+        item["hidden"] = bool(item.get("hidden") is True or rank_hid or is_anonymous_or_mystery(item))
         item["user_key"] = _rank_user_key(item, identity)
-        item = public_user(item)
-        result.append(item)
+        result.append(public_user(item))
     return result
 
 
@@ -1217,8 +1201,7 @@ class _RankIndex:
             if wuid := account(item.get("webcast_uid")):
                 if wuid not in identities:
                     old = self.identities.get(wuid)
-                    identities[wuid] = (_RankIdentity(old.uid, old.sec_uid, old.conflict)
-                                        if old else _RankIdentity())
+                    identities[wuid] = replace(old) if old else _RankIdentity()
                 identities[wuid].include(item)
         keys, conflicts = {}, set()
         records = [*http, *self.milestones]

@@ -391,12 +391,19 @@ def ingest_session(
                     webcast_uid = account(item.get("webcast_uid"))
                     display_raw = item.get("display_name", item.get("nickname"))
                     display_name = display_raw.strip() if isinstance(display_raw, str) and display_raw.strip() else None
-                    # 仅保留经过真实昵称口径校验的有效昵称（神秘人代称绝不入别名）
+                    # 仅保留经过真实昵称口径校验的有效昵称（显式神秘人/匿名马甲绝不入别名）
                     raw_nick = item.get("nickname")
-                    nickname = valid_name({"nickname": raw_nick, "hidden": item.get("hidden"),
-                                           "mystery_man": item.get("mystery_man"),
-                                           "id_placeholder": item.get("id_placeholder"),
-                                           "uid": uid, "sec_uid": sec_uid}) if isinstance(raw_nick, str) else None
+                    nickname = valid_name({
+                        "display_name": display_name,
+                        "nickname": raw_nick,
+                        "hidden": item.get("hidden"),
+                        "rank_hidden": item.get("rank_hidden"),
+                        "mystery_man": item.get("mystery_man"),
+                        "is_anonymous": item.get("is_anonymous"),
+                        "id_placeholder": item.get("id_placeholder"),
+                        "uid": item.get("uid"),
+                        "sec_uid": item.get("sec_uid"),
+                    }) if isinstance(raw_nick, str) else None
                     hidden_raw = item.get("hidden")
                     hidden = None if hidden_raw is None else (1 if hidden_raw else 0)
                     mystery_man = item.get("mystery_man") if type(item.get("mystery_man")) is int else None

@@ -69,6 +69,47 @@ def test_wire_milestone_and_anchor_specific_grades():
     assert "pay_grade_level" not in parser._rank_entry({"user_info": {"level": 48}}, source="thousand", online=True)
 
 
+def test_explicit_mystery_and_anonymous_flags_block_arbitrary_aliases_while_allowing_rank_hidden(tmp_path):
+    # 任意非常规前缀马甲配合 mystery_man=2 / True 或 is_anonymous=True 绝不能进入真实 nickname
+    for bad_user in (
+        dict(uid="301", sec_uid="sec301", nickname="奇特马甲", mystery_man=2),
+        dict(uid="302", sec_uid="sec302", nickname="布尔神秘", mystery_man=True),
+        dict(uid="303", sec_uid="sec303", nickname="匿名风筝", mystery_man=1, is_anonymous=True),
+        dict(uid="111111", nickname="dou2171743", mystery_man=1, hidden=False, id_placeholder=True),
+    ):
+        assert valid_name(bad_user) is None
+
+    # 仅带 rank_hidden=True（row.is_hidden=True、mystery_man=1、is_anonymous=False）的普通明文观众照常保留真名
+    rank_hid = dict(uid="304", sec_uid="sec304", nickname="明文榜隐", mystery_man=1,
+                    is_anonymous=False, rank_hidden=True, hidden=True)
+    assert valid_name(rank_hid) == "明文榜隐"
+
+    with closing(connect(book_path(tmp_path, TOKEN))) as db:
+        # 真神秘人带着非常规马甲与有效账号进入游客库：display_name 保留现场马甲，nickname 保持 None
+        observe(db, dict(uid="401", sec_uid="sec401", webcast_uid="w401", nickname="非常规神秘甲",
+                         mystery_man=2, hidden=True), 10, "999")
+        p401 = profile_for(db, dict(uid="401"))
+        assert p401["display_name"] == "非常规神秘甲" and p401["nickname"] is None
+        # 脱皮后露出真名，再穿上另一款非常规马甲：真名写入且不被后续马甲覆盖
+        observe(db, dict(uid="401", sec_uid="sec401", webcast_uid="w401", nickname="张三真名",
+                         mystery_man=1, hidden=False), 20, "999")
+        observe(db, dict(uid="401", sec_uid="sec401", webcast_uid="w401", nickname="第二款神秘甲",
+                         mystery_man=2, hidden=True), 30, "999")
+        p401_after = profile_for(db, dict(uid="401"))
+        assert p401_after["display_name"] == "第二款神秘甲" and p401_after["nickname"] == "张三真名"
+
+        # 匿名用户（is_anonymous=True, mystery_man=1）同样不污染 nickname
+        observe(db, dict(uid="402", sec_uid="sec402", nickname="匿名风筝",
+                         mystery_man=1, is_anonymous=True, hidden=True), 15, "999")
+        p402 = profile_for(db, dict(uid="402"))
+        assert p402["display_name"] == "匿名风筝" and p402["nickname"] is None
+
+        # rank_hidden 普通明文观众真名照常入档
+        observe(db, rank_hid, 16, "999")
+        p304 = profile_for(db, dict(uid="304"))
+        assert p304["display_name"] == "明文榜隐" and p304["nickname"] == "明文榜隐"
+
+
 def test_dual_names_alias_rules_and_t57_keys():
     for name in ["", "  ", "*", "＊＊＊＊", "混*＊排", "🗽***", "神秘人", "神秘人六阶", "神秘人707848", "匿名用户"]:
         assert not valid_name({"nickname": name})

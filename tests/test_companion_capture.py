@@ -74,6 +74,183 @@ def test_thousand_ignores_placeholder_accounts():
     assert (entry["uid"], entry["sec_uid"], entry["webcast_uid"]) == (None, None, "w1")
 
 
+def test_rank_privacy_flags_separate_rank_hidden_from_mystery_and_anonymous():
+    rows = [
+        {"rank": "1", "is_hidden": True, "user": {"id_str": "101", "sec_uid": "MS4wLjAB_101", "webcast_uid": "w1", "nickname": "明文榜隐", "mystery_man": 1, "is_anonymous": False}},
+        {"rank": "2", "is_hidden": False, "user": {"id_str": "111111", "sec_uid": "", "webcast_uid": "w2", "nickname": "奇特马甲", "mystery_man": 2, "is_anonymous": False}},
+        {"rank": "3", "is_hidden": False, "user": {"id_str": "103", "sec_uid": "MS4wLjAB_103", "webcast_uid": "w3", "nickname": "匿名马甲", "mystery_man": 1, "is_anonymous": True}},
+        {"rank": "4", "is_hidden": False, "user": {"id_str": "104", "sec_uid": "MS4wLjAB_104", "webcast_uid": "w4", "nickname": "普通观众", "mystery_man": 1, "is_anonymous": False}},
+    ]
+    body = json.dumps({"status_code": 0, "data": {"ranks": rows, "has_more": False}}).encode()
+    entries = parse_audience34_rank(body, observed_at=1).entries
+    assert [(e["rank_hidden"], e["is_anonymous"], e["mystery_man"], e["hidden"]) for e in entries] == [
+        (True, False, 1, True),
+        (False, False, 2, True),
+        (False, True, 1, True),
+        (False, False, 1, False),
+    ]
+
+
+def test_audience34_consolidates_duplicate_webcast_uid_on_parse_and_preserves_raw(tmp_path):
+    from src.companion.archive_writer import CompanionArchiveWriter
+
+    rows_v1 = [
+        {"rank": "1", "score": "1", "is_hidden": False, "user": {
+            "id_str": "111111", "sec_uid": "", "webcast_uid": "w_anon_1", "nickname": "懒***",
+            "mystery_man": 1, "pay_grade": {"level": 49}, "fans_club": {"data": {"level": 5, "anchor_id": "9001"}},
+        }},
+        {"rank": "2", "score": "1", "is_hidden": False, "user": {
+            "id_str": "111111", "sec_uid": "", "webcast_uid": "w_level", "nickname": "甲***", "mystery_man": 1,
+        }},
+        {"rank": "3", "score": "1", "is_hidden": False, "user": {
+            "id_str": "8001", "sec_uid": "MS4wLjAB_8001", "webcast_uid": "w_conflict", "nickname": "冲突甲", "mystery_man": 1,
+        }},
+        {"rank": "4", "score": "0", "is_hidden": False, "user": {
+            "id_str": "8002", "sec_uid": "MS4wLjAB_8002", "webcast_uid": "w_conflict", "nickname": "冲突乙", "mystery_man": 1,
+        }},
+        {"rank": "18", "score": "0", "is_hidden": False, "user": {
+            "id_str": "1001", "sec_uid": "MS4wLjAB_1001", "webcast_uid": "w_anon_1", "nickname": "懒***",
+            "mystery_man": 1, "pay_grade": {"level": 49}, "fans_club": {"data": {"level": 5, "anchor_id": "9001"}},
+        }},
+        {"rank": "19", "score": "0", "is_hidden": False, "user": {
+            "id_str": "1002", "sec_uid": "MS4wLjAB_1002", "webcast_uid": "w_level", "nickname": "甲***",
+            "mystery_man": 1, "pay_grade": {"level": 35}, "fans_club": {"data": {"level": 8, "anchor_id": "9001"}},
+        }},
+        {"rank": "20", "score": "0", "is_hidden": False, "user": {
+            "id_str": "1003", "sec_uid": "MS4wLjAB_1003", "webcast_uid": "w_tail", "nickname": "尾排", "mystery_man": 1,
+        }},
+    ]
+    raw_v1 = json.dumps({"status_code": 0, "data": {"ranks": rows_v1, "has_more": False, "total": 7}}).encode()
+    parsed_v1 = parse_audience34_rank(raw_v1, observed_at=100.0, anchor_uid="9001")
+    # 7 条输入中 2 组无冲突重复合并为各 1 条、1 组冲突保留 2 条 → 最终 5 条，且保留平台原 rank 不重排
+    assert [e["rank"] for e in parsed_v1.entries] == ["1", "2", "3", "4", "20"]
+    first, second = parsed_v1.entries[0], parsed_v1.entries[1]
+    assert (first["uid"], first["sec_uid"], first["webcast_uid"], first["score"]) == ("1001", "MS4wLjAB_1001", "w_anon_1", "1")
+    assert not first.get("id_placeholder")
+    assert (second["uid"], second["sec_uid"], second["pay_grade_level"], second["fans_club_level"]) == ("1002", "MS4wLjAB_1002", 35, 8)
+    assert [(parsed_v1.entries[2]["uid"], parsed_v1.entries[3]["uid"])] == [("8001", "8002")]
+
+    # 写盘验证：业务文件 rank_34_latest / history 落盘即整合，raw/ 保留平台原始 7 行 JSON
+    session_dir = tmp_path / "主播" / "2026-12-21_2000_1200"
+    writer = CompanionArchiveWriter(
+        recording_root=tmp_path,
+        room_id="1200",
+        session_key="room:1200",
+        anchor_uid="9001",
+        web_rid="live-a",
+        nickname="主播",
+        formal_session_dir=session_dir,
+        raw_enabled=lambda: True,
+    )
+    try:
+        assert writer.record_rank(parsed_v1, raw_body=raw_v1) is True
+        # 下一轮同人改为单行有效返回，整合后人员集合完全一致，不刷出第 2 版假变动
+        rows_v2 = [
+            {"rank": "1", "score": "1", "is_hidden": False, "user": {
+                "id_str": "1001", "sec_uid": "MS4wLjAB_1001", "webcast_uid": "w_anon_1", "nickname": "懒***", "mystery_man": 1,
+            }},
+            {"rank": "2", "score": "1", "is_hidden": False, "user": {
+                "id_str": "1002", "sec_uid": "MS4wLjAB_1002", "webcast_uid": "w_level", "nickname": "甲***", "mystery_man": 1,
+            }},
+            rows_v1[2], rows_v1[3], rows_v1[6],
+        ]
+        raw_v2 = json.dumps({"status_code": 0, "data": {"ranks": rows_v2, "has_more": False}}).encode()
+        parsed_v2 = parse_audience34_rank(raw_v2, observed_at=200.0, anchor_uid="9001")
+        assert writer.record_rank(parsed_v2, raw_body=raw_v2) is False
+        assert writer.audience34_changes == 1
+    finally:
+        writer.close()
+
+    comp_dir = session_dir / COMPANION_SUBDIR
+    latest = json.loads((comp_dir / AUDIENCE34_LATEST_FILE).read_text(encoding="utf-8"))
+    assert len(latest["entries"]) == 5
+    hist_lines = [json.loads(line) for line in (comp_dir / AUDIENCE34_HISTORY_FILE).read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(hist_lines) == 1 and len(hist_lines[0]["entries"]) == 5
+    raw_files = list((comp_dir / "raw").glob("rank_34_*.jsonl.gz"))
+    assert len(raw_files) == 1
+    with gzip.open(raw_files[0], "rt", encoding="utf-8") as fh:
+        raw_rec = json.loads(fh.readline())
+    assert len(raw_rec["body"]["data"]["ranks"]) == 7
+
+
+def test_audience34_same_snapshot_complementary_real_name_preserves_primary_alias():
+    from src.companion.visitors import public_user, valid_name
+
+    rows = [
+        {"rank": "1", "score": "10", "is_hidden": False, "user": {
+            "id_str": "111111", "sec_uid": "", "webcast_uid": "w_swap", "nickname": "神秘人七阶", "mystery_man": 2,
+            "pay_grade": {"level": 30},
+        }},
+        {"rank": "15", "score": "0", "is_hidden": False, "user": {
+            "id_str": "5001", "sec_uid": "MS4wLjAB_5001", "webcast_uid": "w_swap", "nickname": "张三", "mystery_man": 1,
+            "pay_grade": {"level": 45},
+        }},
+        # 仅 sec_uid 冲突（uid 均缺失）必须触发冲突护栏拒并
+        {"rank": "2", "score": "9", "is_hidden": False, "user": {
+            "id_str": "111111", "sec_uid": "MS4wLjAB_SEC_A", "webcast_uid": "w_sec_conflict", "nickname": "甲", "mystery_man": 1,
+        }},
+        {"rank": "16", "score": "0", "is_hidden": False, "user": {
+            "id_str": "111111", "sec_uid": "MS4wLjAB_SEC_B", "webcast_uid": "w_sec_conflict", "nickname": "乙", "mystery_man": 1,
+        }},
+        # 空昵称 mystery_man=2 主行 + 真实昵称次行：补齐兜底现场名，经过 valid_name/public_user 不丢真名
+        {"rank": "3", "score": "8", "is_hidden": False, "user": {
+            "id_str": "111111", "sec_uid": "", "webcast_uid": "w_blank_myst", "nickname": "", "mystery_man": 2,
+        }},
+        {"rank": "17", "score": "0", "is_hidden": False, "user": {
+            "id_str": "5002", "sec_uid": "MS4wLjAB_5002", "webcast_uid": "w_blank_myst", "nickname": "李四", "mystery_man": 1,
+        }},
+        # 空昵称 is_anonymous=True 主行 + 默认 dou+数字 真名次行：保留兜底“匿名用户”且真名 dou+数字 不被反向误杀
+        {"rank": "4", "score": "7", "is_hidden": False, "user": {
+            "id_str": "111111", "sec_uid": "", "webcast_uid": "w_blank_anon", "nickname": "", "mystery_man": 1, "is_anonymous": True,
+        }},
+        {"rank": "18", "score": "0", "is_hidden": False, "user": {
+            "id_str": "5003", "sec_uid": "MS4wLjAB_5003", "webcast_uid": "w_blank_anon", "nickname": "dou9876543", "mystery_man": 1,
+        }},
+        # dou+数字 占位同快照配对：合并有效号但保留 id_placeholder 防止 dou+数字 误入真名
+        {"rank": "5", "score": "6", "is_hidden": False, "user": {
+            "id_str": "111111", "sec_uid": "", "webcast_uid": "w_dou_pair", "nickname": "dou2171743", "mystery_man": 1,
+        }},
+        {"rank": "19", "score": "0", "is_hidden": False, "user": {
+            "id_str": "5004", "sec_uid": "MS4wLjAB_5004", "webcast_uid": "w_dou_pair", "nickname": "dou2171743", "mystery_man": 1,
+        }},
+    ]
+    body = json.dumps({"status_code": 0, "data": {"ranks": rows, "has_more": False}}).encode()
+    entries = parse_audience34_rank(body, observed_at=1).entries
+    assert [e["rank"] for e in entries] == ["1", "2", "16", "3", "4", "5"]
+
+    swap, sec_a, sec_b, blank_myst, blank_anon, dou_pair = entries
+    assert (swap["uid"], swap["sec_uid"], swap["pay_grade_level"]) == ("5001", "MS4wLjAB_5001", 45)
+    assert swap["display_name"] == "神秘人七阶" and swap["nickname"] == "张三" and swap["mystery_man"] == 2
+    assert not swap.get("id_placeholder")
+    assert (sec_a["sec_uid"], sec_b["sec_uid"]) == ("MS4wLjAB_SEC_A", "MS4wLjAB_SEC_B")
+
+    assert (blank_myst["display_name"], blank_myst["nickname"], blank_myst["uid"]) == ("神秘人", "李四", "5002")
+    assert valid_name(blank_myst) == "李四" and public_user(blank_myst)["nickname"] == "李四"
+
+    assert (blank_anon["display_name"], blank_anon["nickname"], blank_anon["uid"]) == ("匿名用户", "dou9876543", "5003")
+    assert valid_name(blank_anon) == "dou9876543" and public_user(blank_anon)["nickname"] == "dou9876543"
+
+    assert (dou_pair["uid"], dou_pair["sec_uid"], dou_pair.get("id_placeholder")) == ("5004", "MS4wLjAB_5004", True)
+    assert valid_name(dou_pair) is None
+    # 已分离的真实 dou+数字 昵称即使遇到现场 id_placeholder=True 也不被反向误杀
+    assert valid_name({"display_name": "dou2171743", "nickname": "dou9876543", "id_placeholder": True}) == "dou9876543"
+
+
+def test_audience30_consolidates_duplicate_webcast_uid_prefers_valid_non_mystery():
+    from src.companion.parser import parse_audience30_rank
+
+    rows = [
+        {"rank": "5", "score": "10", "user": {"id_str": "111111", "sec_uid": "", "webcast_uid": "w30", "nickname": "占位", "mystery_man": 2}},
+        {"rank": "5", "score": "0", "user": {"id_str": "3001", "sec_uid": "MS4wLjAB_3001", "webcast_uid": "w30", "nickname": "有效人", "mystery_man": 1}},
+    ]
+    body = json.dumps({"status_code": 0, "data": {"ranks": rows, "has_more": False}}).encode()
+    entries = parse_audience30_rank(body, observed_at=1).entries
+    assert len(entries) == 1
+    assert entries[0]["uid"] == "3001" and entries[0]["sec_uid"] == "MS4wLjAB_3001"
+    assert entries[0]["nickname"] == "有效人" and entries[0]["mystery_man"] == 1
+    assert entries[0]["score"] is None
+
+
 def _make_user(proto, uid: int, sec_uid: str, nickname: str):
     u = proto.User()
     u.id = str(uid)

@@ -139,6 +139,8 @@ export interface RoomSummaryResponse {
 export interface RoomUserInfo {
   display_name?: string | null
   hidden?: boolean | null
+  rank_hidden?: boolean | null
+  is_anonymous?: boolean | null
   id_placeholder?: boolean
   fans_club_level?: number | null
   pay_grade_level?: number | null
@@ -214,6 +216,8 @@ export interface RankEntry extends Partial<RoomUserInfo> {
   webcast_uid: string | null
   nickname: string | null
   hidden: boolean
+  rank_hidden?: boolean
+  is_anonymous?: boolean
   mystery_man?: number | null
   score: string | null
   exactly_score: string | null

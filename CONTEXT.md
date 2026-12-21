@@ -239,8 +239,8 @@ _Avoid_: 录制主链路, 单次任务绑定, 把点赞写入公屏消息流, �
 _Avoid_: 主动纯游客模式, 凭据失效全停伴随, 游客通道静默借用登录凭据
 
 **Rank Change Snapshot (榜单变更快照)**:
-定期拉取千钻排行（`paygrade_seats`）、34 榜单（`audience` `rank_type=34`）或 30 在线榜（`audience` `rank_type=30`，纯游客且不取分值）时，仅在**去重后的上榜人员名单集合**相比上次成功结果发生变化时（包括 1 进 1 出换人，忽略名次、分值文案和在线状态波动，因榜单不带真实分值且排名无效）追加保存历史记录及对应原始 HTTP 响应，与记录最近有效结果的「最新榜单」分别维护；「最新榜单」仅在首次落盘、人员集合变化或场次封口时重写文件，拉取失败保留上次成功结果，快照不代表完整在线名单或精确消费金额。[第 4 批伴随演进决定](docs/adr/0032-companion-raw-archive-annual-visitor-index-and-direct-baidu-delivery.md) / [伴随按项开关与游客登录分流决定](docs/adr/0033-companion-selective-collection-and-guest-auth-routing.md)
-_Avoid_: 无脑定时覆盖, 按分值或名次微调刷屏, 全量在线名单, 礼物消息累加代替榜单
+定期拉取千钻排行（`paygrade_seats`）、34 榜单（`audience` `rank_type=34`）或 30 在线榜（`audience` `rank_type=30`，纯游客且不取分值）时，34／30 榜单次快照先按无冲突 `webcast_uid` 整合去重（保留高分／前排行原 `rank` 与分值，互补有效 `uid`/`sec_uid`、有效真名与等级，不重排 `rank`；原始未改 HTTP JSON 另存于 `伴随数据/raw/`），仅在**整合去重后的上榜人员名单集合**相比上次成功结果发生变化时（包括 1 进 1 出换人，忽略名次、分值文案和在线状态波动）追加保存历史记录及对应原始 HTTP 响应，与「最新榜单」分别维护；读层复用同一规则做同场跨快照回填并保留历史现场名与双显真名，拉取失败保留上次成功结果，快照不代表完整在线名单或精确消费金额。[第 4 批伴随演进决定](docs/adr/0032-companion-raw-archive-annual-visitor-index-and-direct-baidu-delivery.md) / [伴随按项开关与游客登录分流决定](docs/adr/0033-companion-selective-collection-and-guest-auth-routing.md) / [榜单整合与匿名马甲隔离决定](docs/adr/0035-rank-webcast-uid-consolidation-and-mystery-alias-isolation.md)
+_Avoid_: 无脑定时覆盖, 按分值或名次微调刷屏, 落盘保留同场号未整合双行, 改写平台原始名次序号, 全量在线名单, 礼物消息累加代替榜单
 
 **Companion Raw Archive (伴随原始报文归档)**:
 按全局伴随设置开关（默认开启）随场次存放在 `<场次目录>/伴随数据/raw/` 下的无凭据原始下行报文归档，涵盖流式分块 `gzip` 压缩的 WebSocket 原始二进制帧（含初始化响应、点赞与未解析消息）及上榜人员集合变动时的榜单原始 HTTP JSON；按续播段次编号只读落盘、封口后永不追加，绝不落盘 Cookie、请求头或签名 URL，写入失败仅记告警不阻断录播或业务伴随，并支持通过百度网盘独立子选项（默认勾选）直接引用原件上传。[第 4 批伴随演进决定](docs/adr/0032-companion-raw-archive-annual-visitor-index-and-direct-baidu-delivery.md)
@@ -265,6 +265,14 @@ _Avoid_: 重型跨场营收统计库, 主播历史总榜, 平台精确营收报�
 **Annual Visitor Index (自然年观众索引库)**:
 按场次开始时间对应的自然年分卷维护在工作数据目录（`visitor_index/visitors_YYYY.sqlite3`）下的可重建轻量检索索引，在场次封口导出 `visitors.jsonl` 时一次性批量写入，保存按有效 `uid`/`sec_uid` 归并的人物花名册（最新昵称、曾用名、已知财富等级）与场次打卡记录（场次、主播、时间、当场展示名与等级）；用于跨场搜人及替代单场临时 `.read.sqlite3` 加速资料补齐，各场次目录内的 `visitors.jsonl` 仍为唯一权威原档，既无有效 `uid` 也无有效 `sec_uid` 的纯神秘人不强行跨场合并。[第 4 批伴随演进决定](docs/adr/0032-companion-raw-archive-annual-visitor-index-and-direct-baidu-delivery.md)
 _Avoid_: 跨场营收统计库, 取代 `visitors.jsonl` 的主存, 录像根目录内年库, 按单场号跨场拼神秘人, 直播中高频抢写年库
+
+**Platform Anonymous Alias (平台匿名马甲)**:
+带有平台显式神秘人／匿名标记（`mystery_man = 2` 或 `is_anonymous = true`）、脱敏掩码（如 `***`）或 `dou+数字` 占位匿名形态的现场昵称（不限前缀），仅作当条记录的现场展示名（`display_name`），严禁写入本场游客档案与自然年观众索引库的真实昵称（`nickname`）主槽位；携带有效 `uid`/`sec_uid` 时照常关联账号并在页面双显已知真名。[榜单整合与匿名马甲隔离决定](docs/adr/0035-rank-webcast-uid-consolidation-and-mystery-alias-isolation.md)
+_Avoid_: 仅靠封闭前缀白名单, 用马甲覆盖真实昵称, 与榜单隐藏展示混为一谈
+
+**Rank-Hidden Entry (榜单隐藏展示 / `is_hidden`)**:
+榜单接口行级 `is_hidden = true` 标记，实测对应非神秘人普通账号在榜单中隐藏分值或头像的展示状态，其原包仍可明文返回真实 `uid`、`sec_uid` 与非脱敏真实昵称；与 `Platform Anonymous Alias (平台匿名马甲)` 独立区分，不因该标记屏蔽普通明文真名入档。[榜单整合与匿名马甲隔离决定](docs/adr/0035-rank-webcast-uid-consolidation-and-mystery-alias-isolation.md)
+_Avoid_: 等同真神秘人, 整行丢弃或一刀切屏蔽真实昵称
 
 ### 原始流旁路录制
 

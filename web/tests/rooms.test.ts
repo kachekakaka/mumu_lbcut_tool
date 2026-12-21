@@ -11,6 +11,8 @@ import {
   fmtSegmentOffset,
   fmtShortMinute,
   fmtUserDisplay,
+  rankPrivacyBadge,
+  stableHistoryKey,
 } from '../src/rooms/formatting'
 import type { RoomBucket, RoomGapSpan, RoomSegmentSpan } from '../src/api/rooms'
 import RoomsView from '../src/views/RoomsView.vue'
@@ -63,25 +65,44 @@ describe('房间数据纯逻辑：格式化与 ECharts 图表配置', () => {
     expect(fmtUserDisplay({ ...user, display_name: '🗽*＊', nickname: '自由女神' })).toBe('🗽*＊（自由女神）')
     expect(fmtUserDisplay({ ...user, display_name: 'dou1229', nickname: '新名' })).toBe('dou1229')
     expect(fmtUserDisplay({ ...user, display_name: 'dou1229', hidden: true, nickname: '新名' })).toBe('dou1229（新名）')
+    // T114：任意前缀神秘人/匿名马甲双显、rank_hidden 明文不重复加括号、dou+数字回填有效号可双显且可查历史
+    expect(fmtUserDisplay({ ...user, display_name: '奇特神秘甲', mystery_man: 2, nickname: '张三' })).toBe('奇特神秘甲（张三）')
+    expect(fmtUserDisplay({ ...user, display_name: '匿名风筝', is_anonymous: true, nickname: '李四' })).toBe('匿名风筝（李四）')
+    expect(fmtUserDisplay({ ...user, display_name: '明文榜隐', rank_hidden: true, hidden: true, nickname: '明文榜隐' })).toBe('明文榜隐')
+    expect(fmtUserDisplay({ ...user, display_name: '明文榜隐旧', rank_hidden: true, hidden: true, nickname: '明文榜隐新' })).toBe('明文榜隐旧')
+    const backfilledDou = { ...user, uid: '1002', id_placeholder: true, display_name: 'dou2171743', nickname: '李四' }
+    expect(fmtUserDisplay(backfilledDou)).toBe('dou2171743（李四）')
+    expect(stableHistoryKey(backfilledDou)).toBe('uid:1002')
+    expect(stableHistoryKey({ ...user, uid: '111111', id_placeholder: true })).toBeNull()
+    expect(stableHistoryKey({ user_key: 'uid:111111' })).toBeNull()
+    expect(stableHistoryKey(null, 'uid:000')).toBeNull()
+    expect(stableHistoryKey(null, 'sec:MS4wLjAB_ok')).toBe('sec:MS4wLjAB_ok')
+    expect(rankPrivacyBadge({ mystery_man: 2, rank_hidden: true })).toBe('神秘人')
+    expect(rankPrivacyBadge({ mystery_man: 1, is_anonymous: true })).toBe('匿名')
+    expect(rankPrivacyBadge({ mystery_man: 1, is_anonymous: false, rank_hidden: true, hidden: true })).toBe('榜隐')
+    expect(rankPrivacyBadge({ mystery_man: 1, hidden: true })).toBe('榜隐')
+    expect(rankPrivacyBadge({ mystery_man: 1, hidden: false })).toBeNull()
   })
 
-  it('34 榜仅对隐藏观众显示徽标，筛选标签与榜单使用相同的安全名称', async () => {
+  it('34 榜清晰区分神秘人、匿名与榜隐徽标，筛选标签与榜单使用相同的安全名称', async () => {
     stubRoomResponses(false)
     const data = await mockRoomsApi.ranks('t-1', '7100', 'audience34')
     const entry = data.snapshot.entries[0]
     data.snapshot.entries = [
       { ...entry, mystery_man: 1, user_key: 'wuid:a' },
-      { ...entry, rank: '2', hidden: true, mystery_man: 2, nickname: '真实昵称', user_key: 'wuid:b' },
-      { ...entry, rank: '3', hidden: true, nickname: '另一真名', user_key: null },
+      { ...entry, rank: '2', hidden: true, rank_hidden: false, is_anonymous: false, mystery_man: 2, display_name: '奇特神秘甲', nickname: '真实昵称', user_key: 'wuid:b' },
+      { ...entry, rank: '3', hidden: true, rank_hidden: false, is_anonymous: true, mystery_man: 1, display_name: '匿名风筝', nickname: null, user_key: 'wuid:c' },
+      { ...entry, rank: '4', hidden: true, rank_hidden: true, is_anonymous: false, mystery_man: 1, display_name: '明文榜隐', nickname: '明文榜隐', user_key: 'wuid:d' },
+      { ...entry, rank: '5', hidden: true, nickname: '历史旧档隐藏', user_key: null },
     ]
     const wrapper = mount(RoomRankPanel, {
       props: { tab: 'audience34', data, loading: false, topGifters: [], selectedSeq: null },
       global: { plugins: [ElementPlus] },
     })
-    expect(wrapper.findAll('.rank-user-name').map(row => row.text())).toEqual(['大哥甲', '神秘人（真实昵称）', '另一真名'])
-    expect(wrapper.findAll('.micro-badge.gray').map(b => b.text())).toEqual(['隐藏', '隐藏'])
+    expect(wrapper.findAll('.rank-user-name').map(row => row.text())).toEqual(['大哥甲', '奇特神秘甲（真实昵称）', '匿名风筝', '明文榜隐', '历史旧档隐藏'])
+    expect(wrapper.findAll('.micro-badge.gray').map(b => b.text())).toEqual(['神秘人', '匿名', '榜隐', '榜隐'])
     await wrapper.findAll('button.rank-user-name')[1].trigger('click')
-    expect(wrapper.emitted('select-user')).toEqual([[{ userKey: 'wuid:b', label: '神秘人（真实昵称）' }]])
+    expect(wrapper.emitted('select-user')).toEqual([[{ userKey: 'wuid:b', label: '奇特神秘甲（真实昵称）' }]])
   })
 
   it('默认筛选排除进场，切片偏移和礼物连击文案准确', () => {

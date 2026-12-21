@@ -493,13 +493,242 @@ def _mystery_man(user: dict[str, Any]) -> int | None:
     return value if type(value) is int else None
 
 
+ALIAS = re.compile(r"神秘人(?:[一二三四五六七]阶|[0-9]+)")
+MASK = re.compile(r"[*＊]{2,}")
+_DOU_ALIAS = re.compile(r"dou[0-9]+")
+
+
+def is_anonymous_or_mystery(user: Any) -> bool:
+    """判定是否带平台显式匿名/神秘人标记；严格区分 Python True == 1。"""
+    if not isinstance(user, dict):
+        return False
+    value = user.get("mystery_man")
+    return (type(value) is int and value == 2) or value is True or user.get("is_anonymous") is True
+
+
+def _valid_name_text(name: str, user: dict[str, Any], *, check_privacy_flags: bool) -> str | None:
+    if (
+        not name
+        or not name.strip("*＊")
+        or MASK.search(name)
+        or ALIAS.fullmatch(name)
+        or name in ("神秘人", "匿名用户")
+    ):
+        return None
+    # 仅在校验当前现场名（check_privacy_flags=True）时，按当前帧的占位/隐藏/匿名信号拦截 dou+数字；
+    # 若已与 display_name 分离出核实真名，则不再用当前现场帧的 id_placeholder 反向误杀默认 dou+数字真名。
+    if check_privacy_flags and _DOU_ALIAS.fullmatch(name):
+        placeholder = bool(
+            user.get("id_placeholder")
+            or any(str(user.get(k)).strip() in PLACEHOLDERS for k in ("uid", "sec_uid"))
+        )
+        flagged = bool(
+            user.get("hidden")
+            or user.get("rank_hidden")
+            or user.get("is_hidden")
+            or is_anonymous_or_mystery(user)
+        )
+        if placeholder or flagged:
+            return None
+    return name
+
+
+def valid_name(user: Any) -> str | None:
+    """判定可写入真实昵称主槽位的有效名称（显式匿名/神秘人标记主导 + 脱敏/占位兜底）。"""
+    if not isinstance(user, dict):
+        return None
+    raw_display = user.get("display_name")
+    raw_nick = user.get("nickname")
+    display = raw_display.strip() if isinstance(raw_display, str) else ""
+    nick = raw_nick.strip() if isinstance(raw_nick, str) else ""
+    # 若内部已分离出与现场 display_name 不同的已核实 nickname（例如穿脱皮肤或同快照互补），
+    # 校验该真实 nickname 时不受最新现场 mystery/hidden/id_placeholder 标记反向误杀，但仍须过脱敏与占位词检查。
+    if display and nick and nick != display:
+        return _valid_name_text(nick, user, check_privacy_flags=False)
+    if is_anonymous_or_mystery(user):
+        return None
+    candidate = display or nick
+    return _valid_name_text(candidate, user, check_privacy_flags=True)
+
+
+def _parse_rank_num(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    text = str(value).strip()
+    return int(text) if text.isdigit() else None
+
+
+def _parse_score_num(entry: dict[str, Any]) -> int | float | None:
+    for key in ("exactly_score", "score"):
+        raw = entry.get(key)
+        if raw is None or isinstance(raw, bool):
+            continue
+        text = str(raw).strip().replace(",", "")
+        if not text:
+            continue
+        if text.isdigit():
+            return int(text)
+        try:
+            num = float(text)
+            if num == num:
+                return int(num) if num.is_integer() else num
+        except ValueError:
+            continue
+    return None
+
+
+def _rank_primary_key(row: dict[str, Any], index: int) -> tuple[float, float, int, int, int, int]:
+    score = _parse_score_num(row)
+    rank = _parse_rank_num(row.get("rank"))
+    has_valid_id = 1 if (_clean_id(row.get("uid")) or _clean_id(row.get("sec_uid"))) else 0
+    anon_or_myst = is_anonymous_or_mystery(row)
+    rank_hid = row.get("rank_hidden") is True or (
+        row.get("rank_hidden") is None and row.get("hidden") is True and not anon_or_myst
+    )
+    return (
+        score if score is not None else float("-inf"),
+        -rank if rank is not None else float("-inf"),
+        has_valid_id,
+        0 if anon_or_myst else 1,
+        0 if rank_hid else 1,
+        -index,
+    )
+
+
+def consolidate_rank_entries(
+    entries: list[dict[str, Any]],
+    *,
+    source: str,
+    cross_identities: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """按无冲突 webcast_uid 整合 34/30 榜单同场重复行，保留主行原 rank 与现场态并互补有效字段。"""
+    if source not in ("audience34", "audience30"):
+        return [dict(row) for row in entries if isinstance(row, dict)]
+
+    cleaned_wuids: list[str | None] = []
+    groups: dict[str, list[int]] = {}
+    for idx, row in enumerate(entries):
+        if not isinstance(row, dict):
+            cleaned_wuids.append(None)
+            continue
+        wuid = _clean_id(row.get("webcast_uid"))
+        cleaned_wuids.append(wuid)
+        if wuid:
+            groups.setdefault(wuid, []).append(idx)
+
+    winner_by_wuid: dict[str, int] = {}
+    merged_by_index: dict[int, dict[str, Any]] = {}
+
+    for wuid, indices in groups.items():
+        ci = cross_identities.get(wuid) if cross_identities else None
+        # 单快照无重复且无跨快照上下文时走快路径，免去集合分配、分值解析与正则开销。
+        if len(indices) == 1 and ci is None:
+            continue
+
+        conflict = bool(getattr(ci, "conflict", False)) if ci is not None else False
+        if conflict:
+            continue
+
+        ci_uid = _clean_id(getattr(ci, "uid", None)) if ci is not None else None
+        ci_sec = _clean_id(getattr(ci, "sec_uid", None)) if ci is not None else None
+        if len(indices) == 1:
+            row = entries[indices[0]]
+            r_uid = _clean_id(row.get("uid"))
+            r_sec = _clean_id(row.get("sec_uid"))
+            if (r_uid and ci_uid and r_uid != ci_uid) or (r_sec and ci_sec and r_sec != ci_sec):
+                continue
+            winner_idx = indices[0]
+            best_uid = r_uid or ci_uid
+            best_sec = r_sec or ci_sec
+        else:
+            uids: set[str] = {ci_uid} if ci_uid else set()
+            secs: set[str] = {ci_sec} if ci_sec else set()
+            for idx in indices:
+                row = entries[idx]
+                if r_uid := _clean_id(row.get("uid")):
+                    uids.add(r_uid)
+                if r_sec := _clean_id(row.get("sec_uid")):
+                    secs.add(r_sec)
+            if len(uids) > 1 or len(secs) > 1:
+                continue
+            winner_idx = max(indices, key=lambda i: _rank_primary_key(entries[i], i))
+            primary_row = entries[winner_idx]
+            best_uid = _clean_id(primary_row.get("uid")) or (next(iter(uids)) if uids else None)
+            best_sec = _clean_id(primary_row.get("sec_uid")) or (next(iter(secs)) if secs else None)
+
+        winner_by_wuid[wuid] = winner_idx
+        primary = entries[winner_idx]
+        merged = dict(primary)
+        merged["webcast_uid"] = wuid
+        merged["uid"] = best_uid
+        merged["sec_uid"] = best_sec
+
+        primary_display = _scalar_str(primary.get("display_name")) or _scalar_str(primary.get("nickname"))
+
+        # 同快照互补或跨快照回填到有效账号后清理占位标记；但 dou+数字 占位现场保留标记以便防误入真名与双显。
+        if merged.get("id_placeholder") and (best_uid or best_sec):
+            keep_dou_placeholder = bool(
+                primary_display
+                and _DOU_ALIAS.fullmatch(primary_display)
+                and not is_anonymous_or_mystery(primary)
+                and not primary.get("hidden")
+            )
+            if not keep_dou_placeholder:
+                merged.pop("id_placeholder", None)
+
+        for level_key in ("pay_grade_level", "fans_club_level"):
+            best_level = _positive(getattr(ci, level_key, None)) if ci is not None else None
+            for idx in indices:
+                lvl = _positive(entries[idx].get(level_key))
+                if lvl is not None:
+                    best_level = lvl if best_level is None else max(best_level, lvl)
+            if best_level is not None:
+                merged[level_key] = best_level
+
+        if not valid_name(primary):
+            real_name: str | None = None
+            if len(indices) > 1:
+                for idx in indices:
+                    if idx == winner_idx:
+                        continue
+                    real_name = valid_name(entries[idx])
+                    if real_name:
+                        break
+            if not real_name and ci is not None:
+                ci_nick = getattr(ci, "nickname", None)
+                if isinstance(ci_nick, str) and ci_nick.strip():
+                    real_name = ci_nick.strip()
+            if real_name:
+                if primary_display:
+                    merged["display_name"] = primary_display
+                elif is_anonymous_or_mystery(primary):
+                    # 神秘人/匿名主行现场名为空时补齐与前端一致的占位现场名，避免与真名分离失败被下游误清。
+                    m_val = primary.get("mystery_man")
+                    merged["display_name"] = (
+                        "神秘人" if ((type(m_val) is int and m_val == 2) or m_val is True) else "匿名用户"
+                    )
+                merged["nickname"] = real_name
+
+        merged_by_index[winner_idx] = merged
+
+    result: list[dict[str, Any]] = []
+    for idx, row in enumerate(entries):
+        if not isinstance(row, dict):
+            continue
+        wuid = cleaned_wuids[idx]
+        if wuid and wuid in winner_by_wuid:
+            if winner_by_wuid[wuid] == idx:
+                result.append(merged_by_index[idx])
+            continue
+        result.append(dict(row))
+    return result
+
+
 def _is_hidden(row: dict[str, Any], user: dict[str, Any]) -> bool:
     # 平台枚举 1 是普通观众。Python 中 True == 1，必须分开判断。
     return bool(
         row.get("is_hidden") is True
-        or user.get("is_anonymous") is True
-        or user.get("mystery_man") is True
-        or _mystery_man(user) == 2
+        or is_anonymous_or_mystery(user)
     )
 
 
@@ -516,6 +745,8 @@ def _rank_entry(row: dict[str, Any], *, source: str, online: bool | None, anchor
         sec_uid = _clean_id(user.get("sec_uid"))
         nickname = _scalar_str(user.get("nickname"))
     strip_score = source == "audience30"
+    rank_hidden = row.get("is_hidden") is True
+    is_anonymous = user.get("is_anonymous") is True
     entry: dict[str, Any] = {
         "rank": _scalar_str(row.get("rank")),
         "uid": uid,
@@ -523,6 +754,8 @@ def _rank_entry(row: dict[str, Any], *, source: str, online: bool | None, anchor
         "webcast_uid": _clean_id(user.get("webcast_uid")),
         "nickname": nickname,
         "hidden": _is_hidden(row, user),
+        "rank_hidden": rank_hidden,
+        "is_anonymous": is_anonymous,
         "mystery_man": _mystery_man(user),
         "score": None if strip_score else _scalar_str(row.get("score")),
         "exactly_score": None if strip_score else _scalar_str(row.get("exactly_score")),
@@ -636,11 +869,14 @@ def parse_audience34_rank(body: bytes, *, observed_at: float, capture_phase: str
     ranks = data.get("ranks")
     if not isinstance(ranks, list):
         raise RankParseError("34 榜单缺少 ranks 列表")
-    entries = [
-        _rank_entry(row, source="audience34", online=None, anchor_uid=anchor_uid)
-        for row in ranks[:MAX_RANK_ROWS]
-        if isinstance(row, dict)
-    ]
+    entries = consolidate_rank_entries(
+        [
+            _rank_entry(row, source="audience34", online=None, anchor_uid=anchor_uid)
+            for row in ranks[:MAX_RANK_ROWS]
+            if isinstance(row, dict)
+        ],
+        source="audience34",
+    )
     has_more = data.get("has_more") if type(data.get("has_more")) is bool else None
     return ParsedRank(
         source="audience34",
@@ -659,11 +895,14 @@ def parse_audience30_rank(body: bytes, *, observed_at: float, capture_phase: str
     ranks = data.get("ranks")
     if not isinstance(ranks, list):
         raise RankParseError("30 在线榜缺少 ranks 列表")
-    entries = [
-        _rank_entry(row, source="audience30", online=None, anchor_uid=anchor_uid)
-        for row in ranks[:MAX_RANK_ROWS]
-        if isinstance(row, dict)
-    ]
+    entries = consolidate_rank_entries(
+        [
+            _rank_entry(row, source="audience30", online=None, anchor_uid=anchor_uid)
+            for row in ranks[:MAX_RANK_ROWS]
+            if isinstance(row, dict)
+        ],
+        source="audience30",
+    )
     has_more = data.get("has_more") if type(data.get("has_more")) is bool else None
     return ParsedRank(
         source="audience30",

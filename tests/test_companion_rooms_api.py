@@ -919,7 +919,8 @@ def test_mystery_message_and_gifter_have_same_observed_name_and_key(rank_room):
     message, = get("messages", user_key="wuid:abc")["items"]
     gifter, = get("summary")["top_gifters"]
     assert message["user_key"] == gifter["user_key"] == "uid:551"
-    assert gifter["nickname"] == message["sender"]["nickname"] == "保密名字"
+    assert gifter["display_name"] == message["sender"]["display_name"] == "保密名字"
+    assert gifter["nickname"] is None and message["sender"]["nickname"] is None
     assert message["sender"]["mystery_man"] == 2 and message["sender"]["sec_uid"] == "private-sec"
     assert get("messages", user_key="uid:551")["total"] == get("messages", q="保密名字")["total"] == 1
 
@@ -933,6 +934,108 @@ def test_later_conflict_stops_enrichment_and_refreshes_cached_rank_count(rank_ro
     assert [t["entry_count"] for t in data["timeline"]] == [2, 2]
     assert get("summary")["metrics"]["audience34_count"] == len(data["snapshot"]["entries"]) == 2
     assert get("ranks/audience34", change_seq=1)["snapshot"]["entries"][0]["uid"] is None
+
+
+def test_t114_audience34_cross_snapshot_skin_backfill_levels_and_privacy_flags(rank_room, tmp_path):
+    from src.companion.parser import parse_audience34_rank
+    from src.companion.visitor_archive import advance
+
+    writer, get = rank_room()
+    # 快照 #1：同场戴神秘人马甲占位、dou+数字占位、rank_hidden 明文、匿名用户
+    snap1_body = json.dumps({
+        "status_code": 0,
+        "data": {
+            "total": "4",
+            "has_more": False,
+            "ranks": [
+                {"rank": "1", "score": "500", "is_hidden": False, "user": {
+                    "id_str": "111111", "sec_uid": "", "webcast_uid": "w_myst", "nickname": "奇特神秘甲", "mystery_man": 2,
+                }},
+                {"rank": "2", "score": "300", "is_hidden": False, "user": {
+                    "id_str": "111111", "sec_uid": "", "webcast_uid": "w_dou", "nickname": "dou2171743", "mystery_man": 1,
+                }},
+                {"rank": "3", "score": "100", "is_hidden": True, "user": {
+                    "id_str": "1003", "sec_uid": "MS4wLjAB_1003", "webcast_uid": "w_hid", "nickname": "明文榜隐", "mystery_man": 1,
+                }},
+                {"rank": "4", "score": "50", "is_hidden": False, "user": {
+                    "id_str": "1004", "sec_uid": "MS4wLjAB_1004", "webcast_uid": "w_anon", "nickname": "匿名风筝", "mystery_man": 1, "is_anonymous": True,
+                }},
+            ],
+        },
+    }).encode()
+    # 快照 #2：w_myst 与 w_dou 脱皮露出真实账号、真名与等级
+    snap2_body = json.dumps({
+        "status_code": 0,
+        "data": {
+            "total": "4",
+            "has_more": False,
+            "ranks": [
+                {"rank": "1", "score": "800", "is_hidden": False, "user": {
+                    "id_str": "1001", "sec_uid": "MS4wLjAB_1001", "webcast_uid": "w_myst", "nickname": "张三",
+                    "mystery_man": 1, "pay_grade": {"level": 45}, "fans_club": {"data": {"level": 12, "anchor_id": "u6"}},
+                }},
+                {"rank": "2", "score": "400", "is_hidden": False, "user": {
+                    "id_str": "1002", "sec_uid": "MS4wLjAB_1002", "webcast_uid": "w_dou", "nickname": "李四",
+                    "mystery_man": 1, "pay_grade": {"level": 32},
+                }},
+                {"rank": "3", "score": "100", "is_hidden": True, "user": {
+                    "id_str": "1003", "sec_uid": "MS4wLjAB_1003", "webcast_uid": "w_hid", "nickname": "明文榜隐", "mystery_man": 1,
+                }},
+                {"rank": "4", "score": "50", "is_hidden": False, "user": {
+                    "id_str": "1004", "sec_uid": "MS4wLjAB_1004", "webcast_uid": "w_anon", "nickname": "匿名风筝", "mystery_man": 1, "is_anonymous": True,
+                }},
+            ],
+        },
+    }).encode()
+
+    writer.record_rank(parse_audience34_rank(snap1_body, observed_at=1010.0, anchor_uid="u6"))
+    writer.record_rank(parse_audience34_rank(snap2_body, observed_at=1020.0, anchor_uid="u6"))
+    info = advance(writer.directory, tmp_path / "data", "9" * 32, "u6", "7100", final=True)
+    writer.extra_meta.update(info)
+    writer.write_meta(state="finished", ended_at=1100.0)
+
+    # 回看快照 #1：保留当时马甲/状态标记，同时通过同场 webcast_uid 回填真实 uid/sec_uid、等级与真名
+    hist1 = get("ranks/audience34", change_seq=1)["snapshot"]["entries"]
+    e_myst, e_dou, e_hid, e_anon = hist1
+    assert (e_myst["display_name"], e_myst["nickname"], e_myst["mystery_man"]) == ("奇特神秘甲", "张三", 2)
+    assert (e_myst["uid"], e_myst["sec_uid"], e_myst["pay_grade_level"], e_myst["fans_club_level"]) == ("1001", "MS4wLjAB_1001", 45, 12)
+    assert e_myst["rank_hidden"] is False and e_myst["is_anonymous"] is False and e_myst["hidden"] is True
+
+    assert (e_dou["display_name"], e_dou["nickname"], e_dou["uid"], e_dou["pay_grade_level"]) == ("dou2171743", "李四", "1002", 32)
+    assert e_dou.get("id_placeholder") is True
+
+    assert (e_hid["display_name"], e_hid["nickname"], e_hid["rank_hidden"], e_hid["is_anonymous"], e_hid["hidden"]) == ("明文榜隐", "明文榜隐", True, False, True)
+    assert (e_anon["display_name"], e_anon["nickname"], e_anon["rank_hidden"], e_anon["is_anonymous"], e_anon["hidden"]) == ("匿名风筝", None, False, True, True)
+
+    # 游客列表确认匿名马甲未污染真名，rank_hidden 明文正常入档
+    visitors = {v["uid"]: v for v in get("visitors")["items"]}
+    assert visitors["1001"]["nickname"] == "张三"
+    assert visitors["1002"]["nickname"] == "李四"
+    assert visitors["1003"]["nickname"] == "明文榜隐"
+    assert visitors["1004"]["nickname"] is None and visitors["1004"]["display_name"] == "匿名风筝"
+
+
+def test_t114_legacy_unmerged_rank_fallback_flags_and_blank_mystery_cross_backfill(rank_room):
+    writer, get = rank_room()
+    # 模拟升级前遗留旧档（缺少 rank_hidden / is_anonymous 字段，且含空昵称神秘人与未合并重复行）
+    _rank_snapshot(writer, [
+        _rank_row("w_legacy_hid", 1, 50, uid="901", nickname="旧明文榜隐", hidden=True, mystery_man=1),
+        _rank_row("w_legacy_myst", 2, 40, uid=None, nickname="", hidden=True, mystery_man=2, id_placeholder=True),
+        _rank_row("w_legacy_dou", 3, 30, uid=None, nickname="dou2171743", hidden=False, mystery_man=1, id_placeholder=True),
+    ], offset=1)
+    _rank_snapshot(writer, [
+        _rank_row("w_legacy_myst", 2, 45, uid="902", sec_uid="sec902", nickname="空昵称脱皮真名", hidden=False, mystery_man=1),
+        _rank_row("w_legacy_dou", 3, 35, uid="903", sec_uid="sec903", nickname="dou9876543", hidden=False, mystery_man=1),
+    ], offset=2)
+
+    hist1 = get("ranks/audience34", change_seq=1)["snapshot"]["entries"]
+    hid, myst, dou = hist1
+    # 旧档缺 rank_hidden/is_anonymous 时：非神秘人 hidden=True 回推 rank_hidden=True；mystery_man=2 回推 rank_hidden=False
+    assert (hid["rank_hidden"], hid["is_anonymous"], hid["hidden"], hid["nickname"]) == (True, False, True, "旧明文榜隐")
+    assert (myst["rank_hidden"], myst["is_anonymous"], myst["hidden"]) == (False, False, True)
+    assert (myst["display_name"], myst["nickname"], myst["uid"]) == ("神秘人", "空昵称脱皮真名", "902")
+    # dou+数字 占位跨快照回填到另一默认 dou+数字 真名时，保留现场马甲且不被 id_placeholder 反向误杀真名
+    assert (dou["display_name"], dou["nickname"], dou["uid"], dou.get("id_placeholder")) == ("dou2171743", "dou9876543", "903", True)
 
 
 def test_conflicting_combo_webcast_ids_do_not_attribute_whole_gift_to_last_frame(rank_room):

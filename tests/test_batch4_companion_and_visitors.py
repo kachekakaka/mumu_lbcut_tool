@@ -949,5 +949,57 @@ def test_review_regressions_workbook_cross_thread_and_visitor_index_edge_cases(t
     assert app_2025["profile"]["latest_nickname"] == "旧名B"
 
 
+def test_t114_annual_visitor_index_isolates_explicit_mystery_and_anonymous_aliases(tmp_path):
+    """T114：自然年索引拦截任意前缀 mystery_man=2 / is_anonymous=True 马甲，同时保留穿脱真名与 rank_hidden 明文。"""
+    from datetime import datetime, timedelta, timezone
+    from src.companion.visitor_index import ingest_session, list_visitor_appearances, search_visitors
+
+    bj = timezone(timedelta(hours=8))
+    ts = datetime(2026, 12, 21, 20, 0, tzinfo=bj).timestamp()
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    vpath = tmp_path / "visitors.jsonl"
+    rows = [
+        # 1. 即使旧档/手工行把任意前缀神秘马甲误塞入 nickname，年库仍以 mystery_man=2 拦截不入真名与别名
+        {"version": 1, "uid": "7001", "sec_uid": "sec7001", "display_name": "奇特马甲", "nickname": "奇特马甲", "mystery_man": 2, "hidden": True},
+        # 2. is_anonymous=True 同样拦截
+        {"version": 1, "uid": "7002", "sec_uid": "sec7002", "display_name": "匿名风筝", "nickname": "匿名风筝", "mystery_man": 1, "is_anonymous": True, "hidden": True},
+        # 3. 本场先实名后穿神秘人皮肤：display_name 与已核实 nickname 不同，年库保留真实 nickname 且不存马甲为别名
+        {"version": 1, "uid": "7003", "sec_uid": "sec7003", "display_name": "穿皮神秘甲", "nickname": "老王真名", "mystery_man": 2, "hidden": True},
+        # 4. 仅 rank_hidden=True 的非神秘人明文观众照常入真名索引
+        {"version": 1, "uid": "7004", "sec_uid": "sec7004", "display_name": "明文榜隐", "nickname": "明文榜隐", "mystery_man": 1, "is_anonymous": False, "rank_hidden": True, "hidden": True},
+        # 5. 本场真实默认 dou+数字 昵称后穿占位神秘皮：年库保留已分离的真实 dou+数字 昵称
+        {"version": 1, "uid": "7005", "sec_uid": "sec7005", "display_name": "奇特甲", "nickname": "dou9876543", "mystery_man": 2, "id_placeholder": True, "hidden": True},
+    ]
+    vpath.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+    ingest_session(
+        data_dir,
+        target_id="t1",
+        room_id="r_t114",
+        anchor_uid="9001",
+        anchor_nickname="主播",
+        session_started_at=ts,
+        visitor_generation="e" * 32,
+        visitors_path=vpath,
+    )
+
+    assert search_visitors(data_dir, q="奇特马甲")["total"] == 0
+    assert search_visitors(data_dir, q="匿名风筝")["total"] == 0
+    assert search_visitors(data_dir, q="穿皮神秘甲")["total"] == 0
+
+    hit_real = search_visitors(data_dir, q="老王真名")
+    assert hit_real["total"] == 1 and hit_real["items"][0]["uid"] == "7003"
+    assert hit_real["items"][0]["latest_nickname"] == "老王真名"
+    assert hit_real["items"][0]["aliases"] == []
+
+    hit_hidden = search_visitors(data_dir, q="明文榜隐")
+    assert hit_hidden["total"] == 1 and hit_hidden["items"][0]["uid"] == "7004"
+
+    hit_dou_real = search_visitors(data_dir, q="dou9876543")
+    assert hit_dou_real["total"] == 1 and hit_dou_real["items"][0]["uid"] == "7005"
+
+    app_myst = list_visitor_appearances(data_dir, user_key="uid:7001")
+    assert app_myst["total"] == 1 and app_myst["profile"]["latest_nickname"] is None
+    assert app_myst["items"][0]["display_name"] == "奇特马甲" and app_myst["items"][0]["nickname"] is None
 
 

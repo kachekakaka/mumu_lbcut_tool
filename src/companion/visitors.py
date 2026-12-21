@@ -6,13 +6,11 @@ import re
 import sqlite3
 from pathlib import Path
 
-from .parser import PLACEHOLDERS, _clean_id, _positive
+from .parser import _clean_id, _positive, valid_name
 
 VISITORS = "visitors.jsonl"
 MILESTONES = "rank_thousand_milestones.jsonl"
 LEVELS = ("fans_club_level", "pay_grade_level")
-ALIAS = re.compile(r"神秘人(?:[一二三四五六七]阶|[0-9]+)")
-MASK = re.compile(r"[*＊]{2,}")
 
 
 def account(value, numeric=False):
@@ -22,20 +20,6 @@ def account(value, numeric=False):
     if numeric and not (value.isascii() and value.isdecimal() and value.lstrip("0")):
         return None
     return value
-
-
-def valid_name(user):
-    name = user.get("display_name", user.get("nickname"))
-    name = name.strip() if isinstance(name, str) else ""
-    if (not name or not name.strip("*＊") or MASK.search(name) or ALIAS.fullmatch(name)
-            or name in ("神秘人", "匿名用户")):
-        return None
-    if re.fullmatch("dou[0-9]+", name) and (
-            user.get("id_placeholder") or user.get("hidden") or user.get("is_hidden") or
-            user.get("mystery_man") == 2 or user.get("is_anonymous")
-            or any(str(user.get(k)).strip() in PLACEHOLDERS for k in ("uid", "sec_uid"))):
-        return None
-    return name
 
 
 def public_user(raw, profile=None):

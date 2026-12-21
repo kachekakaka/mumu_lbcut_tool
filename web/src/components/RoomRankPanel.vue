@@ -3,7 +3,7 @@ import { computed, ref } from 'vue'
 import type { CompanionItems } from '../api/companion'
 import type { RankEntry, RankSource, RoomRanksResponse, RoomVisitorsResponse, TopGifter, Visitor } from '../api/rooms'
 import { fmtClock, fmtTime } from '../format'
-import { fmtLevels, fmtNumber, fmtRankDiff, fmtUserDisplay, rankDiffRowClass, rankDiffTagType, stableHistoryKey } from '../rooms/formatting'
+import { fmtLevels, fmtNumber, fmtRankDiff, fmtUserDisplay, rankDiffRowClass, rankDiffTagType, rankPrivacyBadge, stableHistoryKey } from '../rooms/formatting'
 
 export type RankPanelTab = RankSource | 'gifters' | 'visitors'
 
@@ -92,10 +92,6 @@ function medalClass(rank: string | number | null): string {
   return 'rank-badge-plain'
 }
 
-function isHidden(row: RankEntry) {
-  return row.hidden === true || row.mystery_man === 2
-}
-
 function selectUser(row: Visitor) {
   if (row.user_key) emit('select-user', { userKey: row.user_key, label: fmtUserDisplay(row) })
 }
@@ -173,8 +169,8 @@ function lookupHistory(row: Partial<Visitor>) {
             >
               查历史
             </button>
-            <span v-if="person.hidden || person.mystery_man === 2" class="micro-badge gray">
-              {{ person.mystery_man === 2 ? '神秘人' : '隐身' }}
+            <span v-if="person.hidden || person.mystery_man === 2 || person.is_anonymous" class="micro-badge gray">
+              {{ person.mystery_man === 2 ? '神秘人' : person.is_anonymous ? '匿名' : '隐身' }}
             </span>
           </div>
         </div>
@@ -318,7 +314,7 @@ function lookupHistory(row: Partial<Visitor>) {
                 <span v-if="row.online_changed" class="micro-badge" :class="row.online ? 'green' : 'gray'">
                   {{ row.online ? '上线' : '离线' }}
                 </span>
-                <span v-if="isHidden(row)" class="micro-badge gray">隐藏</span>
+                <span v-if="rankPrivacyBadge(row)" class="micro-badge gray">{{ rankPrivacyBadge(row) }}</span>
                 <button
                   v-if="stableHistoryKey(row)"
                   type="button"
