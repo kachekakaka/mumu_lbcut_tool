@@ -627,7 +627,7 @@ class WorkerNavigator:
     def observe_account_expiry(self, callback):
         self.adb_client.on_account_expired = callback
 
-    def inspect_live_surface(self, timeout_sec=3.0):
+    def inspect_live_surface(self, timeout_sec=5.0):
         """后台只读探针：读取窗口焦点，不等待页面空闲；不点击，不修改主导航的截止时间。"""
         deadline = time.monotonic() + timeout_sec
         revision = getattr(self, '_focus_revision', 0)
@@ -646,11 +646,12 @@ class WorkerNavigator:
         focus = parse_focus(read('input'))
         window = read('window',focus.window_id) if focus and LIVE_ACTIVITY in focus.activity else ''
         surface = classify_live_surface(window, focus)
+        # 仅在焦点版本变化或检测到遮挡面板需发返回键时按 deadline 作废；无遮挡且已完整返回的结果不因轻微越界丢弃。
+        stale_overlay = bool(surface.overlay and (parse_focus(read('input')) != focus or time.monotonic() > deadline))
+        if stale_overlay or revision != getattr(self, '_focus_revision', 0):
+            surface = classify_live_surface('', None)
         logger.info("页面探针 代次=%s 证据年龄毫秒=%.1f 可用=%s", getattr(self,"capture_generation",0),
                     (time.monotonic()-deadline+timeout_sec)*1000, surface.available)
-        if ((surface.overlay and parse_focus(read('input')) != focus)
-                or revision != getattr(self, '_focus_revision', 0) or time.monotonic() > deadline):
-            surface = classify_live_surface('', None)
         if not surface.available:
             # 独立 WARNING 行：避免在 TaskDiagnostics 按行号分钟汇总时被同分钟正常 INFO 探针吞掉失焦现场。
             logger.warning(
@@ -764,7 +765,7 @@ class WorkerNavigator:
             if stop_requested() or time.monotonic() >= deadline:
                 return False
             current = self.inspect_live_surface(
-                timeout_sec=max(.001, min(3, deadline-time.monotonic())))
+                timeout_sec=max(.001, min(5, deadline-time.monotonic())))
             activity = current.get('activity', '')
             if activity and 'LivePlayActivity' not in activity:
                 return False

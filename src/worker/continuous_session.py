@@ -30,6 +30,8 @@ STATIC_RELOCATE_SEC=120.0
 EXIT_DEVICE_UNAVAILABLE=20
 SURFACE_INTERVAL = 20.0
 HOME_RECHECK_INTERVAL = 1.5
+STARTUP_SURFACE_TIMEOUT_SEC = 5.0
+STARTUP_SURFACE_RETRY_PHASES = frozenset({'before_capture', 'before_recording', 'after_recovery_observation'})
 RESUME_FORCE_STOP_FAILURES = 2
 ADB_PROBE_TRANSIENT_REASONS = frozenset({'identity_probe_timeout', 'identity_probe_failed'})
 
@@ -550,30 +552,69 @@ class ContinuousSession:
                 continue
         return False
 
-    def _check_startup_surface(self, phase):
-        c=self.c
-        if not c._pipeline_wait_tick():
-            raise InterruptedError('开录准备期间收到停止请求')
-        detail=''
+    def _probe_startup_surface(self):
+        detail = ''
         try:
-            observation=c._navigator.inspect_live_surface(timeout_sec=2.0)
+            observation = self.c._navigator.inspect_live_surface(timeout_sec=STARTUP_SURFACE_TIMEOUT_SEC)
         except Exception as exc:
-            observation={}
-            detail=str(exc)
-        activity=observation.get('activity','') or ''
-        if 'login' in activity.lower():reason='login_prompt_detected'
-        elif not activity or not observation.get('ui_available'):reason='surface_probe_unavailable'
-        elif 'LivePlayActivity' not in activity:reason='startup_left_live_page'
-        elif observation.get('overlay'):reason='startup_overlay_detected'
-        else:reason=''
-        self.surface_verified_at=time.time()
-        c.emitter.emit(CaptureStartupEvent(action='rejected' if reason else 'checked',phase=phase,
-            attempt=self.startup_attempt,reason=reason,focus_activity=activity,detail=detail))
-        if c.stop_requested:raise InterruptedError('开录准备期间收到停止请求')
-        if reason:
-            log.warning('开录准备门禁拒绝: phase=%s attempt=%s activity=%s reason=%s detail=%s',
-                        phase,self.startup_attempt,activity,reason,detail)
-            raise StartupSurfaceChanged(reason)
+            observation = {}
+            detail = str(exc)
+        activity = observation.get('activity', '') or ''
+        if 'login' in activity.lower():
+            reason = 'login_prompt_detected'
+        elif not activity or not observation.get('ui_available'):
+            reason = 'surface_probe_unavailable'
+        elif 'LivePlayActivity' not in activity:
+            reason = 'startup_left_live_page'
+        elif observation.get('overlay'):
+            reason = 'startup_overlay_detected'
+        else:
+            reason = ''
+        return activity, reason, detail
+
+    def _check_startup_surface(self, phase):
+        c = self.c
+        max_probes = 2 if phase in STARTUP_SURFACE_RETRY_PHASES else 1
+        activity = reason = detail = ''
+        for probe_index in range(1, max_probes + 1):
+            if not c._pipeline_wait_tick():
+                raise InterruptedError('开录准备期间收到停止请求')
+            activity, reason, detail = self._probe_startup_surface()
+            if c.stop_requested:
+                raise InterruptedError('开录准备期间收到停止请求')
+            if reason != 'surface_probe_unavailable' or probe_index >= max_probes:
+                break
+            log.warning(
+                '开录准备页面探针暂不可用，自动复查一次: phase=%s attempt=%s detail=%s',
+                phase, self.startup_attempt, detail,
+            )
+        if not reason:
+            self.surface_verified_at = time.time()
+            c.emitter.emit(CaptureStartupEvent(
+                action='checked', phase=phase, attempt=self.startup_attempt,
+                reason='', focus_activity=activity, detail=detail,
+            ))
+            return
+        if phase == 'capture_starting' and reason == 'surface_probe_unavailable':
+            # 启动等待期单次 ADB 抖动不提前杀掉采集，交给下一拍及紧随其后的 before_recording 最终把关。
+            c.emitter.emit(CaptureStartupEvent(
+                action='probe_unavailable', phase=phase, attempt=self.startup_attempt,
+                reason=reason, focus_activity=activity, detail=detail,
+            ))
+            log.warning(
+                '启动等待期间页面探针暂不可用，交由后续门禁复核: phase=%s attempt=%s detail=%s',
+                phase, self.startup_attempt, detail,
+            )
+            return
+        c.emitter.emit(CaptureStartupEvent(
+            action='rejected', phase=phase, attempt=self.startup_attempt,
+            reason=reason, focus_activity=activity, detail=detail,
+        ))
+        log.warning(
+            '开录准备门禁拒绝: phase=%s attempt=%s activity=%s reason=%s detail=%s',
+            phase, self.startup_attempt, activity, reason, detail,
+        )
+        raise StartupSurfaceChanged(reason)
 
     def _startup_wait_tick(self):
         try:

@@ -555,3 +555,77 @@ def test_surface_probe_logs_unavailable_focus_warning_not_swallowed_by_info_summ
     assert len(warnings) == 1, f'预期独立 WARNING 汇总行，实际输出: {lines}'
     assert 'com.ss.android.ugc.aweme/.live.LivePlayActivity' in warnings[0]
     assert 'focus_record_mismatch' in warnings[0]
+
+
+def test_surface_probe_5s_budget_and_deadline_handling(monkeypatch):
+    """T110：默认/遮挡关闭均使用 5s 预算；无遮挡有效结果轻微超 deadline 不丢弃，有遮挡或焦点改版仍作废且日志一致。"""
+    import src.worker.navigator as nav_mod
+
+    now = [100.0]
+    monkeypatch.setattr(nav_mod.time, 'monotonic', lambda: now[0])
+
+    timeouts = []
+
+    class TimedAdb:
+        def __init__(self, display, window, *, bump_revision=False):
+            self.display = display
+            self.window = window
+            self.bump_revision = bump_revision
+            self.nav = None
+
+        def run_adb(self, *args, **options):
+            timeouts.append(options.get('timeout'))
+            if args == ('shell', 'dumpsys', 'input'):
+                now[0] += 1.8
+                return SimpleNamespace(exit_code=0, stdout=self.display)
+            now[0] += 3.35  # 合计 5.15s，轻微超过 5.0s deadline
+            if self.bump_revision and self.nav is not None:
+                self.nav._focus_revision = getattr(self.nav, '_focus_revision', 0) + 1
+            return SimpleNamespace(exit_code=0, stdout=self.window)
+
+    # 1. 无遮挡有效结果轻微超 5.0s deadline：保留有效结果且无 WARNING
+    nav_clean = WorkerNavigator.__new__(WorkerNavigator)
+    nav_clean._operation_deadline = None
+    nav_clean.capture_generation = 2
+    nav_clean.adb_client = TimedAdb(displays('515af50'), CLEAN)
+    res_clean, clean_lines = _run_with_navigator_diagnostics('job_clean', 300.0, lambda: nav_clean.inspect_live_surface())
+    assert timeouts[0] == pytest.approx(4.8)
+    assert res_clean['ui_available'] is True and res_clean['overlay'] is None
+    assert not any('[WARNING]' in line for line in clean_lines)
+    assert any('可用=True' in line for line in clean_lines)
+
+    # 2. 存在遮挡面板且超 deadline：严防误按 BACK，必须作废且 INFO/WARNING 口径一致
+    now[0] = 200.0
+    nav_overlay = WorkerNavigator.__new__(WorkerNavigator)
+    nav_overlay._operation_deadline = None
+    nav_overlay.capture_generation = 2
+    nav_overlay.adb_client = TimedAdb(displays('121eb68'), OPEN)
+    res_overlay, overlay_lines = _run_with_navigator_diagnostics('job_ov', 400.0, lambda: nav_overlay.inspect_live_surface())
+    assert res_overlay['ui_available'] is False and res_overlay['overlay'] is None
+    assert any('可用=False' in line for line in overlay_lines)
+    assert not any('可用=True' in line for line in overlay_lines)
+    assert any('[WARNING]' in line and '页面探针不可用' in line for line in overlay_lines)
+
+    # 3. 探针期间焦点版本并发变化：即使无遮挡仍作废
+    now[0] = 300.0
+    nav_rev = WorkerNavigator.__new__(WorkerNavigator)
+    nav_rev._operation_deadline = None
+    nav_rev.capture_generation = 2
+    adb_rev = TimedAdb(displays('515af50'), CLEAN, bump_revision=True)
+    adb_rev.nav = nav_rev
+    nav_rev.adb_client = adb_rev
+    res_rev, rev_lines = _run_with_navigator_diagnostics('job_rev', 500.0, lambda: nav_rev.inspect_live_surface())
+    assert res_rev['ui_available'] is False
+    assert any('可用=False' in line for line in rev_lines)
+
+    # 4. _dismiss_live_overlay 单次探针上限同步为 5s
+    seen_dismiss_timeouts = []
+    nav_dismiss = navigator([(displays('515af50'), CLEAN)])
+    orig_inspect = nav_dismiss.inspect_live_surface
+    def spy_inspect(timeout_sec=5.0):
+        seen_dismiss_timeouts.append(timeout_sec)
+        return orig_inspect(timeout_sec=timeout_sec)
+    nav_dismiss.inspect_live_surface = spy_inspect
+    now[0] = 400.0
+    assert nav_dismiss.dismiss_live_overlay(418.0, lambda: False, require_observed_clear=True) is True
+    assert seen_dismiss_timeouts == [5.0]
