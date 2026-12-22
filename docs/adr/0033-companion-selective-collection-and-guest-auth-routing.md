@@ -1,7 +1,7 @@
 # 0033 伴随采集按项开关、点赞游客提取与游客／登录双通道分流
 
 ## Status
-accepted（2026-12-21 已按[T104 与 T107 实施方案](../方案/20261221-T104与T107伴随按项开关与游客登录分流方案.md)完成前后端实施、双轴代码审查修复、前端构建与本地自动化回归，待合包台式机实机短长测与 A/B 补验；对应 [待办 T104 / T107](../待办.md#功能开发)，演进 [ADR 0024](0024-session-companion-data-capture.md)、[ADR 0026](0026-room-companion-visualization-read-model.md) 与 [ADR 0032](0032-companion-raw-archive-annual-visitor-index-and-direct-baidu-delivery.md)）
+accepted（2026-12-21 已按[T104 与 T107 归档方案](../../archive/docs/方案/20261221-T104与T107伴随按项开关与游客登录分流方案.md)完成实施，2026-12-22 已随候选 66 通过[E 盘短测](../证据/验证/20261221-候选66合包与E盘实机短测验收.md)、[63 分钟长测与双端真传](../证据/验证/20261222-候选66同包63分钟E盘长测与双端真传验收.md)并上线[台式机日常版](../证据/验证/20261222-候选66台式机日常版换版验收.md)；演进 [ADR 0024](0024-session-companion-data-capture.md)、[ADR 0026](0026-room-companion-visualization-read-model.md) 与 [ADR 0032](0032-companion-raw-archive-annual-visitor-index-and-direct-baidu-delivery.md)）
 
 ## Context
 此前所有场次伴随请求（WS 握手与推流、千钻排行、34 榜单）统一绑定本机登录 Cookie 且全部采集项全开或全关，存在三类明显痛点：

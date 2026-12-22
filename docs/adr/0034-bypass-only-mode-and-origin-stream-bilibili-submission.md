@@ -1,7 +1,7 @@
 # 0034 无模拟器运行态、抖音原始流 B 站多源投稿与 SQLite v12 统一交付模型
 
 ## Status
-proposed（待实施；2026-12-21 经多轮需求访谈确立，详见[T113 与 T112 合并实施方案](../方案/20261221-T113无模拟器运行态与T112原始流B站投稿方案.md)，拟随候选 66 实施与实机验收后转正。对应 [待办 T113 / T112](../待办.md#功能开发)，修订 [ADR 0027](0027-origin-stream-bypass-capture.md) 中“原始流绝不参与 B 站自动投稿”的旧约束并演进 [ADR 0022](0022-per-streamer-session-submission.md) 与 [ADR 0031](0031-sqlite-v11-write-lock-isolation-and-session-task-console.md)；在实施与验收前，现行产品行为仍以[需求说明](../需求说明.md)为准）
+accepted（2026-12-21 已按[T113 与 T112 归档方案](../../archive/docs/方案/20261221-T113无模拟器运行态与T112原始流B站投稿方案.md)完成实施，2026-12-22 已随候选 66 通过[E 盘短测](../证据/验证/20261221-候选66合包与E盘实机短测验收.md)、[同包 63 分钟长测与 B 站原始流单卷／双源 2P 真传](../证据/验证/20261222-候选66同包63分钟E盘长测与双端真传验收.md)并完成[台式机日常版换版](../证据/验证/20261222-候选66台式机日常版换版验收.md)；修订 [ADR 0027](0027-origin-stream-bypass-capture.md) 中“原始流绝不参与 B 站自动投稿”的旧约束并演进 [ADR 0022](0022-per-streamer-session-submission.md) 与 [ADR 0031](0031-sqlite-v11-write-lock-isolation-and-session-task-console.md)，当前行为以[需求说明](../需求说明.md)与[控制台接口契约](../控制台接口契约.md)为准）
 
 ## Context
 随着抖音原始流旁路录制（[ADR 0027](0027-origin-stream-bypass-capture.md)）和伴随采集游客／登录分流（[ADR 0033](0033-companion-selective-collection-and-guest-auth-routing.md)）成熟，出现两类紧密联动的实际使用诉求：
