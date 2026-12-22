@@ -163,6 +163,11 @@ def install_uploads(app, config, runtime, platform=None):
         path = service.playable_origin_volume_path(target_id, session_key, volume_index)
         return FileResponse(path, media_type="video/mp4")
 
+    @router.get("/segment-uploads/media/{job_id}/{segment_index}")
+    def segment_media(job_id: JobId, segment_index: Index):
+        path = service.playable_segment_path(job_id, segment_index)
+        return FileResponse(path, media_type="video/mp4")
+
     @router.get("/segment-uploads/context/{job_id}/{segment_index}")
     async def context(job_id: JobId, segment_index: Index, revise: UUID | None = None):
         return await service.context(job_id, segment_index, str(revise) if revise else None)

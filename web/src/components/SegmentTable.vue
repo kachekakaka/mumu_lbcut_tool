@@ -11,9 +11,27 @@ import { ops } from '../operations'
 import QualityFlags from './QualityFlags.vue'
 
 const props = withDefaults(
-  defineProps<{ items: Segment[]; uploadEnabled?: boolean; grouped?: boolean; showJob?: boolean; focusJob?: string; focusIndex?: number | null }>(),
-  { uploadEnabled: false, showJob: true, focusJob: '', focusIndex: null },
+  defineProps<{
+    items: Segment[]
+    uploadEnabled?: boolean
+    playbackEnabled?: boolean
+    playingKey?: string
+    grouped?: boolean
+    compact?: boolean
+    showJob?: boolean
+    focusJob?: string
+    focusIndex?: number | null
+  }>(),
+  { uploadEnabled: false, playbackEnabled: false, playingKey: '', grouped: false, compact: false, showJob: true, focusJob: '', focusIndex: null },
 )
+const emit = defineEmits<{ play: [row: Segment] }>()
+
+function canPlaySegment(row: Segment): boolean {
+  if (!props.playbackEnabled || !row.file_path || row.verification?.unavailable) return false
+  if (row.status !== 'finished' && row.status !== 'aborted') return false
+  if (row.verification && !['archived', 'held', 'historical'].includes(row.verification.state)) return false
+  return true
+}
 
 const rowClass = ({ row }: { row: Segment }) =>
   props.focusJob && row.job_id === props.focusJob && row.segment_index === props.focusIndex ? 'focus-row' : ''
@@ -51,6 +69,12 @@ function clipDuration(row: Segment) {
   if (row.playback_state === 'verified' && row.playable_duration_sec != null)
     return fmtDuration(row.playable_duration_sec).replace(/^0:/, '')
   return playbackLabels[row.playback_state as keyof typeof playbackLabels] ?? '待核验'
+}
+
+function interruptionText(row: Segment): string | null {
+  if (row.verification && !row.interruption_reason) return null
+  if (row.interruption_reason) return reasonLabel(row.interruption_reason)
+  return row.status === 'aborted' ? '原因未记录' : null
 }
 
 async function copyPath(row: Segment) {
@@ -102,10 +126,13 @@ async function handleOpenFolder(row: Segment) {
         <router-link :to="{ path: '/jobs', query: { job: row.job_id } }">{{ shortId(row.job_id) }}</router-link>
       </template>
     </el-table-column>
-    <el-table-column prop="segment_index" :label="grouped ? '切片' : '序号'" :width="grouped ? 92 : 60">
-      <template #default="{ row }">{{ grouped ? '切片 ' + String(row.segment_index).padStart(3, '0') : row.segment_index }}</template>
+    <el-table-column prop="segment_index" :label="grouped ? '切片' : '序号'" :width="grouped ? 94 : 68">
+      <template #default="{ row }">
+        <div>{{ grouped ? '切片 ' + String(row.segment_index).padStart(3, '0') : row.segment_index }}</div>
+        <el-tag v-if="row.is_final" size="small" type="info" effect="plain" class="final-tag">末片</el-tag>
+      </template>
     </el-table-column>
-    <el-table-column label="状态" min-width="114">
+    <el-table-column label="状态" min-width="104">
       <template #default="{ row }">
         <el-tag :type="segmentStatusType(row.status)" size="small">{{ row.verification?.state === 'archived'
           ? segmentStatusLabel(row.status) : row.verification?.label ?? segmentStatusLabel(row.status) }}</el-tag>
@@ -120,22 +147,17 @@ async function handleOpenFolder(row: Segment) {
         </div>
       </template>
     </el-table-column>
-    <el-table-column label="开始时间" min-width="130">
+    <el-table-column v-if="!compact" label="开始时间" min-width="124">
       <template #default="{ row }">{{ fmtTime(row.started_at ?? row.created_at) }}</template>
     </el-table-column>
-    <el-table-column label="可播放时长" min-width="102">
+    <el-table-column label="时长 / 大小" min-width="104">
       <template #default="{ row }">
-        {{ clipDuration(row) }}
+        <div>{{ clipDuration(row) }}</div>
+        <div class="muted">{{ fmtSize(row.file_size_mb) }}</div>
         <small v-if="row.playback_error && !row.verification" class="playback-error">{{ row.playback_error }}</small>
       </template>
     </el-table-column>
-    <el-table-column label="大小" width="90">
-      <template #default="{ row }">{{ fmtSize(row.file_size_mb) }}</template>
-    </el-table-column>
-    <el-table-column label="末片" width="60">
-      <template #default="{ row }">{{ row.is_final ? '是' : '否' }}</template>
-    </el-table-column>
-    <el-table-column label="质量标记" min-width="140">
+    <el-table-column v-if="!compact" label="质量标记" min-width="116">
       <template #default="{ row }">
         <div v-if="row.verification?.has_audio === true">双轨</div>
         <div v-if="row.verification?.audio_action">{{ row.verification.audio_action }}</div>
@@ -143,12 +165,9 @@ async function handleOpenFolder(row: Segment) {
         <QualityFlags :flags="row.quality_flags" :saved-offline-tail="row.saved_offline_tail" :resolved="row.verification?.identity_resolved" />
       </template>
     </el-table-column>
-    <el-table-column label="中止原因" min-width="140">
-      <template #default="{ row }">{{ row.verification && !row.interruption_reason ? '—' : row.interruption_reason ? reasonLabel(row.interruption_reason)
-        : row.status === 'aborted' ? '原因未记录' : '—' }}</template>
-    </el-table-column>
-    <el-table-column label="收尾说明" min-width="208">
+    <el-table-column v-if="!compact" label="说明" min-width="176">
       <template #default="{ row }">
+        <div v-if="interruptionText(row)" class="warn-text">中止：{{ interruptionText(row) }}</div>
         <div v-if="row.resumed_index">短片已保存，已从 {{ String(row.resumed_index).padStart(3, '0') }} 续录</div>
         <div v-if="row.retry_failure">续录尝试中断，原任务正在重试。{{ reasonLabel(row.retry_failure) }}</div>
         <div v-if="row.verification" class="media-detail">
@@ -179,17 +198,27 @@ async function handleOpenFolder(row: Segment) {
           && (row.interruption_reason?.code !== row.reason.code || row.interruption_reason?.detail !== row.reason.detail)">
           {{ row.reason.code === 'unspecified' ? row.reason.detail : reasonLabel(row.reason) }}
         </span>
+        <span v-else-if="!interruptionText(row) && !row.resumed_index && !row.retry_failure" class="muted">—</span>
       </template>
     </el-table-column>
-    <el-table-column v-if="uploadEnabled && $slots.upload" label="上传状态" :min-width="172">
+    <el-table-column v-if="uploadEnabled && $slots.upload" label="上传状态" min-width="128">
       <template #default="{ row }"><slot name="upload" :row="row" /></template>
     </el-table-column>
-    <el-table-column :label="grouped ? '文件' : '文件路径'" :min-width="grouped ? 150 : 280">
+    <el-table-column :label="grouped ? '文件' : '文件路径'" :min-width="grouped ? 146 : 220">
       <template #default="{ row }">
         <div v-if="row.file_path || row.file_hint" class="segment-file-actions">
           <span v-if="row.file_hint">{{ row.file_hint }}</span>
           <span v-if="!grouped" class="file-path-text" :title="row.file_path">{{ row.file_path }}</span>
           <div v-if="!row.verification?.unavailable" class="action-buttons">
+            <el-button
+              v-if="canPlaySegment(row)"
+              link
+              type="primary"
+              size="small"
+              @click.stop="emit('play', row)"
+            >
+              {{ playingKey === subject(row) ? '关闭回看' : '回看' }}
+            </el-button>
             <el-button link type="primary" size="small" @click.stop="copyPath(row)">{{ grouped ? '复制路径' : '复制' }}</el-button>
             <el-button
               link
@@ -210,6 +239,7 @@ async function handleOpenFolder(row: Segment) {
 </template>
 
 <style scoped>
+.final-tag { margin-top: 3px; }
 .media-detail { overflow-wrap: anywhere; }
 .media-detail summary { cursor: pointer; color: var(--el-color-primary); }
 .media-actions { margin-top: 4px; }

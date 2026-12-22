@@ -32,6 +32,7 @@ const mockRoomsApi = vi.hoisted(() => ({
   messages: vi.fn(),
   ranks: vi.fn(),
   visitors: vi.fn(),
+  visitorCard: vi.fn(),
   openFolder: vi.fn(),
 }))
 
@@ -78,13 +79,13 @@ describe('房间数据纯逻辑：格式化与 ECharts 图表配置', () => {
     expect(stableHistoryKey(null, 'uid:000')).toBeNull()
     expect(stableHistoryKey(null, 'sec:MS4wLjAB_ok')).toBe('sec:MS4wLjAB_ok')
     expect(rankPrivacyBadge({ mystery_man: 2, rank_hidden: true })).toBe('神秘人')
-    expect(rankPrivacyBadge({ mystery_man: 1, is_anonymous: true })).toBe('匿名')
+    expect(rankPrivacyBadge({ mystery_man: 1, is_anonymous: true })).toBeNull()
     expect(rankPrivacyBadge({ mystery_man: 1, is_anonymous: false, rank_hidden: true, hidden: true })).toBe('榜隐')
     expect(rankPrivacyBadge({ mystery_man: 1, hidden: true })).toBe('榜隐')
     expect(rankPrivacyBadge({ mystery_man: 1, hidden: false })).toBeNull()
   })
 
-  it('34 榜清晰区分神秘人、匿名与榜隐徽标，筛选标签与榜单使用相同的安全名称', async () => {
+  it('34 榜清晰区分神秘人与榜隐高对比度徽标（匿名房不高亮），筛选标签与榜单使用相同的安全名称', async () => {
     stubRoomResponses(false)
     const data = await mockRoomsApi.ranks('t-1', '7100', 'audience34')
     const entry = data.snapshot.entries[0]
@@ -100,9 +101,11 @@ describe('房间数据纯逻辑：格式化与 ECharts 图表配置', () => {
       global: { plugins: [ElementPlus] },
     })
     expect(wrapper.findAll('.rank-user-name').map(row => row.text())).toEqual(['大哥甲', '奇特神秘甲（真实昵称）', '匿名风筝', '明文榜隐', '历史旧档隐藏'])
-    expect(wrapper.findAll('.micro-badge.gray').map(b => b.text())).toEqual(['神秘人', '匿名', '榜隐', '榜隐'])
+    expect(wrapper.findAll('.privacy-badge').map(b => b.text())).toEqual(['神秘人', '榜隐', '榜隐'])
     await wrapper.findAll('button.rank-user-name')[1].trigger('click')
-    expect(wrapper.emitted('select-user')).toEqual([[{ userKey: 'wuid:b', label: '奇特神秘甲（真实昵称）' }]])
+    expect(wrapper.emitted('select-user')?.[0]?.[0]).toEqual(
+      expect.objectContaining({ userKey: 'wuid:b', label: '奇特神秘甲（真实昵称）' }),
+    )
   })
 
   it('默认筛选排除进场，切片偏移和礼物连击文案准确', () => {
@@ -180,10 +183,36 @@ describe('房间数据纯逻辑：格式化与 ECharts 图表配置', () => {
     expect(option.yAxis).toHaveLength(2)
     expect(option.dataZoom).toHaveLength(2)
     expect(option.series.map((s) => s.name)).toEqual(['聊天/表情', '进场人次', '估算钻数'])
-    // 切片与缺口标注挂载在首个系列 markArea 中
+    // 切片与缺口标注挂载在首个系列 markArea 中，且缺口文字置顶避开底部柱子并在 tooltip 中补充缺口提示
     const areas = option.series[0].markArea?.data ?? []
     expect(areas.some((pair) => pair[0].name === '001.mp4')).toBe(true)
-    expect(areas.some((pair) => String(pair[0].name).includes('缺口'))).toBe(true)
+    const gapArea = areas.find((pair) => String(pair[0].name).includes('缺口'))
+    expect(gapArea).toBeDefined()
+    expect(gapArea?.[0].label?.position).toBe('insideTop')
+    expect(gapArea?.[0].label?.show).toBe(true)
+    const tipHtml = option.tooltip.formatter([{ dataIndex: 1 }])
+    expect(tipHtml).toContain('采集缺口：约 30 秒')
+
+    // 窄屏/高密度下窄缺口自动隐藏图上标签，避免文字挤压遮挡
+    const denseBuckets: RoomBucket[] = Array.from({ length: 30 }, (_, i) => ({
+      bucket_start: t0 + i * 60,
+      chat_count: i,
+      gift_count: 0,
+      gift_diamonds: 0,
+      member_count: 1,
+      other_count: 0,
+      peak_room_members: null,
+    }))
+    const narrowOption = buildTrendChartOption({
+      width: 600,
+      buckets: denseBuckets,
+      bucketSec: 60,
+      segments: [],
+      gaps,
+      seriesSelection: ['chat'],
+    })
+    const narrowGap = narrowOption.series[0].markArea?.data?.find((pair) => String(pair[0].name).includes('缺口'))
+    expect(narrowGap?.[0].label?.show).toBe(false)
 
     expect(resolveBucketWindowFromClick(buckets, 60, 2)).toEqual({
       fromTime: t0 + 120,
@@ -375,6 +404,12 @@ function stubRoomResponses(isLive = true) {
     },
     generated_at: t0 + 120,
   }))
+  mockRoomsApi.visitorCard.mockResolvedValue({
+    user: { uid: '101', sec_uid: null, webcast_uid: null, display_name: '大哥甲', nickname: '大哥甲', mystery_man: null },
+    user_key: 'uid:101',
+    activity: { gift_diamonds: 1000, gift_count: 1, thousand_rank: 1, audience34_rank: null, chat_count: 1, last_active_at: t0 + 40, is_active: true },
+    in_visitor_archive: true,
+  })
 }
 
 describe('RoomsView 房间数据看板交互', () => {
@@ -464,7 +499,7 @@ describe('RoomsView 房间数据看板交互', () => {
     // 2) 非本机隐藏「打开目录」按钮
     expect(wrapper.text()).not.toContain('打开目录')
 
-    // 3) 首次请求明细默认排除进场并开启连击折叠
+    // 3) 首次请求明细默认排除进场、开启连击折叠，且「最新在下」拉最新页(order=desc)后前端反转正序渲染
     expect(mockRoomsApi.messages).toHaveBeenCalledWith(
       't-1',
       '7100',
@@ -474,8 +509,10 @@ describe('RoomsView 房间数据看板交互', () => {
         order: 'desc',
       }),
     )
+    expect(wrapper.findAll('.danmu-row')[0]!.text()).toContain('大家晚上好')
+    expect(wrapper.findAll('.danmu-row')[1]!.text()).toContain('火箭')
 
-    // 4) 点击图表定位时间区间 -> 带 from_time/to_time 且自动切 asc
+    // 4) 点击图表定位时间区间 -> 带 from_time/to_time 且保持 asc
     await wrapper.get('.chart-stub').trigger('click')
     await flushPromises()
     expect(mockRoomsApi.messages).toHaveBeenLastCalledWith(
@@ -489,9 +526,13 @@ describe('RoomsView 房间数据看板交互', () => {
     )
     expect(wrapper.text()).toContain('05:21 ~ 05:22')
 
-    // 5) 点击观众昵称 -> 筛选该人本场全记录（不传 types 限制，以便包含其进场记录）
+    // 5) 点击观众昵称先弹出游客信息卡，再点「只看 TA 本场」筛选该人本场全记录
     const userBtn = wrapper.findAll('.user-filter-link')[0]
     await userBtn.trigger('click')
+    await flushPromises()
+    const onlyBtn = wrapper.findAll('button').find((b) => b.text().trim() === '只看 TA 本场')!
+    expect(onlyBtn).toBeDefined()
+    await onlyBtn.trigger('click')
     await flushPromises()
     expect(mockRoomsApi.messages).toHaveBeenLastCalledWith(
       't-1',
@@ -585,7 +626,8 @@ describe('RoomsView 房间数据看板交互', () => {
     expect(wrapper.text()).toContain('画面身份未确认')
     expect(mockRoomsApi.summary).toHaveBeenCalledTimes(6)
     expect(mockRoomsApi.ranks).toHaveBeenCalledTimes(6)
-    expect(mockRoomsApi.messages).toHaveBeenCalledTimes(6)
+    const mainFeedCalls = mockRoomsApi.messages.mock.calls.filter((c) => c[2]?.types !== 'member')
+    expect(mainFeedCalls).toHaveLength(6)
     await vi.advanceTimersByTimeAsync(10000)
     expect(mockRoomsApi.summary).toHaveBeenCalledTimes(6)
     await wrapper.get('.drawer-room-body input').setValue('测试')

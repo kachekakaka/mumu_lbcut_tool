@@ -6,18 +6,19 @@ import {
   cloneCompanionItems,
   companionApi,
   companionItemsAnyEnabled,
-  companionItemsNeedLogin,
   type CompanionCredentialStatus,
   type CompanionItems,
   type CompanionSettingsResponse,
 } from '../api/companion'
 import { onLocalConsole } from '../api/segmentUploads'
 import { fmtTime } from '../format'
+import HelpTip from './HelpTip.vue'
 
 const model = defineModel<boolean>({ required: true })
 const emit = defineEmits<{ updated: [status: CompanionCredentialStatus] }>()
 
 const isLocal = computed(() => onLocalConsole())
+const activeTab = ref<'items' | 'credential' | 'schedule'>('items')
 const loading = ref(false)
 const savingSettings = ref(false)
 const savingCred = ref(false)
@@ -47,7 +48,6 @@ const rankMeta = COMPANION_ITEM_META.filter((i) => i.group === 'rank')
 const visitorMeta = COMPANION_ITEM_META.filter((i) => i.group === 'visitor')
 
 const anyItemEnabled = computed(() => companionItemsAnyEnabled(defaultItems.value))
-const defaultNeedsLogin = computed(() => companionItemsNeedLogin(defaultItems.value))
 
 const credMode = ref<'inline' | 'import_yaml' | 'external_yaml'>('inline')
 const cookieInput = ref('')
@@ -70,6 +70,18 @@ const graceHint = computed(() => {
   const mins = (sec / 60).toFixed(sec % 60 === 0 ? 0 : 1)
   return `约 ${mins} 分钟（等待期内同房号复播将合为一场投稿）`
 })
+
+function selectAllItems() {
+  defaultItems.value = cloneCompanionItems()
+}
+
+function selectGuestOnlyItems() {
+  defaultItems.value = {
+    ...cloneCompanionItems(),
+    gift: false,
+    rank_thousand: false,
+  }
+}
 
 function applyResponse(res: CompanionSettingsResponse) {
   thousandIntervalSec.value = res.thousand_interval_sec
@@ -186,6 +198,7 @@ watch(
   () => model.value,
   (open) => {
     if (open) {
+      activeTab.value = 'items'
       cookieInput.value = ''
       void load()
     }
@@ -195,7 +208,7 @@ watch(
 </script>
 
 <template>
-  <el-dialog v-model="model" title="伴随采集与合场设置（本机）" width="min(740px, 96vw)">
+  <el-dialog v-model="model" title="伴随采集与合场设置（本机）" width="min(700px, 96vw)">
     <el-alert
       v-if="!isLocal"
       type="warning"
@@ -205,99 +218,63 @@ watch(
       description="出于登录态安全考虑，请在录制机本机打开 http://127.0.0.1:8000 配置网页采集凭据、榜单周期与合场静默等待期。"
     />
     <div v-else v-loading="loading">
-      <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon />
+      <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon class="mb-gap" />
 
-      <h3>抖音网页采集凭据</h3>
-      <el-descriptions :column="2" size="small" border>
-        <el-descriptions-item label="当前状态">
-          <el-tag v-if="credential.state === 'valid'" type="success" size="small">已核验有效</el-tag>
-          <el-tag v-else-if="credential.state === 'invalid'" type="danger" size="small">已失效</el-tag>
-          <el-tag v-else type="info" size="small">未配置</el-tag>
-        </el-descriptions-item>
-        <el-descriptions-item label="核验账号">
-          <template v-if="credential.collector_uid">
-            {{ credential.nickname || '已登录账号' }}（UID {{ credential.collector_uid }}）
-          </template>
-          <template v-else>—</template>
-        </el-descriptions-item>
-        <el-descriptions-item label="来源方式">
-          {{ formatMode(credential.mode) }}
-        </el-descriptions-item>
-        <el-descriptions-item label="最近核验">{{ fmtTime(credential.verified_at) }}</el-descriptions-item>
-        <el-descriptions-item v-if="credential.source_path" label="来源路径" :span="2">
-          {{ credential.source_path }}
-        </el-descriptions-item>
-        <el-descriptions-item v-if="credential.last_error" label="最近异常" :span="2">
-          <span class="warn-text">{{ credential.last_error }}</span>
-        </el-descriptions-item>
-      </el-descriptions>
-
-      <div class="form-row">
-        <el-button
-          size="small"
-          :disabled="credential.state === 'unconfigured'"
-          :loading="verifyingCred"
-          @click="verifyCurrent"
+      <div class="capsule-tabs" role="tablist" aria-label="伴随设置分组">
+        <button
+          type="button"
+          role="tab"
+          :aria-selected="activeTab === 'items'"
+          :class="['capsule-tab', { active: activeTab === 'items' }]"
+          @click="activeTab = 'items'"
         >
-          复核当前凭据
-        </el-button>
-        <el-button
-          size="small"
-          type="danger"
-          plain
-          :disabled="credential.state === 'unconfigured'"
-          :loading="deletingCred"
-          @click="clearCurrent"
+          采集项
+        </button>
+        <button
+          type="button"
+          role="tab"
+          :aria-selected="activeTab === 'credential'"
+          :class="['capsule-tab', { active: activeTab === 'credential' }]"
+          @click="activeTab = 'credential'"
         >
-          清除凭据
-        </el-button>
+          网页凭据
+          <span
+            v-if="credential.state === 'invalid'"
+            class="tab-dot tab-dot-danger"
+            title="当前凭据已失效"
+            aria-hidden="true"
+          />
+          <span
+            v-else-if="credential.state === 'valid'"
+            class="tab-dot tab-dot-ok"
+            title="凭据有效"
+            aria-hidden="true"
+          />
+        </button>
+        <button
+          type="button"
+          role="tab"
+          :aria-selected="activeTab === 'schedule'"
+          :class="['capsule-tab', { active: activeTab === 'schedule' }]"
+          @click="activeTab = 'schedule'"
+        >
+          周期与合场
+        </button>
       </div>
 
-      <el-form label-position="top" class="form-row" @submit.prevent="submitCredential">
-        <el-form-item label="配置方式">
-          <el-radio-group v-model="credMode" size="small">
-            <el-radio-button value="inline">粘贴 Cookie</el-radio-button>
-            <el-radio-button value="import_yaml">导入 YAML 副本</el-radio-button>
-            <el-radio-button value="external_yaml">只读引用 YAML / 账号目录</el-radio-button>
-          </el-radio-group>
-        </el-form-item>
-        <el-form-item v-if="credMode === 'inline'" label="抖音网页 Cookie（仅提交核验，不回显）">
-          <el-input
-            v-model="cookieInput"
-            type="textarea"
-            :rows="3"
-            placeholder="粘贴 live.douyin.com 已登录请求头中的 Cookie 字符串"
-            autocomplete="off"
-          />
-        </el-form-item>
-        <el-form-item v-else label="本机 douyin_live_lab 凭据 YAML 或账号目录路径">
-          <el-input
-            v-model="pathInput"
-            placeholder="例如 D:\path\to\credential.yaml 或 douyin_live_lab\private\accounts"
-          />
-        </el-form-item>
-        <p class="muted">
-          凭据仅保存在录制机本机工作目录且不回传前端，切勿与 douyin_live_lab 共用同一登录号同时采集相同房间。仅「礼物与千钻里程碑」及「千钻排行」需要登录凭据；34 榜单、30 在线榜与其余互动始终可走纯游客通道，凭据缺失或失效时会自动降级纯游客保底续采。
-        </p>
-        <el-button
-          native-type="submit"
-          type="primary"
-          size="small"
-          :loading="savingCred"
-          :disabled="credMode === 'inline' ? !cookieInput.trim() : !pathInput.trim()"
-        >
-          核验并保存凭据
-        </el-button>
-      </el-form>
-
-      <h3>全局默认采集项（单主播可在主播页单独覆盖）</h3>
-      <el-form label-position="top" @submit.prevent="saveConfig">
-        <div class="items-mode-bar">
-          <el-tag :type="defaultNeedsLogin ? 'warning' : 'success'" size="small">
-            {{ defaultNeedsLogin ? '需登录凭据（缺凭据时自动降级纯游客保底）' : '纯游客免登录模式（零 Cookie 依赖、零凭据告警）' }}
-          </el-tag>
-          <span v-if="!anyItemEnabled" class="warn-text">至少保留一项采集内容</span>
+      <!-- Tab 1: 采集项 -->
+      <el-form v-if="activeTab === 'items'" label-position="top" @submit.prevent="saveConfig">
+        <div class="items-toolbar">
+          <div class="section-heading">
+            <span>全局默认采集项</span>
+            <HelpTip content="单主播可在主播页单独覆盖；仅标「需登录」的两项需要登录凭据，缺凭据时自动降级纯游客保底续采。" />
+          </div>
+          <div class="quick-actions">
+            <el-button size="small" @click="selectAllItems">全选</el-button>
+            <el-button size="small" @click="selectGuestOnlyItems">仅纯游客</el-button>
+          </div>
         </div>
+        <div v-if="!anyItemEnabled" class="warn-text mb-gap">至少保留一项采集内容</div>
 
         <div class="item-group">
           <div class="item-group-title">公屏互动（写入 messages.jsonl）</div>
@@ -318,7 +295,6 @@ watch(
               <el-checkbox v-model="defaultItems[item.key]">
                 {{ item.label }}
                 <el-tag v-if="item.needsLogin" size="small" type="warning" effect="plain" class="login-pill">需登录</el-tag>
-                <el-tag v-else size="small" type="success" effect="plain" class="login-pill">纯游客</el-tag>
               </el-checkbox>
             </el-tooltip>
           </div>
@@ -330,51 +306,177 @@ watch(
             <el-tooltip v-for="item in visitorMeta" :key="item.key" :content="item.hint" placement="top">
               <el-checkbox v-model="defaultItems[item.key]">
                 {{ item.label }}
-                <el-tag size="small" type="info" effect="plain" class="login-pill">不写公屏</el-tag>
               </el-checkbox>
             </el-tooltip>
           </div>
         </div>
 
-        <h3>榜单采集周期与自然下播合场静默等待</h3>
-        <div class="cards">
-          <el-form-item label="千钻排行周期（秒，15～3600）">
-            <el-input-number v-model="thousandIntervalSec" :min="15" :max="3600" :step="15" :precision="0" />
+        <div class="tab-footer">
+          <el-button native-type="submit" type="primary" size="small" :loading="savingSettings" :disabled="!anyItemEnabled">
+            保存参数
+          </el-button>
+        </div>
+      </el-form>
+
+      <!-- Tab 2: 网页凭据 -->
+      <div v-else-if="activeTab === 'credential'">
+        <div class="section-heading mb-gap">
+          <span>抖音网页采集凭据</span>
+          <HelpTip content="凭据仅保存在录制机本机工作目录且不回传前端，切勿与 douyin_live_lab 共用同一登录号同时采集相同房间。仅「礼物与千钻里程碑」及「千钻排行」需登录，其余互动与 34/30 榜始终可走纯游客通道。" />
+        </div>
+        <el-descriptions :column="2" size="small" border>
+          <el-descriptions-item label="当前状态">
+            <el-tag v-if="credential.state === 'valid'" type="success" size="small">已核验有效</el-tag>
+            <el-tag v-else-if="credential.state === 'invalid'" type="danger" size="small">已失效</el-tag>
+            <el-tag v-else type="info" size="small">未配置</el-tag>
+          </el-descriptions-item>
+          <el-descriptions-item label="核验账号">
+            <template v-if="credential.collector_uid">
+              {{ credential.nickname || '已登录账号' }}（UID {{ credential.collector_uid }}）
+            </template>
+            <template v-else>—</template>
+          </el-descriptions-item>
+          <el-descriptions-item label="来源方式">
+            {{ formatMode(credential.mode) }}
+          </el-descriptions-item>
+          <el-descriptions-item label="最近核验">{{ fmtTime(credential.verified_at) }}</el-descriptions-item>
+          <el-descriptions-item v-if="credential.source_path" label="来源路径" :span="2">
+            {{ credential.source_path }}
+          </el-descriptions-item>
+          <el-descriptions-item v-if="credential.last_error" label="最近异常" :span="2">
+            <span class="warn-text">{{ credential.last_error }}</span>
+          </el-descriptions-item>
+        </el-descriptions>
+
+        <div class="form-row">
+          <el-button
+            size="small"
+            :disabled="credential.state === 'unconfigured'"
+            :loading="verifyingCred"
+            @click="verifyCurrent"
+          >
+            复核当前凭据
+          </el-button>
+          <el-button
+            size="small"
+            type="danger"
+            plain
+            :disabled="credential.state === 'unconfigured'"
+            :loading="deletingCred"
+            @click="clearCurrent"
+          >
+            清除凭据
+          </el-button>
+        </div>
+
+        <el-form label-position="top" class="form-row" @submit.prevent="submitCredential">
+          <el-form-item label="配置方式">
+            <el-radio-group v-model="credMode" size="small">
+              <el-radio-button value="inline">粘贴 Cookie</el-radio-button>
+              <el-radio-button value="import_yaml">导入 YAML 副本</el-radio-button>
+              <el-radio-button value="external_yaml">只读引用 YAML / 账号目录</el-radio-button>
+            </el-radio-group>
           </el-form-item>
-          <el-form-item label="34 榜单周期（秒，30～3600）">
-            <el-input-number v-model="audience34IntervalSec" :min="30" :max="3600" :step="30" :precision="0" />
+          <el-form-item v-if="credMode === 'inline'" label="抖音网页 Cookie（仅提交核验，不回显）">
+            <el-input
+              v-model="cookieInput"
+              type="textarea"
+              :rows="3"
+              placeholder="粘贴 live.douyin.com 已登录请求头中的 Cookie 字符串"
+              autocomplete="off"
+            />
           </el-form-item>
-          <el-form-item label="30 在线榜周期（秒，10～3600，纯游客）">
-            <el-input-number v-model="audience30IntervalSec" :min="10" :max="3600" :step="10" :precision="0" />
+          <el-form-item v-else label="本机 douyin_live_lab 凭据 YAML 或账号目录路径">
+            <el-input
+              v-model="pathInput"
+              placeholder="例如 D:\path\to\credential.yaml 或 douyin_live_lab\private\accounts"
+            />
           </el-form-item>
-          <el-form-item label="登录账号最小间隔（秒，0.5～60）">
-            <el-input-number v-model="httpMinIntervalSec" :min="0.5" :max="60" :step="0.5" :precision="1" />
+          <el-button
+            native-type="submit"
+            type="primary"
+            size="small"
+            :loading="savingCred"
+            :disabled="credMode === 'inline' ? !cookieInput.trim() : !pathInput.trim()"
+          >
+            核验并保存凭据
+          </el-button>
+        </el-form>
+      </div>
+
+      <!-- Tab 3: 周期与合场 -->
+      <el-form v-else label-position="top" @submit.prevent="saveConfig">
+        <div class="schedule-grid">
+          <el-form-item label="千钻排行周期（秒）">
+            <el-input-number v-model="thousandIntervalSec" :min="15" :max="3600" :step="15" :precision="0" size="small" />
           </el-form-item>
-          <el-form-item label="自然下播合场等待（秒，0～3600）">
-            <el-input-number v-model="mergeGraceSec" :min="0" :max="3600" :step="60" :precision="0" />
+          <el-form-item label="34 榜单周期（秒）">
+            <el-input-number v-model="audience34IntervalSec" :min="30" :max="3600" :step="30" :precision="0" size="small" />
+          </el-form-item>
+          <el-form-item label="30 在线榜周期（秒）">
+            <el-input-number v-model="audience30IntervalSec" :min="10" :max="3600" :step="10" :precision="0" size="small" />
+          </el-form-item>
+          <el-form-item label="登录账号最小间隔（秒）">
+            <el-input-number v-model="httpMinIntervalSec" :min="0.5" :max="60" :step="0.5" :precision="1" size="small" />
+          </el-form-item>
+          <el-form-item label="自然下播合场等待（秒）">
+            <el-input-number v-model="mergeGraceSec" :min="0" :max="3600" :step="60" :precision="0" size="small" />
           </el-form-item>
         </div>
-        <p class="muted">{{ graceHint }}</p>
-        <el-form-item label="原始报文留存（伴随数据/raw/）">
-          <el-switch v-model="saveRawArchive" active-text="留存压缩原始报文（用于后续补提点赞或新字段）" />
+        <p class="muted compact-hint">{{ graceHint }}</p>
+        <el-form-item>
+          <template #label>
+            <span>原始报文留存（伴随数据/raw/）</span>
+            <HelpTip content="仅留存实际收到的下行 WebSocket 原始帧与上榜人员变化时的榜单 HTTP 响应体，按轮次编号只读压缩，用于后续补提点赞或新字段；绝不保存任何 Cookie、请求头或签名地址。" />
+          </template>
+          <el-switch v-model="saveRawArchive" active-text="留存压缩原始报文" />
         </el-form-item>
-        <p class="muted">
-          仅留存实际收到的下行 WebSocket 原始帧与上榜人员变化时的榜单 HTTP 响应体，按轮次编号只读压缩，绝不保存任何 Cookie、请求头或签名地址。
-        </p>
-        <el-button native-type="submit" type="primary" size="small" :loading="savingSettings" :disabled="!anyItemEnabled">
-          保存参数
-        </el-button>
+        <div class="tab-footer">
+          <el-button native-type="submit" type="primary" size="small" :loading="savingSettings" :disabled="!anyItemEnabled">
+            保存参数
+          </el-button>
+        </div>
       </el-form>
     </div>
   </el-dialog>
 </template>
 
 <style scoped>
-.items-mode-bar {
-  display: flex;
-  align-items: center;
-  gap: 10px;
+.mb-gap {
   margin-bottom: 10px;
+}
+.tab-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+.tab-dot-ok {
+  background: var(--el-color-success);
+}
+.tab-dot-danger {
+  background: var(--el-color-danger);
+}
+.capsule-tab.active .tab-dot-ok {
+  background: #c2f0b6;
+}
+.items-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.section-heading {
+  display: inline-flex;
+  align-items: center;
+  font-weight: 600;
+  font-size: 14px;
+}
+.quick-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 .item-group {
   margin-bottom: 10px;
@@ -394,5 +496,19 @@ watch(
 }
 .login-pill {
   margin-left: 4px;
+}
+.schedule-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 4px 14px;
+}
+.compact-hint {
+  margin: 0 0 12px;
+  font-size: 12px;
+}
+.tab-footer {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 10px;
 }
 </style>

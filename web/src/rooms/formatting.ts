@@ -73,7 +73,8 @@ export function fmtSegmentOffset(ref: SegmentRef | null | undefined): string {
   const m = Math.floor((sec % 3600) / 60)
   const s = sec % 60
   const clock = h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`
-  return `${ref.file_name} · 约${clock}`
+  const label = ref.media_source === 'origin_stream' ? ref.file_name.replace(/\.mp4$/i, '') : ref.file_name
+  return `${label} · 约${clock}`
 }
 
 export function fmtUserDisplay(user: Partial<RoomUserInfo> | null | undefined): string {
@@ -81,8 +82,10 @@ export function fmtUserDisplay(user: Partial<RoomUserInfo> | null | undefined): 
   const name = user.nickname?.trim()
   const display = user.display_name?.trim() || (user.mystery_man === 2 ? '神秘人' : (user.is_anonymous ? '匿名用户' : ''))
   if (display) {
-    const masked = /[*＊]{2,}|^[*＊]+$|^匿名用户$|^神秘人(?:[一二三四五六七]阶|[0-9]+)?$/.test(display)
-      || (/^dou[0-9]+$/.test(display) && (user.id_placeholder || user.hidden || user.rank_hidden || user.mystery_man === 2 || user.is_anonymous))
+    const isPlaceholder = Boolean(user.placeholder_privacy || user.id_placeholder)
+    const masked = isPlaceholder
+      || /[*＊]{2,}|^[*＊]+$|^匿名用户$|^神秘人(?:[一二三四五六七]阶|[0-9]+)?$/.test(display)
+      || (/^dou[0-9]+$/.test(display) && (user.hidden || user.rank_hidden || user.mystery_man === 2 || user.is_anonymous))
     const hiddenMask = Boolean(user.hidden && !user.rank_hidden)
     return name && name !== display && (masked || user.mystery_man === 2 || user.is_anonymous || hiddenMask)
       ? `${display}（${name}）` : display
@@ -92,14 +95,23 @@ export function fmtUserDisplay(user: Partial<RoomUserInfo> | null | undefined): 
     (uid && /^[0-9]+$/.test(uid) && !/^0+$|^111111$/.test(uid) ? `UID:${uid}` : '未知观众')
 }
 
+export type PrivacyBadgeKind = '神秘人' | '榜隐'
+
 export function rankPrivacyBadge(
-  row: Partial<Pick<RoomUserInfo, 'mystery_man' | 'is_anonymous' | 'rank_hidden' | 'hidden'>> | null | undefined,
-): '神秘人' | '匿名' | '榜隐' | null {
+  row: Partial<Pick<RoomUserInfo, 'mystery_man' | 'placeholder_privacy' | 'id_placeholder' | 'is_anonymous' | 'rank_hidden' | 'hidden'>> | null | undefined,
+): PrivacyBadgeKind | null {
   if (!row) return null
-  if (row.mystery_man === 2) return '神秘人'
-  if (row.is_anonymous === true) return '匿名'
-  if (row.rank_hidden === true || row.hidden === true) return '榜隐'
+  if (row.mystery_man === 2 || row.placeholder_privacy === true) return '神秘人'
+  if (row.is_anonymous === true) return null
+  if (row.id_placeholder === true) return '神秘人'
+  if (row.rank_hidden === true || (row.rank_hidden == null && row.hidden === true)) return '榜隐'
   return null
+}
+
+export function privacyBadgeClass(badge: PrivacyBadgeKind | null): string {
+  if (badge === '神秘人') return 'privacy-badge privacy-badge-mystery'
+  if (badge === '榜隐') return 'privacy-badge privacy-badge-hidden'
+  return ''
 }
 
 export function fmtLevels(user?: Partial<RoomUserInfo> | null): string {

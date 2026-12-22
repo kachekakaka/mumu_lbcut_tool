@@ -170,21 +170,21 @@ async function stopSession(task: SessionTask) {
     </div>
 
     <el-table :data="items" :row-key="(r: SessionTask) => `${r.target_id}::${r.session_key}`" size="small" stripe empty-text="暂无任务">
-      <el-table-column label="主播与场次" min-width="140">
+      <el-table-column label="主播与场次" min-width="130">
         <template #default="{ row }">
           <div><strong>{{ taskName(row) }}</strong></div>
           <div class="muted">{{ row.room_id ? `房号 ${row.room_id}` : shortId(row.session_key) }}</div>
         </template>
       </el-table-column>
 
-      <el-table-column label="状态" min-width="105">
+      <el-table-column label="状态" min-width="88">
         <template #default="{ row }">
           <el-tag :type="taskStatusType(row.overall_status)" size="small">{{ taskStatusLabel(row.overall_status) }}</el-tag>
           <div v-if="row.has_issue && row.active" class="warn-text">有异常告警</div>
         </template>
       </el-table-column>
 
-      <el-table-column label="模拟器" min-width="175">
+      <el-table-column label="模拟器" min-width="150">
         <template #default="{ row }">
           <template v-if="row.simulator">
             <div class="cell-line">
@@ -213,7 +213,7 @@ async function stopSession(task: SessionTask) {
         </template>
       </el-table-column>
 
-      <el-table-column label="原始流" min-width="165">
+      <el-table-column label="原始流" min-width="145">
         <template #default="{ row }">
           <template v-if="row.origin">
             <div class="cell-line">
@@ -232,7 +232,7 @@ async function stopSession(task: SessionTask) {
         </template>
       </el-table-column>
 
-      <el-table-column label="伴随" min-width="145">
+      <el-table-column label="伴随" min-width="126">
         <template #default="{ row }">
           <template v-if="row.companion">
             <div class="cell-line">
@@ -249,42 +249,44 @@ async function stopSession(task: SessionTask) {
         </template>
       </el-table-column>
 
-      <el-table-column label="开始时间" min-width="130">
+      <el-table-column label="开始时间" min-width="118">
         <template #default="{ row }">{{ fmtTime(row.started_at) }}</template>
       </el-table-column>
 
-      <el-table-column label="异常与提示" min-width="200">
+      <el-table-column label="异常与提示" min-width="155">
         <template #default="{ row }">
           <span :class="{ 'warn-text': row.has_issue }">{{ issueText(row) }}</span>
         </template>
       </el-table-column>
 
-      <el-table-column label="操作" min-width="220" :fixed="mobile ? false : 'right'">
+      <el-table-column label="操作" min-width="176" :fixed="mobile ? false : 'right'">
         <template #default="{ row }">
-          <el-button size="small" @click="openDetail(row)">详情</el-button>
-          <el-button v-if="row.simulator" size="small" @click="openLog(row.simulator.latest_job.id)">日志</el-button>
-          <router-link
-            v-if="row.companion?.room_id"
-            :to="`/rooms/${encodeURIComponent(row.target_id)}/${encodeURIComponent(row.companion.room_id)}`"
-            class="room-shortcut-link"
-          >
-            <el-button size="small">房间数据</el-button>
-          </router-link>
-          <el-button
-            v-if="row.can_stop"
-            size="small"
-            type="warning"
-            :disabled="!canControl"
-            :loading="ops.busy(row.target_id, 'stop_target')"
-            @click="stopSession(row)"
-          >
-            停止本场
-          </el-button>
+          <div class="job-actions">
+            <el-button size="small" @click="openDetail(row)">详情</el-button>
+            <el-button v-if="row.simulator" size="small" @click="openLog(row.simulator.latest_job.id)">日志</el-button>
+            <router-link
+              v-if="row.companion?.room_id"
+              :to="`/rooms/${encodeURIComponent(row.target_id)}/${encodeURIComponent(row.companion.room_id)}`"
+              class="room-shortcut-link"
+            >
+              <el-button size="small">房间数据</el-button>
+            </router-link>
+            <el-button
+              v-if="row.can_stop"
+              size="small"
+              type="warning"
+              :disabled="!canControl"
+              :loading="ops.busy(row.target_id, 'stop_target')"
+              @click="stopSession(row)"
+            >
+              停止本场
+            </el-button>
+          </div>
         </template>
       </el-table-column>
     </el-table>
 
-    <el-pagination v-model:current-page="page" v-model:page-size="size" :total="total" :page-sizes="PAGE_SIZES" layout="total, sizes, prev, pager, next" small />
+    <el-pagination v-model:current-page="page" v-model:page-size="size" :total="total" :page-sizes="PAGE_SIZES" layout="total, sizes, prev, pager, next" size="small" />
 
     <el-drawer v-model="detailOpen" :title="drawerTitle" :size="mobile ? '100%' : '74%'">
       <TaskDetail
@@ -307,7 +309,17 @@ async function stopSession(task: SessionTask) {
   align-items: center;
   gap: 4px;
 }
+.job-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.job-actions :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
 .room-shortcut-link {
-  margin-left: 8px;
+  display: inline-flex;
+  text-decoration: none;
 }
 </style>

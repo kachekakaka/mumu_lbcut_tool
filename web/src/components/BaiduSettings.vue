@@ -2,6 +2,7 @@
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { request, type UploadAccount } from '../api/segmentUploads'
+import HelpTip from './HelpTip.vue'
 
 interface BaiduPreview {
   session_key: string | null
@@ -70,6 +71,14 @@ const previewSummary = computed(() => {
   return `当前正在直播${detail}，保存后将立即作用于当前在录场次及后续新场次。`
 })
 
+const scopeRuleTip = computed(() => (
+  '自然下播后按原编号备份可用视频与伴随原文件，零复制直传（不再复制伴随副本，也不设 1 GiB / 1,000 文件上限）；'
+  + (include.value
+    ? `含伴随时会原样上传互动消息、榜单、游客标识${includeRaw.value ? '及压缩原始报文' : ''}，采集中有断线仍上传已封口档案，确认缺失或损坏时整套伴随不上传；`
+    : '不含伴随时仅上传视频，不受伴随异常阻断；')
+  + '缺项会在最近场次提示，身份或授权冲突时整场待核对。'
+))
+
 async function refresh(preserveError = false) {
   const current = ++generation
   busy.value = true
@@ -135,58 +144,98 @@ async function save() {
 watch(() => props.path, () => { void refresh() }, { immediate: true })
 watch([selected, parent, include, includeRaw, includeOrigin, enabled], () => { confirmed.value = false })
 onUnmounted(() => { generation++ })
+defineExpose({ refresh })
 </script>
 
 <template>
   <section class="cloud">
-    <h3>百度网盘自动上传</h3>
-    <el-alert v-if="error" type="error" :title="error" :closable="false" />
+    <el-alert v-if="error" type="error" :title="error" :closable="false" class="mb-gap" />
     <el-form v-if="data" label-position="top" :disabled="busy" @submit.prevent="save">
-      <el-switch v-model="enabled" aria-label="百度网盘自动上传" active-text="自动上传整场" />
-      <p v-if="data.saved">已保存 {{ data.saved.account.display_name }}（UID {{ data.saved.account.remote_user_id }}） ·
-        {{ data.saved.parent }} · {{ data.saved.include_companion
-          ? ((data.saved.include_companion_raw ?? true) ? '含伴随（含原始报文）' : '含伴随（不含原始报文）')
-          : '不含伴随' }}
-        · {{ data.saved.include_origin_stream ? '含原始流' : '不含原始流' }}</p>
-      <p v-if="data.problem" class="warn-text">{{ data.problem }}</p>
+      <div class="cloud-switch-row">
+        <el-switch v-model="enabled" aria-label="百度网盘自动上传" active-text="自动上传整场" />
+        <HelpTip content="开启或修改将立即作用于当前未下播且未发单的在录场次与后续新场次，不补传已下播历史场次。非当前旧场改设置会暂停，关闭会作废未发单；已尝试发送的只查原单，无法撤回。" />
+        <span v-if="data.saved" class="muted saved-summary">
+          已保存 {{ data.saved.account.display_name }}（UID {{ data.saved.account.remote_user_id }}） ·
+          {{ data.saved.parent }} · {{ data.saved.include_companion
+            ? ((data.saved.include_companion_raw ?? true) ? '含伴随（含原始报文）' : '含伴随（不含原始报文）')
+            : '不含伴随' }}
+          · {{ data.saved.include_origin_stream ? '含原始流' : '不含原始流' }}
+        </span>
+      </div>
+      <p v-if="data.problem" class="warn-text status-note">{{ data.problem }}</p>
       <template v-if="enabled">
-        <el-form-item label="就绪的百度账号">
-          <el-select v-model="selected" placeholder="请选择账号" @change="choose">
-            <el-option v-for="item in data.accounts" :key="item.id" :value="item.id"
-              :label="item.display_name + '（UID ' + item.remote_user_id + '）'" />
-          </el-select>
-        </el-form-item>
-        <el-form-item label="网盘父目录（下设原场次目录，同名冲突时停止）">
-          <el-input v-model="parent" placeholder="/直播回放" />
-        </el-form-item>
-        <div class="cloud-checks">
+        <div class="cloud-grid-2">
+          <el-form-item label="就绪的百度账号">
+            <el-select v-model="selected" placeholder="请选择账号" @change="choose">
+              <el-option v-for="item in data.accounts" :key="item.id" :value="item.id"
+                :label="item.display_name + '（UID ' + item.remote_user_id + '）'" />
+            </el-select>
+          </el-form-item>
+          <el-form-item>
+            <template #label>
+              <span>网盘父目录</span>
+              <HelpTip content="下设原场次目录，同名冲突时停止。" />
+            </template>
+            <el-input v-model="parent" placeholder="/直播回放" />
+          </el-form-item>
+        </div>
+        <div class="cloud-checks-row">
           <el-checkbox v-model="include">包含伴随文件</el-checkbox>
-          <el-checkbox v-model="includeRaw" :disabled="!include" class="cloud-subcheck">
+          <el-checkbox v-model="includeRaw" :disabled="!include">
             同时备份伴随原始报文（伴随数据/raw/）
           </el-checkbox>
           <el-checkbox v-model="includeOrigin">包含原始流文件</el-checkbox>
+          <HelpTip :content="scopeRuleTip" />
         </div>
-        <p v-if="!includeOrigin" class="muted">纯原始流场次没有可上传的录像，将转待核对。</p>
-        <p class="muted">自然下播后按原编号备份可用视频与伴随原文件，零复制直传（不再复制伴随副本，也不设 1 GiB / 1,000 文件上限）；缺项会在最近场次提示，身份或授权有冲突时整场待核对。</p>
-        <p v-if="include" class="warn-text">会原样上传互动消息、榜单、游客标识{{ includeRaw ? '及压缩原始报文' : '' }}。采集中有断线也会上传已封口的档案，
-          确认缺失或损坏时整套伴随不上传。</p>
-        <p v-else class="muted">仅上传视频，不备份伴随档案，也不等待或受伴随异常阻断。</p>
-        <p v-if="previewSummary" :class="data.preview?.locked ? 'warn-text' : ''">{{ previewSummary }}</p>
-        <el-checkbox v-model="confirmed" :disabled="!account || !parent">我已确认账号、父目录和上传范围</el-checkbox>
+        <p v-if="!includeOrigin" class="warn-text status-note">纯原始流场次没有可上传的录像，将转待核对。</p>
+        <p v-if="previewSummary" :class="['status-note', data.preview?.locked ? 'warn-text' : 'muted']">{{ previewSummary }}</p>
+        <div class="confirm-row">
+          <el-checkbox v-model="confirmed" :disabled="!account || !parent">我已确认账号、父目录和上传范围</el-checkbox>
+        </div>
       </template>
-      <p v-else-if="previewSummary" class="muted">{{ previewSummary }}</p>
-      <p class="muted">开启或修改将立即作用于当前未下播且未发单的在录场次与后续新场次，不补传已下播历史场次。非当前旧场改设置会暂停，关闭会作废未发单；已尝试发送的只查原单，无法撤回。</p>
-      <el-button @click="emit('manage')">管理账号</el-button>
-      <el-button type="primary" native-type="submit" :loading="busy" :disabled="incomplete">保存网盘设置</el-button>
+      <p v-else-if="previewSummary" class="muted status-note">{{ previewSummary }}</p>
+      <div class="cloud-actions">
+        <el-button size="small" @click="emit('manage')">管理账号</el-button>
+        <el-button size="small" type="primary" native-type="submit" :loading="busy" :disabled="incomplete">保存网盘设置</el-button>
+        <el-button link type="primary" size="small" :loading="busy" @click="refresh()">刷新网盘设置和账号</el-button>
+      </div>
     </el-form>
-    <el-button link type="primary" :loading="busy" @click="refresh()">刷新网盘设置和账号</el-button>
   </section>
 </template>
 
 <style scoped>
-.cloud { margin: 20px 0; padding: 4px 0 14px; border-block: 1px solid var(--el-border-color-light); overflow-wrap: anywhere; }
-.cloud .el-form-item { margin: 12px 0 4px; }
-.cloud .el-button.is-link { margin-top: 10px; }
-.cloud-checks { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; margin: 6px 0; }
-.cloud-subcheck { margin-left: 22px; }
+.mb-gap { margin-bottom: 8px; }
+.cloud { overflow-wrap: anywhere; }
+.cloud-switch-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.saved-summary { font-size: 12px; }
+.cloud-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 14px;
+}
+.cloud-checks-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  margin: 4px 0 6px;
+}
+.status-note { margin: 4px 0; font-size: 13px; line-height: 1.45; }
+.confirm-row { margin: 6px 0; }
+.cloud-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+@media (max-width: 640px) {
+  .cloud-grid-2 { grid-template-columns: 1fr; }
+}
 </style>

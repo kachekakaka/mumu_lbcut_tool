@@ -1,30 +1,58 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import type { CompanionItems } from '../api/companion'
-import type { RankEntry, RankSource, RoomRanksResponse, RoomVisitorsResponse, TopGifter, Visitor } from '../api/rooms'
+import type {
+  RankEntry,
+  RankSource,
+  RoomRanksResponse,
+  RoomVisitorsResponse,
+  TopGifter,
+  Visitor,
+  VisitorSortMode,
+} from '../api/rooms'
 import { fmtClock, fmtTime } from '../format'
-import { fmtLevels, fmtNumber, fmtRankDiff, fmtUserDisplay, rankDiffRowClass, rankDiffTagType, rankPrivacyBadge, stableHistoryKey } from '../rooms/formatting'
+import {
+  fmtLevels,
+  fmtNumber,
+  fmtRankDiff,
+  fmtUserDisplay,
+  privacyBadgeClass,
+  rankDiffRowClass,
+  rankDiffTagType,
+  rankPrivacyBadge,
+  stableHistoryKey,
+} from '../rooms/formatting'
 
 export type RankPanelTab = RankSource | 'gifters' | 'visitors'
 
-const props = defineProps<{
-  tab: RankPanelTab
-  data: RoomRanksResponse | null
-  topGifters: TopGifter[]
-  selectedSeq: number | null
-  selectedUserKey?: string | null
-  loading: boolean
-  visitors?: RoomVisitorsResponse | null
-  visitorPage?: number
-  visitorError?: string
-  effectiveItems?: CompanionItems | null
-}>()
+const props = withDefaults(
+  defineProps<{
+    tab: RankPanelTab
+    data: RoomRanksResponse | null
+    topGifters: TopGifter[]
+    selectedSeq: number | null
+    selectedUserKey?: string | null
+    loading: boolean
+    visitors?: RoomVisitorsResponse | null
+    visitorPage?: number
+    visitorError?: string
+    visitorSort?: VisitorSortMode
+    visitorActiveOnly?: boolean
+    effectiveItems?: CompanionItems | null
+  }>(),
+  {
+    visitorSort: 'weight',
+    visitorActiveOnly: false,
+  },
+)
 
 const emit = defineEmits<{
   'update:tab': [tab: RankPanelTab]
+  'update:visitorSort': [sort: VisitorSortMode]
+  'update:visitorActiveOnly': [activeOnly: boolean]
   'visitor-page': [page: number]
   'select-seq': [seq: number | null]
-  'select-user': [payload: { userKey: string; label: string }]
+  'select-user': [payload: { userKey: string; label: string; user?: Visitor }]
   'lookup-history': [payload: { userKey: string; label: string }]
 }>()
 
@@ -93,7 +121,7 @@ function medalClass(rank: string | number | null): string {
 }
 
 function selectUser(row: Visitor) {
-  if (row.user_key) emit('select-user', { userKey: row.user_key, label: fmtUserDisplay(row) })
+  if (row.user_key) emit('select-user', { userKey: row.user_key, label: fmtUserDisplay(row), user: row })
 }
 
 function lookupHistory(row: Partial<Visitor>) {
@@ -145,33 +173,98 @@ function lookupHistory(row: Partial<Visitor>) {
     </div>
 
     <template v-if="tab === 'visitors'">
-      <div class="wb-pane-subbar muted">
-        <span v-if="visitors?.available">本场 {{ fmtNumber(visitors.total) }} 人 · {{ visitors.sealed ? '已封口' : '采集中，资料可能稍晚更新' }}</span>
-        <span v-else>{{ loading ? '正在读取游客…' : '本场暂无游客档案' }}</span>
+      <div class="wb-pane-subbar">
+        <div class="visitor-meta-line muted">
+          <span v-if="visitors?.available">
+            <template v-if="visitorActiveOnly">
+              活跃 {{ fmtNumber(visitors.active_total ?? visitors.total) }} 人
+              <template v-if="visitors.room_total != null"> / 本场共 {{ fmtNumber(visitors.room_total) }} 人</template>
+            </template>
+            <template v-else>
+              本场 {{ fmtNumber(visitors.room_total ?? visitors.total) }} 人
+              <template v-if="visitors.active_total != null"> · 活跃 {{ fmtNumber(visitors.active_total) }}</template>
+            </template>
+            · {{ visitors.sealed ? '已封口' : '采集中' }}
+          </span>
+          <span v-else>{{ loading ? '正在读取游客…' : '本场暂无游客档案' }}</span>
+        </div>
+        <div class="visitor-controls">
+          <label class="visitor-active-toggle">
+            <input
+              type="checkbox"
+              :checked="visitorActiveOnly"
+              @change="$emit('update:visitorActiveOnly', ($event.target as HTMLInputElement).checked)"
+            />
+            <span>仅看活跃</span>
+          </label>
+          <div class="mini-filter-pills">
+            <button
+              type="button"
+              class="mini-pill"
+              :class="{ active: visitorSort === 'weight' }"
+              @click="$emit('update:visitorSort', 'weight')"
+            >
+              按互动权重
+            </button>
+            <button
+              type="button"
+              class="mini-pill"
+              :class="{ active: visitorSort === 'recent' }"
+              @click="$emit('update:visitorSort', 'recent')"
+            >
+              按最近活动
+            </button>
+          </div>
+        </div>
       </div>
       <div class="wb-pane-scroll">
         <div v-if="visitorError" role="alert" class="wb-empty warn-text">{{ visitorError }}</div>
-        <div v-for="(person, i) in visitors?.items" :key="person.user_key ?? i" class="rank-feed-row">
-          <div class="rank-user-col">
-            <button v-if="person.user_key" type="button" class="user-filter-link rank-user-name" @click="selectUser(person)">
-              {{ fmtUserDisplay(person) }}
-            </button>
-            <span v-else class="rank-user-name">{{ fmtUserDisplay(person) }}</span>
-            <span class="muted rank-sub-meta">{{ fmtLevels(person) }}</span>
-          </div>
-          <div class="rank-user-actions">
-            <button
-              v-if="stableHistoryKey(person)"
-              type="button"
-              class="history-chip-btn"
-              title="查看该观众跨场历史出场记录"
-              @click.stop="lookupHistory(person)"
-            >
-              查历史
-            </button>
-            <span v-if="person.hidden || person.mystery_man === 2 || person.is_anonymous" class="micro-badge gray">
-              {{ person.mystery_man === 2 ? '神秘人' : person.is_anonymous ? '匿名' : '隐身' }}
-            </span>
+        <div v-else-if="visitors?.available && !visitors.items.length" class="wb-empty muted">
+          {{ visitorActiveOnly ? '本场暂无符合条件的活跃游客' : '本场暂无游客记录' }}
+        </div>
+        <div v-else class="visitor-compact-list">
+          <div
+            v-for="(person, i) in visitors?.items"
+            :key="person.user_key ?? i"
+            class="visitor-compact-row"
+            :class="{ selected: Boolean(person.user_key && selectedUserKey === person.user_key) }"
+          >
+            <div class="visitor-compact-main">
+              <button v-if="person.user_key" type="button" class="user-filter-link rank-user-name" @click="selectUser(person)">
+                {{ fmtUserDisplay(person) }}
+              </button>
+              <span v-else class="rank-user-name">{{ fmtUserDisplay(person) }}</span>
+              <span v-if="rankPrivacyBadge(person)" :class="privacyBadgeClass(rankPrivacyBadge(person))">
+                {{ rankPrivacyBadge(person) }}
+              </span>
+              <span v-if="fmtLevels(person)" class="muted visitor-levels">{{ fmtLevels(person) }}</span>
+            </div>
+            <div class="rank-user-actions">
+              <span v-if="person.activity?.gift_diamonds" class="contrib-pill contrib-gift">
+                {{ fmtNumber(person.activity.gift_diamonds) }} 钻
+              </span>
+              <span v-if="person.activity?.thousand_rank" class="contrib-pill contrib-thousand">
+                千钻 #{{ person.activity.thousand_rank }}
+              </span>
+              <span v-else-if="person.activity?.thousand_milestone" class="contrib-pill contrib-thousand">
+                千钻达标
+              </span>
+              <span v-else-if="person.activity?.audience34_rank" class="contrib-pill contrib-rank34">
+                34榜 #{{ person.activity.audience34_rank }}
+              </span>
+              <span v-if="person.activity?.chat_count" class="contrib-pill contrib-chat">
+                言 {{ person.activity.chat_count }}
+              </span>
+              <button
+                v-if="stableHistoryKey(person)"
+                type="button"
+                class="history-chip-btn"
+                title="查看该观众跨场历史出场记录"
+                @click.stop="lookupHistory(person)"
+              >
+                查历史
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -196,10 +289,15 @@ function lookupHistory(row: Partial<Visitor>) {
           >
             <span class="rank-badge" :class="medalClass(g.rank)">{{ g.rank }}</span>
             <div class="rank-user-col">
-              <button v-if="g.user_key" type="button" class="user-filter-link rank-user-name" @click="selectUser(g)">
-                {{ fmtUserDisplay(g) }}
-              </button>
-              <span v-else class="rank-user-name">{{ fmtUserDisplay(g) }}</span>
+              <div class="rank-user-line">
+                <button v-if="g.user_key" type="button" class="user-filter-link rank-user-name" @click="selectUser(g)">
+                  {{ fmtUserDisplay(g) }}
+                </button>
+                <span v-else class="rank-user-name">{{ fmtUserDisplay(g) }}</span>
+                <span v-if="rankPrivacyBadge(g)" :class="privacyBadgeClass(rankPrivacyBadge(g))">
+                  {{ rankPrivacyBadge(g) }}
+                </span>
+              </div>
               <span class="muted rank-sub-meta">{{ fmtLevels(g) }} 主力：{{ g.top_gift_name }} · {{ g.gift_count }} 笔</span>
             </div>
             <div class="rank-score-col">
@@ -219,7 +317,7 @@ function lookupHistory(row: Partial<Visitor>) {
       </div>
     </template>
 
-    <!-- 千钻排行 / 34 榜单 -->
+    <!-- 千钻排行 / 34 榜单 / 30 榜单 -->
     <template v-else>
       <div class="wb-pane-subbar">
         <div v-if="timeline.length" class="rank-stepper-compact">
@@ -314,7 +412,9 @@ function lookupHistory(row: Partial<Visitor>) {
                 <span v-if="row.online_changed" class="micro-badge" :class="row.online ? 'green' : 'gray'">
                   {{ row.online ? '上线' : '离线' }}
                 </span>
-                <span v-if="rankPrivacyBadge(row)" class="micro-badge gray">{{ rankPrivacyBadge(row) }}</span>
+                <span v-if="rankPrivacyBadge(row)" :class="privacyBadgeClass(rankPrivacyBadge(row))">
+                  {{ rankPrivacyBadge(row) }}
+                </span>
                 <button
                   v-if="stableHistoryKey(row)"
                   type="button"
@@ -345,10 +445,15 @@ function lookupHistory(row: Partial<Visitor>) {
           <template v-if="onlineFilter === 'all'">
             <div v-for="(item, i) in supplements" :key="'extra-' + i" class="rank-feed-row">
               <div class="rank-user-col">
-                <button v-if="item.user_key" type="button" class="user-filter-link rank-user-name" @click="selectUser(item)">
-                  {{ fmtUserDisplay(item) }}
-                </button>
-                <span v-else class="rank-user-name">{{ fmtUserDisplay(item) }}</span>
+                <div class="rank-user-line">
+                  <button v-if="item.user_key" type="button" class="user-filter-link rank-user-name" @click="selectUser(item)">
+                    {{ fmtUserDisplay(item) }}
+                  </button>
+                  <span v-else class="rank-user-name">{{ fmtUserDisplay(item) }}</span>
+                  <span v-if="rankPrivacyBadge(item)" :class="privacyBadgeClass(rankPrivacyBadge(item))">
+                    {{ rankPrivacyBadge(item) }}
+                  </span>
+                </div>
                 <span class="muted rank-sub-meta">{{ fmtLevels(item) }}</span>
               </div>
               <div class="rank-user-actions">
@@ -373,7 +478,7 @@ function lookupHistory(row: Partial<Visitor>) {
 
 <style scoped>
 .wb-rank-pane .seg-pills { flex-wrap: wrap; }
-.rank-user-actions { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.rank-user-actions { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; }
 .history-chip-btn {
   padding: 1px 6px;
   font-size: 11px;

@@ -13,13 +13,16 @@ from src.worker.naming_lock import LockAcquisitionError, WorkerInstanceLock
 
 def test_emulator_config_defaults_window_validation_and_partial_updates(tmp_path):
     from src.orchestrator.emulator_config import (
-        CAPTURE_QUALITY_PRESETS,
+        CAPTURE_BITRATE_PRESETS,
+        CAPTURE_FPS_PRESETS,
+        CAPTURE_RESOLUTION_PRESETS,
         in_idle_shutdown_window,
         load_emulator_config,
-        prune_target_capture_quality,
-        resolve_capture_preset,
-        set_target_capture_quality,
-        update_default_capture_quality,
+        normalize_capture_bitrate,
+        prune_target_capture_settings,
+        resolve_capture_settings,
+        set_target_capture_settings,
+        update_default_capture_settings,
         update_idle_shutdown,
     )
 
@@ -30,9 +33,23 @@ def test_emulator_config_defaults_window_validation_and_partial_updates(tmp_path
     assert cfg.idle_shutdown_start_hour == 3
     assert cfg.idle_shutdown_end_hour == 7
     assert cfg.idle_shutdown_idle_minutes == 30
-    assert cfg.default_capture_quality == "720p"
-    assert cfg.target_capture_quality == {}
-    assert CAPTURE_QUALITY_PRESETS == {"720p": (1280, "4M"), "1080p": (1920, "8M")}
+    assert cfg.default_capture_resolution == "720p"
+    assert cfg.default_capture_bitrate == "2M"
+    assert cfg.default_capture_fps == 30
+    assert cfg.target_capture_resolution == {}
+    assert cfg.target_capture_bitrate == {}
+    assert cfg.target_capture_fps == {}
+    assert CAPTURE_RESOLUTION_PRESETS == {"720p": 1280, "1080p": 1920}
+    assert CAPTURE_BITRATE_PRESETS == ("2M", "3M", "4M", "6M", "8M")
+    assert CAPTURE_FPS_PRESETS == (30, 60)
+
+    # 码率规范化：支持预设与自定义小数兆／K（范围 500K～20M）
+    assert normalize_capture_bitrate("2m") == "2M"
+    assert normalize_capture_bitrate("2.5M") == "2500K"
+    assert normalize_capture_bitrate("1.5m") == "1500K"
+    assert normalize_capture_bitrate("3000k") == "3M"
+    assert normalize_capture_bitrate("500K") == "500K"
+    assert normalize_capture_bitrate("20M") == "20M"
 
     # 普通区间、跨午夜区间与全天区间
     assert in_idle_shutdown_window(3, 3, 7) is True
@@ -45,26 +62,50 @@ def test_emulator_config_defaults_window_validation_and_partial_updates(tmp_path
     assert in_idle_shutdown_window(14, 23, 6) is False
     assert in_idle_shutdown_window(14, 4, 4) is True
 
-    # 分段更新互不覆盖且缓存自动失效重读
+    # 分段更新互不覆盖且缓存自动失效重读；分辨率/码率/帧率三项独立覆盖
     update_idle_shutdown(data_dir, enabled=False, start_hour=2, end_hour=6, idle_minutes=45)
-    update_default_capture_quality(data_dir, "1080p")
-    set_target_capture_quality(data_dir, "t1", "720p")
-    set_target_capture_quality(data_dir, "t2", "1080p")
+    update_default_capture_settings(data_dir, resolution="1080p", bitrate="2.5M", max_fps=60)
+    set_target_capture_settings(data_dir, "t1", resolution="720p", bitrate="3M")
+    set_target_capture_settings(data_dir, "t2", bitrate="1500K", max_fps=24)
 
     reloaded = load_emulator_config(data_dir)
     assert reloaded.idle_shutdown_enabled is False
     assert (reloaded.idle_shutdown_start_hour, reloaded.idle_shutdown_end_hour, reloaded.idle_shutdown_idle_minutes) == (2, 6, 45)
-    assert reloaded.default_capture_quality == "1080p"
-    assert reloaded.target_capture_quality == {"t1": "720p", "t2": "1080p"}
-    assert resolve_capture_preset(reloaded, "t1") == ("720p", 1280, "4M")
-    assert resolve_capture_preset(reloaded, "t3") == ("1080p", 1920, "8M")
+    assert reloaded.default_capture_resolution == "1080p"
+    assert reloaded.default_capture_bitrate == "2500K"
+    assert reloaded.default_capture_fps == 60
+    assert resolve_capture_settings(reloaded, "t1") == ("720p", 1280, "3M", 60)
+    assert resolve_capture_settings(reloaded, "t2") == ("1080p", 1920, "1500K", 24)
+    assert resolve_capture_settings(reloaded, "t3") == ("1080p", 1920, "2500K", 60)
 
-    # 显式传 None 还原跟随全局；删主播清理陈旧覆盖
-    set_target_capture_quality(data_dir, "t1", None)
-    prune_target_capture_quality(data_dir, "t2")
+    # 显式传 None 按项还原跟随全局；删主播清理全部三项覆盖
+    set_target_capture_settings(data_dir, "t1", resolution=None)
+    assert resolve_capture_settings(load_emulator_config(data_dir), "t1") == ("1080p", 1920, "3M", 60)
+    set_target_capture_settings(data_dir, "t1", bitrate=None)
+    prune_target_capture_settings(data_dir, "t2")
     cleaned = load_emulator_config(data_dir)
-    assert cleaned.target_capture_quality == {}
+    assert cleaned.target_capture_resolution == {}
+    assert cleaned.target_capture_bitrate == {}
+    assert cleaned.target_capture_fps == {}
     assert cleaned.idle_shutdown_idle_minutes == 45
+
+    # 已有旧版 emulator_config.json（仅含闲时关机与旧 default_capture_quality）：读盘保留闲时策略并启用新默认 720p/2M/30
+    legacy_dir = tmp_path / "legacy_data"
+    legacy_dir.mkdir()
+    (legacy_dir / "emulator_config.json").write_text(
+        json.dumps({
+            "idle_shutdown_enabled": True,
+            "idle_shutdown_start_hour": 1,
+            "idle_shutdown_end_hour": 5,
+            "idle_shutdown_idle_minutes": 20,
+            "default_capture_quality": "1080p",
+            "target_capture_quality": {"old": "720p"},
+        }),
+        encoding="utf-8",
+    )
+    legacy_cfg = load_emulator_config(legacy_dir)
+    assert (legacy_cfg.idle_shutdown_start_hour, legacy_cfg.idle_shutdown_end_hour, legacy_cfg.idle_shutdown_idle_minutes) == (1, 5, 20)
+    assert (legacy_cfg.default_capture_resolution, legacy_cfg.default_capture_bitrate, legacy_cfg.default_capture_fps) == ("720p", "2M", 30)
 
     # 非法参数校验
     with pytest.raises(ValueError):
@@ -72,9 +113,23 @@ def test_emulator_config_defaults_window_validation_and_partial_updates(tmp_path
     with pytest.raises(ValueError):
         update_idle_shutdown(data_dir, enabled=True, start_hour=3, end_hour=7, idle_minutes=4)
     with pytest.raises(ValueError):
-        update_default_capture_quality(data_dir, "4k")
+        update_default_capture_settings(data_dir, resolution="4k", bitrate="2M", max_fps=30)
     with pytest.raises(ValueError):
-        set_target_capture_quality(data_dir, "t1", "480p")
+        update_default_capture_settings(data_dir, resolution="720p", bitrate="499K", max_fps=30)
+    with pytest.raises(ValueError):
+        update_default_capture_settings(data_dir, resolution="720p", bitrate="21M", max_fps=30)
+    with pytest.raises(ValueError):
+        update_default_capture_settings(data_dir, resolution="720p", bitrate="2.1234M", max_fps=30)
+    with pytest.raises(ValueError):
+        update_default_capture_settings(data_dir, resolution="720p", bitrate="2M", max_fps=14)
+    with pytest.raises(ValueError):
+        update_default_capture_settings(data_dir, resolution="720p", bitrate="2M", max_fps=61)
+    with pytest.raises(ValueError):
+        set_target_capture_settings(data_dir, "t1", resolution="480p")
+    with pytest.raises(ValueError):
+        set_target_capture_settings(data_dir, "t1", bitrate="fast")
+    with pytest.raises(ValueError):
+        set_target_capture_settings(data_dir, "t1", max_fps=10)
 
     # 缓存容量有界（超过上限不无限增长）
     from src.orchestrator import emulator_config as ec_mod
@@ -449,8 +504,8 @@ def test_capture_quality_propagates_from_scheduler_to_worker_cli_and_scrcpy(tmp_
     from src.mvp.room_resolver import ResolvedRoom, RoomStatus
     from src.orchestrator.emulator_config import (
         load_emulator_config,
-        set_target_capture_quality,
-        update_default_capture_quality,
+        set_target_capture_settings,
+        update_default_capture_settings,
     )
     from src.orchestrator.instance_pool import InstancePool
     from src.orchestrator.models import WorkerLaunchSpec
@@ -514,8 +569,8 @@ def test_capture_quality_propagates_from_scheduler_to_worker_cli_and_scrcpy(tmp_
     with closing(Store(data_dir / "orchestrator.sqlite3")) as store:
         t1 = store.add_target("https://live.douyin.com/101", auto_record=True, now=now[0])
         t2 = store.add_target("https://live.douyin.com/102", auto_record=True, now=now[0])
-        # t2 覆盖为 1080p，t1 跟随全局默认 720p
-        set_target_capture_quality(data_dir, t2, "1080p")
+        # t2 覆盖为 1080p / 2.5M(->2500K) / 24fps，t1 跟随全局默认 720p / 2M / 30fps
+        set_target_capture_settings(data_dir, t2, resolution="1080p", bitrate="2.5M", max_fps=24)
 
         meta1 = store.begin_observation(t1, now[0])
         store.apply_observation(meta1, FakeResolver().resolve("https://live.douyin.com/101"), 10)
@@ -533,21 +588,24 @@ def test_capture_quality_propagates_from_scheduler_to_worker_cli_and_scrcpy(tmp_
         try:
             _pump(sched, lambda: len(launched) == 2)
             by_room = {spec.target: spec for spec in launched}
-            assert (by_room["7000001"].capture_max_size, by_room["7000001"].capture_bit_rate) == (1280, "4M")
-            assert (by_room["7000002"].capture_max_size, by_room["7000002"].capture_bit_rate) == (1920, "8M")
+            assert (by_room["7000001"].capture_max_size, by_room["7000001"].capture_bit_rate, by_room["7000001"].capture_max_fps) == (1280, "2M", 30)
+            assert (by_room["7000002"].capture_max_size, by_room["7000002"].capture_bit_rate, by_room["7000002"].capture_max_fps) == (1920, "2500K", 24)
 
-            # 运行期间修改全局默认清晰度，绝不中断正在录制的任务
-            update_default_capture_quality(data_dir, "1080p")
+            # 运行期间修改全局默认录屏参数，绝不中断正在录制的任务
+            update_default_capture_settings(data_dir, resolution="1080p", bitrate="6M", max_fps=60)
             now[0] += 5
             sched.tick()
             assert stops == []
             assert len(store.rows("SELECT id FROM jobs WHERE status='starting'")) == 2
 
-            # 删除主播 t2 会自动清理 emulator_config.json 中的陈旧覆盖项
+            # 删除主播 t2 会自动清理 emulator_config.json 中的全部三项陈旧覆盖
             cmd_id = store.enqueue_command("remove", t2, now[0], payload={})
             sched.tick()
             assert store.row("SELECT status FROM commands WHERE id=?", (cmd_id,))["status"] == "succeeded"
-            assert t2 not in load_emulator_config(data_dir).target_capture_quality
+            after_del = load_emulator_config(data_dir)
+            assert t2 not in after_del.target_capture_resolution
+            assert t2 not in after_del.target_capture_bitrate
+            assert t2 not in after_del.target_capture_fps
         finally:
             sched.close()
 
@@ -572,13 +630,14 @@ def test_capture_quality_propagates_from_scheduler_to_worker_cli_and_scrcpy(tmp_
     monkeypatch.setattr("src.orchestrator.worker_process.subprocess.Popen", DummyPopen)
     spec = WorkerLaunchSpec(
         vmindex=1, target="7000002", output_dir=tmp_path / "wout",
-        capture_max_size=1920, capture_bit_rate="8M",
+        capture_max_size=1920, capture_bit_rate="2500K", capture_max_fps=24,
     )
     handle = WorkerProcessHandle(spec)
     handle.start()
     assert handle.wait(timeout=2) == 0
     assert "--max-size" in captured_popen_cmd and captured_popen_cmd[captured_popen_cmd.index("--max-size") + 1] == "1920"
-    assert "--bit-rate" in captured_popen_cmd and captured_popen_cmd[captured_popen_cmd.index("--bit-rate") + 1] == "8M"
+    assert "--bit-rate" in captured_popen_cmd and captured_popen_cmd[captured_popen_cmd.index("--bit-rate") + 1] == "2500K"
+    assert "--max-fps" in captured_popen_cmd and captured_popen_cmd[captured_popen_cmd.index("--max-fps") + 1] == "24"
 
     # ContinuousSession._start_prepared_epoch 将 WorkerConfig 清晰度参数透传到真实 ContinuousPipeline -> scrcpy 命令行
     factory_kwargs = {}
@@ -636,7 +695,8 @@ def test_capture_quality_propagates_from_scheduler_to_worker_cli_and_scrcpy(tmp_
             segment_duration_sec=1800,
             total_duration_sec=0,
             capture_max_size=1920,
-            capture_bit_rate="8M",
+            capture_bit_rate="2500K",
+            capture_max_fps=30,
             job_id=None,
             session_key=None,
             expected_anchor_uid="9000002",
@@ -673,9 +733,11 @@ def test_capture_quality_propagates_from_scheduler_to_worker_cli_and_scrcpy(tmp_
         with pytest.raises(InterruptedError, match="spy_stop_after_build"):
             session._start_prepared_epoch()
         assert factory_kwargs["max_size"] == 1920
-        assert factory_kwargs["bit_rate"] == "8M"
+        assert factory_kwargs["bit_rate"] == "2500K"
+        assert factory_kwargs["max_fps"] == 30
         assert "--max-size=1920" in session.pipe.command
-        assert "--video-bit-rate=8M" in session.pipe.command
+        assert "--video-bit-rate=2500K" in session.pipe.command
+        assert "--max-fps=30" in session.pipe.command
     finally:
         session.pipe = None
         session.close()
@@ -772,66 +834,95 @@ def test_http_api_idle_shutdown_and_capture_quality_permissions_and_targets(tmp_
             }
             assert lan_client.get("/api/instances/idle-shutdown", headers=lan_headers).json()["start_hour"] == 23
 
-            # 3. GET / PUT /api/simulator/capture-quality：本机与局域网均可读写
+            # 3. GET / PUT /api/simulator/capture-quality：本机与局域网均可读写（分辨率/码率/帧率独立可配）
             r_q_get = lan_client.get("/api/simulator/capture-quality", headers=lan_headers)
             assert r_q_get.status_code == 200
             assert r_q_get.json() == {
-                "default_quality": "720p",
-                "presets": {
-                    "720p": {"max_size": 1280, "bit_rate": "4M"},
-                    "1080p": {"max_size": 1920, "bit_rate": "8M"},
-                },
+                "default_resolution": "720p",
+                "default_bitrate": "2M",
+                "default_max_fps": 30,
+                "resolution_presets": {"720p": 1280, "1080p": 1920},
+                "bitrate_presets": ["2M", "3M", "4M", "6M", "8M"],
+                "fps_presets": [30, 60],
             }
-            assert lan_client.put("/api/simulator/capture-quality", json={"default_quality": "4k"}, headers=lan_headers).status_code == 422
-            r_q_put = lan_client.put("/api/simulator/capture-quality", json={"default_quality": "1080p"}, headers=lan_headers)
-            assert r_q_put.status_code == 200
-            assert r_q_put.json()["default_quality"] == "1080p"
+            for bad_q in (
+                {"default_resolution": "4k", "default_bitrate": "2M", "default_max_fps": 30},
+                {"default_resolution": "720p", "default_bitrate": "100K", "default_max_fps": 30},
+                {"default_resolution": "720p", "default_bitrate": "2M", "default_max_fps": 10},
+                {"default_resolution": "720p", "default_bitrate": "2M", "default_max_fps": 65},
+            ):
+                assert lan_client.put("/api/simulator/capture-quality", json=bad_q, headers=lan_headers).status_code == 422
 
-            # 4. GET / PATCH / DELETE /api/targets 清晰度覆盖与显式 null 还原
+            r_q_put = lan_client.put(
+                "/api/simulator/capture-quality",
+                json={"default_resolution": "1080p", "default_bitrate": "2.5M", "default_max_fps": 45},
+                headers=lan_headers,
+            )
+            assert r_q_put.status_code == 200, r_q_put.text
+            assert r_q_put.json()["default_resolution"] == "1080p"
+            assert r_q_put.json()["default_bitrate"] == "2500K"
+            assert r_q_put.json()["default_max_fps"] == 45
+
+            # 4. GET / PATCH / DELETE /api/targets 三项独立覆盖与显式 null 按项还原
             tid = store.add_target("https://live.douyin.com/777", auto_record=True, now=1)
             t_item = lan_client.get("/api/targets", headers=lan_headers).json()["items"][0]
-            assert t_item["simulator_quality_override"] is None
-            assert t_item["effective_simulator_quality"] == "1080p"
+            assert t_item["simulator_resolution_override"] is None
+            assert t_item["effective_simulator_resolution"] == "1080p"
+            assert t_item["simulator_bitrate_override"] is None
+            assert t_item["effective_simulator_bitrate"] == "2500K"
+            assert t_item["simulator_fps_override"] is None
+            assert t_item["effective_simulator_fps"] == 45
 
-            # 单主播覆盖为 720p（局域网允许）
-            r_patch_bad = lan_client.patch(
-                f"/api/targets/{tid}",
-                json={"simulator_quality_override": "480p"},
-                headers={**lan_headers, "Idempotency-Key": str(uuid.uuid4())},
-            )
-            assert r_patch_bad.status_code == 422
+            # 非法单主播覆盖 422
+            for bad_patch in (
+                {"simulator_resolution_override": "480p"},
+                {"simulator_bitrate_override": "50M"},
+                {"simulator_fps_override": 12},
+            ):
+                r_patch_bad = lan_client.patch(
+                    f"/api/targets/{tid}",
+                    json=bad_patch,
+                    headers={**lan_headers, "Idempotency-Key": str(uuid.uuid4())},
+                )
+                assert r_patch_bad.status_code == 422
 
+            # 单主播覆盖为 720p + 1.5M(->1500K) + 30fps（局域网允许）
             r_patch_set = lan_client.patch(
                 f"/api/targets/{tid}",
-                json={"simulator_quality_override": "720p"},
+                json={
+                    "simulator_resolution_override": "720p",
+                    "simulator_bitrate_override": "1.5M",
+                    "simulator_fps_override": 30,
+                },
                 headers={**lan_headers, "Idempotency-Key": str(uuid.uuid4())},
             )
             assert r_patch_set.status_code == 202, r_patch_set.text
             apply_cmd(r_patch_set.json()["command_id"])
             t_after_set = lan_client.get("/api/targets", headers=lan_headers).json()["items"][0]
-            assert t_after_set["simulator_quality_override"] == "720p"
-            assert t_after_set["effective_simulator_quality"] == "720p"
+            assert t_after_set["simulator_resolution_override"] == "720p"
+            assert t_after_set["effective_simulator_resolution"] == "720p"
+            assert t_after_set["simulator_bitrate_override"] == "1500K"
+            assert t_after_set["effective_simulator_bitrate"] == "1500K"
+            assert t_after_set["simulator_fps_override"] == 30
+            assert t_after_set["effective_simulator_fps"] == 30
 
-            # 显式传 null 恢复跟随全局（全局当前为 1080p）
+            # 仅还原码率跟随全局，分辨率与帧率覆盖保持不变
             r_patch_null = lan_client.patch(
                 f"/api/targets/{tid}",
-                json={"simulator_quality_override": None},
+                json={"simulator_bitrate_override": None},
                 headers={**lan_headers, "Idempotency-Key": str(uuid.uuid4())},
             )
             assert r_patch_null.status_code == 202, r_patch_null.text
             apply_cmd(r_patch_null.json()["command_id"])
             t_after_null = lan_client.get("/api/targets", headers=lan_headers).json()["items"][0]
-            assert t_after_null["simulator_quality_override"] is None
-            assert t_after_null["effective_simulator_quality"] == "1080p"
+            assert t_after_null["simulator_resolution_override"] == "720p"
+            assert t_after_null["simulator_bitrate_override"] is None
+            assert t_after_null["effective_simulator_bitrate"] == "2500K"
+            assert t_after_null["simulator_fps_override"] == 30
 
-            # 再设回 720p 后删除主播，验证覆盖项被自动清理
-            r_patch_again = lan_client.patch(
-                f"/api/targets/{tid}",
-                json={"simulator_quality_override": "720p"},
-                headers={**lan_headers, "Idempotency-Key": str(uuid.uuid4())},
-            )
-            apply_cmd(r_patch_again.json()["command_id"])
-            assert load_emulator_config(data_dir).target_capture_quality.get(tid) == "720p"
+            # 删除主播，验证全部三项覆盖被自动清理
+            assert load_emulator_config(data_dir).target_capture_resolution.get(tid) == "720p"
+            assert load_emulator_config(data_dir).target_capture_fps.get(tid) == 30
 
             r_del = lan_client.delete(
                 f"/api/targets/{tid}",
@@ -839,7 +930,10 @@ def test_http_api_idle_shutdown_and_capture_quality_permissions_and_targets(tmp_
             )
             assert r_del.status_code == 202
             apply_cmd(r_del.json()["command_id"])
-            assert tid not in load_emulator_config(data_dir).target_capture_quality
+            after_del_cfg = load_emulator_config(data_dir)
+            assert tid not in after_del_cfg.target_capture_resolution
+            assert tid not in after_del_cfg.target_capture_bitrate
+            assert tid not in after_del_cfg.target_capture_fps
 
             # 5. 隔离测试模式下 isolated_test_disabled 应为 True
             config.isolated_test = True

@@ -131,14 +131,19 @@ describe('第 4 批 T82：伴随原始报文开关与百度网盘零复制直传
     })
     await flushPromises()
 
+    // T116：切到「周期与合场」胶囊 Tab 查看原始报文留存开关与悬浮 Tips
+    const scheduleTab = wrapper.findAll('[role="tab"]').find((t) => t.text().includes('周期与合场'))!
+    await scheduleTab.trigger('click')
+    await flushPromises()
+
     expect(wrapper.text()).toContain('原始报文留存（伴随数据/raw/）')
-    expect(wrapper.text()).toContain('绝不保存任何 Cookie')
+    const tips = wrapper.findAllComponents({ name: 'ElTooltip' }).map((t) => String(t.props('content') ?? '')).join(' ')
+    expect(tips).toContain('绝不保存任何 Cookie')
 
     const sw = wrapper.findComponent({ name: 'ElSwitch' })
     expect(sw.props('modelValue')).toBe(true)
     await sw.vm.$emit('update:modelValue', false)
-    const forms = wrapper.findAll('form')
-    await forms[1]!.trigger('submit')
+    await wrapper.get('form').trigger('submit')
     await flushPromises()
 
     expect(saveSpy).toHaveBeenCalledWith(expect.objectContaining({ save_raw_archive: false }))
@@ -205,7 +210,8 @@ describe('第 4 批 T82：伴随原始报文开关与百度网盘零复制直传
 
     expect(wrapper.text()).toContain('含伴随（含原始报文）')
     expect(wrapper.text()).toContain('同时备份伴随原始报文（伴随数据/raw/）')
-    expect(wrapper.text()).toContain('零复制直传')
+    const baiduTips = wrapper.findAllComponents({ name: 'ElTooltip' }).map((t) => String(t.props('content') ?? '')).join(' ')
+    expect(baiduTips).toContain('零复制直传')
 
     const checks = wrapper.findAllComponents({ name: 'ElCheckbox' })
     // 0: 包含伴随文件, 1: 同时备份伴随原始报文, 2: 包含原始流文件, 3: 确认框
@@ -333,11 +339,15 @@ describe('第 4 批 T95：跨场搜观众、单场查历史与神秘人隔离', 
     expect(wrapper.text()).toContain('新名字')
     expect(wrapper.text()).toContain('曾用名：老名字')
     expect(wrapper.text()).toContain('3 场')
+    expect(wrapper.text()).toContain('荣耀 28 级')
+    expect(wrapper.text()).not.toContain('财富')
 
     await wrapper.get('.vs-person-card').trigger('click')
     await flushPromises()
     expect(appSpy).toHaveBeenCalledWith(expect.objectContaining({ user_key: 'uid:1001' }))
     expect(wrapper.text()).toContain('主播乙')
+    expect(wrapper.text()).toContain('荣耀 28级')
+    expect(wrapper.text()).not.toContain('财富')
 
     await wrapper.get('.vs-appearance-row').trigger('click')
     expect(wrapper.emitted('jump')?.[0]?.[0]).toEqual({
@@ -428,10 +438,12 @@ describe('第 4 批 T95：跨场搜观众、单场查历史与神秘人隔离', 
     // 验证公屏神秘人（仅有 wuid: 无 uid/sec_uid）仅渲染一次昵称且不显示「历史」按钮；实名观众显示一次「历史」按钮
     const danmuRows = wrapper.findAll('.danmu-row')
     expect(danmuRows).toHaveLength(2)
-    expect(danmuRows[0]!.text().match(/神秘人三阶/g)).toHaveLength(1)
-    expect(danmuRows[0]!.find('.danmu-history-btn').exists()).toBe(false)
-    expect(danmuRows[1]!.text().match(/铁粉甲/g)).toHaveLength(1)
-    expect(danmuRows[1]!.find('.danmu-history-btn').exists()).toBe(true)
+    const mysteryRow = danmuRows.find((r) => r.text().includes('神秘人三阶'))!
+    const realRow = danmuRows.find((r) => r.text().includes('铁粉甲'))!
+    expect(mysteryRow.text().match(/神秘人三阶/g)).toHaveLength(1)
+    expect(mysteryRow.find('.danmu-history-btn').exists()).toBe(false)
+    expect(realRow.text().match(/铁粉甲/g)).toHaveLength(1)
+    expect(realRow.find('.danmu-history-btn').exists()).toBe(true)
 
     const openBtn = wrapper.findAll('button').find((b) => b.text().trim() === '跨场搜观众')
     expect(openBtn).toBeDefined()

@@ -58,7 +58,7 @@ function visitorTitle(v: CrossSessionVisitor | null, fallback = '未知观众'):
 function appearanceLevels(a: VisitorAppearance): string {
   const parts: string[] = []
   if (a.fans_club_level) parts.push(`粉丝团 ${a.fans_club_level}级`)
-  if (a.pay_grade_level) parts.push(`财富 ${a.pay_grade_level}级`)
+  if (a.pay_grade_level) parts.push(`荣耀 ${a.pay_grade_level}级`)
   return parts.join(' · ')
 }
 
@@ -226,7 +226,7 @@ watch([filterTargetId, filterYear], () => {
             <strong>{{ visitorTitle(activeProfile, activeUserLabel) }}</strong>
             <el-tag size="small" type="primary" effect="light">{{ activeProfile.session_count }} 场</el-tag>
             <el-tag v-if="activeProfile.pay_grade_level" size="small" type="warning" effect="light">
-              财富 {{ activeProfile.pay_grade_level }} 级
+              荣耀 {{ activeProfile.pay_grade_level }} 级
             </el-tag>
           </div>
           <div v-if="activeProfile.aliases.length" class="vs-aliases muted">
@@ -303,7 +303,7 @@ watch([filterTargetId, filterYear], () => {
               <strong>{{ visitorTitle(person) }}</strong>
               <el-tag size="small" type="primary" effect="light">{{ person.session_count }} 场</el-tag>
               <el-tag v-if="person.pay_grade_level" size="small" type="warning" effect="light">
-                财富 {{ person.pay_grade_level }} 级
+                荣耀 {{ person.pay_grade_level }} 级
               </el-tag>
             </div>
             <div v-if="person.aliases.length" class="vs-aliases muted">

@@ -91,8 +91,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help="运行日志另存路径（追加）；stderr 照常输出")
     parser.add_argument("--max-size", type=int, default=1280,
                         help="scrcpy 视频采集长边上限（360～4096 像素），默认 1280（720P）")
-    parser.add_argument("--bit-rate", type=str, default="4M",
-                        help="scrcpy 视频采集码率（如 4M、8M），默认 4M")
+    parser.add_argument("--bit-rate", type=str, default="2M",
+                        help="scrcpy 视频采集码率（如 2M、2500K、8M），默认 2M")
+    parser.add_argument("--max-fps", type=int, default=30,
+                        help="scrcpy 视频采集帧率上限（15～60），默认 30")
     return parser
 
 
@@ -137,7 +139,10 @@ def validate_args(args: argparse.Namespace) -> None:
 
     bit_rate = (args.bit_rate or "").strip()
     if not re.fullmatch(r"[1-9]\d*[KkMm]?", bit_rate):
-        errors.append(f"--bit-rate 格式非法（须为正整数，可选 K/M 后缀，如 4M、8M），当前为 {args.bit_rate!r}")
+        errors.append(f"--bit-rate 格式非法（须为正整数，可选 K/M 后缀，如 2M、2500K），当前为 {args.bit_rate!r}")
+
+    if not (15 <= args.max_fps <= 60):
+        errors.append(f"--max-fps 必须在 15 到 60 之间，当前为 {args.max_fps}")
 
     if errors:
         for err in errors:
@@ -177,6 +182,7 @@ def main(argv: list[str] | None = None) -> int:
         require_local_tools=args.require_local_tools,
         capture_max_size=args.max_size,
         capture_bit_rate=args.bit_rate.strip(),
+        capture_max_fps=args.max_fps,
     )
 
     controller = WorkerController(config=config)

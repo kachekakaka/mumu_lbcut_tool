@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { api } from '../api'
@@ -12,7 +12,9 @@ import {
   type RoomMessageItem,
   type RoomRanksResponse,
   type RoomSummaryResponse,
+  type RoomUserInfo,
   type RoomVisitorsResponse,
+  type VisitorSortMode,
 } from '../api/rooms'
 import { onLocalConsole } from '../api/segmentUploads'
 import { fmtClock, fmtDuration, fmtTime } from '../format'
@@ -30,10 +32,13 @@ import {
   fmtSegmentOffset,
   fmtShortMinute,
   fmtUserDisplay,
+  privacyBadgeClass,
+  rankPrivacyBadge,
   stableHistoryKey,
 } from '../rooms/formatting'
 import RoomRankPanel, { type RankPanelTab } from '../components/RoomRankPanel.vue'
 import RoomTrendChart from '../components/RoomTrendChart.vue'
+import VisitorCardDialog from '../components/VisitorCardDialog.vue'
 import VisitorSearchDrawer, { type TargetOption } from '../components/VisitorSearchDrawer.vue'
 
 type FeedPreset = 'highlights' | 'chat' | 'gifts' | 'all' | 'custom'
@@ -71,19 +76,52 @@ const summaryError = ref('')
 const bucketSec = ref<60 | 300>(60)
 const seriesSelection = ref<TrendSeriesKey[]>(['chat', 'diamonds'])
 
-// 互动公屏筛选与分页
+// 互动公屏筛选与分页（T123 默认正序时间、最新在下）
+const MEMBER_COLLAPSED_KEY = 'rooms.memberBoxCollapsed'
+function readMemberCollapsed(): boolean {
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem(MEMBER_COLLAPSED_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
 const selectedTypes = ref<CompanionEventType[]>([...DEFAULT_MESSAGE_TYPES])
+const prevWholeRoomTypes = ref<CompanionEventType[]>([...DEFAULT_MESSAGE_TYPES])
 const showCustomTypes = ref(false)
 const collapseGifts = ref(true)
 const msgKeyword = ref('')
-const msgOrder = ref<'asc' | 'desc'>('desc')
+const msgOrder = ref<'asc' | 'desc'>('asc')
 const msgPage = ref(1)
 const msgPageSize = ref(100)
 const messages = ref<RoomMessageItem[]>([])
 const messagesTotal = ref(0)
 const messagesLoading = ref(false)
+const userTypeCounts = ref<Record<CompanionEventType, number> | null>(null)
 const timeWindow = ref<ClickedBucketWindow | null>(null)
 const selectedUser = ref<{ userKey: string; label: string } | null>(null)
+const feedScrollRef = ref<HTMLElement | null>(null)
+const isFeedPinnedBottom = ref(true)
+
+// T118 主公屏下方独立可折叠「实时进场」小窗
+const memberBoxCollapsed = ref<boolean>(readMemberCollapsed())
+const memberMessages = ref<RoomMessageItem[]>([])
+const memberTotal = ref(0)
+const memberScrollRef = ref<HTMLElement | null>(null)
+let memberGen = 0
+
+// T121 轻量游客信息卡片弹窗
+const visitorCard = reactive<{
+  open: boolean
+  userKey: string | null
+  label: string
+  user: Partial<RoomUserInfo> | null
+}>({
+  open: false,
+  userKey: null,
+  label: '',
+  user: null,
+})
 
 // 右侧榜单与送礼榜状态
 const rankTab = ref<RankPanelTab>('thousand')
@@ -100,6 +138,8 @@ const clipLabel = { normal: '正常片', aborted: '中断片', review: '待核�
 let listGen = 0
 const visitors = ref<RoomVisitorsResponse | null>(null)
 const visitorPage = ref(1)
+const visitorSort = ref<VisitorSortMode>('weight')
+const visitorActiveOnly = ref(false)
 const visitorError = ref('')
 const visitorLoading = ref(false)
 const pageVisible = ref(!document.hidden)
@@ -127,6 +167,41 @@ const isFinalizing = computed(() => Boolean(summary.value?.room.finalizing ?? cu
 const needsPolling = computed(() => isCurrentLive.value || isFinalizing.value || refreshFailed.value)
 const highlights = computed(() => summary.value?.highlights ?? [])
 const topGifters = computed(() => summary.value?.top_gifters ?? [])
+const activeTypeCounts = computed<Record<CompanionEventType, number> | null>(() => {
+  if (selectedUser.value && userTypeCounts.value) return userTypeCounts.value
+  return summary.value?.type_counts ?? null
+})
+
+function onFeedScroll() {
+  const el = feedScrollRef.value
+  if (!el) return
+  isFeedPinnedBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight <= 48
+}
+
+async function scrollFeedToBottom() {
+  await nextTick()
+  const el = feedScrollRef.value
+  if (el && msgOrder.value === 'asc') {
+    el.scrollTop = el.scrollHeight
+    isFeedPinnedBottom.value = true
+  }
+}
+
+async function scrollMemberToBottom() {
+  await nextTick()
+  const el = memberScrollRef.value
+  if (el) el.scrollTop = el.scrollHeight
+}
+
+function toggleMemberBox() {
+  memberBoxCollapsed.value = !memberBoxCollapsed.value
+  try {
+    localStorage.setItem(MEMBER_COLLAPSED_KEY, memberBoxCollapsed.value ? '1' : '0')
+  } catch {
+    // 忽略受限存储环境错误
+  }
+  if (!memberBoxCollapsed.value) void loadMemberMessages(true)
+}
 
 const activePreset = computed<FeedPreset>(() => {
   const cur = [...selectedTypes.value].sort().join(',')
@@ -137,13 +212,17 @@ const activePreset = computed<FeedPreset>(() => {
   return 'custom'
 })
 
+function resetPageAndLoadMessages() {
+  if (msgPage.value !== 1) msgPage.value = 1
+  else void loadMessages(true)
+}
+
 function applyPreset(preset: Exclude<FeedPreset, 'custom'>) {
   if (preset === 'highlights') selectedTypes.value = [...DEFAULT_MESSAGE_TYPES]
   else if (preset === 'chat') selectedTypes.value = ['chat', 'emoji_chat']
   else if (preset === 'gifts') selectedTypes.value = ['gift', 'light_gift']
   else selectedTypes.value = [...ALL_MESSAGE_TYPES]
-  msgPage.value = 1
-  void loadMessages()
+  resetPageAndLoadMessages()
 }
 
 function switchPage(page: number) {
@@ -202,21 +281,31 @@ function selectRoom(
   drawerOpen.value = false
   if (changed) {
     resetVisitors()
+    visitorSort.value = 'weight'
+    visitorActiveOnly.value = false
     refreshFailed.value = false
     retryDelay.value = 5000
     summary.value = null
     summaryError.value = ''
     messages.value = []
     messagesTotal.value = 0
+    userTypeCounts.value = null
+    memberMessages.value = []
+    memberTotal.value = 0
+    visitorCard.open = false
+    isFeedPinnedBottom.value = true
     rankData.value = null
     selectedRankSeq.value = null
     timeWindow.value = null
     selectedUser.value = initialSelectedUser
     msgPage.value = 1
-    msgOrder.value = 'desc'
-    selectedTypes.value = [...DEFAULT_MESSAGE_TYPES]
+    msgOrder.value = 'asc'
+    prevWholeRoomTypes.value = [...DEFAULT_MESSAGE_TYPES]
+    selectedTypes.value = initialSelectedUser ? [...ALL_MESSAGE_TYPES] : [...DEFAULT_MESSAGE_TYPES]
   } else if (initialSelectedUser) {
+    if (!selectedUser.value) prevWholeRoomTypes.value = [...selectedTypes.value]
     selectedUser.value = initialSelectedUser
+    selectedTypes.value = [...ALL_MESSAGE_TYPES]
     msgPage.value = 1
   }
   if (pushRoute) {
@@ -246,19 +335,24 @@ async function loadSummary() {
   }
 }
 
-async function loadMessages() {
+async function loadMessages(forceScrollBottom = false) {
   if (!selectedTargetId.value || !selectedRoomId.value) return
   const tid = selectedTargetId.value
   const rid = selectedRoomId.value
   const gen = ++msgGen
   messagesLoading.value = true
   try {
-    if (!selectedUser.value && selectedTypes.value.length === 0) {
+    if (selectedTypes.value.length === 0) {
       messages.value = []
       messagesTotal.value = 0
       return
     }
-    const typesParam = selectedUser.value ? undefined : selectedTypes.value.join(',')
+    const isAllSelected = selectedTypes.value.length === ALL_MESSAGE_TYPES.length
+    const typesParam = selectedUser.value && isAllSelected ? undefined : selectedTypes.value.join(',')
+    // 「最新在下」模式且未锁定历史时间窗时，向后端按 desc 取最新页再反转为正序，
+    // 确保超过单页上限（100 条）的直播间第 1 页永远展示最新弹幕并支持在播实时滚底。
+    const reverseNewestBottom = msgOrder.value === 'asc' && !timeWindow.value
+    const apiOrder: 'asc' | 'desc' = reverseNewestBottom ? 'desc' : msgOrder.value
     const res = await roomsApi.messages(tid, rid, {
       types: typesParam,
       collapse_gifts: collapseGifts.value,
@@ -266,13 +360,17 @@ async function loadMessages() {
       user_key: selectedUser.value?.userKey,
       from_time: timeWindow.value?.fromTime,
       to_time: timeWindow.value?.toTime,
-      order: msgOrder.value,
+      order: apiOrder,
       limit: msgPageSize.value,
       offset: (msgPage.value - 1) * msgPageSize.value,
     })
     if (gen !== msgGen || tid !== selectedTargetId.value || rid !== selectedRoomId.value) return
-    messages.value = res.items
+    messages.value = reverseNewestBottom ? [...res.items].reverse() : res.items
     messagesTotal.value = res.total
+    userTypeCounts.value = selectedUser.value ? (res.user_type_counts ?? null) : null
+    if (msgOrder.value === 'asc' && (forceScrollBottom || isFeedPinnedBottom.value)) {
+      void scrollFeedToBottom()
+    }
   } catch (err) {
     if (gen === msgGen) {
       ElMessage.error(`加载互动公屏失败：${errorText(err)}`)
@@ -280,6 +378,31 @@ async function loadMessages() {
     }
   } finally {
     if (gen === msgGen) messagesLoading.value = false
+  }
+}
+
+async function loadMemberMessages(forceScrollBottom = false) {
+  if (memberBoxCollapsed.value || !selectedTargetId.value || !selectedRoomId.value) return
+  const tid = selectedTargetId.value
+  const rid = selectedRoomId.value
+  const gen = ++memberGen
+  try {
+    const res = await roomsApi.messages(tid, rid, {
+      types: 'member',
+      order: 'desc',
+      limit: 30,
+      offset: 0,
+    })
+    if (gen !== memberGen || tid !== selectedTargetId.value || rid !== selectedRoomId.value) return
+    memberMessages.value = [...res.items].reverse()
+    memberTotal.value = res.total
+    if (forceScrollBottom) void scrollMemberToBottom()
+    else {
+      const el = memberScrollRef.value
+      if (!el || el.scrollHeight - el.scrollTop - el.clientHeight <= 36) void scrollMemberToBottom()
+    }
+  } catch {
+    // 独立进场小窗拉取失败不打断主公屏展示
   }
 }
 
@@ -292,15 +415,21 @@ function resetVisitors() {
   visitorLoading.value = false
 }
 
-async function loadVisitors(page = visitorPage.value) {
-  if (!visitorVisible.value || !selectedTargetId.value || !selectedRoomId.value || (activeVisitor && page === visitorPage.value)) return
+async function loadVisitors(page = visitorPage.value, force = false) {
+  if (!visitorVisible.value || !selectedTargetId.value || !selectedRoomId.value || (!force && activeVisitor && page === visitorPage.value)) return
   activeVisitor?.abort()
   const controller = new AbortController()
   activeVisitor = controller
   visitorLoading.value = true
   visitorPage.value = page
   try {
-    const data = await roomsApi.visitors(selectedTargetId.value, selectedRoomId.value, (page - 1) * 50, controller.signal)
+    const data = await roomsApi.visitors(
+      selectedTargetId.value,
+      selectedRoomId.value,
+      (page - 1) * 50,
+      controller.signal,
+      { sort: visitorSort.value, active_only: visitorActiveOnly.value },
+    )
     if (activeVisitor !== controller || !visitorVisible.value) return
     visitors.value = data
     visitorError.value = ''
@@ -314,6 +443,18 @@ async function loadVisitors(page = visitorPage.value) {
       visitorLoading.value = false
     }
   }
+}
+
+function handleVisitorSortChange(sort: VisitorSortMode) {
+  if (visitorSort.value === sort) return
+  visitorSort.value = sort
+  void loadVisitors(1, true)
+}
+
+function handleVisitorActiveOnlyChange(val: boolean) {
+  if (visitorActiveOnly.value === val) return
+  visitorActiveOnly.value = val
+  void loadVisitors(1, true)
 }
 
 function visibilityChanged() {
@@ -354,7 +495,9 @@ async function refreshSelectedRoom(isAuto = false) {
   const wasActive = isCurrentLive.value || isFinalizing.value
   refreshing.value = true
   const fetchRoom = async (withList: boolean) => {
-    const tasks: Promise<unknown>[] = [loadSummary(), loadMessages()]
+    const tasks: Promise<unknown>[] = [loadSummary()]
+    if (!memberBoxCollapsed.value) tasks.push(loadMemberMessages(!isAuto))
+    tasks.push(loadMessages(!isAuto))
     if (withList) tasks.push(loadRoomList())
     if (visitorVisible.value) tasks.push(loadVisitors())
     else if (rankTab.value !== 'gifters' && (!isAuto || selectedRankSeq.value === null)) tasks.push(loadRanks())
@@ -381,16 +524,16 @@ function toggleEventType(type: CompanionEventType) {
   if (next.has(type)) next.delete(type)
   else next.add(type)
   selectedTypes.value = ALL_MESSAGE_TYPES.filter((t) => next.has(t))
-  msgPage.value = 1
-  void loadMessages()
+  resetPageAndLoadMessages()
 }
 
 function handleSelectBucket(win: ClickedBucketWindow) {
   timeWindow.value = win
+  const orderChanged = msgOrder.value !== 'asc'
   msgOrder.value = 'asc'
-  msgPage.value = 1
   if (mobile.value) mobileSectionTab.value = 'feed'
-  void loadMessages()
+  if (!orderChanged) resetPageAndLoadMessages()
+  else if (msgPage.value !== 1) msgPage.value = 1
 }
 
 function jumpToHighlight(h: RoomHighlight) {
@@ -403,22 +546,29 @@ function jumpToHighlight(h: RoomHighlight) {
 
 function clearTimeWindow() {
   timeWindow.value = null
-  msgOrder.value = 'desc'
-  msgPage.value = 1
-  void loadMessages()
+  resetPageAndLoadMessages()
+}
+
+function openVisitorCard(payload: { userKey: string; label: string; user?: Partial<RoomUserInfo> | null }) {
+  visitorCard.userKey = payload.userKey
+  visitorCard.label = payload.label
+  visitorCard.user = payload.user ?? null
+  visitorCard.open = true
 }
 
 function handleSelectUser(payload: { userKey: string; label: string }) {
+  if (!selectedUser.value) prevWholeRoomTypes.value = [...selectedTypes.value]
   selectedUser.value = payload
-  msgPage.value = 1
+  selectedTypes.value = [...ALL_MESSAGE_TYPES]
   if (mobile.value) mobileSectionTab.value = 'feed'
-  void loadMessages()
+  resetPageAndLoadMessages()
 }
 
 function clearUserFilter() {
   selectedUser.value = null
-  msgPage.value = 1
-  void loadMessages()
+  userTypeCounts.value = null
+  selectedTypes.value = [...prevWholeRoomTypes.value]
+  resetPageAndLoadMessages()
 }
 
 async function ensureTargetOptions() {
@@ -508,7 +658,7 @@ watch(
   },
 )
 watch(bucketSec, () => void loadSummary())
-watch([collapseGifts, msgOrder, msgPage, msgPageSize], () => void loadMessages())
+watch([collapseGifts, msgOrder, msgPage, msgPageSize], () => void loadMessages(true))
 watch(rankTab, (next) => {
   rankGen++
   rankLoading.value = false
@@ -534,6 +684,7 @@ onBeforeUnmount(() => {
   listGen++
   detailGen++
   msgGen++
+  memberGen++
   rankGen++
   if (pollTimer !== null) {
     clearInterval(pollTimer)
@@ -673,8 +824,11 @@ onBeforeUnmount(() => {
           <div class="kpi-sub">千钻在线 {{ summary.metrics.thousand_online_count }}<span v-if="summary.metrics.thousand_supplement_count"> · 补录 {{ summary.metrics.thousand_supplement_count }}</span> · 变动 {{ summary.room.thousand_changes }}/{{ summary.room.audience34_changes }}/{{ summary.room.audience30_changes ?? 0 }}</div>
         </div>
         <div class="kpi-cell accent-slate">
-          <div class="kpi-label">切片与采集缺口</div>
-          <div class="kpi-value">{{ summary.segments.length }}片 <span class="kpi-slash">·</span> {{ summary.metrics.gap_count }}缺口</div>
+          <div class="kpi-label">录像与采集缺口</div>
+          <div class="kpi-value">
+            {{ summary.segments.length }}片<template v-if="summary.origin_volumes?.length">/{{ summary.origin_volumes.length }}原流</template>
+            <span class="kpi-slash">·</span> {{ summary.metrics.gap_count }}缺口
+          </div>
           <div class="kpi-sub message-counts">
             <span>已采集 {{ fmtNumber(summary.metrics.total_messages) }} 条</span>
             <span title="按消息编号去重，礼物连击折叠前的条数">有效互动 {{ summary.metrics.effective_messages === null ? '暂不可用' : fmtNumber(summary.metrics.effective_messages) + ' 条' }}</span>
@@ -774,8 +928,7 @@ onBeforeUnmount(() => {
                 <button
                   type="button"
                   class="seg-pill"
-                  :class="{ active: !selectedUser && activePreset === 'highlights' }"
-                  :disabled="Boolean(selectedUser)"
+                  :class="{ active: activePreset === 'highlights' }"
                   @click="applyPreset('highlights')"
                 >
                   精华
@@ -783,8 +936,7 @@ onBeforeUnmount(() => {
                 <button
                   type="button"
                   class="seg-pill"
-                  :class="{ active: !selectedUser && activePreset === 'chat' }"
-                  :disabled="Boolean(selectedUser)"
+                  :class="{ active: activePreset === 'chat' }"
                   @click="applyPreset('chat')"
                 >
                   仅聊天
@@ -792,8 +944,7 @@ onBeforeUnmount(() => {
                 <button
                   type="button"
                   class="seg-pill"
-                  :class="{ active: !selectedUser && activePreset === 'gifts' }"
-                  :disabled="Boolean(selectedUser)"
+                  :class="{ active: activePreset === 'gifts' }"
                   @click="applyPreset('gifts')"
                 >
                   仅礼物
@@ -801,8 +952,7 @@ onBeforeUnmount(() => {
                 <button
                   type="button"
                   class="seg-pill"
-                  :class="{ active: !selectedUser && activePreset === 'all' }"
-                  :disabled="Boolean(selectedUser)"
+                  :class="{ active: activePreset === 'all' }"
                   @click="applyPreset('all')"
                 >
                   +进场
@@ -818,9 +968,9 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="icon-step-btn"
-                @click="msgOrder = msgOrder === 'desc' ? 'asc' : 'desc'"
+                @click="msgOrder = msgOrder === 'asc' ? 'desc' : 'asc'"
               >
-                {{ msgOrder === 'desc' ? '最新在前 ↓' : '正序时间 ↑' }}
+                {{ msgOrder === 'asc' ? '最新在下 ↑' : '最新在前 ↓' }}
               </button>
             </div>
           </div>
@@ -830,11 +980,10 @@ onBeforeUnmount(() => {
               <el-check-tag
                 v-for="t in ALL_MESSAGE_TYPES"
                 :key="t"
-                :checked="selectedUser ? true : selectedTypes.includes(t)"
-                :disabled="Boolean(selectedUser)"
+                :checked="selectedTypes.includes(t)"
                 @change="toggleEventType(t)"
               >
-                {{ eventTypeLabel(t) }}<span v-if="summary">({{ fmtNumber(summary.type_counts[t]) }})</span>
+                {{ eventTypeLabel(t) }}<span v-if="activeTypeCounts">({{ fmtNumber(activeTypeCounts[t]) }})</span>
               </el-check-tag>
             </div>
 
@@ -845,10 +994,10 @@ onBeforeUnmount(() => {
                 clearable
                 size="small"
                 class="feed-search-input"
-                @keyup.enter="msgPage = 1; loadMessages()"
-                @clear="msgPage = 1; loadMessages()"
+                @keyup.enter="resetPageAndLoadMessages()"
+                @clear="resetPageAndLoadMessages()"
               />
-              <el-button size="small" @click="msgPage = 1; loadMessages()">搜索</el-button>
+              <el-button size="small" @click="resetPageAndLoadMessages()">搜索</el-button>
             </div>
 
             <div v-if="timeWindow || selectedUser" class="active-filter-tags">
@@ -856,7 +1005,7 @@ onBeforeUnmount(() => {
                 时间定位：{{ timeWindow.label }}
               </el-tag>
               <el-tag v-if="selectedUser" type="primary" closable size="small" @close="clearUserFilter">
-                仅看观众：{{ selectedUser.label }}（全类型）
+                仅看观众：{{ selectedUser.label }}（{{ selectedTypes.length === ALL_MESSAGE_TYPES.length ? '全类型' : '已按类型筛选' }}）
               </el-tag>
               <el-button
                 v-if="selectedUser && stableHistoryKey(null, selectedUser.userKey)"
@@ -871,7 +1020,7 @@ onBeforeUnmount(() => {
           </div>
 
           <!-- 公屏消息流主体（独立滚动） -->
-          <div class="wb-pane-scroll" v-loading="messagesLoading">
+          <div ref="feedScrollRef" class="wb-pane-scroll" v-loading="messagesLoading" @scroll="onFeedScroll">
             <div v-if="!messages.length && !messagesLoading" class="wb-empty muted">当前筛选条件下暂无互动记录</div>
             <div v-else class="danmu-feed">
               <div v-for="row in messages" :key="row.seq" class="danmu-row" :class="feedRowClass(row)">
@@ -882,12 +1031,15 @@ onBeforeUnmount(() => {
                     v-if="row.user_key"
                     type="button"
                     class="user-filter-link danmu-user"
-                    @click="handleSelectUser({ userKey: row.user_key, label: fmtUserDisplay(row.sender) })"
+                    @click="openVisitorCard({ userKey: row.user_key, label: fmtUserDisplay(row.sender), user: row.sender })"
                   >
                     {{ fmtUserDisplay(row.sender) }}
                   </button>
                   <span v-else class="danmu-user muted">
                     {{ row.event_type === 'light_gift' ? '轻量礼物' : fmtUserDisplay(row.sender) }}
+                  </span>
+                  <span v-if="rankPrivacyBadge(row.sender)" :class="privacyBadgeClass(rankPrivacyBadge(row.sender))">
+                    {{ rankPrivacyBadge(row.sender) }}
                   </span>
                   <button
                     v-if="stableHistoryKey(row.sender, row.user_key)"
@@ -905,10 +1057,47 @@ onBeforeUnmount(() => {
                     {{ formatMessageContent(row) }}
                   </span>
                 </div>
-                <span v-if="row.segment_ref" class="danmu-seg-pill" title="按消息接收时刻估算对应录像位置">
+                <span
+                  v-if="row.segment_ref"
+                  class="danmu-seg-pill"
+                  :class="{ origin: row.segment_ref.media_source === 'origin_stream' }"
+                  title="按消息接收时刻估算对应录像位置"
+                >
                   {{ fmtSegmentOffset(row.segment_ref) }}
                 </span>
                 <small v-else-if="row.position_unavailable_reason" class="muted">{{ row.position_unavailable_reason }}</small>
+              </div>
+            </div>
+          </div>
+
+          <!-- T118 主公屏下方独立可折叠「实时进场」小窗 -->
+          <div class="member-mini-box">
+            <div class="member-mini-head">
+              <span class="member-mini-title">
+                实时进场
+                <span class="muted">({{ fmtNumber(summary?.metrics.member_events ?? memberTotal) }})</span>
+              </span>
+              <button type="button" class="member-mini-toggle" @click="toggleMemberBox">
+                {{ memberBoxCollapsed ? '展开' : '收起' }}
+              </button>
+            </div>
+            <div v-if="!memberBoxCollapsed" ref="memberScrollRef" class="member-mini-scroll">
+              <div v-if="!memberMessages.length" class="muted" style="padding: 4px 2px">暂无进场动态</div>
+              <div v-for="row in memberMessages" :key="'mem-' + row.seq" class="member-mini-row">
+                <span class="danmu-time">{{ fmtClock(row.received_at) }}</span>
+                <button
+                  v-if="row.user_key"
+                  type="button"
+                  class="user-filter-link member-mini-user"
+                  @click="openVisitorCard({ userKey: row.user_key, label: fmtUserDisplay(row.sender), user: row.sender })"
+                >
+                  {{ fmtUserDisplay(row.sender) }}
+                </button>
+                <span v-else class="member-mini-user">{{ fmtUserDisplay(row.sender) }}</span>
+                <span v-if="rankPrivacyBadge(row.sender)" :class="privacyBadgeClass(rankPrivacyBadge(row.sender))">
+                  {{ rankPrivacyBadge(row.sender) }}
+                </span>
+                <span class="member-mini-content">{{ row.content || '来了' }}</span>
               </div>
             </div>
           </div>
@@ -924,7 +1113,7 @@ onBeforeUnmount(() => {
               size="small"
             />
             <span class="muted feed-foot-hint">
-              默认「精华」已藏进场 · 钻数为互动流估算 · 点击观众名可查本场全记录
+              默认「精华」已藏进场 · 钻数为互动流估算 · 点击观众名可看游客信息卡
             </span>
           </div>
         </div>
@@ -940,11 +1129,15 @@ onBeforeUnmount(() => {
           :loading="rankTab === 'visitors' ? visitorLoading : rankLoading"
           :visitors="visitors"
           :visitor-page="visitorPage"
+          :visitor-sort="visitorSort"
+          :visitor-active-only="visitorActiveOnly"
           :visitor-error="visitorError"
           :effective-items="summary?.room.effective_items ?? null"
           @visitor-page="loadVisitors"
+          @update:visitor-sort="handleVisitorSortChange"
+          @update:visitor-active-only="handleVisitorActiveOnlyChange"
           @select-seq="selectedRankSeq = $event"
-          @select-user="handleSelectUser"
+          @select-user="openVisitorCard"
           @lookup-history="openVisitorHistory"
         />
       </section>
@@ -1010,6 +1203,18 @@ onBeforeUnmount(() => {
       :initial-user="visitorDrawerUser"
       :mobile="mobile"
       @jump="handleJumpFromVisitor"
+    />
+
+    <!-- T121 轻量游客信息卡片 -->
+    <VisitorCardDialog
+      v-model="visitorCard.open"
+      :target-id="selectedTargetId"
+      :room-id="selectedRoomId"
+      :user-key="visitorCard.userKey"
+      :fallback-label="visitorCard.label"
+      :fallback-user="visitorCard.user"
+      @filter-room="handleSelectUser"
+      @lookup-history="openVisitorHistory"
     />
   </div>
 </template>

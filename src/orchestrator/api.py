@@ -7,16 +7,20 @@ from uuid import UUID
 from fastapi import APIRouter, Body, FastAPI, Header, Path, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, field_validator, model_validator
 from starlette.exceptions import HTTPException
 
 from src.companion.config import DEFAULT_ITEMS
 from src.orchestrator.companion_api import CompanionItemsPayload, is_local_console_request
 from src.orchestrator.desktop import reveal_in_file_manager
 from src.orchestrator.emulator_config import (
-    capture_presets_payload,
+    DEFAULT_CAPTURE_BITRATE,
+    DEFAULT_CAPTURE_FPS,
+    DEFAULT_CAPTURE_RESOLUTION,
+    capture_options_payload,
     load_emulator_config,
-    update_default_capture_quality,
+    normalize_capture_bitrate,
+    update_default_capture_settings,
     update_idle_shutdown,
 )
 from src.orchestrator import recording_archive, recording_review
@@ -51,13 +55,23 @@ class Update(StrictModel):
     priority: Annotated[int, Field(strict=True, ge=0, le=2)] | None = None
     bound_vmindex: Annotated[int, Field(strict=True, ge=0)] | None = None
     interrupt_current: StrictBool = False
-    simulator_quality_override: Literal["720p", "1080p"] | None = None
+    simulator_resolution_override: Literal["720p", "1080p"] | None = None
+    simulator_bitrate_override: str | None = Field(default=None, max_length=32)
+    simulator_fps_override: Annotated[int, Field(strict=True, ge=15, le=60)] | None = None
     companion_items_override: CompanionItemsPayload | None = None
+
+    @field_validator("simulator_bitrate_override")
+    @classmethod
+    def _validate_bitrate_override(cls, value: str | None) -> str | None:
+        return normalize_capture_bitrate(value, allow_none=True)
 
     @model_validator(mode="after")
     def at_least_one(self):
         has_bound = "bound_vmindex" in self.model_fields_set
-        has_quality = "simulator_quality_override" in self.model_fields_set
+        has_capture = any(
+            k in self.model_fields_set
+            for k in ("simulator_resolution_override", "simulator_bitrate_override", "simulator_fps_override")
+        )
         has_comp_items = "companion_items_override" in self.model_fields_set
         if (
             self.auto_record is None
@@ -65,7 +79,7 @@ class Update(StrictModel):
             and self.companion_enabled is None
             and self.priority is None
             and not has_bound
-            and not has_quality
+            and not has_capture
             and not has_comp_items
         ):
             raise ValueError("至少提供一个待更新字段")
@@ -88,18 +102,26 @@ class IdleShutdownResponse(StrictModel):
     isolated_test_disabled: bool
 
 
-class CaptureQualityPresetResponse(StrictModel):
-    max_size: int
-    bit_rate: str
-
-
 class CaptureQualityPayload(StrictModel):
-    default_quality: Literal["720p", "1080p"]
+    default_resolution: Literal["720p", "1080p"]
+    default_bitrate: str = Field(min_length=1, max_length=32)
+    default_max_fps: Annotated[int, Field(strict=True, ge=15, le=60)]
+
+    @field_validator("default_bitrate")
+    @classmethod
+    def _validate_default_bitrate(cls, value: str) -> str:
+        normalized = normalize_capture_bitrate(value)
+        assert normalized is not None
+        return normalized
 
 
 class CaptureQualityResponse(StrictModel):
-    default_quality: Literal["720p", "1080p"]
-    presets: dict[str, CaptureQualityPresetResponse]
+    default_resolution: Literal["720p", "1080p"]
+    default_bitrate: str
+    default_max_fps: int
+    resolution_presets: dict[str, int]
+    bitrate_presets: list[str]
+    fps_presets: list[int]
 
 
 class InstanceUpdate(StrictModel):
@@ -264,8 +286,12 @@ class TargetResponse(StrictModel):
     bound_vmindex: int | None = None
     bound_instance_name: str | None = None
     bound_instance_status: str | None = None
-    simulator_quality_override: Literal["720p", "1080p"] | None = None
-    effective_simulator_quality: Literal["720p", "1080p"] = "720p"
+    simulator_resolution_override: Literal["720p", "1080p"] | None = None
+    effective_simulator_resolution: Literal["720p", "1080p"] = DEFAULT_CAPTURE_RESOLUTION
+    simulator_bitrate_override: str | None = None
+    effective_simulator_bitrate: str = DEFAULT_CAPTURE_BITRATE
+    simulator_fps_override: int | None = None
+    effective_simulator_fps: int = DEFAULT_CAPTURE_FPS
     companion_enabled: bool = False
     companion_state: str | None = None
     companion_items_override: dict[str, bool] | None = None
@@ -676,9 +702,14 @@ def install_api(app: FastAPI, runtime):
         return JSONResponse(body.model_dump(), headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 
     def _capture_quality_response(cfg):
+        options = capture_options_payload()
         body = CaptureQualityResponse(
-            default_quality=cfg.default_capture_quality,
-            presets=capture_presets_payload(),
+            default_resolution=cfg.default_capture_resolution,
+            default_bitrate=cfg.default_capture_bitrate,
+            default_max_fps=cfg.default_capture_fps,
+            resolution_presets=options["resolution_presets"],
+            bitrate_presets=options["bitrate_presets"],
+            fps_presets=options["fps_presets"],
         )
         return JSONResponse(body.model_dump(), headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 
@@ -855,7 +886,13 @@ def install_api(app: FastAPI, runtime):
         payload = {
             k: v
             for k, v in raw.items()
-            if k in ("bound_vmindex", "simulator_quality_override", "companion_items_override") or v is not None
+            if k in (
+                "bound_vmindex",
+                "simulator_resolution_override",
+                "simulator_bitrate_override",
+                "simulator_fps_override",
+                "companion_items_override",
+            ) or v is not None
         }
         resp = submit("update", key, payload, idempotency_key)
         manager = getattr(app.state, "companion_manager", None)
@@ -894,7 +931,12 @@ def install_api(app: FastAPI, runtime):
         parameters(request, Empty)
         if runtime.state != "running" or runtime.store is None:
             raise ControlError("service_unavailable", "控制台尚未就绪或正在关闭", 503)
-        cfg = update_default_capture_quality(_emulator_data_dir(), body.default_quality)
+        cfg = update_default_capture_settings(
+            _emulator_data_dir(),
+            resolution=body.default_resolution,
+            bitrate=body.default_bitrate,
+            max_fps=body.default_max_fps,
+        )
         return _capture_quality_response(cfg)
 
     @router.patch("/instances/{vmindex}")

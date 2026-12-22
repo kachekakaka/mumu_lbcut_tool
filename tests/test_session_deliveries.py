@@ -1063,3 +1063,51 @@ def test_session_submission_replays_legacy_request_without_assets_verified(deliv
         assert current(store, target)["status"] == "delivered"
 
     asyncio.run(replay_legacy())
+
+
+def test_frozen_session_prefills_description_with_room_title(tmp_path):
+    """整场自动投稿冻结参数时，简介默认带入本场直播间标题，无标题时留空。"""
+    from src.orchestrator.session_deliveries import frozen_session
+
+    store = Store(tmp_path / "schedule.sqlite3")
+    try:
+        target = store.add_target("live-a")
+        with store.read_snapshot() as db:
+            with_title = frozen_session(
+                db,
+                {
+                    "target_id": target,
+                    "session_key": "room:1200",
+                    "anchor_uid": "9001",
+                    "nickname": "测试主播",
+                    "title": "  今晚唱歌聊会天  ",
+                    "started_at": STARTED,
+                    "recording_root": str(tmp_path),
+                    "recording_directory": str(tmp_path / "rec"),
+                },
+                BINDING,
+                [],
+                {},
+            )
+            no_title = frozen_session(
+                db,
+                {
+                    "target_id": target,
+                    "session_key": "room:1201",
+                    "anchor_uid": "9001",
+                    "nickname": "测试主播",
+                    "title": None,
+                    "started_at": STARTED,
+                    "recording_root": str(tmp_path),
+                    "recording_directory": str(tmp_path / "rec2"),
+                },
+                BINDING,
+                [],
+                {},
+            )
+        assert with_title["parameters"]["description"] == "今晚唱歌聊会天"
+        assert "今晚唱歌聊会天" in with_title["parameters"]["title"]
+        assert no_title["parameters"]["description"] == ""
+    finally:
+        store.close()
+

@@ -80,7 +80,8 @@ def _configure(db, readonly):
         CREATE TABLE IF NOT EXISTS visitor(
          id INTEGER PRIMARY KEY, uid TEXT, sec_uid TEXT, webcast_uid TEXT,
          display_name TEXT, nickname TEXT, hidden INTEGER, mystery_man INTEGER,
-         id_placeholder INTEGER, fans_club_level INTEGER, pay_grade_level INTEGER,
+         id_placeholder INTEGER, rank_hidden INTEGER, is_anonymous INTEGER, placeholder_privacy INTEGER,
+         fans_club_level INTEGER, pay_grade_level INTEGER,
          observed INTEGER, named INTEGER, hidden_at INTEGER, mystery_at INTEGER, fan_at INTEGER, pay_at INTEGER,
          conflict INTEGER DEFAULT 0, wconflict INTEGER DEFAULT 0);
         CREATE INDEX IF NOT EXISTS by_uid ON visitor(uid) WHERE uid IS NOT NULL;
@@ -88,6 +89,10 @@ def _configure(db, readonly):
         CREATE INDEX IF NOT EXISTS by_room ON visitor(substr(webcast_uid,-12)) WHERE webcast_uid IS NOT NULL;
         CREATE TABLE IF NOT EXISTS progress(id INTEGER PRIMARY KEY, state TEXT NOT NULL);
         """)
+        existing_cols = {r["name"] for r in db.execute("PRAGMA table_info(visitor)")}
+        for col in ("rank_hidden", "is_anonymous", "placeholder_privacy"):
+            if col not in existing_cols:
+                db.execute(f"ALTER TABLE visitor ADD COLUMN {col} INTEGER")
 
 
 def _matches(db, uid, sec, wuid=None):
@@ -105,11 +110,18 @@ def _matches(db, uid, sec, wuid=None):
 
 
 def as_profile(row):
+    cols = set(row.keys()) if hasattr(row, "keys") else set(row)
     result = {k: row[k] for k in ("uid", "sec_uid", "webcast_uid", "display_name", "nickname",
                                   "mystery_man", *LEVELS)}
     if result["nickname"] == "":
         result["nickname"] = result["display_name"]
     result["hidden"] = bool(row["hidden"]) if row["hidden"] is not None else None
+    if "rank_hidden" in cols and row["rank_hidden"] is not None:
+        result["rank_hidden"] = bool(row["rank_hidden"])
+    if "is_anonymous" in cols and row["is_anonymous"] is not None:
+        result["is_anonymous"] = bool(row["is_anonymous"])
+    if "placeholder_privacy" in cols and row["placeholder_privacy"]:
+        result["placeholder_privacy"] = True
     for key in ("id_placeholder", "conflict", "wconflict"):
         if row[key]:
             result[key] = True
@@ -230,7 +242,8 @@ def profiles_for_batch(db, users):
 
 
 _COLUMNS = ("uid", "sec_uid", "webcast_uid", "display_name", "nickname", "hidden", "mystery_man",
-            "id_placeholder", *LEVELS, "observed", "named", "hidden_at", "mystery_at",
+            "id_placeholder", "rank_hidden", "is_anonymous", "placeholder_privacy",
+            *LEVELS, "observed", "named", "hidden_at", "mystery_at",
             "fan_at", "pay_at", "conflict", "wconflict")
 _FIELDS = f"INSERT INTO visitor({','.join(_COLUMNS)})"
 _VALUES = ",".join("?" for _ in _COLUMNS)
@@ -251,7 +264,7 @@ def _merge(dest, incoming):
         if not dest.get(key):
             dest[key] = incoming.get(key)
     for stamp, fields in (("observed", ("display_name", "id_placeholder")), ("named", ("nickname",)),
-                          ("hidden_at", ("hidden",)), ("mystery_at", ("mystery_man",)),
+                          ("hidden_at", ("hidden", "is_anonymous")), ("mystery_at", ("mystery_man",)),
                           ("fan_at", ("fans_club_level",)),
                           ("pay_at", ("pay_grade_level",))):
         if incoming.get(stamp) is not None and (dest.get(stamp) is None or incoming[stamp] >= dest[stamp]):
@@ -259,8 +272,18 @@ def _merge(dest, incoming):
                 if incoming.get(key) is not None:
                     dest[key] = incoming[key]
             dest[stamp] = incoming[stamp]
+    if incoming.get("rank_hidden"):
+        dest["rank_hidden"] = 1
+    elif dest.get("rank_hidden") is None and incoming.get("rank_hidden") is not None:
+        dest["rank_hidden"] = int(bool(incoming["rank_hidden"]))
+    if incoming.get("placeholder_privacy"):
+        dest["placeholder_privacy"] = 1
     for key in ("conflict", "wconflict"):
         dest[key] = int(bool(dest.get(key) or incoming.get(key)))
+
+
+def _opt_int_bool(value):
+    return None if value is None else int(bool(value))
 
 
 def observe(db, user, at, anchor_uid):
@@ -274,11 +297,18 @@ def observe(db, user, at, anchor_uid):
     display = display if isinstance(display, str) and display.strip() else None
     stamp = int(at * 1_000_000)
     fan, pay = (_positive(user.get(k)) for k in LEVELS)
+    raw_hidden = user.get("hidden")
+    raw_anon = user.get("is_anonymous")
+    raw_rank_hidden = user.get("rank_hidden")
     fresh = dict(uid=uid, sec_uid=sec, webcast_uid=wuid, display_name=display, nickname=name,
-                 hidden=user.get("hidden"), mystery_man=user.get("mystery_man"),
-                 id_placeholder=bool(user.get("id_placeholder")) if display else None,
+                 hidden=_opt_int_bool(raw_hidden), mystery_man=user.get("mystery_man"),
+                 id_placeholder=int(bool(user.get("id_placeholder"))) if display else None,
+                 rank_hidden=_opt_int_bool(raw_rank_hidden),
+                 is_anonymous=_opt_int_bool(raw_anon),
+                 placeholder_privacy=1 if user.get("placeholder_privacy") is True else None,
                  fans_club_level=fan, pay_grade_level=pay, observed=stamp if display else None,
-                 named=stamp if name else None, hidden_at=stamp if user.get("hidden") is not None else None,
+                 named=stamp if name else None,
+                 hidden_at=stamp if (raw_hidden is not None or raw_anon is not None) else None,
                  mystery_at=stamp if user.get("mystery_man") is not None else None,
                  fan_at=stamp if fan else None, pay_at=stamp if pay else None, conflict=0, wconflict=0)
     values = tuple("" if k == "nickname" and name and name == display else fresh[k] for k in _COLUMNS)
@@ -304,6 +334,9 @@ def observe(db, user, at, anchor_uid):
         fresh = combined
     if fresh.get("nickname") and fresh["nickname"] == fresh.get("display_name"):
         fresh["nickname"] = ""  # 空串表示同值，NULL 表示尚无有效名。
+    for bkey in ("hidden", "id_placeholder", "rank_hidden", "is_anonymous", "placeholder_privacy"):
+        if fresh.get(bkey) is not None:
+            fresh[bkey] = int(bool(fresh[bkey]))
     values = tuple(fresh.get(k) for k in _COLUMNS)
     if not rows:
         db.execute(_INSERT, values)

@@ -3,7 +3,7 @@ import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
-import type { CaptureQuality, Instance, Target } from '../api/types'
+import type { CaptureResolution, Instance, Target, TargetCaptureOverridePatch } from '../api/types'
 import { fmtClock, fmtTime } from '../format'
 import {
   captureQualityLabel, COMPANION_TERMINAL_STATES, companionStateLabel, companionStateType, jobStatusLabel, jobStatusType,
@@ -20,6 +20,7 @@ import CompanionSettingsDialog from '../components/CompanionSettingsDialog.vue'
 import type { CompanionItems } from '../api/companion'
 import SessionPostingDialog from '../components/SessionPostingDialog.vue'
 import OriginStreamSettings from '../components/OriginStreamSettings.vue'
+import HelpTip from '../components/HelpTip.vue'
 import { onLocalConsole } from '../api/segmentUploads'
 
 const route = useRoute()
@@ -34,12 +35,31 @@ const filters = reactive({
 const focus = computed(() => String(route.query.focus ?? ''))
 const items = ref<Target[]>([])
 const instances = ref<Instance[]>([])
-const defaultQuality = ref<CaptureQuality>('720p')
+const defaultResolution = ref<CaptureResolution>('720p')
+const defaultBitrate = ref('2M')
+const defaultMaxFps = ref(30)
+const bitratePresets = ref<string[]>(['2M', '3M', '4M', '6M', '8M'])
+const fpsPresets = ref<number[]>([30, 60])
+const defaultCaptureOpen = ref(false)
+const defaultCaptureDraft = reactive<{ resolution: CaptureResolution; bitrate: string; maxFps: string | number }>({
+  resolution: '720p',
+  bitrate: '2M',
+  maxFps: '30',
+})
 const savingDefaultQuality = ref(false)
 const addOpen = ref(false)
 const companionSettingsOpen = ref(false)
 const companionItemsOpen = ref(false)
-const companionItemsTarget = ref<Target | null>(null)
+const companionItemsTargetId = ref<string | null>(null)
+const companionItemsTarget = computed(() => items.value.find((i) => i.id === companionItemsTargetId.value) ?? null)
+const simSettingsOpen = ref(false)
+const simSettingsTargetId = ref<string | null>(null)
+const simSettingsTarget = computed(() => items.value.find((i) => i.id === simSettingsTargetId.value) ?? null)
+const simCaptureDraft = reactive<{ resolution: '' | CaptureResolution; bitrate: string; fps: string | number }>({
+  resolution: '',
+  bitrate: '',
+  fps: '',
+})
 const credentialOverride = ref<'unconfigured' | 'valid' | 'invalid' | null>(null)
 const companionCredentialState = computed<'unconfigured' | 'valid' | 'invalid'>(
   () => credentialOverride.value ?? connection.system?.companion_credential_state ?? 'unconfigured',
@@ -73,10 +93,53 @@ async function loadInstances() {
 async function loadCaptureQuality() {
   try {
     const res = await api.captureQuality()
-    defaultQuality.value = res.default_quality
+    defaultResolution.value = res.default_resolution
+    defaultBitrate.value = res.default_bitrate
+    defaultMaxFps.value = res.default_max_fps
+    if (Array.isArray(res.bitrate_presets) && res.bitrate_presets.length > 0) {
+      bitratePresets.value = res.bitrate_presets
+    }
+    if (Array.isArray(res.fps_presets) && res.fps_presets.length > 0) {
+      fpsPresets.value = res.fps_presets
+    }
   } catch {
-    // 清晰度配置读取失败不影响主播列表展示
+    // 录制参数配置读取失败不影响主播列表展示
   }
+}
+
+function normalizeBitrateText(raw: string): string | null {
+  const cleaned = raw.trim()
+  const match = /^(\d+(?:\.\d+)?)\s*([KkMm])$/.exec(cleaned)
+  if (!match) return null
+  const numStr = match[1]
+  const unit = match[2].toUpperCase()
+  let kbps: number
+  if (unit === 'M') {
+    const parts = numStr.split('.')
+    if (parts[1] && parts[1].length > 3) return null
+    const scaled = Number(parts[0]) * 1000 + Number((parts[1] ?? '').padEnd(3, '0'))
+    kbps = scaled
+  } else {
+    if (numStr.includes('.')) return null
+    kbps = Number(numStr)
+  }
+  if (!Number.isInteger(kbps) || kbps < 500 || kbps > 20000) return null
+  return kbps % 1000 === 0 ? `${kbps / 1000}M` : `${kbps}K`
+}
+
+function parseFpsText(raw: string | number | null | undefined): number | null {
+  const cleaned = String(raw ?? '').trim()
+  if (!/^\d+$/.test(cleaned)) return null
+  const val = Number(cleaned)
+  if (!Number.isInteger(val) || val < 15 || val > 60) return null
+  return val
+}
+
+function openDefaultCaptureDialog() {
+  defaultCaptureDraft.resolution = defaultResolution.value
+  defaultCaptureDraft.bitrate = defaultBitrate.value
+  defaultCaptureDraft.maxFps = String(defaultMaxFps.value)
+  defaultCaptureOpen.value = true
 }
 
 onMounted(() => {
@@ -161,6 +224,42 @@ function instanceOptionsFor(t: Target): { value: string; label: string }[] {
   return list
 }
 
+function simulatorSummary(t: Target): string {
+  const pri = priorityLabel(t.priority ?? 2)
+  const effRes = captureQualityLabel(t.effective_simulator_resolution ?? t.simulator_resolution_override ?? defaultResolution.value)
+  const effBr = t.effective_simulator_bitrate ?? t.simulator_bitrate_override ?? defaultBitrate.value
+  const effFps = t.effective_simulator_fps ?? t.simulator_fps_override ?? defaultMaxFps.value
+  const hasOverride = Boolean(
+    t.simulator_resolution_override || t.simulator_bitrate_override || t.simulator_fps_override !== null && t.simulator_fps_override !== undefined,
+  )
+  const capSummary = hasOverride ? `${effRes}/${effBr}/${effFps}fps` : `跟随(${effRes}/${effBr}/${effFps}fps)`
+  let bound = '自动分配'
+  if (t.bound_vmindex !== null && t.bound_vmindex !== undefined) {
+    const matched = instances.value.find((i) => i.vmindex === t.bound_vmindex)
+    const instName = matched?.name || t.bound_instance_name
+    const base = instName ? `${instName} (#${t.bound_vmindex})` : `#${t.bound_vmindex}`
+    if (t.bound_instance_status === 'not_discovered') bound = `${base} 未发现`
+    else if (t.bound_instance_status === 'disabled') bound = `${base} 未启用`
+    else bound = base
+  }
+  return `${pri} · ${capSummary} · ${bound}`
+}
+
+function syncSimCaptureDraft(t: Target) {
+  simCaptureDraft.resolution = t.simulator_resolution_override ?? ''
+  simCaptureDraft.bitrate = t.simulator_bitrate_override ?? ''
+  simCaptureDraft.fps = t.simulator_fps_override !== null && t.simulator_fps_override !== undefined
+    ? String(t.simulator_fps_override)
+    : ''
+}
+
+function openSimSettings(t: Target) {
+  simSettingsTargetId.value = t.id
+  syncSimCaptureDraft(t)
+  simSettingsOpen.value = true
+  void loadInstances()
+}
+
 function record(t: Target) {
   const sim = t.simulator_enabled ?? true
   if (bypassOnly.value && !t.origin_stream_enabled && !t.companion_enabled) {
@@ -206,39 +305,76 @@ function submitBoundVm(t: Target, nextVm: number | null, interruptCurrent: boole
   ops.start('update', t.id, `${desc}：${name(t)}`, (key) => api.setBoundVmindex(t.id, nextVm, interruptCurrent, key))
 }
 
-async function changeDefaultQuality(event: Event) {
-  const select = event.target as HTMLSelectElement
-  const next = select.value as CaptureQuality
-  if (next !== '720p' && next !== '1080p') {
-    select.value = defaultQuality.value
+async function saveDefaultCaptureSettings() {
+  const normalizedBr = normalizeBitrateText(defaultCaptureDraft.bitrate)
+  if (!normalizedBr) {
+    ElMessage.warning('码率格式须如 2M、2.5M 或 1500K（范围 500K～20M）')
     return
   }
-  if (next === defaultQuality.value) return
+  const parsedFps = parseFpsText(defaultCaptureDraft.maxFps)
+  if (parsedFps === null) {
+    ElMessage.warning('帧率上限须为 15～60 的整数')
+    return
+  }
   savingDefaultQuality.value = true
   try {
-    const saved = await api.saveCaptureQuality(next)
-    defaultQuality.value = saved.default_quality
-    ElMessage.success(`已切换全局默认录制清晰度为 ${captureQualityLabel(saved.default_quality)}（仅对下次开录／续录生效）`)
+    const saved = await api.saveCaptureQuality({
+      default_resolution: defaultCaptureDraft.resolution,
+      default_bitrate: normalizedBr,
+      default_max_fps: parsedFps,
+    })
+    defaultResolution.value = saved.default_resolution
+    defaultBitrate.value = saved.default_bitrate
+    defaultMaxFps.value = saved.default_max_fps
+    defaultCaptureOpen.value = false
+    ElMessage.success(
+      `已保存全局默认录屏参数为 ${captureQualityLabel(saved.default_resolution)} · ${saved.default_bitrate} · ${saved.default_max_fps}fps（仅对下次开录／续录生效）`,
+    )
     void refreshNow()
   } catch (err) {
-    select.value = defaultQuality.value
-    ElMessage.error(err instanceof Error ? err.message : '保存默认清晰度失败')
+    ElMessage.error(err instanceof Error ? err.message : '保存全局默认录屏参数失败')
   } finally {
     savingDefaultQuality.value = false
   }
 }
 
-function changeTargetQuality(t: Target, event: Event) {
-  const select = event.target as HTMLSelectElement
-  const raw = select.value
-  const current = t.simulator_quality_override ?? ''
-  select.value = current
-  const next: CaptureQuality | null = raw === '720p' || raw === '1080p' ? raw : null
-  if (next === (t.simulator_quality_override ?? null)) return
-  const desc = next ? `设置模拟器清晰度为 ${captureQualityLabel(next)}` : `恢复模拟器清晰度跟随全局(${captureQualityLabel(defaultQuality.value)})`
-  ops.start('update', t.id, `${desc}：${name(t)}`, (key) => api.setSimulatorQuality(t.id, next, key))
+function saveTargetCaptureSettings(t: Target) {
+  const nextRes: CaptureResolution | null = simCaptureDraft.resolution === '720p' || simCaptureDraft.resolution === '1080p'
+    ? simCaptureDraft.resolution
+    : null
+  const brTrimmed = simCaptureDraft.bitrate.trim()
+  let nextBr: string | null = null
+  if (brTrimmed !== '') {
+    nextBr = normalizeBitrateText(brTrimmed)
+    if (!nextBr) {
+      ElMessage.warning('码率格式须如 2M、2.5M 或 1500K（范围 500K～20M），留空表示跟随全局')
+      return
+    }
+  }
+  const fpsTrimmed = String(simCaptureDraft.fps ?? '').trim()
+  let nextFps: number | null = null
+  if (fpsTrimmed !== '') {
+    nextFps = parseFpsText(fpsTrimmed)
+    if (nextFps === null) {
+      ElMessage.warning('帧率上限须为 15～60 的整数，留空表示跟随全局')
+      return
+    }
+  }
+
+  const patch: TargetCaptureOverridePatch = {}
+  if (nextRes !== (t.simulator_resolution_override ?? null)) patch.simulator_resolution_override = nextRes
+  if (nextBr !== (t.simulator_bitrate_override ?? null)) patch.simulator_bitrate_override = nextBr
+  if (nextFps !== (t.simulator_fps_override ?? null)) patch.simulator_fps_override = nextFps
+  if (Object.keys(patch).length === 0) {
+    ElMessage.info('录屏参数未变化')
+    return
+  }
+
+  const summary = `${nextRes ? captureQualityLabel(nextRes) : `跟随(${captureQualityLabel(defaultResolution.value)})`} / ${nextBr ?? `跟随(${defaultBitrate.value})`} / ${nextFps !== null ? `${nextFps}fps` : `跟随(${defaultMaxFps.value}fps)`}`
+  ops.start('update', t.id, `更新模拟器录屏参数(${summary})：${name(t)}`, (key) => api.setSimulatorCaptureSettings(t.id, patch, key))
+  simSettingsOpen.value = false
   if (t.active_job_status === 'starting' || t.active_job_status === 'running') {
-    ElMessage.info('清晰度修改仅对下次开录或续录生效，不打断当前正在录制的场次')
+    ElMessage.info('录屏参数修改仅对下次开录或续录生效，不打断当前正在录制的场次')
   }
 }
 
@@ -275,7 +411,7 @@ function confirmRebind(interruptCurrent: boolean) {
 }
 
 function openCompanionItems(t: Target) {
-  companionItemsTarget.value = t
+  companionItemsTargetId.value = t.id
   companionItemsOpen.value = true
 }
 
@@ -350,38 +486,33 @@ async function remove(t: Target) {
       </el-select>
       <el-button type="primary" size="small" :disabled="!canControl" @click="addOpen = true">新增主播</el-button>
       <el-button size="small" @click="companionSettingsOpen = true">伴随与合场设置</el-button>
-      <el-tooltip
-        content="全局默认模拟器录制清晰度（720P：1280/4M，1080P：1920/8M）；仅对下次开录或续录生效，不打断当前在录；需模拟器本身分辨率不低于 1080P 才能录出原生 1080P"
-        placement="top"
-      >
-        <label class="quality-toolbar-control">
-          <span class="muted">默认清晰度</span>
-          <select
-            class="compact-select"
-            aria-label="全局默认清晰度"
-            :disabled="!canControl || savingDefaultQuality"
-            :value="defaultQuality"
-            @change="changeDefaultQuality($event)"
-          >
-            <option value="720p">720P</option>
-            <option value="1080p">1080P</option>
-          </select>
-        </label>
-      </el-tooltip>
+      <span class="quality-toolbar-control">
+        <el-button
+          size="small"
+          aria-label="全局默认录屏参数"
+          :disabled="!canControl || savingDefaultQuality"
+          @click="openDefaultCaptureDialog"
+        >
+          默认录屏：{{ captureQualityLabel(defaultResolution) }} · {{ defaultBitrate }} · {{ defaultMaxFps }}fps
+        </el-button>
+        <HelpTip content="全局默认模拟器录制分辨率、码率与帧率上限；仅对下次开录或续录生效，不打断当前在录；需模拟器本身分辨率不低于 1080P 才能录出原生 1080P。" />
+      </span>
     </div>
     <el-table :data="items" :row-class-name="rowClass" row-key="id" size="small" stripe empty-text="暂无主播">
-      <el-table-column label="昵称" min-width="120">
-        <template #default="{ row }">{{ name(row) }}</template>
-      </el-table-column>
-      <el-table-column prop="raw" label="地址" min-width="160" show-overflow-tooltip />
-      <el-table-column label="开播状态" min-width="130">
+      <el-table-column label="主播" min-width="125">
         <template #default="{ row }">
-          <el-tag :type="trustedStatusType(row.trusted_status)" size="small">{{ trustedStatusLabel(row.trusted_status) }}</el-tag>
-          <div v-if="row.confirmed_at" class="muted">确认于 {{ fmtTime(row.confirmed_at) }}</div>
-          <div v-else-if="row.observed_at" class="muted">最近查询 {{ fmtTime(row.observed_at) }}</div>
+          <div class="target-name-cell" :title="name(row)">{{ name(row) }}</div>
+          <div class="muted companion-sub sim-summary" :title="row.raw">{{ row.raw }}</div>
         </template>
       </el-table-column>
-      <el-table-column label="自动录制" width="84">
+      <el-table-column label="开播状态" width="104">
+        <template #default="{ row }">
+          <el-tag :type="trustedStatusType(row.trusted_status)" size="small">{{ trustedStatusLabel(row.trusted_status) }}</el-tag>
+          <div v-if="row.confirmed_at" class="muted companion-sub">确认 {{ fmtTime(row.confirmed_at) }}</div>
+          <div v-else-if="row.observed_at" class="muted companion-sub">查询 {{ fmtTime(row.observed_at) }}</div>
+        </template>
+      </el-table-column>
+      <el-table-column label="自动录制" width="70">
         <template #default="{ row }">
           <el-switch
             :model-value="row.auto_record"
@@ -392,69 +523,27 @@ async function remove(t: Target) {
           />
         </template>
       </el-table-column>
-      <el-table-column label="模拟器" width="104">
+      <el-table-column label="模拟器" min-width="170">
         <template #default="{ row }">
-          <el-switch
-            :model-value="row.simulator_enabled ?? true"
-            :loading="ops.busy(row.id, 'update')"
-            :disabled="!canControl"
-            aria-label="模拟器录制"
-            :before-change="() => toggleSimulator(row)"
-          />
+          <div class="companion-cell">
+            <el-switch
+              :model-value="row.simulator_enabled ?? true"
+              :loading="ops.busy(row.id, 'update')"
+              :disabled="!canControl"
+              aria-label="模拟器录制"
+              :before-change="() => toggleSimulator(row)"
+            />
+            <el-button size="small" link type="primary" @click="openSimSettings(row)">设置</el-button>
+          </div>
+          <div class="muted companion-sub sim-summary" :title="simulatorSummary(row)">
+            {{ simulatorSummary(row) }}
+          </div>
           <div v-if="bypassOnly && (row.simulator_enabled ?? true)" class="muted companion-sub">
             未装 MuMu，已跳过
           </div>
         </template>
       </el-table-column>
-      <el-table-column label="优先级" width="90">
-        <template #default="{ row }">
-          <select
-            class="compact-select"
-            aria-label="优先级"
-            :disabled="!canControl || ops.busy(row.id, 'update')"
-            :value="String(row.priority ?? 2)"
-            @change="changePriority(row, ($event.target as HTMLSelectElement).value)"
-          >
-            <option v-for="(label, key) in PRIORITY_LABELS" :key="key" :value="key">{{ label }}</option>
-          </select>
-        </template>
-      </el-table-column>
-      <el-table-column label="绑定模拟器" min-width="155">
-        <template #default="{ row }">
-          <select
-            class="compact-select wide-select"
-            aria-label="绑定模拟器"
-            :disabled="!canControl || ops.busy(row.id, 'update')"
-            :value="row.bound_vmindex === null || row.bound_vmindex === undefined ? '' : String(row.bound_vmindex)"
-            @focus="loadInstances"
-            @change="changeBoundVm(row, $event)"
-          >
-            <option value="">自动分配</option>
-            <option v-for="opt in instanceOptionsFor(row)" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
-          </select>
-        </template>
-      </el-table-column>
-      <el-table-column label="清晰度" width="132">
-        <template #default="{ row }">
-          <el-tooltip
-            content="仅对下次开录或续录生效，不打断当前在录；需模拟器本身分辨率不低于 1080P 才能录出原生 1080P"
-            placement="top"
-          >
-            <select
-              class="compact-select"
-              aria-label="模拟器清晰度"
-              :disabled="!canControl || ops.busy(row.id, 'update')"
-              :value="row.simulator_quality_override ?? ''"
-              @change="changeTargetQuality(row, $event)"
-            >
-              <option value="">跟随全局({{ captureQualityLabel(defaultQuality) }})</option>
-              <option value="720p">720P</option>
-              <option value="1080p">1080P</option>
-            </select>
-          </el-tooltip>
-        </template>
-      </el-table-column>
-      <el-table-column label="伴随采集" width="142">
+      <el-table-column label="伴随采集" width="102">
         <template #default="{ row }">
           <div class="companion-cell">
             <el-switch
@@ -473,12 +562,12 @@ async function remove(t: Target) {
           </div>
         </template>
       </el-table-column>
-      <el-table-column label="原始流录制" min-width="207">
+      <el-table-column label="原始流录制" min-width="158">
         <template #default="{ row }">
           <OriginStreamSettings :target="row" :writable="canControl" @saved="refreshNow" />
         </template>
       </el-table-column>
-      <el-table-column label="当前任务" min-width="135">
+      <el-table-column label="任务与提示" min-width="136">
         <template #default="{ row }">
           <div v-if="row.active_job_id || hasActiveOrigin(row) || hasActiveCompanion(row)" class="active-task-tags">
             <router-link v-if="row.active_job_id" :to="{ path: '/jobs', query: { job: row.active_job_id } }">
@@ -501,38 +590,37 @@ async function remove(t: Target) {
               </el-tag>
             </router-link>
           </div>
-          <span v-else>—</span>
+          <div v-for="(n, i) in notices(row)" :key="i" class="notice-tag-row">
+            <el-tag :type="n.type" size="small" class="wrap-tag">{{ n.text }}</el-tag>
+          </div>
+          <span v-if="!row.active_job_id && !hasActiveOrigin(row) && !hasActiveCompanion(row) && !notices(row).length">—</span>
         </template>
       </el-table-column>
-      <el-table-column label="提示" min-width="220">
+      <el-table-column label="操作" :width="onLocalConsole() ? 222 : 184" :fixed="mobile ? false : 'right'">
         <template #default="{ row }">
-          <div v-for="(n, i) in notices(row)" :key="i"><el-tag :type="n.type" size="small" class="wrap-tag">{{ n.text }}</el-tag></div>
-          <span v-if="!notices(row).length">—</span>
-        </template>
-      </el-table-column>
-      <el-table-column label="操作" :min-width="onLocalConsole() ? 360 : 290" :fixed="mobile ? false : 'right'">
-        <template #default="{ row }">
-          <el-tooltip content="后端会重新确认开播；已抑制或需要修正的主播同样可用" placement="top">
-            <el-button size="small" :disabled="!canControl" :loading="ops.busy(row.id, 'record')" @click="record(row)">立即开录</el-button>
-          </el-tooltip>
-          <el-button
-            size="small"
-            type="warning"
-            :disabled="!canStopSession(row)"
-            :loading="ops.busy(row.id, 'stop_target')"
-            @click="stopSession(row)"
-          >
-            停止本场
-          </el-button>
-          <router-link :to="{ path: '/rooms', query: { target_id: row.id } }" class="room-shortcut-link">
-            <el-button size="small">房间数据</el-button>
-          </router-link>
-          <el-button v-if="onLocalConsole()" size="small" @click="openPosting(row)">自动投稿 / 网盘</el-button>
-          <el-button size="small" type="danger" :disabled="!canControl" :loading="ops.busy(row.id, 'remove')" @click="remove(row)">删除</el-button>
+          <div class="target-actions-grid">
+            <el-tooltip content="后端会重新确认开播；已抑制或需要修正的主播同样可用" placement="top">
+              <el-button size="small" :disabled="!canControl" :loading="ops.busy(row.id, 'record')" @click="record(row)">立即开录</el-button>
+            </el-tooltip>
+            <el-button
+              size="small"
+              type="warning"
+              :disabled="!canStopSession(row)"
+              :loading="ops.busy(row.id, 'stop_target')"
+              @click="stopSession(row)"
+            >
+              停止本场
+            </el-button>
+            <router-link :to="{ path: '/rooms', query: { target_id: row.id } }" class="room-shortcut-link">
+              <el-button size="small">房间数据</el-button>
+            </router-link>
+            <el-button v-if="onLocalConsole()" size="small" @click="openPosting(row)">自动投稿 / 网盘</el-button>
+            <el-button size="small" type="danger" :disabled="!canControl" :loading="ops.busy(row.id, 'remove')" @click="remove(row)">删除</el-button>
+          </div>
         </template>
       </el-table-column>
     </el-table>
-    <el-pagination v-model:current-page="page" v-model:page-size="size" :total="total" :page-sizes="PAGE_SIZES" layout="total, sizes, prev, pager, next" small />
+    <el-pagination v-model:current-page="page" v-model:page-size="size" :total="total" :page-sizes="PAGE_SIZES" layout="total, sizes, prev, pager, next" size="small" />
     <p class="muted">“停止本场”在存在本场录制意图且主播在播／状态未确认、存在活跃或重试任务，或原始流／伴随尚未结束时可用；彻底下播且三路结束后自动置灰。</p>
     <AddTargetsDialog v-model="addOpen" />
     <CompanionItemsDialog
@@ -547,6 +635,227 @@ async function remove(t: Target) {
       @updated="(status) => { credentialOverride = status.state; void refreshNow() }"
     />
     <SessionPostingDialog v-if="postingTarget" v-model="postingOpen" :target-id="postingTarget.id" :nickname="name(postingTarget)" />
+    <el-dialog
+      v-model="defaultCaptureOpen"
+      title="全局默认模拟器录制参数"
+      width="min(460px, 95vw)"
+    >
+      <el-form label-position="top">
+        <el-form-item>
+          <template #label>
+            <span>分辨率</span>
+            <HelpTip content="720P 对应长边 1280，1080P 对应长边 1920；需模拟器本身分辨率不低于 1080P 才能录出原生 1080P。" />
+          </template>
+          <select
+            v-model="defaultCaptureDraft.resolution"
+            class="compact-select dialog-select"
+            aria-label="全局默认分辨率"
+            :disabled="!canControl || savingDefaultQuality"
+          >
+            <option value="720p">720P (1280)</option>
+            <option value="1080p">1080P (1920)</option>
+          </select>
+        </el-form-item>
+        <el-form-item>
+          <template #label>
+            <span>视频码率</span>
+            <HelpTip content="可直接点预设或手动输入（如 2M、2.5M、1500K，范围 500K～20M；小数兆会自动规范为整数 K）。" />
+          </template>
+          <div class="preset-chip-row">
+            <button
+              v-for="preset in bitratePresets"
+              :key="preset"
+              type="button"
+              class="preset-chip"
+              :class="{ active: normalizeBitrateText(defaultCaptureDraft.bitrate) === preset }"
+              :disabled="!canControl || savingDefaultQuality"
+              @click="defaultCaptureDraft.bitrate = preset"
+            >
+              {{ preset }}
+            </button>
+          </div>
+          <input
+            v-model="defaultCaptureDraft.bitrate"
+            type="text"
+            class="compact-input dialog-input"
+            aria-label="全局默认码率"
+            placeholder="如 2M、2.5M、1500K（500K～20M）"
+            :disabled="!canControl || savingDefaultQuality"
+          />
+        </el-form-item>
+        <el-form-item>
+          <template #label>
+            <span>帧率上限 (FPS)</span>
+            <HelpTip content="通过 scrcpy --max-fps 限制采集帧率（范围 15～60）；抖音直播原生多为 30fps，默认 30 可避免 50fps 空耗码率。" />
+          </template>
+          <div class="preset-chip-row">
+            <button
+              v-for="fps in fpsPresets"
+              :key="fps"
+              type="button"
+              class="preset-chip"
+              :class="{ active: String(defaultCaptureDraft.maxFps ?? '').trim() === String(fps) }"
+              :disabled="!canControl || savingDefaultQuality"
+              @click="defaultCaptureDraft.maxFps = String(fps)"
+            >
+              {{ fps }}fps
+            </button>
+          </div>
+          <input
+            v-model="defaultCaptureDraft.maxFps"
+            type="number"
+            min="15"
+            max="60"
+            step="1"
+            class="compact-input dialog-input"
+            aria-label="全局默认帧率上限"
+            placeholder="15～60，默认 30"
+            :disabled="!canControl || savingDefaultQuality"
+          />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button size="small" @click="defaultCaptureOpen = false">取消</el-button>
+        <el-button type="primary" size="small" :loading="savingDefaultQuality" :disabled="!canControl" @click="saveDefaultCaptureSettings">
+          保存默认参数
+        </el-button>
+      </template>
+    </el-dialog>
+    <el-dialog
+      v-model="simSettingsOpen"
+      :title="simSettingsTarget ? `模拟器录制设置 · ${name(simSettingsTarget)}` : '模拟器录制设置'"
+      width="min(460px, 95vw)"
+    >
+      <el-form v-if="simSettingsTarget" label-position="top">
+        <el-form-item label="调度优先级">
+          <select
+            class="compact-select dialog-select"
+            aria-label="优先级"
+            :disabled="!canControl || ops.busy(simSettingsTarget.id, 'update')"
+            :value="String(simSettingsTarget.priority ?? 2)"
+            @change="changePriority(simSettingsTarget, ($event.target as HTMLSelectElement).value)"
+          >
+            <option v-for="(label, key) in PRIORITY_LABELS" :key="key" :value="key">{{ label }}</option>
+          </select>
+        </el-form-item>
+        <el-form-item label="绑定模拟器">
+          <select
+            class="compact-select dialog-select"
+            aria-label="绑定模拟器"
+            :disabled="!canControl || ops.busy(simSettingsTarget.id, 'update')"
+            :value="simSettingsTarget.bound_vmindex === null || simSettingsTarget.bound_vmindex === undefined ? '' : String(simSettingsTarget.bound_vmindex)"
+            @focus="loadInstances"
+            @change="changeBoundVm(simSettingsTarget, $event)"
+          >
+            <option value="">自动分配</option>
+            <option v-for="opt in instanceOptionsFor(simSettingsTarget)" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+          </select>
+        </el-form-item>
+        <el-form-item>
+          <template #label>
+            <span>分辨率</span>
+            <HelpTip content="仅对下次开录或续录生效，不打断当前在录；三项录屏参数均可单独跟随全局或自定义覆盖。" />
+          </template>
+          <select
+            v-model="simCaptureDraft.resolution"
+            class="compact-select dialog-select"
+            aria-label="模拟器分辨率"
+            :disabled="!canControl || ops.busy(simSettingsTarget.id, 'update')"
+          >
+            <option value="">跟随全局({{ captureQualityLabel(defaultResolution) }})</option>
+            <option value="720p">720P (1280)</option>
+            <option value="1080p">1080P (1920)</option>
+          </select>
+        </el-form-item>
+        <el-form-item>
+          <template #label>
+            <span>视频码率</span>
+            <HelpTip content="留空表示跟随全局；支持点预设或手动输入（如 2.5M、1500K，范围 500K～20M）。" />
+          </template>
+          <div class="preset-chip-row">
+            <button
+              type="button"
+              class="preset-chip"
+              :class="{ active: simCaptureDraft.bitrate.trim() === '' }"
+              :disabled="!canControl || ops.busy(simSettingsTarget.id, 'update')"
+              @click="simCaptureDraft.bitrate = ''"
+            >
+              跟随全局({{ defaultBitrate }})
+            </button>
+            <button
+              v-for="preset in bitratePresets"
+              :key="preset"
+              type="button"
+              class="preset-chip"
+              :class="{ active: normalizeBitrateText(simCaptureDraft.bitrate) === preset }"
+              :disabled="!canControl || ops.busy(simSettingsTarget.id, 'update')"
+              @click="simCaptureDraft.bitrate = preset"
+            >
+              {{ preset }}
+            </button>
+          </div>
+          <input
+            v-model="simCaptureDraft.bitrate"
+            type="text"
+            class="compact-input dialog-input"
+            aria-label="模拟器码率"
+            :placeholder="`留空跟随全局 (${defaultBitrate})，如 2.5M、1500K`"
+            :disabled="!canControl || ops.busy(simSettingsTarget.id, 'update')"
+          />
+        </el-form-item>
+        <el-form-item>
+          <template #label>
+            <span>帧率上限 (FPS)</span>
+            <HelpTip content="留空表示跟随全局；可点预设或手动输入 15～60 的整数。" />
+          </template>
+          <div class="preset-chip-row">
+            <button
+              type="button"
+              class="preset-chip"
+              :class="{ active: String(simCaptureDraft.fps ?? '').trim() === '' }"
+              :disabled="!canControl || ops.busy(simSettingsTarget.id, 'update')"
+              @click="simCaptureDraft.fps = ''"
+            >
+              跟随全局({{ defaultMaxFps }}fps)
+            </button>
+            <button
+              v-for="fps in fpsPresets"
+              :key="fps"
+              type="button"
+              class="preset-chip"
+              :class="{ active: String(simCaptureDraft.fps ?? '').trim() === String(fps) }"
+              :disabled="!canControl || ops.busy(simSettingsTarget.id, 'update')"
+              @click="simCaptureDraft.fps = String(fps)"
+            >
+              {{ fps }}fps
+            </button>
+          </div>
+          <input
+            v-model="simCaptureDraft.fps"
+            type="number"
+            min="15"
+            max="60"
+            step="1"
+            class="compact-input dialog-input"
+            aria-label="模拟器帧率上限"
+            :placeholder="`留空跟随全局 (${defaultMaxFps}fps)，范围 15～60`"
+            :disabled="!canControl || ops.busy(simSettingsTarget.id, 'update')"
+          />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button size="small" @click="simSettingsOpen = false">关闭</el-button>
+        <el-button
+          v-if="simSettingsTarget"
+          type="primary"
+          size="small"
+          :disabled="!canControl || ops.busy(simSettingsTarget.id, 'update')"
+          @click="saveTargetCaptureSettings(simSettingsTarget)"
+        >
+          保存录屏参数
+        </el-button>
+      </template>
+    </el-dialog>
     <el-dialog v-model="rebindDialog.open" title="切换绑定模拟器" width="440px" @close="closeRebindDialog">
       <p v-if="rebindDialog.target">
         主播「{{ name(rebindDialog.target) }}」当前正在实例 #{{ rebindDialog.target.active_job_vmindex ?? '?' }} 录制中，是否立即平滑停止当前任务并切换到实例 #{{ rebindDialog.nextVm }} 续录？
@@ -572,6 +881,80 @@ async function remove(t: Target) {
 }
 .wide-select {
   max-width: 150px;
+}
+.dialog-select {
+  width: 100%;
+  height: 30px;
+  padding: 0 8px;
+}
+.compact-input {
+  background: var(--el-bg-color);
+  color: var(--el-text-color-regular);
+  font: inherit;
+  border: 1px solid var(--el-border-color);
+  border-radius: 4px;
+  box-sizing: border-box;
+}
+.dialog-input {
+  width: 100%;
+  height: 30px;
+  padding: 0 8px;
+  margin-top: 6px;
+}
+.preset-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.preset-chip {
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--el-border-color);
+  background: var(--el-bg-color);
+  color: var(--el-text-color-regular);
+  font-size: 12px;
+  line-height: 20px;
+  cursor: pointer;
+}
+.preset-chip:hover:not(:disabled) {
+  border-color: var(--el-color-primary);
+  color: var(--el-color-primary);
+}
+.preset-chip.active {
+  border-color: var(--el-color-primary);
+  background: var(--el-color-primary-light-9);
+  color: var(--el-color-primary);
+  font-weight: 600;
+}
+.preset-chip:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.sim-summary {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.target-name-cell {
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.notice-tag-row {
+  margin-top: 3px;
+}
+.target-actions-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+}
+.target-actions-grid :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+.target-actions-grid :deep(.el-button--small) {
+  padding: 4px 8px;
 }
 .quality-toolbar-control {
   display: inline-flex;

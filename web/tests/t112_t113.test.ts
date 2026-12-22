@@ -175,7 +175,14 @@ describe('T113 无模拟器运行态前端提示与保护', () => {
     const warn = vi.spyOn(ElMessage, 'warning').mockImplementation(() => ({} as any))
     mocks.targets.mockResolvedValue({ items: [sampleTarget], total: 1, limit: 50, offset: 0, generated_at: 1000 })
     mocks.instances.mockResolvedValue({ items: [], total: 0, limit: 200, offset: 0, generated_at: 1000 })
-    mocks.captureQuality.mockResolvedValue({ default_quality: '720p', presets: {} })
+    mocks.captureQuality.mockResolvedValue({
+      default_resolution: '720p',
+      default_bitrate: '2M',
+      default_max_fps: 30,
+      resolution_presets: { '720p': 1280, '1080p': 1920 },
+      bitrate_presets: ['2M', '3M', '4M', '6M', '8M'],
+      fps_presets: [30, 60],
+    })
     const router = makeRouter()
     await router.push('/targets')
     await router.isReady()

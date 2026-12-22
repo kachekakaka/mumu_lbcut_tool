@@ -7,7 +7,13 @@ import time
 
 from src.companion.credentials import CredentialStore
 from src.companion.config import DEFAULT_ITEMS, load_companion_config
-from src.orchestrator.emulator_config import load_emulator_config, resolve_capture_preset
+from src.orchestrator.emulator_config import (
+    DEFAULT_CAPTURE_BITRATE,
+    DEFAULT_CAPTURE_FPS,
+    DEFAULT_CAPTURE_RESOLUTION,
+    load_emulator_config,
+    resolve_capture_settings,
+)
 from src.orchestrator.storage import ACTIVE, NEEDS_FIX, ControlError
 from src.orchestrator.reasons import reason_object
 from src.orchestrator import recording_archive, recording_review
@@ -115,12 +121,19 @@ def target_object(row, emulator_cfg=None, companion_cfg=None):
     for key in ("observed_at", "confirmed_at"):
         data[key] = data[key] or None
     if emulator_cfg is not None:
-        override = emulator_cfg.target_capture_quality.get(row["id"])
-        effective, _, _ = resolve_capture_preset(emulator_cfg, row["id"])
+        res_override = emulator_cfg.target_capture_resolution.get(row["id"])
+        br_override = emulator_cfg.target_capture_bitrate.get(row["id"])
+        fps_override = emulator_cfg.target_capture_fps.get(row["id"])
+        eff_res, _, eff_br, eff_fps = resolve_capture_settings(emulator_cfg, row["id"])
     else:
-        override, effective = None, "720p"
-    data["simulator_quality_override"] = override
-    data["effective_simulator_quality"] = effective
+        res_override, br_override, fps_override = None, None, None
+        eff_res, eff_br, eff_fps = DEFAULT_CAPTURE_RESOLUTION, DEFAULT_CAPTURE_BITRATE, DEFAULT_CAPTURE_FPS
+    data["simulator_resolution_override"] = res_override
+    data["effective_simulator_resolution"] = eff_res
+    data["simulator_bitrate_override"] = br_override
+    data["effective_simulator_bitrate"] = eff_br
+    data["simulator_fps_override"] = fps_override
+    data["effective_simulator_fps"] = eff_fps
     if companion_cfg is not None:
         c_override = companion_cfg.target_items.get(row["id"])
         c_effective = companion_cfg.resolve_items(row["id"])

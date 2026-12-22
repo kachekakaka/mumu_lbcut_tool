@@ -273,7 +273,7 @@ watch(segPage, () => void load())
         :page-size="SEG_SIZE"
         :total="segTotal"
         layout="prev, pager, next"
-        small
+        size="small"
       />
     </template>
     <el-skeleton v-else-if="!error" :rows="4" />

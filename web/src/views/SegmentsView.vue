@@ -17,8 +17,18 @@ import {
 import type { Arrangement, OriginVolumeTarget } from '../api/segmentUploads'
 import SegmentTable from '../components/SegmentTable.vue'
 import SegmentUploadDialog from '../components/SegmentUploadDialog.vue'
+import { useMobile } from '../mobile'
+
+interface ActivePlayback {
+  key: string
+  kind: 'simulator' | 'origin_stream'
+  title: string
+  subtitle: string
+  src: string
+}
 
 const route = useRoute()
+const mobile = useMobile()
 const activeTab = ref<'simulator' | 'origin'>(route.query.tab === 'origin' ? 'origin' : 'simulator')
 const tabTouched = ref(route.query.tab === 'origin')
 const filters = reactive({
@@ -147,7 +157,8 @@ const {
 } = usePager()
 const originGroups = ref<OriginVolumeGroup[]>([])
 const originUploads = ref<Record<string, Arrangement[]>>({})
-const originPlaying = ref<string>('')
+const activePlayback = ref<ActivePlayback | null>(null)
+const playbackError = ref('')
 const openingOriginKey = ref<string>('')
 const local = ref(onLocalConsole())
 const uploadDialog = ref<InstanceType<typeof SegmentUploadDialog>>()
@@ -212,12 +223,53 @@ function originMediaUrl(group: OriginVolumeGroup, row: OriginVolume): string {
   return `/api/uploads/origin-volumes/media/${encodeURIComponent(group.target_id)}/${encodeURIComponent(group.session_key)}/${row.volume_index}`
 }
 
+function segmentMediaUrl(row: Segment): string {
+  return `/api/uploads/segment-uploads/media/${encodeURIComponent(row.job_id)}/${row.segment_index}`
+}
+
 function canUploadOriginVolume(row: OriginVolume): boolean {
   return row.state === 'published' && row.sources_cleaned && !row.error_code
 }
 
-function toggleOriginPlay(key: string) {
-  originPlaying.value = originPlaying.value === key ? '' : key
+function closePlayback() {
+  activePlayback.value = null
+  playbackError.value = ''
+}
+
+function toggleOriginPlay(group: OriginVolumeGroup, row: OriginVolume) {
+  const key = originVolumeKey(originTargetOf(group, row))
+  if (activePlayback.value?.kind === 'origin_stream' && activePlayback.value.key === key) {
+    closePlayback()
+    return
+  }
+  playbackError.value = ''
+  const volLabel = `原始流-${String(row.volume_index).padStart(3, '0')}`
+  const anchor = group.nickname || group.target_raw || group.target_id
+  activePlayback.value = {
+    key,
+    kind: 'origin_stream',
+    title: `${anchor} · ${volLabel}`,
+    subtitle: `${row.file_name}${row.actual_label ? ` · ${row.actual_label}` : ''}`,
+    src: originMediaUrl(group, row),
+  }
+}
+
+function toggleSegmentPlay(group: SegmentGroup, row: Segment) {
+  const key = `${row.job_id}:${row.segment_index}`
+  if (activePlayback.value?.kind === 'simulator' && activePlayback.value.key === key) {
+    closePlayback()
+    return
+  }
+  playbackError.value = ''
+  const clipLabel = `切片 ${String(row.segment_index).padStart(3, '0')}`
+  const anchor = group.nickname || group.target_raw || group.target_id
+  activePlayback.value = {
+    key,
+    kind: 'simulator',
+    title: `${anchor} · ${clipLabel}`,
+    subtitle: `${fmtTime(row.started_at ?? row.created_at)} · ${fmtDuration(row.duration_sec)}`,
+    src: segmentMediaUrl(row),
+  }
 }
 
 async function loadUploads() {
@@ -298,7 +350,7 @@ watch(filters, () => {
 
 watch(activeTab, () => {
   tabTouched.value = true
-  originPlaying.value = ''
+  closePlayback()
   void refreshNow()
 })
 
@@ -364,140 +416,187 @@ onMounted(loadTargets)
       />
     </div>
     <el-alert v-if="!local" title="请在录制机打开 http://127.0.0.1:8000 安排上传" type="info" :closable="false" />
-    <template v-if="activeTab === 'simulator'">
-      <el-empty v-if="!groups.length" description="暂无匹配的切片" />
-      <section v-for="group in groups" :key="group.job_id" class="segment-group">
-        <div class="group-heading">
-          <button type="button" class="group-toggle" :aria-expanded="expanded(group)" @click="toggle(group)">
-            <span class="chevron" aria-hidden="true">›</span>
-            <strong>{{ group.nickname || group.target_raw || group.target_id }}</strong>
-            <el-tag :type="jobStatusType(group.status)" size="small">{{ jobStatusLabel(group.status) }}</el-tag>
-            <span>{{ groupCount(group) }} 个切片</span>
-            <span v-if="group.finished_count !== undefined && group.aborted_count !== undefined" class="muted">
-              （完成 {{ group.finished_count }} / 中止 {{ group.aborted_count }}）
-            </span>
-            <el-tag v-if="group.has_quality_flags" type="warning" size="small" effect="plain">有质量标记</el-tag>
-          </button>
-          <span class="group-time">任务开始 {{ fmtTime(group.started_at) }}</span>
-          <router-link :to="{ path: '/jobs', query: { job: group.job_id } }">任务 {{ shortId(group.job_id) }}</router-link>
-        </div>
-        <div v-if="expanded(group) && isGroupLoading(group.job_id) && !itemsOf(group).length" class="group-loading muted">
-          正在加载切片明细…
-        </div>
-        <SegmentTable v-else-if="expanded(group)" :items="itemsOf(group)" grouped :show-job="false"
-          :upload-enabled="local" :focus-job="focusJob" :focus-index="focusIndex">
-        <template #upload="{ row }">
-          <template v-if="uploads[segmentKey(row)]?.length">
-            <div v-for="record in uploads[segmentKey(row)]" :key="record.id">
-              <span>{{ arrangementStatus(record) }}</span>
-              <el-button link type="primary" size="small" @click="uploadDialog?.show(row, record)">{{ record.task_id ? '查看任务' : '查看原安排' }}</el-button>
+    <div class="segments-workspace" :class="{ 'has-player': Boolean(activePlayback && !mobile) }">
+      <div class="segments-main">
+        <template v-if="activeTab === 'simulator'">
+          <el-empty v-if="!groups.length" description="暂无匹配的切片" />
+          <section v-for="group in groups" :key="group.job_id" class="segment-group">
+            <div class="group-heading">
+              <button type="button" class="group-toggle" :aria-expanded="expanded(group)" @click="toggle(group)">
+                <span class="chevron" aria-hidden="true">›</span>
+                <strong>{{ group.nickname || group.target_raw || group.target_id }}</strong>
+                <el-tag :type="jobStatusType(group.status)" size="small">{{ jobStatusLabel(group.status) }}</el-tag>
+                <span>{{ groupCount(group) }} 个切片</span>
+                <span v-if="group.finished_count !== undefined && group.aborted_count !== undefined" class="muted">
+                  （完成 {{ group.finished_count }} / 中止 {{ group.aborted_count }}）
+                </span>
+                <el-tag v-if="group.has_quality_flags" type="warning" size="small" effect="plain">有质量标记</el-tag>
+              </button>
+              <span class="group-time">任务开始 {{ fmtTime(group.started_at) }}</span>
+              <router-link :to="{ path: '/jobs', query: { job: group.job_id } }">任务 {{ shortId(group.job_id) }}</router-link>
             </div>
-          </template>
-          <el-button v-else-if="row.status === 'finished' && row.started_at !== null && row.file_path" link type="primary" size="small" @click="uploadDialog?.show(row)">安排上传</el-button>
-          <span v-else>—</span>
+            <div v-if="expanded(group) && isGroupLoading(group.job_id) && !itemsOf(group).length" class="group-loading muted">
+              正在加载切片明细…
+            </div>
+            <SegmentTable
+              v-else-if="expanded(group)"
+              :items="itemsOf(group)"
+              grouped
+              :compact="Boolean(activePlayback && !mobile)"
+              :show-job="false"
+              :upload-enabled="local"
+              :playback-enabled="local"
+              :playing-key="activePlayback?.kind === 'simulator' ? activePlayback.key : ''"
+              :focus-job="focusJob"
+              :focus-index="focusIndex"
+              @play="toggleSegmentPlay(group, $event)"
+            >
+              <template #upload="{ row }">
+                <template v-if="uploads[segmentKey(row)]?.length">
+                  <div v-for="record in uploads[segmentKey(row)]" :key="record.id">
+                    <span>{{ arrangementStatus(record) }}</span>
+                    <el-button link type="primary" size="small" @click="uploadDialog?.show(row, record)">{{ record.task_id ? '查看任务' : '查看原安排' }}</el-button>
+                  </div>
+                </template>
+                <el-button v-else-if="row.status === 'finished' && row.started_at !== null && row.file_path" link type="primary" size="small" @click="uploadDialog?.show(row)">安排上传</el-button>
+                <span v-else>—</span>
+              </template>
+            </SegmentTable>
+          </section>
+          <el-pagination v-model:current-page="page" v-model:page-size="size" :total="total" :page-sizes="PAGE_SIZES" layout="slot, sizes, prev, pager, next" size="small">
+            <span>共 {{ total }} 个任务</span>
+          </el-pagination>
         </template>
-        </SegmentTable>
-      </section>
-      <el-pagination v-model:current-page="page" v-model:page-size="size" :total="total" :page-sizes="PAGE_SIZES" layout="slot, sizes, prev, pager, next" small>
-        <span>共 {{ total }} 个任务</span>
-      </el-pagination>
-    </template>
-    <template v-else>
-      <el-empty v-if="!originGroups.length" description="暂无匹配的原始流分卷" />
-      <section v-for="group in originGroups" :key="group.target_id + '|' + group.session_key" class="segment-group">
-        <div class="group-heading">
-          <strong>{{ group.nickname || group.target_raw || group.target_id }}</strong>
-          <el-tag :type="originStateType(group.session_state)" size="small">{{ originStateLabel(group.session_state) }}</el-tag>
-          <span>{{ group.volume_count }} 卷</span>
-          <span class="muted">（已发布 {{ group.published_count }} / 失败 {{ group.failed_count }}）</span>
-          <span v-if="group.actual_label || group.actual_resolution" class="muted">
-            {{ [group.actual_label, group.actual_resolution].filter(Boolean).join(' · ') }}
-          </span>
-          <span class="group-time">开录 {{ fmtTime(group.started_at) }}</span>
-          <router-link :to="{ path: '/jobs', query: { target_id: group.target_id, session_key: group.session_key } }">
-            场次详情
-          </router-link>
+        <template v-else>
+          <el-empty v-if="!originGroups.length" description="暂无匹配的原始流分卷" />
+          <section v-for="group in originGroups" :key="group.target_id + '|' + group.session_key" class="segment-group">
+            <div class="group-heading">
+              <strong>{{ group.nickname || group.target_raw || group.target_id }}</strong>
+              <el-tag :type="originStateType(group.session_state)" size="small">{{ originStateLabel(group.session_state) }}</el-tag>
+              <span>{{ group.volume_count }} 卷</span>
+              <span class="muted">（已发布 {{ group.published_count }} / 失败 {{ group.failed_count }}）</span>
+              <span v-if="group.actual_label || group.actual_resolution" class="muted">
+                {{ [group.actual_label, group.actual_resolution].filter(Boolean).join(' · ') }}
+              </span>
+              <span class="group-time">开录 {{ fmtTime(group.started_at) }}</span>
+              <router-link :to="{ path: '/jobs', query: { target_id: group.target_id, session_key: group.session_key } }">
+                场次详情
+              </router-link>
+            </div>
+            <el-table :data="group.volumes" size="small" stripe>
+              <el-table-column label="分卷" width="98">
+                <template #default="{ row }">原始流-{{ String(row.volume_index).padStart(3, '0') }}</template>
+              </el-table-column>
+              <el-table-column label="状态" min-width="92">
+                <template #default="{ row }">
+                  <el-tag :type="originVolumeStateType(row.state)" size="small">{{ originVolumeStateLabel(row.state) }}</el-tag>
+                  <el-tag v-if="row.cleanup_warning" type="warning" size="small" effect="plain" style="margin-left: 6px">清理告警</el-tag>
+                  <div v-if="row.error" class="warn-text">{{ reasonLabel(row.error) }}</div>
+                </template>
+              </el-table-column>
+              <el-table-column v-if="!(activePlayback && !mobile)" label="画质" width="76">
+                <template #default="{ row }">{{ row.actual_label || group.actual_label || '—' }}</template>
+              </el-table-column>
+              <el-table-column label="时长" width="72">
+                <template #default="{ row }">{{ fmtDuration(row.duration_sec) }}</template>
+              </el-table-column>
+              <el-table-column label="大小" width="84">
+                <template #default="{ row }">{{ row.size_bytes != null ? fmtSize(row.size_bytes / 1048576) : '—' }}</template>
+              </el-table-column>
+              <el-table-column v-if="!(activePlayback && !mobile)" label="音轨" width="66">
+                <template #default="{ row }">{{ row.has_audio === true ? '双轨' : row.has_audio === false ? '无音轨' : '—' }}</template>
+              </el-table-column>
+              <el-table-column v-if="!(activePlayback && !mobile)" label="发布时间" min-width="116">
+                <template #default="{ row }">{{ fmtTime(row.published_at) }}</template>
+              </el-table-column>
+              <el-table-column v-if="local" label="本地操作" width="118">
+                <template #default="{ row }">
+                  <template v-if="row.state === 'published'">
+                    <el-button
+                      link
+                      type="primary"
+                      size="small"
+                      :loading="openingOriginKey === originVolumeKey(originTargetOf(group, row))"
+                      @click="openOriginFolder(group, row)"
+                    >定位文件</el-button>
+                    <el-button
+                      link
+                      type="primary"
+                      size="small"
+                      @click="toggleOriginPlay(group, row)"
+                    >{{ activePlayback?.kind === 'origin_stream' && activePlayback.key === originVolumeKey(originTargetOf(group, row)) ? '关闭回看' : '回看' }}</el-button>
+                  </template>
+                  <span v-else>—</span>
+                </template>
+              </el-table-column>
+              <el-table-column v-if="local" label="B 站投稿" min-width="96">
+                <template #default="{ row }">
+                  <template v-if="originUploads[originVolumeKey(originTargetOf(group, row))]?.length">
+                    <div v-for="record in originUploads[originVolumeKey(originTargetOf(group, row))]" :key="record.id">
+                      <span>{{ arrangementStatus(record) }}</span>
+                      <el-button link type="primary" size="small" @click="uploadDialog?.show(originTargetOf(group, row), record)">
+                        {{ record.task_id ? '查看任务' : '查看原安排' }}
+                      </el-button>
+                    </div>
+                  </template>
+                  <el-button
+                    v-else-if="canUploadOriginVolume(row)"
+                    link
+                    type="primary"
+                    size="small"
+                    @click="uploadDialog?.show(originTargetOf(group, row))"
+                  >安排上传</el-button>
+                  <span v-else>—</span>
+                </template>
+              </el-table-column>
+            </el-table>
+          </section>
+          <el-pagination v-model:current-page="originPage" v-model:page-size="originSize" :total="originTotal" :page-sizes="PAGE_SIZES" layout="slot, sizes, prev, pager, next" size="small">
+            <span>共 {{ originTotal }} 场</span>
+          </el-pagination>
+        </template>
+      </div>
+
+      <aside v-if="activePlayback && !mobile" class="segments-player-aside" aria-label="侧边竖屏回看">
+        <div class="player-aside-header">
+          <div class="player-aside-titles">
+            <strong class="player-aside-title" :title="activePlayback.title">{{ activePlayback.title }}</strong>
+            <div class="muted player-aside-sub" :title="activePlayback.subtitle">{{ activePlayback.subtitle }}</div>
+          </div>
+          <el-button size="small" link aria-label="关闭回看" @click="closePlayback">关闭</el-button>
         </div>
-        <el-table :data="group.volumes" size="small" stripe>
-          <el-table-column label="分卷" width="120">
-            <template #default="{ row }">原始流-{{ String(row.volume_index).padStart(3, '0') }}</template>
-          </el-table-column>
-          <el-table-column label="状态" min-width="150">
-            <template #default="{ row }">
-              <el-tag :type="originVolumeStateType(row.state)" size="small">{{ originVolumeStateLabel(row.state) }}</el-tag>
-              <el-tag v-if="row.cleanup_warning" type="warning" size="small" effect="plain" style="margin-left: 6px">清理告警</el-tag>
-              <div v-if="row.error" class="warn-text">{{ reasonLabel(row.error) }}</div>
-            </template>
-          </el-table-column>
-          <el-table-column label="画质" width="90">
-            <template #default="{ row }">{{ row.actual_label || group.actual_label || '—' }}</template>
-          </el-table-column>
-          <el-table-column label="时长" width="90">
-            <template #default="{ row }">{{ fmtDuration(row.duration_sec) }}</template>
-          </el-table-column>
-          <el-table-column label="大小" width="100">
-            <template #default="{ row }">{{ row.size_bytes != null ? fmtSize(row.size_bytes / 1048576) : '—' }}</template>
-          </el-table-column>
-          <el-table-column label="音轨" width="76">
-            <template #default="{ row }">{{ row.has_audio === true ? '双轨' : row.has_audio === false ? '无音轨' : '—' }}</template>
-          </el-table-column>
-          <el-table-column label="发布时间" min-width="130">
-            <template #default="{ row }">{{ fmtTime(row.published_at) }}</template>
-          </el-table-column>
-          <el-table-column v-if="local" label="本地操作" min-width="140">
-            <template #default="{ row }">
-              <template v-if="row.state === 'published'">
-                <el-button
-                  link
-                  type="primary"
-                  size="small"
-                  :loading="openingOriginKey === originVolumeKey(originTargetOf(group, row))"
-                  @click="openOriginFolder(group, row)"
-                >定位文件</el-button>
-                <el-button
-                  link
-                  type="primary"
-                  size="small"
-                  @click="toggleOriginPlay(originVolumeKey(originTargetOf(group, row)))"
-                >{{ originPlaying === originVolumeKey(originTargetOf(group, row)) ? '关闭回看' : '回看' }}</el-button>
-              </template>
-              <span v-else>—</span>
-            </template>
-          </el-table-column>
-          <el-table-column v-if="local" label="B 站投稿" min-width="160">
-            <template #default="{ row }">
-              <template v-if="originUploads[originVolumeKey(originTargetOf(group, row))]?.length">
-                <div v-for="record in originUploads[originVolumeKey(originTargetOf(group, row))]" :key="record.id">
-                  <span>{{ arrangementStatus(record) }}</span>
-                  <el-button link type="primary" size="small" @click="uploadDialog?.show(originTargetOf(group, row), record)">
-                    {{ record.task_id ? '查看任务' : '查看原安排' }}
-                  </el-button>
-                </div>
-              </template>
-              <el-button
-                v-else-if="canUploadOriginVolume(row)"
-                link
-                type="primary"
-                size="small"
-                @click="uploadDialog?.show(originTargetOf(group, row))"
-              >安排上传</el-button>
-              <span v-else>—</span>
-            </template>
-          </el-table-column>
-        </el-table>
-        <div
-          v-for="row in group.volumes.filter(v => originPlaying === originVolumeKey(originTargetOf(group, v)))"
-          :key="'player-' + row.volume_index"
-          class="origin-player"
-        >
-          <div class="muted">正在回看：原始流-{{ String(row.volume_index).padStart(3, '0') }}（{{ row.file_name }}）</div>
-          <video controls preload="metadata" :src="originMediaUrl(group, row)" />
-        </div>
-      </section>
-      <el-pagination v-model:current-page="originPage" v-model:page-size="originSize" :total="originTotal" :page-sizes="PAGE_SIZES" layout="slot, sizes, prev, pager, next" small>
-        <span>共 {{ originTotal }} 场</span>
-      </el-pagination>
-    </template>
+        <el-alert v-if="playbackError" :title="playbackError" type="warning" :closable="false" style="margin-bottom: 8px" />
+        <video
+          :key="activePlayback.key"
+          controls
+          preload="metadata"
+          :src="activePlayback.src"
+          class="portrait-video"
+          @error="playbackError = '录像回放失败，文件可能尚未归档或已变化'"
+        />
+      </aside>
+    </div>
+
+    <el-dialog
+      v-if="mobile"
+      :model-value="Boolean(activePlayback)"
+      :title="activePlayback?.title || '回看'"
+      width="96vw"
+      @close="closePlayback"
+    >
+      <div v-if="activePlayback">
+        <div class="muted player-aside-sub" style="margin-bottom: 8px">{{ activePlayback.subtitle }}</div>
+        <el-alert v-if="playbackError" :title="playbackError" type="warning" :closable="false" style="margin-bottom: 8px" />
+        <video
+          :key="activePlayback.key"
+          controls
+          preload="metadata"
+          :src="activePlayback.src"
+          class="portrait-video"
+          @error="playbackError = '录像回放失败，文件可能尚未归档或已变化'"
+        />
+      </div>
+    </el-dialog>
     <SegmentUploadDialog v-if="local" ref="uploadDialog" @changed="onUploadChanged" />
   </div>
 </template>
@@ -530,6 +629,55 @@ onMounted(loadTargets)
 .group-toggle[aria-expanded="true"] .chevron { transform: rotate(90deg); }
 .group-time { color: var(--el-text-color-secondary); }
 .group-loading { padding: 12px 16px; }
-.origin-player { padding: 10px 12px 12px; border-top: 1px solid var(--el-border-color-lighter); }
-.origin-player video { display: block; width: 100%; max-height: 42vh; margin-top: 6px; background: #111; }
+.segments-workspace {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+}
+.segments-main {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.segments-player-aside {
+  flex: 0 0 clamp(300px, 35%, 460px);
+  position: sticky;
+  top: 12px;
+  padding: 10px 12px 12px;
+  background: var(--el-bg-color);
+  border: 1px solid var(--el-border-color-light);
+  border-radius: 6px;
+  box-shadow: var(--el-box-shadow-light);
+}
+.player-aside-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.player-aside-titles {
+  min-width: 0;
+  flex: 1;
+}
+.player-aside-title {
+  display: block;
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.player-aside-sub {
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.portrait-video {
+  display: block;
+  width: 100%;
+  max-height: calc(100vh - 180px);
+  background: #111;
+  border-radius: 6px;
+  object-fit: contain;
+}
 </style>

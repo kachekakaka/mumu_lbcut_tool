@@ -60,7 +60,8 @@ export interface Overview {
   alerts: Page<Alert>
 }
 
-export type CaptureQuality = '720p' | '1080p'
+export type CaptureResolution = '720p' | '1080p'
+export type CaptureQuality = CaptureResolution
 
 export interface IdleShutdownSettings {
   enabled: boolean
@@ -71,14 +72,25 @@ export interface IdleShutdownSettings {
   isolated_test_disabled: boolean
 }
 
-export interface CaptureQualityPreset {
-  max_size: number
-  bit_rate: string
+export interface CaptureQualitySettings {
+  default_resolution: CaptureResolution
+  default_bitrate: string
+  default_max_fps: number
+  resolution_presets: Record<CaptureResolution, number>
+  bitrate_presets: string[]
+  fps_presets: number[]
 }
 
-export interface CaptureQualitySettings {
-  default_quality: CaptureQuality
-  presets: Record<CaptureQuality, CaptureQualityPreset>
+export interface CaptureQualityUpdate {
+  default_resolution: CaptureResolution
+  default_bitrate: string
+  default_max_fps: number
+}
+
+export interface TargetCaptureOverridePatch {
+  simulator_resolution_override?: CaptureResolution | null
+  simulator_bitrate_override?: string | null
+  simulator_fps_override?: number | null
 }
 
 export interface Instance {
@@ -112,8 +124,12 @@ export interface Target {
   bound_vmindex?: number | null
   bound_instance_name?: string | null
   bound_instance_status?: string | null
-  simulator_quality_override?: CaptureQuality | null
-  effective_simulator_quality?: CaptureQuality
+  simulator_resolution_override?: CaptureResolution | null
+  effective_simulator_resolution?: CaptureResolution
+  simulator_bitrate_override?: string | null
+  effective_simulator_bitrate?: string
+  simulator_fps_override?: number | null
+  effective_simulator_fps?: number
   companion_enabled?: boolean
   companion_state?: string | null
   companion_items_override?: CompanionItems | null

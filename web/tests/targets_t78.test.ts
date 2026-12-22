@@ -142,6 +142,11 @@ describe('T78 主播页总开关、优先级、绑定实例与弹窗交互', () 
         makeInstance(2, '维护机', { enabled: false }),
       ],
     )
+    // T117：点击「模拟器」列中的「设置」打开小窗检查实例选项
+    const settingsBtn = view.findAll('button').find((b) => b.text().trim() === '设置')!
+    expect(settingsBtn).toBeDefined()
+    await settingsBtn.trigger('click')
+    await flushPromises()
     const boundSelect = view.get('select[aria-label="绑定模拟器"]')
     const labels = boundSelect.findAll('option').map((o) => o.text())
     expect(labels).toEqual(['自动分配', '主录机 (#1)', '维护机 (#2)（未启用）', '#9（未发现）'])
@@ -178,6 +183,11 @@ describe('T78 主播页总开关、优先级、绑定实例与弹窗交互', () 
       ],
       [makeInstance(1, '一号机'), makeInstance(2, '二号机')],
     )
+
+    // T117：先点行内「设置」打开模拟器设置弹窗
+    const settingsBtn = view.findAll('button').find((b) => b.text().trim() === '设置')!
+    await settingsBtn.trigger('click')
+    await flushPromises()
 
     const clickDialogButton = async (label: string) => {
       const btn = view.findAll('.el-dialog button').find((b) => b.text().trim() === label)

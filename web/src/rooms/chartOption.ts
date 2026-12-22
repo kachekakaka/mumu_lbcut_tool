@@ -117,12 +117,13 @@ function buildMarkAreas(
     if (endTs < firstStart || gap.started_at > lastEnd) continue
     const startIdx = clampBucketIndex(gap.started_at, buckets, bucketSec)
     const endIdx = clampBucketIndex(endTs, buckets, bucketSec)
+    const spanPx = ((endIdx - startIdx + 1) * Math.max(200, width - 100)) / buckets.length
     areas.push([
       {
         name: `缺口(${Math.round(gap.duration_sec)}s)`,
         xAxis: startIdx,
         itemStyle: { color: 'rgba(239, 68, 68, 0.16)' },
-        label: { show: true, position: 'insideBottom', color: '#dc2626', fontSize: 10 },
+        label: { show: spanPx >= 64, position: 'insideTop', color: '#dc2626', fontSize: 10 },
       },
       { xAxis: endIdx },
     ])
@@ -227,6 +228,16 @@ export function buildTrendChartOption(input: TrendChartInput): TrendChartOption 
         ]
         if (b.peak_room_members !== null) {
           lines.push(`<div style="color:#64748b">进场附带场观峰值：${fmtNumber(b.peak_room_members)}</div>`)
+        }
+        const bucketEnd = b.bucket_start + bucketSec
+        const hitGapSec = gaps.reduce((sum, gap) => {
+          if (gap.started_at === null) return sum
+          const gEnd = gap.ended_at ?? gap.started_at + bucketSec
+          if (gEnd <= b.bucket_start || gap.started_at >= bucketEnd) return sum
+          return sum + Math.max(0, Math.round(gap.duration_sec))
+        }, 0)
+        if (hitGapSec > 0) {
+          lines.push(`<div style="color:#dc2626">采集缺口：约 ${fmtNumber(hitGapSec)} 秒（该时段可能有漏收）</div>`)
         }
         lines.push('<div style="color:#3b82f6;font-size:11px;margin-top:4px">点击即可把左侧公屏定位到该时段</div>')
         return lines.join('')

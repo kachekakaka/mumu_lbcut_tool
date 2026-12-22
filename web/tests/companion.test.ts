@@ -89,13 +89,19 @@ describe('伴随采集本机设置与状态展示', () => {
       global: { plugins: [ElementPlus], stubs: { teleport: true } },
     })
     await flushPromises()
-    expect(wrapper.text()).toContain('采集测试号（UID 777001）')
+    const tabs = wrapper.findAll('[role="tab"]')
+    // T116：切到「周期与合场」验证合场提示，再切到「网页凭据」提交 Cookie
+    await tabs[2]!.trigger('click')
+    await flushPromises()
     expect(wrapper.text()).toContain('约 5 分钟')
+
+    await tabs[1]!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('采集测试号（UID 777001）')
 
     const textarea = wrapper.get('textarea')
     await textarea.setValue('sessionid=TOP_SECRET_COOKIE_XYZ')
-    const forms = wrapper.findAll('form')
-    await forms[0].trigger('submit')
+    await wrapper.get('form').trigger('submit')
     await flushPromises()
 
     expect(mockCompanionApi.saveCredential).toHaveBeenCalledWith({

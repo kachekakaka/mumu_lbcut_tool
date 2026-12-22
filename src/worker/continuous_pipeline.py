@@ -180,7 +180,7 @@ def _parse_fragment_rows(directory, complete):
 class ContinuousPipeline:
     """一代采集会话只有一个 scrcpy 和一个 segmenter；故障恢复才另起一代。"""
     def __init__(self, serial, output_dir, scrcpy_exe, adb_exe, segment_duration_sec,
-                 ffmpeg_exe, max_size=1280, bit_rate='4M', max_fps=None,
+                 ffmpeg_exe, max_size=1280, bit_rate='2M', max_fps=30,
                  start_index=1, producer_factory=None, total_duration_sec=0):
         self.serial, self.output_dir = serial, Path(output_dir).resolve()
         self.scrcpy_exe, self.adb_exe = Path(scrcpy_exe).resolve(), Path(adb_exe).resolve()

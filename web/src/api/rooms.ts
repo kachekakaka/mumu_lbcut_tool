@@ -49,6 +49,15 @@ export interface RoomSegmentSpan {
   duration_sec: number | null
 }
 
+export interface RoomOriginVolumeSpan {
+  media_source: 'origin_stream'
+  volume_index: number
+  file_name: string
+  started_at: number | null
+  ended_at: number | null
+  duration_sec: number | null
+}
+
 export interface RoomGapSpan {
   started_at: number | null
   ended_at: number | null
@@ -132,6 +141,7 @@ export interface RoomSummaryResponse {
   highlights?: RoomHighlight[]
   top_gifters?: TopGifter[]
   segments: RoomSegmentSpan[]
+  origin_volumes?: RoomOriginVolumeSpan[]
   gaps: RoomGapSpan[]
   generated_at: number
 }
@@ -141,6 +151,7 @@ export interface RoomUserInfo {
   hidden?: boolean | null
   rank_hidden?: boolean | null
   is_anonymous?: boolean | null
+  placeholder_privacy?: boolean | null
   id_placeholder?: boolean
   fans_club_level?: number | null
   pay_grade_level?: number | null
@@ -162,8 +173,10 @@ export interface GiftSummary {
 }
 
 export interface SegmentRef {
-  segment_kind: RoomSegmentSpan['segment_kind']
+  media_source?: 'simulator' | 'origin_stream'
+  segment_kind: RoomSegmentSpan['segment_kind'] | 'origin_stream'
   session_index: number | null
+  volume_index?: number | null
   file_name: string
   offset_sec: number
 }
@@ -193,6 +206,7 @@ export interface RoomMessagesResponse {
   offset: number
   collapse_gifts: boolean
   order: 'asc' | 'desc'
+  user_type_counts?: Record<CompanionEventType, number>
   generated_at: number
 }
 
@@ -244,8 +258,22 @@ export interface RankSnapshot {
   entries: RankEntry[]
 }
 
+export interface VisitorActivity {
+  gift_diamonds: number
+  gift_count: number
+  thousand_rank: number | null
+  thousand_milestone?: boolean
+  audience34_rank: number | null
+  chat_count: number
+  last_active_at: number | null
+  is_active: boolean
+}
+
+export type VisitorSortMode = 'weight' | 'recent' | 'default'
+
 export interface Visitor extends Partial<RoomUserInfo> {
   user_key: string | null
+  activity?: VisitorActivity
 }
 
 export interface RoomVisitorsResponse {
@@ -253,8 +281,20 @@ export interface RoomVisitorsResponse {
   available: boolean
   sealed: boolean
   total: number
+  room_total?: number
+  active_total?: number
+  sort?: VisitorSortMode
+  active_only?: boolean
   limit: number
   offset: number
+}
+
+export interface VisitorCardResponse {
+  user: Partial<RoomUserInfo> & { user_key?: string | null }
+  user_key: string
+  activity: VisitorActivity
+  in_visitor_archive: boolean
+  generated_at?: number
 }
 
 export interface MilestoneEntry extends Visitor {
@@ -332,8 +372,29 @@ export const roomsApi = {
     get<RoomSummaryResponse>(`/api/companion/rooms/${enc(targetId)}/${enc(roomId)}/summary`, { bucket_sec: bucketSec }),
   messages: (targetId: string, roomId: string, query?: Query) =>
     get<RoomMessagesResponse>(`/api/companion/rooms/${enc(targetId)}/${enc(roomId)}/messages`, query),
-  visitors: (targetId: string, roomId: string, offset: number, signal: AbortSignal) =>
-    get<RoomVisitorsResponse>(`/api/companion/rooms/${enc(targetId)}/${enc(roomId)}/visitors`, { limit: 50, offset }, signal),
+  visitors: (
+    targetId: string,
+    roomId: string,
+    offset: number,
+    signal: AbortSignal,
+    opts?: { sort?: VisitorSortMode; active_only?: boolean },
+  ) =>
+    get<RoomVisitorsResponse>(
+      `/api/companion/rooms/${enc(targetId)}/${enc(roomId)}/visitors`,
+      {
+        limit: 50,
+        offset,
+        sort: opts?.sort ?? 'weight',
+        active_only: opts?.active_only ? true : undefined,
+      },
+      signal,
+    ),
+  visitorCard: (targetId: string, roomId: string, userKey: string, signal?: AbortSignal) =>
+    get<VisitorCardResponse>(
+      `/api/companion/rooms/${enc(targetId)}/${enc(roomId)}/visitor-card`,
+      { user_key: userKey },
+      signal,
+    ),
   ranks: (targetId: string, roomId: string, source: RankSource, changeSeq?: number) =>
     get<RoomRanksResponse>(
       `/api/companion/rooms/${enc(targetId)}/${enc(roomId)}/ranks/${source}`,

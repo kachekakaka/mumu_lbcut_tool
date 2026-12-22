@@ -53,8 +53,12 @@ function makeTarget(extra: Partial<Target> = {}): Target {
     bound_vmindex: null,
     bound_instance_name: null,
     bound_instance_status: null,
-    simulator_quality_override: null,
-    effective_simulator_quality: '720p',
+    simulator_resolution_override: null,
+    effective_simulator_resolution: '720p',
+    simulator_bitrate_override: null,
+    effective_simulator_bitrate: '2M',
+    simulator_fps_override: null,
+    effective_simulator_fps: 30,
     companion_enabled: false,
     origin_stream_enabled: false,
     origin_stream_min_tier: 5,
@@ -191,20 +195,22 @@ describe('第二批（T98 闲时自动关机 / T102 录制清晰度）前端交�
       items: [], total: 0, limit: 200, offset: 0, generated_at: 100,
     })
     vi.spyOn(api, 'captureQuality').mockResolvedValue({
-      default_quality: '720p',
-      presets: {
-        '720p': { max_size: 1280, bit_rate: '4M' },
-        '1080p': { max_size: 1920, bit_rate: '8M' },
-      },
+      default_resolution: '720p',
+      default_bitrate: '2M',
+      default_max_fps: 30,
+      resolution_presets: { '720p': 1280, '1080p': 1920 },
+      bitrate_presets: ['2M', '3M', '4M', '6M', '8M'],
+      fps_presets: [30, 60],
     })
     const saveQualitySpy = vi.spyOn(api, 'saveCaptureQuality').mockResolvedValue({
-      default_quality: '1080p',
-      presets: {
-        '720p': { max_size: 1280, bit_rate: '4M' },
-        '1080p': { max_size: 1920, bit_rate: '8M' },
-      },
+      default_resolution: '1080p',
+      default_bitrate: '2500K',
+      default_max_fps: 45,
+      resolution_presets: { '720p': 1280, '1080p': 1920 },
+      bitrate_presets: ['2M', '3M', '4M', '6M', '8M'],
+      fps_presets: [30, 60],
     })
-    const setTargetQualitySpy = vi.spyOn(api, 'setSimulatorQuality').mockResolvedValue({
+    const setTargetCaptureSpy = vi.spyOn(api, 'setSimulatorCaptureSettings').mockResolvedValue({
       command_id: 'cmd-q1',
       status: 'succeeded',
     })
@@ -214,8 +220,25 @@ describe('第二批（T98 闲时自动关机 / T102 录制清晰度）前端交�
     })
     vi.spyOn(api, 'targets').mockResolvedValue({
       items: [
-        makeTarget({ id: 't1', simulator_quality_override: null, effective_simulator_quality: '720p' }),
-        makeTarget({ id: 't2', nickname: '主播乙', simulator_quality_override: '1080p', effective_simulator_quality: '1080p' }),
+        makeTarget({
+          id: 't1',
+          simulator_resolution_override: null,
+          effective_simulator_resolution: '720p',
+          simulator_bitrate_override: null,
+          effective_simulator_bitrate: '2M',
+          simulator_fps_override: null,
+          effective_simulator_fps: 30,
+        }),
+        makeTarget({
+          id: 't2',
+          nickname: '主播乙',
+          simulator_resolution_override: '1080p',
+          effective_simulator_resolution: '1080p',
+          simulator_bitrate_override: '6M',
+          effective_simulator_bitrate: '6M',
+          simulator_fps_override: 60,
+          effective_simulator_fps: 60,
+        }),
       ],
       total: 2,
       limit: 50,
@@ -233,22 +256,61 @@ describe('第二批（T98 闲时自动关机 / T102 录制清晰度）前端交�
     const view = mount(TargetsView, { global: { plugins: [ElementPlus, router] } })
     await flushPromises()
 
-    // 1. 切换全局默认清晰度到 1080p
-    const globalSelect = view.find('select[aria-label="全局默认清晰度"]')
-    expect(globalSelect.exists()).toBe(true)
-    await globalSelect.setValue('1080p')
+    // 1. T127：打开工具栏「默认录屏」弹窗，设置 1080p + 自定义码率 2.5M(->2500K) + 自定义帧率 45fps
+    const globalBtn = view.get('button[aria-label="全局默认录屏参数"]')
+    expect(globalBtn.text()).toContain('720P · 2M · 30fps')
+    await globalBtn.trigger('click')
     await flushPromises()
-    expect(saveQualitySpy).toHaveBeenCalledWith('1080p')
+    await view.get('select[aria-label="全局默认分辨率"]').setValue('1080p')
+    await view.get('input[aria-label="全局默认码率"]').setValue('2.5M')
+    await view.get('input[aria-label="全局默认帧率上限"]').setValue('45')
+    const saveGlobalBtn = view.findAll('button').find((b) => b.text().trim() === '保存默认参数')!
+    await saveGlobalBtn.trigger('click')
+    await flushPromises()
+    expect(saveQualitySpy).toHaveBeenCalledWith({
+      default_resolution: '1080p',
+      default_bitrate: '2500K',
+      default_max_fps: 45,
+    })
 
-    // 2. 单主播 t1 设置为 1080p，单主播 t2 恢复跟随全局 (null)
-    const rowSelects = view.findAll('select[aria-label="模拟器清晰度"]')
-    expect(rowSelects).toHaveLength(2)
-    await rowSelects[0].setValue('1080p')
-    await flushPromises()
-    expect(setTargetQualitySpy).toHaveBeenCalledWith('t1', '1080p', expect.any(String))
+    // 2. T117 + T127：依次打开 t1 和 t2 的模拟器设置弹窗，t1 独立覆盖，t2 全部恢复跟随全局 (null)
+    const settingBtns = view.findAll('button').filter((b) => b.text().trim() === '设置')
+    expect(settingBtns).toHaveLength(2)
 
-    await rowSelects[1].setValue('')
+    await settingBtns[0]!.trigger('click')
     await flushPromises()
-    expect(setTargetQualitySpy).toHaveBeenCalledWith('t2', null, expect.any(String))
+    await view.get('select[aria-label="模拟器分辨率"]').setValue('1080p')
+    await view.get('input[aria-label="模拟器码率"]').setValue('1.5M')
+    await view.get('input[aria-label="模拟器帧率上限"]').setValue('24')
+    const saveTargetBtn = view.findAll('button').find((b) => b.text().trim() === '保存录屏参数')!
+    await saveTargetBtn.trigger('click')
+    await flushPromises()
+    expect(setTargetCaptureSpy).toHaveBeenCalledWith(
+      't1',
+      {
+        simulator_resolution_override: '1080p',
+        simulator_bitrate_override: '1500K',
+        simulator_fps_override: 24,
+      },
+      expect.any(String),
+    )
+
+    await settingBtns[1]!.trigger('click')
+    await flushPromises()
+    await view.get('select[aria-label="模拟器分辨率"]').setValue('')
+    await view.get('input[aria-label="模拟器码率"]').setValue('')
+    await view.get('input[aria-label="模拟器帧率上限"]').setValue('')
+    const saveTargetBtn2 = view.findAll('button').find((b) => b.text().trim() === '保存录屏参数')!
+    await saveTargetBtn2.trigger('click')
+    await flushPromises()
+    expect(setTargetCaptureSpy).toHaveBeenCalledWith(
+      't2',
+      {
+        simulator_resolution_override: null,
+        simulator_bitrate_override: null,
+        simulator_fps_override: null,
+      },
+      expect.any(String),
+    )
   })
 })

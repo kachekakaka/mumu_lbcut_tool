@@ -40,11 +40,12 @@ def session_name(db, session):
 def frozen_session(db, session, binding, clips, evidence):
     name, source = session_name(db,session)
     started = datetime.fromtimestamp(session["started_at"], tz=BEIJING).strftime("%Y-%m-%d %H:%M")
-    title = "｜".join(filter(None, (name, session["title"], started, "直播回放")))
+    room_title = (session["title"] or "").strip()
+    title = "｜".join(filter(None, (name, room_title, started, "直播回放")))
     return {
         "recording_root":session["recording_root"], "asset_root":session["recording_directory"],
         "clips":clips, "evidence":evidence, "account":binding["account"], "nickname_source":source,
-        "parameters": dict(title=title,description="",tags=["直播回放", name],category_id=binding["category_id"],
+        "parameters": dict(title=title,description=room_title,tags=["直播回放", name],category_id=binding["category_id"],
                            copyright=2,source="转载",publish_mode="self_only"),
     }
 

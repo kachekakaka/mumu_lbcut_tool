@@ -24,11 +24,13 @@ from . import baidu_ledger, session_ledger
 from . import recording_archive
 from . import recording_tail, quality_decisions
 from .emulator_config import (
-    CAPTURE_QUALITY_PRESETS,
+    _UNSET,
     load_emulator_config,
-    prune_target_capture_quality,
-    resolve_capture_preset,
-    set_target_capture_quality,
+    normalize_capture_bitrate,
+    prune_target_capture_settings,
+    set_target_capture_settings,
+    validate_capture_fps,
+    validate_capture_resolution,
 )
 
 
@@ -1595,10 +1597,27 @@ class Store:
                 bound_vm = payload["bound_vmindex"]
                 if bound_vm is not None and (type(bound_vm) is not int or bound_vm < 0):
                     raise ControlError("invalid_parameters", "绑定实例编号必须为非负整数或空", 422)
-            if "simulator_quality_override" in payload:
-                quality_val = payload["simulator_quality_override"]
-                if quality_val is not None and (not isinstance(quality_val, str) or quality_val not in CAPTURE_QUALITY_PRESETS):
-                    raise ControlError("invalid_parameters", "清晰度覆盖仅支持 720p、1080p 或空（跟随全局）", 422)
+            has_res_override = "simulator_resolution_override" in payload
+            has_br_override = "simulator_bitrate_override" in payload
+            has_fps_override = "simulator_fps_override" in payload
+            validated_res_override = _UNSET
+            validated_br_override = _UNSET
+            validated_fps_override = _UNSET
+            if has_res_override:
+                try:
+                    validated_res_override = validate_capture_resolution(payload["simulator_resolution_override"], allow_none=True)
+                except ValueError as exc:
+                    raise ControlError("invalid_parameters", str(exc), 422) from None
+            if has_br_override:
+                try:
+                    validated_br_override = normalize_capture_bitrate(payload["simulator_bitrate_override"], allow_none=True)
+                except ValueError as exc:
+                    raise ControlError("invalid_parameters", str(exc), 422) from None
+            if has_fps_override:
+                try:
+                    validated_fps_override = validate_capture_fps(payload["simulator_fps_override"], allow_none=True)
+                except ValueError as exc:
+                    raise ControlError("invalid_parameters", str(exc), 422) from None
             validated_comp_items: CompanionItems | None = None
             has_comp_items_override = "companion_items_override" in payload
             if has_comp_items_override:
@@ -1659,23 +1678,34 @@ class Store:
                         AND phase='recording' AND companion=0""", (subject, subject))
                     self._accept_recording(db, subject, now)
                 db.execute("UPDATE targets SET updated_at=? WHERE id=?", (now, subject))
-            quality_extra: dict[str, str | None] = {}
-            if "simulator_quality_override" in payload:
-                next_override = payload["simulator_quality_override"]
+            quality_extra: dict[str, str | int | None] = {}
+            if has_res_override or has_br_override or has_fps_override:
                 db.execute("UPDATE targets SET updated_at=? WHERE id=?", (now, subject))
                 emu_cfg = load_emulator_config(self.path.parent)
-                effective_quality = next_override or emu_cfg.default_capture_quality
+                next_res = emu_cfg.target_capture_resolution.get(subject) if validated_res_override is _UNSET else validated_res_override
+                next_br = emu_cfg.target_capture_bitrate.get(subject) if validated_br_override is _UNSET else validated_br_override
+                next_fps = emu_cfg.target_capture_fps.get(subject) if validated_fps_override is _UNSET else validated_fps_override
                 quality_extra = {
-                    "simulator_quality_override": next_override,
-                    "effective_simulator_quality": effective_quality,
+                    "simulator_resolution_override": next_res,
+                    "effective_simulator_resolution": next_res or emu_cfg.default_capture_resolution,
+                    "simulator_bitrate_override": next_br,
+                    "effective_simulator_bitrate": next_br or emu_cfg.default_capture_bitrate,
+                    "simulator_fps_override": next_fps,
+                    "effective_simulator_fps": next_fps if next_fps is not None else emu_cfg.default_capture_fps,
                 }
                 data_dir = self.path.parent
-                def _persist_target_quality(d=data_dir, tid=subject, q=next_override):
+                def _persist_target_capture(
+                    d=data_dir,
+                    tid=subject,
+                    r=validated_res_override,
+                    b=validated_br_override,
+                    f=validated_fps_override,
+                ):
                     try:
-                        set_target_capture_quality(d, tid, q)
+                        set_target_capture_settings(d, tid, resolution=r, bitrate=b, max_fps=f)
                     except OSError as exc:
-                        logger.warning("保存主播 %s 录制清晰度配置失败: %s", tid, exc)
-                self._after_commit(_persist_target_quality)
+                        logger.warning("保存主播 %s 录制参数配置失败: %s", tid, exc)
+                self._after_commit(_persist_target_capture)
             companion_items_extra: dict[str, object] = {}
             if has_comp_items_override:
                 db.execute("UPDATE targets SET updated_at=? WHERE id=?", (now, subject))
@@ -1721,9 +1751,9 @@ class Store:
             data_dir = self.path.parent
             def _prune_target_overrides(d=data_dir, tid=subject):
                 try:
-                    prune_target_capture_quality(d, tid)
+                    prune_target_capture_settings(d, tid)
                 except OSError as exc:
-                    logger.warning("清理已删除主播 %s 清晰度覆盖项失败: %s", tid, exc)
+                    logger.warning("清理已删除主播 %s 录制参数覆盖项失败: %s", tid, exc)
                 try:
                     prune_target_companion_items(d, tid)
                 except OSError as exc:

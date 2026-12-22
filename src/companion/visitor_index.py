@@ -74,6 +74,9 @@ CREATE TABLE IF NOT EXISTS session_appearance (
     hidden INTEGER,
     mystery_man INTEGER,
     id_placeholder INTEGER,
+    rank_hidden INTEGER,
+    is_anonymous INTEGER,
+    placeholder_privacy INTEGER,
     fans_club_level INTEGER,
     pay_grade_level INTEGER,
     conflict INTEGER NOT NULL DEFAULT 0,
@@ -132,6 +135,10 @@ def connect_year(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("PRAGMA synchronous=NORMAL")
             db.executescript(_SCHEMA)
+            existing_cols = {r["name"] for r in db.execute("PRAGMA table_info(session_appearance)")}
+            for col in ("rank_hidden", "is_anonymous", "placeholder_privacy"):
+                if col not in existing_cols:
+                    db.execute(f"ALTER TABLE session_appearance ADD COLUMN {col} INTEGER")
     except BaseException:
         db.close()
         raise
@@ -401,6 +408,7 @@ def ingest_session(
                         "mystery_man": item.get("mystery_man"),
                         "is_anonymous": item.get("is_anonymous"),
                         "id_placeholder": item.get("id_placeholder"),
+                        "placeholder_privacy": item.get("placeholder_privacy"),
                         "uid": item.get("uid"),
                         "sec_uid": item.get("sec_uid"),
                     }) if isinstance(raw_nick, str) else None
@@ -408,6 +416,11 @@ def ingest_session(
                     hidden = None if hidden_raw is None else (1 if hidden_raw else 0)
                     mystery_man = item.get("mystery_man") if type(item.get("mystery_man")) is int else None
                     id_placeholder = 1 if item.get("id_placeholder") else None
+                    rank_hidden_raw = item.get("rank_hidden")
+                    rank_hidden = None if rank_hidden_raw is None else (1 if rank_hidden_raw else 0)
+                    is_anon_raw = item.get("is_anonymous")
+                    is_anonymous = None if is_anon_raw is None else (1 if is_anon_raw else 0)
+                    placeholder_privacy = 1 if item.get("placeholder_privacy") else None
                     fans_level = _positive(item.get("fans_club_level"))
                     pay_level = _positive(item.get("pay_grade_level"))
                     conflict = 1 if item.get("conflict") else 0
@@ -435,11 +448,13 @@ def ingest_session(
                         """INSERT INTO session_appearance(
                                target_id, room_id, person_id, uid, sec_uid, webcast_uid,
                                display_name, nickname, hidden, mystery_man, id_placeholder,
+                               rank_hidden, is_anonymous, placeholder_privacy,
                                fans_club_level, pay_grade_level, conflict, wconflict, started_at
-                           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (
                             target_id, room_id, person_id, uid, sec_uid, webcast_uid,
                             display_name, nickname, hidden, mystery_man, id_placeholder,
+                            rank_hidden, is_anonymous, placeholder_privacy,
                             fans_level, pay_level, conflict, wconflict, started_at,
                         ),
                     )

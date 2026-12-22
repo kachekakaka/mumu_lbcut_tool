@@ -96,11 +96,26 @@ class SegmentUploads:
     def clip(self, job, index):
         return self.current_clip(job, index)[1]
 
+    def playable_segment_path(self, job, index) -> Path:
+        """核验模拟器切片已归档或已保留待核对且文件印记一致，用于本机只读侧栏回看。"""
+        from . import segment_checks, session_upload_api
+        with self.store.ledger.read_snapshot() as db:
+            row = segment_checks.get(db, (job, index))
+        if not row:
+            raise BridgeError("segment_not_found", "找不到对应的模拟器切片", 404)
+        try:
+            path = session_upload_api.review_file(row)
+        except (OSError, ValueError, RuntimeError):
+            path = None
+        if not path:
+            raise BridgeError("segment_changed", "切片尚未完成归档或文件已变化，不能打开", 409)
+        return path
+
     def current_origin_volume(self, target_id, session_key, volume_index):
         with self.store.ledger.read_snapshot() as db:
             row = db.execute("""SELECT v.*, s.directory, s.room_id AS s_room, s.anchor_uid AS s_uid,
                 s.recording_root AS s_root, s.actual_resolution,
-                r.recording_root AS session_root, r.recording_directory,
+                r.recording_root AS session_root, r.recording_directory, r.title AS room_title,
                 t.nickname, t.raw AS target_raw
                 FROM origin_stream_volumes v
                 JOIN origin_stream_sessions s ON s.target_id=v.target_id AND s.session_key=v.session_key
@@ -222,20 +237,38 @@ class SegmentUploads:
             )]
             self.check_revision_source(original, saved, clip)
         filename = Path(clip["file"]["path"]).name
+        room_title = ""
+        if not saved:
+            def _load_clip_defaults():
+                with self.store.ledger.read_snapshot() as db:
+                    rs = db.execute(
+                        """SELECT rs.title FROM jobs j
+                           JOIN recording_sessions rs
+                             ON rs.target_id=j.target_id
+                            AND (rs.session_key=j.session_key OR (j.room_id IS NOT NULL AND rs.room_id=j.room_id))
+                           WHERE j.id=?
+                           ORDER BY CASE WHEN rs.session_key=j.session_key THEN 0 ELSE 1 END, rs.started_at DESC
+                           LIMIT 1""",
+                        (job,),
+                    ).fetchone()
+                    st = db.execute(
+                        "SELECT binding FROM posting_settings WHERE target_id=?", (row["target_id"],)
+                    ).fetchone()
+                return (rs["title"] if rs and rs["title"] else ""), (st["binding"] if st and st["binding"] else None)
+            room_title, binding_raw = await asyncio.to_thread(_load_clip_defaults)
+        else:
+            binding_raw = None
         defaults = saved["parameters"] if saved else {
-            "title": Path(filename).stem, "description": "", "tags": ["直播回放"],
+            "title": Path(filename).stem, "description": room_title.strip(), "tags": ["直播回放"],
             "source": "转载", "copyright": 2, "publish_mode": "self_only",
         }
         account_id = original["account_id"] if original else None
-        if not original:
-            setting = await asyncio.to_thread(self.store.ledger.row,
-                "SELECT binding FROM posting_settings WHERE target_id=?", (row["target_id"],))
-            if setting and setting["binding"]:
-                saved = json.loads(setting["binding"])
-                defaults["category_id"] = saved["category_id"]
-                if saved["deployment"] == deployment and any(a["id"] == saved["account"]["id"]
-                    and a["remote_user_id"] == saved["account"]["remote_user_id"] for a in accounts):
-                    account_id = saved["account"]["id"]
+        if not original and binding_raw:
+            saved_binding = json.loads(binding_raw)
+            defaults["category_id"] = saved_binding["category_id"]
+            if saved_binding["deployment"] == deployment and any(a["id"] == saved_binding["account"]["id"]
+                and a["remote_user_id"] == saved_binding["account"]["remote_user_id"] for a in accounts):
+                account_id = saved_binding["account"]["id"]
         return {"deployment": deployment, "accounts": accounts, "filename": filename,
                 "duration_sec": row["duration_sec"], "quality_flags": clip["quality_flags"],
                 "saved_offline_tail": row["saved_offline_tail"],
@@ -278,9 +311,10 @@ class SegmentUploads:
             self.check_revision_source(original, saved, clip)
         filename = f"原始流-{int(volume_index):03d}.mp4"
         anchor = (row.get("nickname") or "").strip() or row.get("anchor_uid") or ""
+        room_title = (row.get("room_title") or "").strip()
         default_title = f"{anchor}｜原始流-{int(volume_index):03d}" if anchor else f"原始流-{int(volume_index):03d}"
         defaults = saved["parameters"] if saved else {
-            "title": default_title, "description": "", "tags": [t for t in ("直播回放", anchor) if t],
+            "title": default_title, "description": room_title, "tags": [t for t in ("直播回放", anchor) if t],
             "source": "转载", "copyright": 2, "publish_mode": "self_only",
         }
         account_id = original["account_id"] if original else None

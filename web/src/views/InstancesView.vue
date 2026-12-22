@@ -168,7 +168,7 @@ function toggleLoggedIn(row: Instance) {
         <template #default="{ row }">{{ fmtTime(row.updated_at) }}</template>
       </el-table-column>
     </el-table>
-    <el-pagination v-model:current-page="page" v-model:page-size="size" :total="total" :page-sizes="PAGE_SIZES" layout="total, sizes, prev, pager, next" small />
+    <el-pagination v-model:current-page="page" v-model:page-size="size" :total="total" :page-sizes="PAGE_SIZES" layout="total, sizes, prev, pager, next" size="small" />
     <IdleShutdownSettingsDialog
       v-model="idleDialogOpen"
       :initial="idlePolicy"

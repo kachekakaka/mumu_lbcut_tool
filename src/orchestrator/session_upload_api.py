@@ -67,7 +67,8 @@ class Choice(DTO):
 
 
 def review_file(row):
-    if not row["recording_directory"] or not row["archive_path"] or not row["archive_identity"]:
+    if (not row["recording_root"] or not row["recording_directory"] or not row["archive_path"]
+            or not row["archive_identity"] or row["session_index"] is None):
         return None
     root = FilePath(row["recording_root"])
     folder = FilePath(row["recording_directory"])

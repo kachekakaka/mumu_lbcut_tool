@@ -170,7 +170,7 @@ function open(a: Alert) {
       :total="total"
       :page-sizes="PAGE_SIZES"
       layout="total, sizes, prev, pager, next"
-      small
+      size="small"
     />
     <CompanionSettingsDialog v-model="companionSettingsOpen" />
   </div>

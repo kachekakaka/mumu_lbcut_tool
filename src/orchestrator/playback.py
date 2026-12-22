@@ -160,3 +160,109 @@ def room_segments(db, target_id, room_id, anchor_uid):
             started_at=start, ended_at=start + duration if start is not None else None,
             duration_sec=duration, position_unavailable_reason=reason))
     return segments
+
+
+def _origin_volume_spans(parts, duration_sec):
+    """按原始流源段起止时间构造卷内分段映射 (wall_start, wall_end, media_offset)，保留重连空档不平推。"""
+    valid = []
+    for p in parts:
+        st = finite_time(p["started_at"])
+        en = finite_time(p["ended_at"])
+        if st is None or st <= 0:
+            continue
+        valid.append((st, en))
+    if not valid or not duration_sec or duration_sec <= 0:
+        return []
+    if len(valid) == 1:
+        st = valid[0][0]
+        return [(st, st + duration_sec, 0.0)]
+    spans = []
+    offset = 0.0
+    for idx, (st, en) in enumerate(valid):
+        remaining = duration_sec - offset
+        if remaining <= 0:
+            break
+        if en is not None and en > st:
+            seg_dur = min(en - st, remaining)
+        elif idx == len(valid) - 1:
+            seg_dur = remaining
+        else:
+            # 非末段缺少有效结束时间无法可靠累计后续偏移，保守返回不可定位，避免误标时刻。
+            return []
+        if seg_dur <= 0:
+            continue
+        spans.append((st, st + seg_dur, offset))
+        offset += seg_dur
+    return spans
+
+
+def room_origin_volumes(db, target_id, room_id, anchor_uid):
+    """只读投影本场已发布原始流分卷的可定位时间区间（不启动媒体工具，按源段分段防重连偏移）。"""
+    rows = list(db.execute(
+        """SELECT target_id, session_key, volume_index, recording_root, anchor_uid, room_id,
+                  file_name, file_path, file_identity, duration_sec, has_audio, actual_label
+           FROM origin_stream_volumes
+           WHERE target_id=? AND room_id=? AND state='published'
+             AND (? IS NULL OR anchor_uid=?)
+           ORDER BY volume_index, rowid""",
+        (target_id, room_id, anchor_uid, anchor_uid),
+    ))
+    if not rows:
+        return []
+    session_keys = sorted({r["session_key"] for r in rows})
+    placeholders = ",".join("?" for _ in session_keys)
+    part_rows = list(db.execute(
+        f"""SELECT session_key, volume_index, run_seq, part_seq, started_at, ended_at
+            FROM origin_stream_segments
+            WHERE target_id=? AND session_key IN ({placeholders}) AND volume_index IS NOT NULL
+            ORDER BY volume_index, run_seq, part_seq""",
+        (target_id, *session_keys),
+    ))
+    parts_by_vol = {}
+    for p in part_rows:
+        parts_by_vol.setdefault((p["session_key"], int(p["volume_index"])), []).append(p)
+
+    volumes = []
+    for row in rows:
+        vol_idx = int(row["volume_index"])
+        label_name = f"原始流-{vol_idx:03d}.mp4"
+        duration = finite_time(row["duration_sec"])
+        reason = None
+        path = Path(row["file_path"]) if row["file_path"] else None
+        root = Path(row["recording_root"]) if row["recording_root"] else None
+        if not path or not root or not root.is_absolute() or not path.is_relative_to(root):
+            reason = "录像目录未核实"
+        elif not path.is_file():
+            reason = "文件缺失"
+        else:
+            try:
+                expected_ident = json.loads(row["file_identity"] or "null")
+                if not recording_archive.stable(path) or recording_archive.identity(path) != expected_ident:
+                    reason = "文件已变化"
+            except (OSError, ValueError, TypeError):
+                reason = "文件或归档证据异常"
+        spans = []
+        if reason is None:
+            if not duration or duration <= 0:
+                reason = "可播时长无效"
+            else:
+                spans = _origin_volume_spans(parts_by_vol.get((row["session_key"], vol_idx), ()), duration)
+                if not spans:
+                    reason = "缺少源段起点"
+        started_at = spans[0][0] if spans else None
+        ended_at = spans[-1][1] if spans else None
+        notes = [n for n in (row["actual_label"], "双轨" if row["has_audio"] else "无音轨") if n]
+        volumes.append(dict(
+            media_source="origin_stream",
+            volume_index=vol_idx,
+            session_index=vol_idx,
+            segment_kind="origin_stream",
+            file_name=label_name,
+            notes=notes,
+            started_at=started_at,
+            ended_at=ended_at,
+            duration_sec=duration,
+            spans=spans,
+            position_unavailable_reason=reason,
+        ))
+    return volumes

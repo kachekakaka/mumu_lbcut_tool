@@ -2,7 +2,7 @@ import { request, type Query } from './client'
 import type { CompanionItems } from './companion'
 import type { DiagnosticState } from './types'
 import { newRequestId } from '../ids'
-import type { CaptureQuality, CaptureQualitySettings, Command, IdleShutdownSettings, Instance, Job, JobDetail, JobLog, OpenFolderResponse, OpenOriginFolderResponse, OriginVolumeGroup, Overview, Page, Receipt, Segment, SegmentGroup, SessionTask, SessionTaskDetail, SystemInfo, Target } from './types'
+import type { CaptureQualitySettings, CaptureQualityUpdate, Command, IdleShutdownSettings, Instance, Job, JobDetail, JobLog, OpenFolderResponse, OpenOriginFolderResponse, OriginVolumeGroup, Overview, Page, Receipt, Segment, SegmentGroup, SessionTask, SessionTaskDetail, SystemInfo, Target, TargetCaptureOverridePatch } from './types'
 
 const get = <T>(path: string, query?: Query) => request<T>('GET', path, { query }).then((r) => r.data)
 const id = (value: string) => encodeURIComponent(value)
@@ -19,9 +19,9 @@ export const api = {
   saveIdleShutdown: (body: { enabled: boolean; start_hour: number; end_hour: number; idle_minutes: number }) =>
     request<IdleShutdownSettings>('PUT', '/api/local/instances/idle-shutdown', { body }).then((r) => r.data),
   captureQuality: () => get<CaptureQualitySettings>('/api/simulator/capture-quality'),
-  saveCaptureQuality: (defaultQuality: CaptureQuality) =>
+  saveCaptureQuality: (body: CaptureQualityUpdate) =>
     request<CaptureQualitySettings>('PUT', '/api/simulator/capture-quality', {
-      body: { default_quality: defaultQuality },
+      body,
     }).then((r) => r.data),
   targets: (q: Query) => get<Page<Target>>('/api/targets', q),
   setOrigin: (targetId: string, body: { enabled: boolean; min_tier: number; max_tier: number }) =>
@@ -64,8 +64,8 @@ export const api = {
       bound_vmindex: boundVmindex,
       ...(interruptCurrent ? { interrupt_current: true } : {}),
     }),
-  setSimulatorQuality: (targetId: string, override: CaptureQuality | null, requestId: string) =>
-    write('PATCH', `/api/targets/${id(targetId)}`, requestId, { simulator_quality_override: override }),
+  setSimulatorCaptureSettings: (targetId: string, patch: TargetCaptureOverridePatch, requestId: string) =>
+    write('PATCH', `/api/targets/${id(targetId)}`, requestId, patch),
   setCompanionEnabled: (targetId: string, companionEnabled: boolean, requestId: string) =>
     write('PATCH', `/api/targets/${id(targetId)}`, requestId, { companion_enabled: companionEnabled }),
   setCompanionItems: (targetId: string, override: CompanionItems | null, requestId: string) =>

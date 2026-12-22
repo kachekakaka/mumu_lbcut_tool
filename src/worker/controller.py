@@ -71,7 +71,8 @@ class WorkerConfig:
     require_local_tools: bool = False
     session_key: str | None = None
     capture_max_size: int = 1280
-    capture_bit_rate: str = "4M"
+    capture_bit_rate: str = "2M"
+    capture_max_fps: int = 30
 
 
 class WorkerController:
@@ -182,8 +183,8 @@ class WorkerController:
             target=self.config.target,
             pid=os.getpid()
         ))
-        logger.info("Worker 录制清晰度参数: max_size=%s, bit_rate=%s",
-                    self.config.capture_max_size, self.config.capture_bit_rate)
+        logger.info("Worker 录制参数: max_size=%s, bit_rate=%s, max_fps=%s",
+                    self.config.capture_max_size, self.config.capture_bit_rate, self.config.capture_max_fps)
 
         if self.stop_requested:
             return EXIT_SUCCESS

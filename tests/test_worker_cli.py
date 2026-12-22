@@ -163,21 +163,23 @@ def test_log_file_receives_worker_logs_and_handler_is_removed(tmp_path, caplog):
 
 
 def test_cli_capture_quality_defaults_passing_and_validation(tmp_path, capsys):
-    """验证 --max-size 与 --bit-rate 默认值、合规透传以及非法值以退出码 2 阻断。"""
+    """验证 --max-size、--bit-rate 与 --max-fps 默认值、合规透传以及非法值以退出码 2 阻断。"""
     with patch("src.worker.cli.WorkerController") as ctrl_cls:
         ctrl_cls.return_value.run.return_value = 0
         assert cli_main([*BASE_VALID_ARGS, "--output-dir", str(tmp_path / "out")]) == 0
         cfg_default: WorkerConfig = ctrl_cls.call_args[1]["config"]
         assert cfg_default.capture_max_size == 1280
-        assert cfg_default.capture_bit_rate == "4M"
+        assert cfg_default.capture_bit_rate == "2M"
+        assert cfg_default.capture_max_fps == 30
 
         assert cli_main([
             *BASE_VALID_ARGS, "--output-dir", str(tmp_path / "out2"),
-            "--max-size", "1920", "--bit-rate", "8M",
+            "--max-size", "1920", "--bit-rate", "2500K", "--max-fps", "60",
         ]) == 0
-        cfg_1080: WorkerConfig = ctrl_cls.call_args[1]["config"]
-        assert cfg_1080.capture_max_size == 1920
-        assert cfg_1080.capture_bit_rate == "8M"
+        cfg_custom: WorkerConfig = ctrl_cls.call_args[1]["config"]
+        assert cfg_custom.capture_max_size == 1920
+        assert cfg_custom.capture_bit_rate == "2500K"
+        assert cfg_custom.capture_max_fps == 60
 
     parser = build_arg_parser()
     for bad_args, expected_flag in (
@@ -187,6 +189,8 @@ def test_cli_capture_quality_defaults_passing_and_validation(tmp_path, capsys):
         (["--bit-rate=-4M"], "--bit-rate"),
         (["--bit-rate", "8G"], "--bit-rate"),
         (["--bit-rate", "fast"], "--bit-rate"),
+        (["--max-fps", "14"], "--max-fps"),
+        (["--max-fps", "61"], "--max-fps"),
     ):
         parsed = parser.parse_args([*BASE_VALID_ARGS, *bad_args])
         with pytest.raises(SystemExit) as exc_info:

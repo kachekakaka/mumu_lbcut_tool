@@ -1990,3 +1990,80 @@ def test_10014_uses_intervening_observations_without_a_recording_job(tmp_path, m
         assert not manager.store.row("SELECT 1 FROM jobs")
     finally:
         manager.store.close()
+
+
+def test_fansclub_and_social_extract_common_display_text():
+    """粉丝团与关注/分享优先提取平台 common.display_text 原话，缺失时回退默认文案。"""
+    from src.companion.parser import parse_webcast_message
+
+    proto = load_webcast_proto()
+
+    def _raw(method: str, msg_id: int, payload_msg) -> object:
+        raw = proto.Message()
+        raw.method = method
+        raw.msg_id = msg_id
+        raw.payload = payload_msg.SerializeToString()
+        return raw
+
+    # 1. 粉丝团：content 为空时读取 common.display_text
+    fc = proto.FansclubMessage()
+    fc.common.room_id = 1200
+    fc.common.create_time = 1700000001000
+    fc.common.display_text.default_pattern = "{0:user}升级到 {1:string} 级粉丝团"
+    p0 = fc.common.display_text.pieces.add()
+    p0.user_value.user.nickname = "蝉鸣半夏"
+    p1 = fc.common.display_text.pieces.add()
+    p1.string_value = "9"
+    fc.user.id = "8801"
+    fc.user.nickname = "蝉鸣半夏"
+    fc.action = 2
+    parsed_fc = parse_webcast_message(_raw("WebcastFansclubMessage", 901, fc), room_id="1200", received_at=100.0)
+    assert parsed_fc is not None
+    assert parsed_fc["content"] == "升级到 9 级粉丝团"
+
+    # 2. 粉丝团：首段为纯 string 占位符时不误删
+    fc_str = proto.FansclubMessage()
+    fc_str.common.room_id = 1200
+    fc_str.common.display_text.default_pattern = "点亮了 {0:string} 级粉丝灯牌"
+    ps = fc_str.common.display_text.pieces.add()
+    ps.string_value = "5"
+    fc_str.user.id = "8802"
+    fc_str.user.nickname = "灯牌观众"
+    parsed_fc_str = parse_webcast_message(_raw("WebcastFansclubMessage", 902, fc_str), room_id="1200", received_at=101.0)
+    assert parsed_fc_str is not None
+    assert parsed_fc_str["content"] == "点亮了 5 级粉丝灯牌"
+
+    # 3. 粉丝团：content 有值优先用 content；两者都空回退「粉丝团通知」
+    fc_direct = proto.FansclubMessage()
+    fc_direct.common.room_id = 1200
+    fc_direct.user.id = "8803"
+    fc_direct.user.nickname = "直出观众"
+    fc_direct.content = "加入粉丝团"
+    assert parse_webcast_message(_raw("WebcastFansclubMessage", 903, fc_direct), room_id="1200", received_at=102.0)["content"] == "加入粉丝团"
+
+    fc_empty = proto.FansclubMessage()
+    fc_empty.common.room_id = 1200
+    fc_empty.user.id = "8804"
+    fc_empty.user.nickname = "空文案观众"
+    assert parse_webcast_message(_raw("WebcastFansclubMessage", 904, fc_empty), room_id="1200", received_at=103.0)["content"] == "粉丝团通知"
+
+    # 4. 关注/分享：优先提取 common.display_text，缺失时回退 action 默认文案
+    soc = proto.SocialMessage()
+    soc.common.room_id = 1200
+    soc.common.display_text.default_pattern = "{0:user}把直播间分享给了好友"
+    sp0 = soc.common.display_text.pieces.add()
+    sp0.user_value.user.nickname = "分享粉"
+    soc.user.id = "8805"
+    soc.user.nickname = "分享粉"
+    soc.action = 3
+    parsed_soc = parse_webcast_message(_raw("WebcastSocialMessage", 905, soc), room_id="1200", received_at=104.0)
+    assert parsed_soc is not None
+    assert parsed_soc["content"] == "把直播间分享给了好友"
+
+    soc_fallback = proto.SocialMessage()
+    soc_fallback.common.room_id = 1200
+    soc_fallback.user.id = "8806"
+    soc_fallback.user.nickname = "关注粉"
+    soc_fallback.action = 1
+    assert parse_webcast_message(_raw("WebcastSocialMessage", 906, soc_fallback), room_id="1200", received_at=105.0)["content"] == "关注了主播"
+

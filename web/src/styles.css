@@ -160,6 +160,132 @@ body { font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei",
 .micro-badge.green { background: #dcfce7; color: #15803d; }
 .micro-badge.gray { background: #f1f5f9; color: #64748b; }
 
+/* T122 高对比度隐私醒目标签：仅神秘人（紫金）与榜隐（橙） */
+.privacy-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 6px;
+  height: 18px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 16px;
+  border-radius: 4px;
+  flex-shrink: 0;
+  vertical-align: middle;
+}
+.privacy-badge-mystery {
+  background: linear-gradient(135deg, #6d28d9, #7c3aed);
+  color: #fef08a;
+  border: 1px solid #a855f7;
+}
+.privacy-badge-hidden {
+  background: #fff7ed;
+  color: #c2410c;
+  border: 1px solid #fb923c;
+}
+
+/* T119 紧凑单行游客列表与贡献标签 */
+.visitor-meta-line { font-size: 12px; }
+.visitor-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.visitor-active-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: #334155;
+  cursor: pointer;
+  user-select: none;
+}
+.visitor-compact-list { display: flex; flex-direction: column; gap: 2px; }
+.visitor-compact-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  min-height: 30px;
+}
+.visitor-compact-row:hover { background: #f8fafc; }
+.visitor-compact-row.selected { background: #eff6ff; border-color: #93c5fd; }
+.visitor-compact-main {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+}
+.visitor-levels { font-size: 11px; white-space: nowrap; flex-shrink: 0; }
+.contrib-pill {
+  font-size: 11px;
+  padding: 0 5px;
+  line-height: 18px;
+  border-radius: 4px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.contrib-gift { background: #fef3c7; color: #b45309; font-weight: 600; }
+.contrib-thousand { background: #eef2ff; color: #4338ca; font-weight: 600; }
+.contrib-rank34 { background: #eff6ff; color: #1d4ed8; }
+.contrib-chat { background: #f1f5f9; color: #475569; }
+
+/* T118 主公屏下方可折叠 3～4 行独立进场小窗 */
+.member-mini-box {
+  border-top: 1px solid #e2e8f0;
+  background: #f8fafc;
+  flex-shrink: 0;
+}
+.member-mini-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 12px;
+  font-size: 12px;
+}
+.member-mini-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #475569;
+  font-weight: 600;
+}
+.member-mini-toggle {
+  border: none;
+  background: transparent;
+  color: #2563eb;
+  font-size: 12px;
+  cursor: pointer;
+  padding: 2px 4px;
+  font-family: inherit;
+}
+.member-mini-toggle:hover { text-decoration: underline; }
+.member-mini-scroll {
+  max-height: 92px;
+  overflow-y: auto;
+  padding: 2px 10px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.member-mini-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: #64748b;
+}
+.member-mini-user { font-weight: 500; font-size: 12px; }
+.member-mini-content { color: #475569; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.danmu-seg-pill.origin { background: #eff6ff; color: #1d4ed8; }
+
 /* 抽屉内场次列表 */
 .room-clips { padding: 8px 12px; border-radius: 8px; background: var(--el-bg-color); border: 1px solid var(--el-border-color-lighter); font-size: 13px; }
 .room-clips > summary { cursor: pointer; color: var(--el-color-primary); }
@@ -188,6 +314,36 @@ body { font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei",
 .form-row { margin: 8px 0; }
 .el-table { cursor: default; }
 h3 { margin: 16px 0 8px; font-size: 15px; }
+/* T116/T124 通用胶囊 Tab 切换条 */
+.capsule-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  margin-bottom: 12px;
+  border-radius: 999px;
+  background: var(--el-fill-color-light);
+}
+.capsule-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 16px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--el-text-color-regular);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  transition: background-color 0.15s, color 0.15s;
+}
+.capsule-tab:hover { color: var(--el-color-primary); }
+.capsule-tab.active {
+  background: var(--el-color-primary);
+  color: #fff;
+  font-weight: 500;
+}
 @media (max-width: 1024px) {
   .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .kpi-cell { border-bottom: 1px solid #f1f5f9; }

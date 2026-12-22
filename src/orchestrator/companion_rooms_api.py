@@ -39,6 +39,18 @@ class SummaryQuery(_StrictQuery):
 class VisitorQuery(_StrictQuery):
     limit: int = Field(default=50, ge=1, le=100)
     offset: int = Field(default=0, ge=0)
+    sort: Literal["weight", "recent", "default"] = "default"
+    active_only: bool = False
+
+
+class VisitorCardQuery(_StrictQuery):
+    user_key: str = Field(min_length=1, max_length=256)
+
+    @model_validator(mode="after")
+    def _strip_key(self) -> "VisitorCardQuery":
+        if not self.user_key.strip():
+            raise ValueError("user_key 不能为空")
+        return self
 
 
 class VisitorSearchQuery(_StrictQuery):
@@ -165,7 +177,29 @@ def install_companion_rooms_api(app, runtime) -> CompanionRoomReader:
     @router.get("/{target_id}/{room_id}/visitors")
     async def room_visitors(request: Request, target_id: str, room_id: str):
         q = _parse_query(request, VisitorQuery)
-        return await asyncio.to_thread(reader.get_visitors, target_id, room_id, limit=q.limit, offset=q.offset)
+        return await asyncio.to_thread(
+            reader.get_visitors,
+            target_id,
+            room_id,
+            limit=q.limit,
+            offset=q.offset,
+            sort=q.sort,
+            active_only=q.active_only,
+        )
+
+    @router.get("/{target_id}/{room_id}/visitor-card")
+    async def room_visitor_card(
+        request: Request,
+        target_id: str = Path(min_length=1, max_length=128),
+        room_id: str = Path(min_length=1, max_length=128),
+    ):
+        q = _parse_query(request, VisitorCardQuery)
+        return await asyncio.to_thread(
+            reader.get_visitor_card,
+            target_id,
+            room_id,
+            user_key=q.user_key.strip(),
+        )
 
     @router.get("/{target_id}/{room_id}/ranks/{source}")
     async def room_ranks(

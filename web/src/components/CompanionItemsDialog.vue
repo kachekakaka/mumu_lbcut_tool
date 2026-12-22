@@ -4,10 +4,10 @@ import {
   COMPANION_ITEM_META,
   cloneCompanionItems,
   companionItemsAnyEnabled,
-  companionItemsNeedLogin,
   type CompanionItems,
 } from '../api/companion'
 import type { Target } from '../api/types'
+import HelpTip from './HelpTip.vue'
 
 const model = defineModel<boolean>({ required: true })
 const props = defineProps<{
@@ -33,7 +33,22 @@ const effectivePreview = computed<CompanionItems>(() =>
     : cloneCompanionItems(props.target?.effective_companion_items),
 )
 const anyEnabled = computed(() => mode.value === 'global' || companionItemsAnyEnabled(draft.value))
-const previewNeedsLogin = computed(() => companionItemsNeedLogin(effectivePreview.value))
+
+function selectAll() {
+  if (!props.writable) return
+  mode.value = 'custom'
+  draft.value = cloneCompanionItems()
+}
+
+function selectGuestOnly() {
+  if (!props.writable) return
+  mode.value = 'custom'
+  draft.value = {
+    ...cloneCompanionItems(),
+    gift: false,
+    rank_thousand: false,
+  }
+}
 
 function syncFromTarget() {
   const t = props.target
@@ -69,18 +84,18 @@ function submit() {
   <el-dialog v-model="model" :title="`伴随采集项设置 · ${displayName}`" width="min(620px, 95vw)">
     <div v-if="target">
       <div class="mode-row">
-        <el-radio-group v-model="mode" size="small" :disabled="!writable">
-          <el-radio-button value="global">跟随全局默认</el-radio-button>
-          <el-radio-button value="custom">为此主播自定义</el-radio-button>
-        </el-radio-group>
-        <el-tag :type="previewNeedsLogin ? 'warning' : 'success'" size="small">
-          {{ previewNeedsLogin ? '需登录凭据（缺凭据自动降级纯游客）' : '纯游客免登录模式' }}
-        </el-tag>
+        <div class="mode-left">
+          <el-radio-group v-model="mode" size="small" :disabled="!writable">
+            <el-radio-button value="global">跟随全局默认</el-radio-button>
+            <el-radio-button value="custom">为此主播自定义</el-radio-button>
+          </el-radio-group>
+          <HelpTip content="保存后对当前正在播的场次立即生效；若切换礼物或完全开关 WS，伴随连接会平滑重连一次并记录短暂缺口，不影响录像。仅标「需登录」两项需要凭据，缺凭据自动降级纯游客。" />
+        </div>
+        <div class="quick-actions">
+          <el-button size="small" :disabled="!writable" @click="selectAll">全选</el-button>
+          <el-button size="small" :disabled="!writable" @click="selectGuestOnly">仅纯游客</el-button>
+        </div>
       </div>
-
-      <p class="muted tip-line">
-        保存后对当前正在播的场次立即生效；若切换了是否采集礼物或完全开关 WS，伴随连接会平滑重连一次并记录短暂缺口，不影响录像。
-      </p>
 
       <div class="item-group" :class="{ readonly: mode === 'global' }">
         <div class="item-group-title">公屏互动（写入 messages.jsonl）</div>
@@ -109,7 +124,6 @@ function submit() {
             >
               {{ item.label }}
               <el-tag v-if="item.needsLogin" size="small" type="warning" effect="plain" class="login-pill">需登录</el-tag>
-              <el-tag v-else size="small" type="success" effect="plain" class="login-pill">纯游客</el-tag>
             </el-checkbox>
           </el-tooltip>
         </div>
@@ -125,7 +139,6 @@ function submit() {
               @update:model-value="(v: unknown) => (draft[item.key] = Boolean(v))"
             >
               {{ item.label }}
-              <el-tag size="small" type="info" effect="plain" class="login-pill">不写公屏</el-tag>
             </el-checkbox>
           </el-tooltip>
         </div>
@@ -162,11 +175,17 @@ function submit() {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-bottom: 8px;
+  margin-bottom: 10px;
 }
-.tip-line {
-  margin: 0 0 10px;
-  font-size: 12px;
+.mode-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.quick-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 .item-group {
   margin-bottom: 10px;

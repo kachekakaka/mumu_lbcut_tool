@@ -711,6 +711,7 @@ class ContinuousSession:
             scrcpy_exe=self.scrcpy,adb_exe=self.adb,ffmpeg_exe=self.media_tools.ffmpeg,
             segment_duration_sec=c.config.segment_duration_sec,
             max_size=c.config.capture_max_size,bit_rate=c.config.capture_bit_rate,
+            max_fps=c.config.capture_max_fps,
             start_index=start_index,total_duration_sec=self.remaining_duration() or 0)
         if c.config.job_id and isinstance(self.pipe, ContinuousPipeline):
             self.pipe.capture_identity = {

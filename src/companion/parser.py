@@ -181,12 +181,21 @@ def _extract_user(user_obj, user_wire, anchor_uid=None):
         "nickname": string(3), "desensitized_nickname": string(68),
         "mystery_man": mystery if type(mystery) is int else None,
     }
-    if (uid is None and raw_uid) or (sec and not _clean_id(sec)):
+    has_id_placeholder = bool((uid is None and raw_uid) or (sec and not _clean_id(sec)))
+    if has_id_placeholder:
         user["id_placeholder"] = True
     if 71 in fields:
         user["hidden"] = fields[71] == 1
     fan = first_bytes(fields[24], 1) if isinstance(fields.get(24), bytes) else None
     pay = fields.get(23) if isinstance(fields.get(23), bytes) else None
+    avatar_wire = fields.get(9)
+    raw_nick = user.get("nickname") or ""
+    looks_room_masked = bool(raw_nick and (MASK.search(raw_nick) or raw_nick == "匿名用户"))
+    if (
+        (isinstance(avatar_wire, bytes) and _PRIVATE_AVATAR_MARK_B in avatar_wire)
+        or (has_id_placeholder and uid is None and not _clean_id(sec) and not looks_room_masked)
+    ):
+        user["placeholder_privacy"] = True
     user.update(_grades(_numeric_value(pay, 6), _numeric_value(fan, 2),
                         _numeric_value(fan, 6), anchor_uid))
     return user
@@ -258,6 +267,56 @@ def _platform_time_indexed(
     return raw, unit
 
 
+_DISPLAY_PLACEHOLDER_RE = re.compile(r"\{(\d+)(?::([^}]+))?\}")
+
+
+def _render_common_display_text(decoded: Any, *, omit_sender_piece: bool = True) -> str | None:
+    """提取平台 common.display_text 文案模板，并可略去首段发送者占位避免与前端昵称列重复。"""
+    display_text = getattr(getattr(decoded, "common", None), "display_text", None)
+    pattern = str(getattr(display_text, "default_pattern", "") or "").strip() if display_text is not None else ""
+    if not pattern:
+        return None
+    pieces = list(getattr(display_text, "pieces", ()) or ())
+
+    def _replace(match: re.Match[str]) -> str:
+        idx = int(match.group(1))
+        kind = (match.group(2) or "").strip().lower()
+        if omit_sender_piece and idx == 0:
+            if kind == "user":
+                return ""
+            if idx < len(pieces):
+                piece0 = pieces[0]
+                s0 = str(getattr(piece0, "string_value", "") or "").strip()
+                if not s0:
+                    return ""
+            else:
+                return ""
+        if idx < len(pieces):
+            piece = pieces[idx]
+            s_val = str(getattr(piece, "string_value", "") or "").strip()
+            if s_val:
+                return s_val
+            u_val = getattr(getattr(piece, "user_value", None), "user", None)
+            nick = str(getattr(u_val, "nickname", "") or "").strip() if u_val is not None else ""
+            if nick:
+                return nick
+        return ""
+
+    rendered = re.sub(r"\s+", " ", _DISPLAY_PLACEHOLDER_RE.sub(_replace, pattern)).strip()
+    return rendered or None
+
+
+def _member_display_content(decoded: Any, action: int | None) -> str | None:
+    """优先提取平台 common.display_text 中的原始进场描述（如「通过用户推荐来了」），缺失时回退。"""
+    rendered = _render_common_display_text(decoded, omit_sender_piece=True)
+    if rendered:
+        return rendered
+    desc = str(getattr(decoded, "action_description", "") or "").strip()
+    if desc:
+        return desc
+    return "来了" if action == 1 else None
+
+
 def parse_webcast_message(
     raw_message: Any,
     *,
@@ -320,7 +379,7 @@ def parse_webcast_message(
                     return pieces[idx].string_value or pieces[idx].user_value.user.nickname or "[表情]"
                 return "[表情]"
 
-            text = re.sub(r"\{(\d+)(?::[^}]+)?\}", _replace, decoded.emoji_content.default_pattern)
+            text = _DISPLAY_PLACEHOLDER_RE.sub(_replace, decoded.emoji_content.default_pattern)
         content = text or "[表情]"
         detail = {"emoji_id": str(decoded.emoji_id) if decoded.emoji_id else None}
     elif method == "WebcastGiftMessage":
@@ -370,7 +429,7 @@ def parse_webcast_message(
     elif method == "WebcastMemberMessage":
         sender = _extract_user(decoded.user, p_blobs.get(2), anchor_uid)
         action = _indexed_num(payload_idx, 10)
-        content = "来了" if action == 1 else (str(decoded.action_description) or None)
+        content = _member_display_content(decoded, action)
         detail = {
             "action": action,
             "enter_type": _indexed_num(payload_idx, 9),
@@ -380,12 +439,19 @@ def parse_webcast_message(
         sender = _extract_user(decoded.user, p_blobs.get(2), anchor_uid)
         action = int(decoded.action)
         kind = {1: "follow", 3: "share"}.get(action, "other")
-        content = {1: "关注了主播", 3: "分享了直播间"}.get(action, f"社交互动({action})")
+        content = (
+            _render_common_display_text(decoded, omit_sender_piece=True)
+            or {1: "关注了主播", 3: "分享了直播间"}.get(action, f"社交互动({action})")
+        )
         detail = {"action": action, "kind": kind}
     elif method == "WebcastFansclubMessage":
         sender = _extract_user(decoded.user, p_blobs.get(4), anchor_uid)
         action = _indexed_num(payload_idx, 2)
-        content = str(decoded.content) or "粉丝团通知"
+        content = (
+            str(decoded.content).strip()
+            or _render_common_display_text(decoded, omit_sender_piece=True)
+            or "粉丝团通知"
+        )
         detail = {"action": action}
 
     return {
@@ -498,6 +564,42 @@ MASK = re.compile(r"[*＊]{2,}")
 _DOU_ALIAS = re.compile(r"dou[0-9]+")
 
 
+_PRIVATE_AVATAR_MARK = "webcast/private/"
+_PRIVATE_AVATAR_MARK_B = _PRIVATE_AVATAR_MARK.encode("ascii")
+
+
+def _image_matches(image: Any, markers: tuple[str, ...]) -> bool:
+    if not isinstance(image, dict):
+        return False
+    uri = image.get("uri")
+    if isinstance(uri, str) and any(m in uri for m in markers):
+        return True
+    urls = image.get("url_list")
+    if isinstance(urls, list):
+        for url in urls:
+            if isinstance(url, str) and any(m in url for m in markers):
+                return True
+    return False
+
+
+def _has_placeholder_privacy_signal(
+    user: dict[str, Any],
+    *,
+    uid: str | None,
+    sec_uid: str | None,
+    has_id_placeholder: bool,
+) -> bool:
+    """按平台物理信号识别不限前缀的占位隐身（与房间级 is_anonymous 及普通实名隐藏荣耀图标区分）。"""
+    if user.get("is_anonymous") is True:
+        return False
+    if _image_matches(user.get("avatar_thumb"), (_PRIVATE_AVATAR_MARK,)):
+        return True
+    raw_nick = _scalar_str(user.get("nickname")) or ""
+    if raw_nick and (MASK.search(raw_nick) or raw_nick == "匿名用户"):
+        return False
+    return bool(has_id_placeholder and not uid and not sec_uid)
+
+
 def is_anonymous_or_mystery(user: Any) -> bool:
     """判定是否带平台显式匿名/神秘人标记；严格区分 Python True == 1。"""
     if not isinstance(user, dict):
@@ -545,7 +647,7 @@ def valid_name(user: Any) -> str | None:
     # 校验该真实 nickname 时不受最新现场 mystery/hidden/id_placeholder 标记反向误杀，但仍须过脱敏与占位词检查。
     if display and nick and nick != display:
         return _valid_name_text(nick, user, check_privacy_flags=False)
-    if is_anonymous_or_mystery(user):
+    if is_anonymous_or_mystery(user) or user.get("placeholder_privacy") is True or user.get("id_placeholder") is True:
         return None
     candidate = display or nick
     return _valid_name_text(candidate, user, check_privacy_flags=True)
@@ -762,8 +864,18 @@ def _rank_entry(row: dict[str, Any], *, source: str, online: bool | None, anchor
         "score_description": None if strip_score else _scalar_str(row.get("score_description")),
         "gap_description": None if strip_score else _scalar_str(row.get("gap_description")),
     }
-    if any(_scalar_str(user.get(k)) in PLACEHOLDERS for k in ("id", "id_str", "user_id", "sec_uid", "sec_id")):
+    has_id_placeholder = any(
+        _scalar_str(user.get(k)) in PLACEHOLDERS for k in ("id", "id_str", "user_id", "sec_uid", "sec_id")
+    )
+    if has_id_placeholder:
         entry["id_placeholder"] = True
+    if _has_placeholder_privacy_signal(
+        user,
+        uid=uid,
+        sec_uid=sec_uid,
+        has_id_placeholder=has_id_placeholder,
+    ):
+        entry["placeholder_privacy"] = True
     if user.get("desensitized_nickname"):
         entry["desensitized_nickname"] = _scalar_str(user["desensitized_nickname"])
     if source == "thousand":

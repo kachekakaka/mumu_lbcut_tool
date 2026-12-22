@@ -20,7 +20,7 @@ from src.mvp.room_resolver import ResolvedRoom, RoomStatus
 from src.orchestrator.emulator_config import (
     in_idle_shutdown_window,
     load_emulator_config,
-    resolve_capture_preset,
+    resolve_capture_settings,
 )
 from src.orchestrator.instance_pool import InstancePool
 from src.orchestrator.models import WorkerLaunchSpec
@@ -1459,7 +1459,7 @@ class Scheduler:
         except OSError as exc:
             self.store.defer_start(job_id, self.clock(), f"无法创建录像暂存目录 {staging}：{exc}")
             return
-        _, capture_max_size, capture_bit_rate = resolve_capture_preset(
+        _, capture_max_size, capture_bit_rate, capture_max_fps = resolve_capture_settings(
             load_emulator_config(self.store.path.parent), job["target_id"]
         )
         spec = WorkerLaunchSpec(vmindex=job["vmindex"], target=room.room_id,
@@ -1468,7 +1468,8 @@ class Scheduler:
             allow_unconfirmed_identity=bool(target["allow_unconfirmed"]), job_id=job_id,
             event_log_path=journal, log_path=journal.with_suffix(".log"), segment_duration_sec=self.segment_duration,
             navigation_timeout_sec=self.navigation_timeout, require_local_tools=self.require_local_tools,
-            session_key=job["session_key"], capture_max_size=capture_max_size, capture_bit_rate=capture_bit_rate)
+            session_key=job["session_key"], capture_max_size=capture_max_size,
+            capture_bit_rate=capture_bit_rate, capture_max_fps=capture_max_fps)
         # 先保存启动意图和产物关联，覆盖 Popen 后写 PID 前的异常窗口。
         with self.store.transaction() as db:
             saved = db.execute("""UPDATE jobs SET room_id=?,event_log_path=?,launch_intent_at=?,recording_root=?

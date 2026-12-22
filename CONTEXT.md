@@ -271,12 +271,12 @@ _Avoid_: 重型跨场营收统计库, 主播历史总榜, 平台精确营收报�
 _Avoid_: 跨场营收统计库, 取代 `visitors.jsonl` 的主存, 录像根目录内年库, 按单场号跨场拼神秘人, 直播中高频抢写年库
 
 **Platform Anonymous Alias (平台匿名马甲)**:
-带有平台显式神秘人／匿名标记（`mystery_man = 2` 或 `is_anonymous = true`）、脱敏掩码（如 `***`）或 `dou+数字` 占位匿名形态的现场昵称（不限前缀），仅作当条记录的现场展示名（`display_name`），严禁写入本场游客档案与自然年观众索引库的真实昵称（`nickname`）主槽位；携带有效 `uid`/`sec_uid` 时照常关联账号并在页面双显已知真名。[榜单整合与匿名马甲隔离决定](docs/adr/0035-rank-webcast-uid-consolidation-and-mystery-alias-isolation.md)
-_Avoid_: 仅靠封闭前缀白名单, 用马甲覆盖真实昵称, 与榜单隐藏展示混为一谈
+带有平台显式神秘人／匿名标记（`mystery_man = 2` 或 `is_anonymous = true`）、脱敏掩码（如 `***`）或任意前缀占位隐身形态（不限 `dou+数字`、`王者...` 等前缀，统一以占位账号 `id/sec_uid = 111111/0/-1` 或平台隐身头像 `webcast/private/` 物理信号判定；普通实名观众仅隐藏荣耀等级图标不误判为占位隐身）的现场昵称；仅作当条记录的现场展示名（`display_name`），严禁写入本场游客档案与自然年观众索引库的真实昵称（`nickname`）主槽位。携带有效 `uid`/`sec_uid` 时照常关联账号并在页面双显已知真名；占位隐身在业务与前台醒目标示上与神秘人同类，房间整体匿名导致的 `is_anonymous = true` 仅隔离不覆写真名、不在前台逐人高亮强调。[榜单整合与匿名马甲隔离决定](docs/adr/0035-rank-webcast-uid-consolidation-and-mystery-alias-isolation.md)
+_Avoid_: 仅靠封闭前缀白名单（如只认 `dou+数字` 漏掉 `王者...`）, 用马甲覆盖真实昵称, 与榜单隐藏展示混为一谈, 在匿名房逐人高亮「匿名」干扰视线
 
 **Rank-Hidden Entry (榜单隐藏展示 / `is_hidden`)**:
-榜单接口行级 `is_hidden = true` 标记，实测对应非神秘人普通账号在榜单中隐藏分值或头像的展示状态，其原包仍可明文返回真实 `uid`、`sec_uid` 与非脱敏真实昵称；与 `Platform Anonymous Alias (平台匿名马甲)` 独立区分，不因该标记屏蔽普通明文真名入档。[榜单整合与匿名马甲隔离决定](docs/adr/0035-rank-webcast-uid-consolidation-and-mystery-alias-isolation.md)
-_Avoid_: 等同真神秘人, 整行丢弃或一刀切屏蔽真实昵称
+榜单接口行级 `is_hidden = true` 标记，实测对应非神秘人普通账号在榜单中隐藏分值或头像的展示状态，其原包仍可明文返回真实 `uid`、`sec_uid` 与非脱敏真实昵称；与 `Platform Anonymous Alias (平台匿名马甲)` 独立区分，不因该标记屏蔽普通明文真名入档，控制台以独立醒目标签「榜隐」标识。[榜单整合与匿名马甲隔离决定](docs/adr/0035-rank-webcast-uid-consolidation-and-mystery-alias-isolation.md)
+_Avoid_: 等同真神秘人或占位隐身, 整行丢弃或一刀切屏蔽真实昵称
 
 ### 原始流旁路录制
 

@@ -4,6 +4,7 @@ import { ElMessage } from 'element-plus'
 import { api } from '../api'
 import type { IdleShutdownSettings } from '../api/types'
 import { onLocalConsole } from '../api/segmentUploads'
+import HelpTip from './HelpTip.vue'
 
 const model = defineModel<boolean>({ required: true })
 const props = defineProps<{ initial?: IdleShutdownSettings | null }>()
@@ -111,7 +112,11 @@ watch(
         title="当前为隔离测试模式，闲时自动关机已自动禁用（保存配置仅作持久化）"
       />
       <el-form label-position="top" @submit.prevent="save">
-        <el-form-item label="闲时自动关机总开关">
+        <el-form-item>
+          <template #label>
+            <span>闲时自动关机总开关</span>
+            <HelpTip content="只关闭已启用且连续空闲满阈值的安卓实例以释放内存，保留 MuMu 主管理器常驻、绝不触碰未启用实例；下次主播开播时会自动按需开机恢复录制。" />
+          </template>
           <el-switch v-model="enabled" active-text="允许在指定时段自动关闭空闲的已启用安卓实例" />
         </el-form-item>
         <div class="hour-row">
@@ -130,9 +135,6 @@ watch(
         <el-form-item label="连续空闲阈值（分钟，5～1440）">
           <el-input-number v-model="idleMinutes" :min="5" :max="1440" :step="5" :precision="0" size="small" />
         </el-form-item>
-        <p class="muted">
-          只关闭已启用且连续空闲满阈值的安卓实例（释放内存），保留 MuMu 主管理器常驻、绝不触碰未启用实例；下次主播开播时会自动按需开机恢复录制。
-        </p>
         <div class="dialog-actions">
           <el-button size="small" @click="model = false">取消</el-button>
           <el-button native-type="submit" type="primary" size="small" :loading="saving">保存策略</el-button>

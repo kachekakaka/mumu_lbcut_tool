@@ -1007,12 +1007,73 @@ def test_t114_audience34_cross_snapshot_skin_backfill_levels_and_privacy_flags(r
     assert (e_hid["display_name"], e_hid["nickname"], e_hid["rank_hidden"], e_hid["is_anonymous"], e_hid["hidden"]) == ("明文榜隐", "明文榜隐", True, False, True)
     assert (e_anon["display_name"], e_anon["nickname"], e_anon["rank_hidden"], e_anon["is_anonymous"], e_anon["hidden"]) == ("匿名风筝", None, False, True, True)
 
-    # 游客列表确认匿名马甲未污染真名，rank_hidden 明文正常入档
+    # 游客列表确认匿名马甲未污染真名，rank_hidden 明文正常入档，且默认排序与活跃排序都完整保留隐私标记
     visitors = {v["uid"]: v for v in get("visitors")["items"]}
     assert visitors["1001"]["nickname"] == "张三"
     assert visitors["1002"]["nickname"] == "李四"
     assert visitors["1003"]["nickname"] == "明文榜隐"
+    assert visitors["1003"]["rank_hidden"] is True and visitors["1003"]["is_anonymous"] is False
     assert visitors["1004"]["nickname"] is None and visitors["1004"]["display_name"] == "匿名风筝"
+    assert visitors["1004"]["is_anonymous"] is True and visitors["1004"]["rank_hidden"] is False
+
+    visitors_weight = {v["uid"]: v for v in get("visitors", sort="weight")["items"]}
+    assert visitors_weight["1003"]["rank_hidden"] is True and visitors_weight["1003"]["is_anonymous"] is False
+    assert visitors_weight["1004"]["is_anonymous"] is True and visitors_weight["1004"]["rank_hidden"] is False
+
+
+def test_visitor_privacy_flags_survive_rank_drop_and_annual_seal(rank_room, tmp_path):
+    """榜隐与占位隐身即使掉出最新快照并封口入年库，在默认/权重游客列表仍完整保留，不误标房间匿名。"""
+    from src.companion.parser import parse_audience34_rank
+    from src.companion.visitor_archive import advance
+
+    writer, get = rank_room()
+    snap1_body = json.dumps({
+        "status_code": 0,
+        "data": {
+            "total": "3",
+            "has_more": False,
+            "ranks": [
+                {"rank": "1", "score": "300", "is_hidden": True, "user": {
+                    "id_str": "2001", "sec_uid": "MS4wLjAB_2001", "webcast_uid": "w_drop_hid", "nickname": "早先榜隐", "mystery_man": 1,
+                }},
+                {"rank": "2", "score": "200", "is_hidden": False, "user": {
+                    "id_str": "2002", "sec_uid": "MS4wLjAB_2002", "webcast_uid": "w_drop_anon", "nickname": "房间匿名", "mystery_man": 1, "is_anonymous": True,
+                }},
+                {"rank": "3", "score": "100", "is_hidden": False, "user": {
+                    "id_str": "2003", "sec_uid": "MS4wLjAB_2003", "webcast_uid": "w_drop_pp", "nickname": "王者9527", "mystery_man": 1,
+                    "avatar_thumb": {"url_list": ["https://p3.douyinpic.com/webcast/private/avatar.png"]},
+                }},
+            ],
+        },
+    }).encode()
+    # 快照 #2：三位全部掉榜，仅剩普通观众
+    snap2_body = json.dumps({
+        "status_code": 0,
+        "data": {
+            "total": "1",
+            "has_more": False,
+            "ranks": [
+                {"rank": "1", "score": "500", "is_hidden": False, "user": {
+                    "id_str": "2099", "sec_uid": "MS4wLjAB_2099", "webcast_uid": "w_norm", "nickname": "普通观众", "mystery_man": 1,
+                }},
+            ],
+        },
+    }).encode()
+    writer.record_rank(parse_audience34_rank(snap1_body, observed_at=1010.0, anchor_uid="u6"))
+    writer.record_rank(parse_audience34_rank(snap2_body, observed_at=1020.0, anchor_uid="u6"))
+    info = advance(writer.directory, tmp_path / "data", "a" * 32, "u6", "7100", final=True)
+    writer.extra_meta.update(info)
+    writer.write_meta(state="finished", ended_at=1100.0)
+    # 删除活动工作库，强制封口后走 visitors.jsonl -> 自然年库（session_appearance）路径
+    from src.companion.visitors import book_path, remove_book
+    remove_book(book_path(tmp_path / "data", "a" * 32))
+
+    for sort_mode in ("default", "weight"):
+        by_uid = {v["uid"]: v for v in get("visitors", sort=sort_mode)["items"]}
+        assert by_uid["2001"]["rank_hidden"] is True and by_uid["2001"]["is_anonymous"] is False
+        assert by_uid["2002"]["is_anonymous"] is True and by_uid["2002"]["rank_hidden"] is False
+        assert by_uid["2003"].get("placeholder_privacy") is True and by_uid["2003"]["nickname"] is None
+        assert by_uid["2099"]["rank_hidden"] is False and by_uid["2099"]["is_anonymous"] is False
 
 
 def test_t114_legacy_unmerged_rank_fallback_flags_and_blank_mystery_cross_backfill(rank_room):
