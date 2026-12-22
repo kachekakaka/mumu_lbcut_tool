@@ -429,7 +429,7 @@ class WorkerController:
             self._last_wait_heartbeat = now
         return not self.stop_requested
 
-    def _locate_target_room(self):
+    def _locate_target_room(self, *, force_reset: bool = False):
         self.identity_status = IdentityStatus.UNCONFIRMED
         if self.runtime_identity:
             self.runtime_identity.status = IdentityStatus.UNCONFIRMED
@@ -460,7 +460,8 @@ class WorkerController:
             target_kind=self.config.target_kind, web_rid=self.config.web_rid,
             anchor_uid=self.target_uid, timeout_sec=self.config.navigation_timeout_sec, max_attempts=3,
             stop_requested=lambda: not self._pipeline_wait_tick(), on_step=report,
-            allow_unconfirmed=self.config.allow_unconfirmed_identity)
+            allow_unconfirmed=self.config.allow_unconfirmed_identity,
+            force_reset_first=force_reset)
         if result.success:
             from src.worker.runtime_identity import RuntimeIdentity
             if self.runtime_identity is None:

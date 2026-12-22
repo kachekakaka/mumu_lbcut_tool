@@ -95,7 +95,7 @@ def _offline_end(db, row, sample, end, complete):
         return False
     when = sample.get("sample_finished_at")
     last = (end.get("tail") or {}).get("last_media_at") or end.get("timestamp")
-    if (end.get("interruption_reason") not in (None,"","video_frozen","file_progress_stalled","recovered_tail")
+    if (end.get("interruption_reason") not in (None, "", *recording_tail.TAIL_ELIGIBLE_REASONS)
             or not when or not last or not (sample["prior_confirmed_at"] <= when <= check["confirmed_at"]
             and check["first_ended"] <= check["confirmed_at"] and last >= sample["prior_confirmed_at"]
             and (when >= check["first_ended"] or abs(when-last) <= 30)
@@ -290,10 +290,10 @@ def settle_tails(db, job_id, matching, complete, scan_interval=30):
         resumed = db.execute("""SELECT 1 FROM segment_recoveries WHERE job_id=? AND segment_index=?
             AND resumed_index IS NOT NULL AND generation_id>?""", (*key, item["generation"])).fetchone()
         final = (complete and not later and not resumed and job["stop_reason"] == "anchor_offline"
-                 and tail.get("reason") in ("video_frozen", "file_progress_stalled", "recovered_tail")
+                 and tail.get("reason") in recording_tail.TAIL_ELIGIBLE_REASONS
                  and not recording_tail.may_have_later_media(matching, item["generation"])
                  and event.get("closed") and not proof_error(db, row, complete=complete) and recording_tail.near_end(tail, check))
-        if final and tail["reason"] == "video_frozen":
+        if final and tail["reason"] in recording_tail.OFFLINE_TAIL_SUPPRESS_REASONS:
             quality_decisions.covered(db, key, event, check, scan_interval)
         if resumed and not proof_error(db, row):
             db.execute("UPDATE segment_recoveries SET confirmed=1 WHERE job_id=? AND segment_index=?", key)

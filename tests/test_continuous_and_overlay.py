@@ -454,3 +454,193 @@ def test_end_epoch_finishes_normally_after_windows_ctrl_break_disconnect(monkeyp
         session.identity_probes.shutdown(wait=True)
         session.probes.shutdown(wait=True)
         session.pool.shutdown(wait=True)
+
+
+def _make_surface_session(observations, *, clock_box, diag_fn=None, recover_log=None):
+    from types import SimpleNamespace
+    from src.worker.continuous_session import ContinuousSession
+
+    obs_iter = iter(observations)
+    recoveries = recover_log if recover_log is not None else []
+    diag_calls = []
+
+    def inspect_surface(**kwargs):
+        return next(obs_iter)
+
+    def capture_diag(timeout_sec=2.0):
+        diag_calls.append(timeout_sec)
+        if diag_fn is not None:
+            return diag_fn(timeout_sec)
+        return 'AUDIO_TRACK_STANDBY'
+
+    controller = SimpleNamespace(
+        stop_requested=False,
+        current_generation_id=1,
+        _watchdog=None,
+        _wait_reason='',
+        _failure_reason='',
+        _pipeline_wait_tick=lambda: True,
+        wait_status=lambda _msg: None,
+        target_room_id='7721758316116069139',
+        target_uid='7688736624301409338',
+        _navigator=SimpleNamespace(
+            inspect_live_surface=inspect_surface,
+            capture_player_stall_diagnostics=capture_diag,
+        ),
+        config=SimpleNamespace(session_key='room:7721758316116069139', allow_unconfirmed_identity=False),
+        emitter=SimpleNamespace(emit=lambda *a, **kw: None, set_context=lambda **kw: None),
+        action_dispatcher=SimpleNamespace(post_action=lambda *a, **kw: None),
+        request_live_admission=lambda: 'tok',
+        take_live_admission=lambda tok: False,
+    )
+    session = ContinuousSession(
+        controller, 'serial', Path('scrcpy'), Path('adb'),
+        MediaTools(Path('ffmpeg.exe'), Path('ffprobe.exe')),
+        clock=lambda: clock_box[0],
+        sleeper=lambda _s: None,
+    )
+    session.epoch = 1
+    session.epoch_accepted = True
+    session.on_live_page = True
+    session.last_surface = clock_box[0]
+    session.recover = lambda reason, relocate, **kw: recoveries.append((reason, relocate, kw)) or True
+    return session, recoveries, diag_calls
+
+
+def _poll_until_done(session):
+    session.poll_surface()
+    if session.surface_future is not None:
+        session.surface_future.result(timeout=3.0)
+        session.poll_surface()
+
+
+def test_player_video_stall_requires_20s_zero_plus_5s_confirm_and_captures_blackbox():
+    clock = [100.0]
+    live = lambda layers: {'activity': 'com.ss.android.ugc.aweme.live.LivePlayActivity',
+                           'douyin_home': False, 'overlay': None, 'ui_available': True,
+                           'video_layers': layers, 'observed_at': 1000.0 + clock[0]}
+    session, recoveries, diag_calls = _make_surface_session([
+        live({'#538': 100}),   # t=120: 建立基线
+        live({'#538': 496}),   # t=140: 正常涨帧，刷新 last_advance=140
+        live({'#538': 496}),   # t=160: 整轮 20s 零增长 -> 触发 5s 快复查，尚不恢复
+        live({'#538': 496}),   # t=165: 5s 快复查仍零增长 -> 确认 player_video_stalled
+    ], clock_box=clock, diag_fn=lambda _t: (_ for _ in ()).throw(TimeoutError('diag timeout')))
+    try:
+        for t in (120.0, 140.0, 160.0):
+            clock[0] = t
+            _poll_until_done(session)
+            assert recoveries == []
+        # 首次零增长后尚未满 5s 不应触发；满 5s 立刻复查并确认
+        assert session._stream_is_healthy() is False
+        clock[0] = 165.0
+        _poll_until_done(session)
+        assert len(recoveries) == 1
+        reason, relocate, _ = recoveries[0]
+        assert reason == 'player_video_stalled' and relocate is True
+        # 黑匣子超时抛错也被吞掉，绝不阻塞恢复
+        assert diag_calls == [2.0]
+    finally:
+        session.identity_probes.shutdown(wait=True)
+        session.probes.shutdown(wait=True)
+
+
+def test_player_video_stall_cancels_when_5s_recheck_advances_and_degrades_on_pk_or_missing():
+    clock = [100.0]
+    live = lambda layers: {'activity': 'com.ss.android.ugc.aweme.live.LivePlayActivity',
+                           'douyin_home': False, 'overlay': None, 'ui_available': True,
+                           'video_layers': layers, 'observed_at': 1000.0 + clock[0]}
+    session, recoveries, _ = _make_surface_session([
+        live({'#538': 496}),               # t=120: 基线
+        live({'#538': 496}),               # t=140: 20s 零增长 -> 疑似
+        live({'#538': 512}),               # t=145: 5s 复查涨帧 -> 撤销疑似
+        live({'#538': 512, '#612': 10}),   # t=165: PK 多图层进入 -> 视为健康
+        live({'#538': 512, '#612': 480}),  # t=185: 仅其中一层涨帧 -> 健康
+        live({'#700': 12}),                # t=205: 图层切换/帧号归零 -> 健康
+        live({}),                          # t=225: 无视频层（纯语音房/改版）-> 静默降级不停录
+        live(None),                        # t=245: 未读到视频层 -> 静默降级不停录
+    ], clock_box=clock)
+    try:
+        for t in (120.0, 140.0, 145.0, 165.0, 185.0, 205.0, 225.0, 245.0):
+            clock[0] = t
+            _poll_until_done(session)
+        assert recoveries == []
+    finally:
+        session.identity_probes.shutdown(wait=True)
+        session.probes.shutdown(wait=True)
+
+
+def test_player_video_stall_recovery_forces_reset_and_escalates_force_stop_within_3min(monkeypatch, tmp_path, valid_media):
+    from queue import Queue
+    from worker_harness import build_worker
+
+    h = build_worker(monkeypatch, tmp_path, valid_media, total=400, segment=300)
+    c = h.controller
+    c.config.job_id = c.run_id
+    c.config.session_key = 'room:7721758316116069139'
+    c._admission_replies = Queue()
+    monkeypatch.setattr('src.worker.controller.AdbDeviceClient.is_device_ready', lambda _: True)
+    send = c.emitter.emit
+    def admit(event, **fields):
+        send(event, **fields)
+        if event.event == 'adb_admission':
+            c._admission_replies.put([c.config.job_id, c.config.session_key, event.token])
+    monkeypatch.setattr(c.emitter, 'emit', admit)
+
+    locate_calls = []
+    orig_locate = c._locate_target_room
+    def spy_locate(*, force_reset=False):
+        locate_calls.append(force_reset)
+        return orig_locate(force_reset=force_reset)
+    monkeypatch.setattr(c, '_locate_target_room', spy_locate)
+
+    force_stops = []
+    monkeypatch.setattr(c, 'force_stop_douyin', lambda **kw: force_stops.append(kw))
+
+    # 构造 3 次 player_video_stalled：
+    # 第 1 次（刚开录通过 before_recording 基线后 25s 内）-> 热重进 reset，不 force-stop
+    # 第 2 次（距第 1 次 < 180s）-> 升级 force-stop + reset
+    # 第 3 次（距第 2 次 > 180s，先正常涨帧 190s 再停帧）-> 回到热重进 reset，不再 force-stop
+    stage = {'epoch_frames': {1: 100, 2: 200, 3: 300}, 'stalled_epochs': set()}
+    orig_surface = h.navigator_type.inspect_live_surface
+
+    def scripted_surface(nav, **kwargs):
+        res = orig_surface(nav, **kwargs)
+        ep = len(h.pipelines)
+        if ep == 0:
+            return res
+        now_t = h.clock.monotonic()
+        pipe = h.pipelines[-1]
+        age = now_t - pipe.begin
+        if ep in (1, 2):
+            # 进房即锁死在固定帧号，验证 before_recording 基线 + 20s + 5s 自动检出
+            res['video_layers'] = {'#538': stage['epoch_frames'][ep]}
+        elif ep == 3:
+            if age < 200:
+                res['video_layers'] = {'#538': 300 + int(age * 20)}
+            else:
+                res['video_layers'] = {'#538': 4300}
+        else:
+            res['video_layers'] = {'#538': 500 + int(age * 20)}
+        return res
+
+    monkeypatch.setattr(h.navigator_type, 'inspect_live_surface', scripted_surface)
+    monkeypatch.setattr(h.navigator_type, 'capture_player_stall_diagnostics', lambda nav, timeout_sec=2.0: 'diag-ok', raising=False)
+
+    assert c.run() == 0
+    events = h.events()
+    stalls = [e for e in events if e['event'] == 'stall_detected' and e['reason'] == 'player_video_stalled']
+    assert len(stalls) == 3
+    assert all(e['action'] == 'relocate_target' for e in stalls)
+    # 首次正常进房 force_reset=False；三次 player_video_stalled 恢复全部 force_reset=True
+    assert locate_calls == [False, True, True, True]
+    # 仅第 2 次（3 分钟内复发）触发强关抖音（排除退出清理 verify_serial=True），第 1 次与超 3 分钟的第 3 次均为热重进
+    resume_force_stops = [kw for kw in force_stops if not kw.get('verify_serial')]
+    assert len(resume_force_stops) == 1
+    # 验证 handed_off 携带尾片证据且含 last_media_at/last_media_mono
+    stalled_handoffs = [e for e in events if e['event'] == 'segment_handed_off'
+                        and e.get('interruption_reason') == 'player_video_stalled']
+    assert len(stalled_handoffs) == 3
+    assert all(h_ev.get('tail', {}).get('reason') == 'player_video_stalled'
+               and h_ev['tail'].get('last_media_at') is not None
+               and h_ev['tail'].get('last_media_mono') is not None for h_ev in stalled_handoffs)
+

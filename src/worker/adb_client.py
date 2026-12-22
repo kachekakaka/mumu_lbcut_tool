@@ -53,6 +53,9 @@ class AdbDeviceClient:
             return "screenshot"
         if len(args) == 2 and args[0] == 'shell' and 'dumpsys input' in args[1] and 'dumpsys activity' in args[1]:
             return "identity_probe"
+        if (len(args) == 2 and args[0] == 'shell' and 'dumpsys window ' in args[1]
+                and '__MUMU_SF_SPLIT__' in args[1] and 'SurfaceFlinger' in args[1]):
+            return "surface_video_probe"
         if args == ("shell", "dumpsys", "input"):
             return "focus_probe"
         if args[:3] == ("shell", "dumpsys", "activity"):
@@ -127,7 +130,9 @@ class AdbDeviceClient:
         token = None
         if kind == 'window_probe' and (len(args) != 4 or not re.fullmatch(r'[a-fA-F0-9]{3,16}', args[-1])):
             raise ValueError('窗口详情只接受实际焦点窗口编号')
-        is_probe = kind in {'activity_probe', 'window_probe', 'focus_probe'}
+        if kind == 'surface_video_probe' and not re.match(r'^dumpsys window [a-fA-F0-9]{3,16};', args[1]):
+            raise ValueError('窗口详情只接受实际焦点窗口编号')
+        is_probe = kind in {'activity_probe', 'window_probe', 'focus_probe', 'surface_video_probe'}
         locked = False
         try:
             if is_probe:
@@ -135,8 +140,9 @@ class AdbDeviceClient:
                 waited = time.monotonic() - started
                 timeout -= waited
                 if diag:
-                    group = {'focus_probe': '窗口焦点', 'window_probe': '窗口详情'}.get(kind, kind)
-                    target = ' '.join(args[2:])[:160]
+                    group = {'focus_probe': '窗口焦点', 'window_probe': '窗口详情',
+                             'surface_video_probe': '窗口与视频层'}.get(kind, kind)
+                    target = (' '.join(args[2:]) or (args[1] if len(args) > 1 else ''))[:160]
                     caller = observer or '导航'
                     group = f'{group} 调用方={caller} 代次={generation}'
                     token = diag.begin(self.serial, group, f'{target} caller={caller} generation={generation} '

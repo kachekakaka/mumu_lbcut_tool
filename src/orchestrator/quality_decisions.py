@@ -2,6 +2,8 @@
 import json
 import math
 
+from . import recording_tail
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS segment_quality(
@@ -44,7 +46,7 @@ def _exclude(row, risks):
     proof = json.loads(row["coverage"])
     event = json.loads(row["handoff"])
     tail = event.get("tail") or {}
-    if not (tail.get("reason") == "video_frozen" and event.get("closed") is True
+    if not (tail.get("reason") in recording_tail.OFFLINE_TAIL_SUPPRESS_REASONS and event.get("closed") is True
             and proof["run"] and row["worker_run_id"] == proof["run"] == row["run_id"]
             and type(proof["generation"]) is int and proof["generation"] > 0
             and row["generation"] == proof["generation"]
@@ -65,6 +67,8 @@ def _exclude(row, risks):
         return []
     end = ends[0]
     ignored = [end["event_seq"]]
+    if tail.get("reason") == "player_video_stalled":
+        return ignored
     interval = tail.get("static_interval")
     if (type(interval) is not int or interval <= 0 or end.get("static_interval") != interval
             or type(tail.get("frozen_frame_seq")) is not int

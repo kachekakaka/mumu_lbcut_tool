@@ -267,6 +267,7 @@ export const WORKER_REASON: Record<string, string> = {
   completed: '正常完成',
   recovery_budget_exhausted: '自动恢复次数用尽',
   video_frozen: '画面冻结',
+  player_video_stalled: '播放器视频层停播',
   file_progress_stalled: '录制文件停止增长',
   file_write_stalled: '录制文件停止写入',
   process_exited: '录制进程退出',

@@ -30,6 +30,11 @@ STATIC_RELOCATE_SEC=120.0
 EXIT_DEVICE_UNAVAILABLE=20
 SURFACE_INTERVAL = 20.0
 HOME_RECHECK_INTERVAL = 1.5
+PLAYER_STALL_RECHECK_INTERVAL = 5.0
+PLAYER_STALL_MIN_ZERO_WINDOW_SEC = 15.0
+PLAYER_STALL_FORCE_STOP_WINDOW_SEC = 180.0
+PLAYER_STALL_DIAG_TIMEOUT_SEC = 2.0
+TAIL_STALL_REASONS = frozenset({'video_frozen', 'file_progress_stalled', 'player_video_stalled'})
 STARTUP_SURFACE_TIMEOUT_SEC = 5.0
 STARTUP_SURFACE_RETRY_PHASES = frozenset({'before_capture', 'before_recording', 'after_recovery_observation'})
 RESUME_FORCE_STOP_FAILURES = 2
@@ -152,6 +157,7 @@ class ContinuousSession:
         self.home_admission = None
         self.surface_admitted = False
         self.probe_failures=0
+        self._reset_video_layer_tracking()
         self.last_heartbeat=0.0
         self.epoch=0
         self.started=0.0
@@ -192,6 +198,42 @@ class ContinuousSession:
         self.tail_evidence = None
         self.freeze_detected_at = None
         self.playback_first_frame = None
+        self._reset_video_layer_tracking()
+        self.last_player_stall_mono = None
+
+    def _reset_video_layer_tracking(self):
+        self.video_layers_baseline = None
+        self.video_layers_advanced_mono = None
+        self.video_layers_advanced_wall = None
+        self.video_stall_suspected_since = None
+
+    def _seed_video_layer_baseline(self, observation, now):
+        layers = observation.get('video_layers') if isinstance(observation, dict) else None
+        if isinstance(layers, dict) and layers:
+            self.video_layers_baseline = dict(layers)
+            self.video_layers_advanced_mono = now
+            self.video_layers_advanced_wall = time.time()
+            self.video_stall_suspected_since = None
+
+    def _observe_video_layers(self, observation, now):
+        """追踪纯视频层 SurfaceView 帧号；连续 20s 零增长后 5s 复查仍不动则确认播放器停播。"""
+        layers = observation.get('video_layers') if isinstance(observation, dict) else None
+        if not isinstance(layers, dict) or not layers:
+            self._reset_video_layer_tracking()
+            return False
+        if self.video_layers_baseline is None or layers != self.video_layers_baseline:
+            self.video_layers_baseline = dict(layers)
+            self.video_layers_advanced_mono = now
+            self.video_layers_advanced_wall = time.time()
+            self.video_stall_suspected_since = None
+            return False
+        if self.video_stall_suspected_since is None:
+            if (self.video_layers_advanced_mono is not None
+                    and now - self.video_layers_advanced_mono >= PLAYER_STALL_MIN_ZERO_WINDOW_SEC):
+                self.video_stall_suspected_since = now
+                self.last_surface = now
+            return False
+        return now - self.video_stall_suspected_since >= PLAYER_STALL_RECHECK_INTERVAL - 0.25
 
     def identity_context(self):
         context=self.identity.context(self.clock())
@@ -386,6 +428,8 @@ class ContinuousSession:
         snap = self.watchdog_snapshot()
         if snap is not None and (snap.video_frozen_sec > 0 or snap.file_stall_sec > 0):
             return False
+        if self.video_stall_suspected_since is not None:
+            return False
         return True
 
     def poll_identity(self, stopping=False):
@@ -552,10 +596,14 @@ class ContinuousSession:
                 continue
         return False
 
-    def _probe_startup_surface(self):
+    def _probe_startup_surface(self, *, include_video_surface=False):
         detail = ''
         try:
-            observation = self.c._navigator.inspect_live_surface(timeout_sec=STARTUP_SURFACE_TIMEOUT_SEC)
+            if include_video_surface:
+                observation = self.c._navigator.inspect_live_surface(
+                    timeout_sec=STARTUP_SURFACE_TIMEOUT_SEC, include_video_surface=True)
+            else:
+                observation = self.c._navigator.inspect_live_surface(timeout_sec=STARTUP_SURFACE_TIMEOUT_SEC)
         except Exception as exc:
             observation = {}
             detail = str(exc)
@@ -570,16 +618,18 @@ class ContinuousSession:
             reason = 'startup_overlay_detected'
         else:
             reason = ''
-        return activity, reason, detail
+        return activity, reason, detail, observation
 
     def _check_startup_surface(self, phase):
         c = self.c
         max_probes = 2 if phase in STARTUP_SURFACE_RETRY_PHASES else 1
         activity = reason = detail = ''
+        observation = {}
         for probe_index in range(1, max_probes + 1):
             if not c._pipeline_wait_tick():
                 raise InterruptedError('开录准备期间收到停止请求')
-            activity, reason, detail = self._probe_startup_surface()
+            activity, reason, detail, observation = self._probe_startup_surface(
+                include_video_surface=(phase == 'before_recording'))
             if c.stop_requested:
                 raise InterruptedError('开录准备期间收到停止请求')
             if reason != 'surface_probe_unavailable' or probe_index >= max_probes:
@@ -590,6 +640,8 @@ class ContinuousSession:
             )
         if not reason:
             self.surface_verified_at = time.time()
+            if phase == 'before_recording':
+                self._seed_video_layer_baseline(observation, self.clock())
             c.emitter.emit(CaptureStartupEvent(
                 action='checked', phase=phase, attempt=self.startup_attempt,
                 reason='', focus_activity=activity, detail=detail,
@@ -653,6 +705,7 @@ class ContinuousSession:
         self.home_admission = None
         self.surface_admitted = False
         self.probe_failures=0
+        self._reset_video_layer_tracking()
         start_index=max(self.ledger,default=0)+1
         self.pipe=self.pipeline_factory(serial=self.serial,output_dir=c.task_output_dir,
             scrcpy_exe=self.scrcpy,adb_exe=self.adb,ffmpeg_exe=self.media_tools.ffmpeg,
@@ -820,7 +873,7 @@ class ContinuousSession:
                         and f.index != min(i for i, r in self.ledger.items() if r['epoch'] == self.epoch)):
                     row['tail'].update(last_media_at=None, last_media_mono=None)
                 self.apply_identity_risks([f.index], unresolved=True)
-                if row['tail']['reason'] in ('video_frozen', 'file_progress_stalled'):
+                if row['tail']['reason'] in TAIL_STALL_REASONS:
                     c.emitter.emit(SegmentQualityWarningEvent(segment_index=f.index, flag='terminal_stall',
                         suspected_start_time=row['tail']['last_media_at'] or 0,
                         generation_id=row['generation'], static_interval=row['tail'].get('static_interval')))
@@ -896,14 +949,14 @@ class ContinuousSession:
         stop_decided_at=time.time()
         if c._watchdog:c._watchdog.stop()
         if not self.pipe or self.epoch_ended:return
-        if c.config.session_key and (interrupted in ('video_frozen', 'file_progress_stalled') or
+        if c.config.session_key and (interrupted in TAIL_STALL_REASONS or
                 (self.resuming and self.epoch_accepted and interrupted) or
                 (final and self.observing_recovery and self.freeze_detected_at is not None)):
             if self.tail_evidence is None:
                 self.tail_evidence = self.media_evidence(interrupted or 'recovered_tail')
             if interrupted:
                 self.tail_evidence['recovery_attempt_failed'] = self.resuming
-                if interrupted in ('file_progress_stalled','video_frozen'):
+                if interrupted in TAIL_STALL_REASONS:
                     self.freeze_detected_at = self.tail_evidence['detected_at']
             else:
                 self.tail_evidence['detected_at'] = self.freeze_detected_at
@@ -963,11 +1016,18 @@ class ContinuousSession:
 
     def media_evidence(self, reason):
         monitor = getattr(self.pipe, 'monitor', None)
+        now = time.time()
+        if reason == 'player_video_stalled' and self.video_layers_advanced_mono is not None:
+            return dict(
+                reason=reason,
+                detected_at=now,
+                last_media_mono=self.video_layers_advanced_mono,
+                last_media_at=self.video_layers_advanced_wall,
+            )
         last = getattr(monitor, 'last_frame_at', None)
         if reason == 'file_progress_stalled':
             mux = getattr(self.pipe, 'last_mux_advance', None)
             last = min(last, mux) if last is not None and mux is not None else None
-        now = time.time()
         age = self.clock() - last if last is not None else None
         return dict(reason=reason, detected_at=now, last_media_mono=last,
                     last_media_at=now-age if age is not None and age >= 0 else None)
@@ -1000,10 +1060,19 @@ class ContinuousSession:
             log.warning('采集停滞 generation=%s level=%s trigger=%s recheck=%s probe=%s',
                         c.current_generation_id, stall["action_level"], *stall_details)
         action='relocate_target' if relocate else 'restart_capture'
+        player_stall = reason == 'player_video_stalled'
+        force_stop_first = False
+        if player_stall:
+            now_mono = self.clock()
+            force_stop_first = (
+                self.last_player_stall_mono is not None
+                and now_mono - self.last_player_stall_mono <= PLAYER_STALL_FORCE_STOP_WINDOW_SEC
+            )
+            self.last_player_stall_mono = now_mono
         if managed:
             self.freeze_detected_at = None
             evidence = self.media_evidence(reason)
-            if reason in ('file_progress_stalled', 'video_frozen'):
+            if reason in TAIL_STALL_REASONS:
                 if self.handoff and reason == 'video_frozen' and stall_details:
                     snap = self.watchdog_snapshot()
                     if (snap and snap.static_interval and snap.frozen_frame_seq is not None
@@ -1028,7 +1097,10 @@ class ContinuousSession:
             if check_home:
                 self.identity_checkpoint = None
                 relocate = self._wait_for_home_reentry(home_confirmed)
-            restored = self.resume_recording(relocate, interrupted_epoch)
+            restored = self.resume_recording(
+                relocate, interrupted_epoch,
+                force_reset=player_stall, force_stop_first=force_stop_first,
+            )
             if restored:
                 first = getattr(self.pipe, 'first_media_observed_at', None)
                 gap = first - (last or decided_at) if first else None
@@ -1054,7 +1126,10 @@ class ContinuousSession:
         if c.stop_requested:return False
         if relocate:
             self.identity_checkpoint=None
-            landing=c._locate_target_room()
+            if force_stop_first:
+                c.force_stop_douyin(reason="短时重复播放器停播冷启")
+            if c.stop_requested:return False
+            landing=c._locate_target_room(force_reset=player_stall)
             if c.stop_requested:return False
             if not landing.success:
                 if not self.device_online():
@@ -1115,7 +1190,7 @@ class ContinuousSession:
     def interrupted_candidates(self, since):
         return tuple(i for i, row in self.ledger.items() if row['epoch'] >= since and 'tail' in row)
 
-    def _prepare_resume(self, relocate, *, force_stop_app=False):
+    def _prepare_resume(self, relocate, *, force_stop_app=False, force_reset=False, force_stop_reason=''):
         c = self.c
         serial = c._wait_for_admission(c._device_manager, self.adb, on_poll=self.collect)
         if serial != self.serial:
@@ -1126,10 +1201,10 @@ class ContinuousSession:
         self.identity.suspect(self.clock(), 'startup_identity_recheck')
         if relocate:
             if force_stop_app:
-                c.force_stop_douyin(reason="连续恢复失败重进房")
+                c.force_stop_douyin(reason=force_stop_reason or "连续恢复失败重进房")
             if c.stop_requested:
                 return False
-            landing = c._locate_target_room()
+            landing = c._locate_target_room(force_reset=force_reset)
             if not landing.success:
                 if not c.stop_requested and self.device_online():
                     c._exit_code = c._landing_exit_code(landing.reason)
@@ -1138,20 +1213,27 @@ class ContinuousSession:
                 return False
         return not c.stop_requested
 
-    def resume_recording(self, relocate, interrupted_epoch):
+    def resume_recording(self, relocate, interrupted_epoch, *, force_reset=False, force_stop_first=False):
         """只有 Worker 主线程可以消耗本轮放行并开采集。实例锁跨等待和观察期持有。"""
         c = self.c
         self.resuming = True
         consecutive_failures = 0
+        pending_force_stop = force_stop_first
         try:
             while not c.stop_requested:
                 remaining = self.remaining_duration()
                 if remaining is not None and remaining < 1:
                     self.limit_reached = True
                     return False
+                stop_now = pending_force_stop or consecutive_failures >= RESUME_FORCE_STOP_FAILURES
+                stop_reason = ("短时重复播放器停播冷启" if pending_force_stop
+                               else "连续恢复失败重进房")
+                pending_force_stop = False
                 if not self._prepare_resume(
                     relocate,
-                    force_stop_app=consecutive_failures >= RESUME_FORCE_STOP_FAILURES,
+                    force_stop_app=stop_now,
+                    force_reset=force_reset,
+                    force_stop_reason=stop_reason,
                 ):
                     continue
                 try:
@@ -1286,6 +1368,7 @@ class ContinuousSession:
             page = recording_page(observation)
             act = str(observation.get('activity') or '')
             if 'login' in act.lower():
+                self._reset_video_layer_tracking()
                 self.home_admission = None
                 self.on_live_page = False
                 self.probe_failures = 0
@@ -1307,8 +1390,10 @@ class ContinuousSession:
                     self.home_admission = None
                 if page is None:
                     # 失读只影响窗口提示；媒体停滞和身份失证由各自的检查处理。
+                    self._reset_video_layer_tracking()
                     self.probe_failures+=1
                 elif page != 'live':
+                    self._reset_video_layer_tracking()
                     # 独立 Worker 没有调度器核对在播场次，沿用普通非直播页的复查。
                     if page == 'home' and not c.config.session_key:
                         page = 'other'
@@ -1332,6 +1417,7 @@ class ContinuousSession:
                     self.probe_failures=0
                     kind=observation.get('overlay')
                     if kind:
+                        self._reset_video_layer_tracking()
                         self.invalidate_identity_probe()
                         self.sync()
                         affected=[idx for idx,row in self.ledger.items()
@@ -1377,18 +1463,42 @@ class ContinuousSession:
                             else:self.recover('overlay_not_recovered',True)
                     elif observation.get('ui_available'):
                         self.last_clear_wall=observation.get('observed_at',time.time())
+                        if self._observe_video_layers(observation, now):
+                            diag_text = ''
+                            capture_diag = getattr(c._navigator, 'capture_player_stall_diagnostics', None)
+                            if callable(capture_diag):
+                                try:
+                                    diag_text = capture_diag(timeout_sec=PLAYER_STALL_DIAG_TIMEOUT_SEC) or ''
+                                except Exception as exc:
+                                    log.debug('播放器停播黑匣子采集失败: %s', exc)
+                            stall_sec = (
+                                max(0.0, now - self.video_layers_advanced_mono)
+                                if self.video_layers_advanced_mono is not None else 0.0
+                            )
+                            log.warning(
+                                '播放器视频层停播 代次=%s 图层=%s 停滞秒=%.1f 黑匣子=%s',
+                                c.current_generation_id, self.video_layers_baseline, stall_sec, diag_text or '无',
+                            )
+                            self.recover('player_video_stalled', True,
+                                         stall={'stall_duration_sec': round(stall_sec, 3)})
+                            return
         if c.stop_requested or self.surface_future is not None:
             return
         self.surface_admitted = bool(self.home_admission and c.take_live_admission(self.home_admission))
         if c.stop_requested:
             return
         fast_check = ((self.last_readable_page == 'home' and not self.probe_failures) or self.login_prompt_count > 0) and not self.home_admission
-        interval = HOME_RECHECK_INTERVAL if fast_check else SURFACE_INTERVAL
+        if fast_check:
+            interval = HOME_RECHECK_INTERVAL
+        elif self.video_stall_suspected_since is not None:
+            interval = PLAYER_STALL_RECHECK_INTERVAL
+        else:
+            interval = SURFACE_INTERVAL
         if self.surface_admitted or (now-self.last_surface>=interval and self.identity_future is None):
             if self.surface_admitted:
                 self.home_admission = None
             self.last_surface=now;self.surface_gen=c.current_generation_id
-            self.surface_future=self.probes.submit(c._navigator.inspect_live_surface)
+            self.surface_future=self.probes.submit(c._navigator.inspect_live_surface, include_video_surface=True)
 
     def run(self):
         c=self.c

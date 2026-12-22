@@ -5,6 +5,10 @@ import math
 
 from . import recording_archive
 
+TAIL_STALL_REASONS = frozenset({'video_frozen', 'file_progress_stalled', 'player_video_stalled'})
+TAIL_ELIGIBLE_REASONS = TAIL_STALL_REASONS | {'recovered_tail'}
+OFFLINE_TAIL_SUPPRESS_REASONS = frozenset({'video_frozen', 'player_video_stalled'})
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tail_room_checks (
@@ -174,7 +178,7 @@ def settle(db, job_id, events, complete, now):
         trusted = event.get('room_identity_status') == 'verified' and not any(
             r.get('flag') in ('identity_mismatch', 'identity_unconfirmed') for r in json.loads(clip['risk_json'] or '[]'))
         natural = job['stop_reason'] == 'anchor_offline'
-        eligible = event.get('reason') in ('video_frozen', 'file_progress_stalled', 'recovered_tail')
+        eligible = event.get('reason') in TAIL_ELIGIBLE_REASONS
         final = complete and natural and trusted and eligible and not later and not later_media and near_end(event, check)
         detail = ('尾片已保存' if final else '中断片已保存，末尾覆盖待核对' if natural
                   and not any(s['status'] in ('finished', 'tail_pending') for s in later) else '中断片已保存')

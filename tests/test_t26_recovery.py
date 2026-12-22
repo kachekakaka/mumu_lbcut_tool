@@ -212,9 +212,9 @@ def test_stall_recovery_keeps_task(monkeypatch, tmp_path, valid_media, outcome):
     monkeypatch.setattr(WorkerInstanceLock, "release", count_release)
     rooms = []
     locate = controller._locate_target_room
-    def record_location():
+    def record_location(*, force_reset=False):
         rooms.append(h.clock.now)
-        return locate()
+        return locate(force_reset=force_reset)
     monkeypatch.setattr(controller, "_locate_target_room", record_location)
     start = h.pipeline_type.start
     def open_capture(pipe):

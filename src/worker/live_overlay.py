@@ -10,8 +10,11 @@ import re
 PACKAGE = 'com.ss.android.ugc.aweme'
 LIVE_ACTIVITY = 'LivePlayActivity'
 PANEL_WINDOW = 'live_panel_window'
+VIDEO_SURFACE_MARKER = 'SurfaceView[com.ss.android.ugc.aweme/com.ss.android.ugc.aweme.live.LivePlayActivity](BLAST)'
 
 _HEADER = re.compile(r'^  Window #\d+ Window\{(\w+) u\d+ ([^}]*)\}:[ \t]*$', re.M)
+_LAYER_ID = re.compile(r'(#\d+)')
+_FRAME_NUM = re.compile(r'\bframe=(\d+)\b')
 
 
 @dataclass(frozen=True)
@@ -117,3 +120,30 @@ def classify_live_surface(windows_text: str, focus: InputFocus | None) -> LiveSu
         return LiveSurface(activity, None, ('window_type=' + focused.window_type,), False)
     return LiveSurface(activity, PANEL_WINDOW,
                        ('type=' + focused.window_type, 'frame=' + focused.frame), True)
+
+
+def parse_live_video_surface(text: str) -> dict[str, int]:
+    """解析非镜像抖音直播独立视频图层（SurfaceView BLAST）的 frame 计数，绝不跨层串读。"""
+    if not text:
+        return {}
+    lines = text.replace('\r', '').splitlines()
+    layers: dict[str, int] = {}
+    for index, line in enumerate(lines):
+        if VIDEO_SURFACE_MARKER not in line or 'mirrored' in line:
+            continue
+        frame_match = _FRAME_NUM.search(line)
+        if not frame_match:
+            for attr in lines[index + 1:index + 5]:
+                stripped = attr.strip()
+                if (not stripped or stripped == '--' or stripped.startswith('Layer [')
+                        or 'SurfaceView[' in attr or 'mirrored' in attr):
+                    break
+                frame_match = _FRAME_NUM.search(attr)
+                if frame_match:
+                    break
+        if not frame_match:
+            continue
+        id_match = _LAYER_ID.search(line)
+        key = id_match.group(1) if id_match else line.strip()
+        layers[key] = int(frame_match.group(1))
+    return layers

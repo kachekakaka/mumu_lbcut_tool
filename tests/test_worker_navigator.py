@@ -270,3 +270,37 @@ def test_picture_confirmation_can_avoid_duplicate_ui_dump():
     frames = iter([a, b])
     nav._capture_frame_array = lambda: next(frames)
     assert nav.wait_live_picture(time.monotonic() + 2, lambda: False, check_overlay=False)
+
+
+def test_locate_target_force_reset_first_uses_reset_route_on_attempt_one():
+    from src.worker.room_locator import RoomEvidence, locate_target
+
+    routes = []
+
+    class FakeNav:
+        last_gate_reason = ''
+
+        def device_online(self):
+            return True
+
+        def navigate_route(self, target, web_rid, route, deadline, stop_requested):
+            routes.append(route)
+            return True
+
+        def wait_live_page(self, deadline, stop_requested):
+            return True
+
+        def observe_live_room(self, deadline, stop_requested):
+            return RoomEvidence('7721758316116069139', '7688736624301409338', None, 'live_fragment_arguments', None, 100.0)
+
+        def wait_live_picture(self, deadline, stop_requested, **kwargs):
+            return True
+
+    r1 = locate_target(FakeNav(), '7721758316116069139', anchor_uid='7688736624301409338', timeout_sec=60)
+    assert r1.success and routes == ['primary']
+
+    routes.clear()
+    r2 = locate_target(FakeNav(), '7721758316116069139', anchor_uid='7688736624301409338',
+                       timeout_sec=60, force_reset_first=True)
+    assert r2.success and routes == ['reset']
+

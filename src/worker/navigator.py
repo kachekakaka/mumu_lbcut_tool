@@ -10,7 +10,8 @@ import xml.etree.ElementTree as ET
 
 from src.mvp.config import get_adb_exe
 from src.worker.adb_client import AdbDeviceClient
-from src.worker.live_overlay import LIVE_ACTIVITY, classify_live_surface, parse_focus
+from src.worker.live_overlay import (LIVE_ACTIVITY, VIDEO_SURFACE_MARKER, classify_live_surface,
+                                     parse_focus, parse_live_video_surface)
 from src.worker.room_locator import (RoomEvidence, activity_records, fresh_profile_evidence, focused_room_evidence,
                                       current_live_fragment_evidence)
 
@@ -20,6 +21,10 @@ DOUYIN_PACKAGE = "com.ss.android.ugc.aweme"
 LIVE_COMPONENT = DOUYIN_PACKAGE + "/.live.LivePlayActivity"
 IDENTITY_SPLIT_1 = "__MUMU_ID_SPLIT_1__"
 IDENTITY_SPLIT_2 = "__MUMU_ID_SPLIT_2__"
+SURFACE_VIDEO_SPLIT = "__MUMU_SF_SPLIT__"
+STALL_DIAG_SPLIT = "__MUMU_DIAG_SPLIT__"
+STALL_DIAG_AUDIO_MAX_CHARS = 1000
+STALL_DIAG_LOGCAT_MAX_CHARS = 2400
 FAST_IDENTITY_TRIES = 6
 FAST_IDENTITY_INTERVAL_SEC = 1.0
 
@@ -627,29 +632,49 @@ class WorkerNavigator:
     def observe_account_expiry(self, callback):
         self.adb_client.on_account_expired = callback
 
-    def inspect_live_surface(self, timeout_sec=5.0):
-        """后台只读探针：读取窗口焦点，不等待页面空闲；不点击，不修改主导航的截止时间。"""
+    def inspect_live_surface(self, timeout_sec=5.0, *, include_video_surface=False):
+        """后台只读探针：读取窗口焦点，按需合并独立视频层帧号查询，不等待页面空闲。"""
         deadline = time.monotonic() + timeout_sec
         revision = getattr(self, '_focus_revision', 0)
-        def read(*target):
+
+        def read(*shell_args):
             remaining = deadline - time.monotonic()
             if remaining < .2:
                 return ''
             try:
-                result = self.adb_client.run_adb('shell', 'dumpsys', *target,
-                    timeout=max(.001,remaining-.2), observer='页面', generation=getattr(self,'capture_generation',0))
+                result = self.adb_client.run_adb('shell', *shell_args,
+                    timeout=max(.001, remaining - .2), observer='页面', generation=getattr(self, 'capture_generation', 0))
                 if result.exit_code == 0:
                     return result.stdout or ''
             except Exception as exc:
                 logger.debug('窗口状态不可读取: %s', exc)
             return ''
-        focus = parse_focus(read('input'))
-        window = read('window',focus.window_id) if focus and LIVE_ACTIVITY in focus.activity else ''
+
+        focus = parse_focus(read('dumpsys', 'input'))
+        window = ''
+        video_layers = None
+        if focus and LIVE_ACTIVITY in focus.activity:
+            if include_video_surface and re.fullmatch(r'[a-fA-F0-9]{3,16}', focus.window_id):
+                # 合并窗口详情与端侧过滤后的 SurfaceFlinger 视频层查询为单条复合命令，维持稳态 ADB 启停零增长。
+                combo = read(
+                    f"dumpsys window {focus.window_id}; echo {SURFACE_VIDEO_SPLIT}; "
+                    f"dumpsys SurfaceFlinger | grep -F -A 4 '{VIDEO_SURFACE_MARKER}'; true"
+                )
+                if SURFACE_VIDEO_SPLIT in combo:
+                    window, sf_raw = combo.split(SURFACE_VIDEO_SPLIT, 1)
+                    video_layers = parse_live_video_surface(sf_raw)
+                else:
+                    window = combo
+            else:
+                window = read('dumpsys', 'window', focus.window_id)
         surface = classify_live_surface(window, focus)
         # 仅在焦点版本变化或检测到遮挡面板需发返回键时按 deadline 作废；无遮挡且已完整返回的结果不因轻微越界丢弃。
-        stale_overlay = bool(surface.overlay and (parse_focus(read('input')) != focus or time.monotonic() > deadline))
+        stale_overlay = bool(surface.overlay and (parse_focus(read('dumpsys', 'input')) != focus or time.monotonic() > deadline))
         if stale_overlay or revision != getattr(self, '_focus_revision', 0):
             surface = classify_live_surface('', None)
+            video_layers = None
+        if not (surface.available and not surface.overlay and LIVE_ACTIVITY in surface.activity):
+            video_layers = None
         logger.info("页面探针 代次=%s 证据年龄毫秒=%.1f 可用=%s", getattr(self,"capture_generation",0),
                     (time.monotonic()-deadline+timeout_sec)*1000, surface.available)
         if not surface.available:
@@ -669,7 +694,34 @@ class WorkerNavigator:
                            and surface.activity == DOUYIN_PACKAGE + '.main.MainActivity')
         return {'activity': surface.activity, 'douyin_home': douyin_home, 'overlay': surface.overlay,
                 'markers': list(surface.markers), 'ui_available': surface.available,
-                'observed_at': time.time()}
+                'video_layers': video_layers, 'observed_at': time.time()}
+
+    def capture_player_stall_diagnostics(self, timeout_sec: float = 2.0) -> str:
+        """仅在确认播放器视频层停播瞬间以短预算采集音轨摘要与近期 logcat，分别限长适配 4KB 日志行。"""
+        budget = max(0.5, min(float(timeout_sec), 2.0))
+        cmd = (
+            "dumpsys media.audio_flinger | grep -E 'aweme|AudioOut|Standby|Active tracks|Client' | head -n 40; "
+            f"echo {STALL_DIAG_SPLIT}; logcat -d -t 150; true"
+        )
+        try:
+            result = self.adb_client.run_adb(
+                'shell', cmd, timeout=budget, observer='停播黑匣子',
+                generation=getattr(self, 'capture_generation', 0),
+            )
+            if result.exit_code != 0:
+                return ''
+            raw = (result.stdout or '').strip()
+            if not raw:
+                return ''
+            if STALL_DIAG_SPLIT in raw:
+                audio_part, logcat_part = raw.split(STALL_DIAG_SPLIT, 1)
+                audio_part = audio_part.strip()[:STALL_DIAG_AUDIO_MAX_CHARS]
+                logcat_part = logcat_part.strip()[-STALL_DIAG_LOGCAT_MAX_CHARS:]
+                return f"audio=[{audio_part}] logcat=[{logcat_part}]"
+            return raw[-(STALL_DIAG_AUDIO_MAX_CHARS + STALL_DIAG_LOGCAT_MAX_CHARS):]
+        except Exception as exc:
+            logger.debug('播放器停播黑匣子采集跳过: %s', exc)
+            return ''
 
     def inspect_live_identity(self, deadline, stop_requested=lambda: False):
         """运行期只读观察：独立预算，无点击、缓存和主导航状态写入。"""

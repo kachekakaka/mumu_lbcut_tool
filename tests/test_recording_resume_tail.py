@@ -45,7 +45,7 @@ def test_reentry_008_retries_capture_before_first_frame(monkeypatch, tmp_path, v
     monkeypatch.setattr(c.emitter, 'emit', admit)
     surface = h.navigator_type.inspect_live_surface
     def home(nav, **kwargs):
-        if not kwargs and len(h.pipelines) == 1 and 8 in h.pipelines[0].rows:
+        if 'timeout_sec' not in kwargs and len(h.pipelines) == 1 and 8 in h.pipelines[0].rows:
             return {'activity':'MainActivity', 'douyin_home':True, 'ui_available':True}
         return surface(nav, **kwargs)
     monkeypatch.setattr(h.navigator_type, 'inspect_live_surface', home)
@@ -536,9 +536,9 @@ def test_resume_force_stops_douyin_after_two_consecutive_failures_and_resets(mon
 
     timeline = []
     orig_locate = c._locate_target_room
-    def tracked_locate():
+    def tracked_locate(*, force_reset=False):
         timeline.append(('locate', len(h.pipelines)))
-        return orig_locate()
+        return orig_locate(force_reset=force_reset)
     monkeypatch.setattr(c, '_locate_target_room', tracked_locate)
 
     orig_force_stop = AdbDeviceClient.force_stop_package
@@ -608,3 +608,115 @@ def test_resume_force_stop_offline_and_error_boundaries(monkeypatch, tmp_path, v
     else:
         # 2 次在线失败触发第 3 次定位前强关，即使强关抛错也继续进房并恢复成功
         assert resume_force_stops == [(3, DOUYIN_PACKAGE)]
+
+
+def test_player_video_stalled_triggers_priority_scan_and_offline_tail_suppresses_warning(system, tmp_path, valid_media):
+    import json
+    from src.orchestrator import quality_decisions, segment_checks
+
+    env = system
+    target = env.store.add_target('live-pvs', now=env.clock())
+    observe(env, {'live-pvs': RoomStatus.LIVE})
+    pump(env, lambda: env.store.row("SELECT id FROM jobs WHERE status='running'"))
+    job = env.store.row("SELECT id, session_key FROM jobs WHERE status='running'")
+    job_id = job['id']
+
+    # 1. stall_detected(reason='player_video_stalled') 立即触发调度优先查房
+    env.scheduler._scan_requested.clear()
+    env.scheduler._apply_event_side_effects(job_id, {'event': 'stall_detected', 'reason': 'player_video_stalled'})
+    assert target in env.scheduler._scan_requested
+
+    # 2. 自然下播尾片认定 + terminal_stall 自动抑制（不依赖 scrcpy frozen_frame_seq == closed_frame_seq）
+    store = Store(tmp_path / 'tail_pvs.sqlite3')
+    try:
+        tid = store.add_target('anchor-pvs', now=STARTED)
+        jid = add_job(store, tid, room(), STARTED)
+        folder = capture(store, jid, tmp_path / 'rec')
+        clip = folder / 'part_000001.mp4'
+        shutil.copyfile(valid_media, clip)
+        src_id = recording_archive.identity(clip)
+        emit(store, jid, 'segment_started', STARTED, segment_index=1, file_path=str(clip),
+             generation_id=1, playback_started_at=STARTED, room_identity_status='verified')
+        last_media_at = STARTED + 100.0
+        last_media_mono = 5000.0
+        emit(store, jid, 'segment_quality_warning', STARTED + 125.0, segment_index=1,
+             generation_id=1, flag='terminal_stall', suspected_start_time=last_media_at)
+        emit(store, jid, 'segment_handed_off', STARTED + 126.0, segment_index=1, file_path=str(clip),
+             generation_id=1, playback_started_at=STARTED,
+             start_identity={'room_identity_status': 'verified'},
+             source_identity=src_id, closed=True, is_final=False,
+             interruption_reason='player_video_stalled',
+             tail={'reason': 'player_video_stalled', 'detected_at': STARTED + 125.0,
+                   'last_media_at': last_media_at, 'last_media_mono': last_media_mono},
+             room_identity_status='verified')
+        session_key = store.row('SELECT session_key FROM jobs WHERE id=?', (jid,))['session_key']
+        with store.transaction() as db:
+            for sent, recv in [(115.0, 116.0), (145.0, 146.0)]:
+                meta = dict(target_id=tid, session_key=session_key, observed_at=STARTED + sent)
+                recording_tail.observe(db, meta, ResolvedRoom('anchor-pvs', RoomStatus.ENDED),
+                                       STARTED + recv, last_media_mono + (recv - 100.0), 30.0)
+            db.execute("UPDATE jobs SET stop_reason='anchor_offline', status='finished_with_warnings', exit_code=0, collection_complete=1 WHERE id=?", (jid,))
+            archive_path = tmp_path / 'archive_001.mp4'
+            shutil.copyfile(clip, archive_path)
+            arch_id = recording_archive.identity(archive_path)
+            db.execute("""UPDATE segment_checks SET origin='automatic', phase='archived',
+                decoded=? WHERE job_id=? AND segment_index=1""",
+                (json.dumps({'duration_sec': 10.0, 'warnings': [], 'audio_action': None}), jid))
+            db.execute("""UPDATE segments SET status='finished', archive_state='archived',
+                archive_path=?, archive_identity=? WHERE job_id=? AND segment_index=1""",
+                (str(archive_path), json.dumps(arch_id), jid))
+            events = [json.loads(r[0]) for r in db.execute("SELECT payload FROM events WHERE job_id=? ORDER BY rowid", (jid,))]
+            segment_checks.settle_tails(db, jid, events, complete=True, scan_interval=30.0)
+            quality_decisions.recompute(db, jid)
+        seg = store.row("SELECT status, is_final FROM segments WHERE job_id=? AND segment_index=1", (jid,))
+        chk = store.row("SELECT verdict FROM segment_checks WHERE job_id=? AND segment_index=1", (jid,))
+        qual = store.row("SELECT effective_count, ignored FROM segment_quality WHERE job_id=? AND segment_index=1", (jid,))
+        final_job = store.row("SELECT status FROM jobs WHERE id=?", (jid,))
+        assert seg['is_final'] == 1 and chk['verdict'] == 'finished'
+        assert qual['effective_count'] == 0 and len(json.loads(qual['ignored'])) == 1
+        assert final_job['status'] == 'finished'
+    finally:
+        store.close()
+
+
+def test_player_video_stalled_midstream_recovery_settles_as_aborted_keeping_terminal_stall(tmp_path, valid_media):
+    import json
+    from src.orchestrator import quality_decisions, segment_checks
+
+    store = Store(tmp_path / 'midstream_pvs.sqlite3')
+    try:
+        tid = store.add_target('anchor-mid', now=STARTED)
+        jid = add_job(store, tid, room(), STARTED)
+        folder = capture(store, jid, tmp_path / 'rec')
+        clip1 = folder / 'part_000001.mp4'
+        clip2 = folder / 'part_000002.mp4'
+        shutil.copyfile(valid_media, clip1)
+        shutil.copyfile(valid_media, clip2)
+        emit(store, jid, 'segment_started', STARTED, segment_index=1, file_path=str(clip1),
+             generation_id=1, playback_started_at=STARTED, room_identity_status='verified')
+        emit(store, jid, 'segment_quality_warning', STARTED + 45.0, segment_index=1,
+             generation_id=1, flag='terminal_stall', suspected_start_time=STARTED + 20.0)
+        emit(store, jid, 'segment_handed_off', STARTED + 46.0, segment_index=1, file_path=str(clip1),
+             generation_id=1, playback_started_at=STARTED,
+             start_identity={'room_identity_status': 'verified'},
+             source_identity=recording_archive.identity(clip1), closed=True, is_final=False,
+             interruption_reason='player_video_stalled',
+             tail={'reason': 'player_video_stalled', 'detected_at': STARTED + 45.0,
+                   'last_media_at': STARTED + 20.0, 'last_media_mono': 1020.0},
+             room_identity_status='verified')
+        emit(store, jid, 'segment_started', STARTED + 55.0, segment_index=2, file_path=str(clip2),
+             generation_id=2, playback_started_at=STARTED + 55.0, room_identity_status='verified')
+        emit(store, jid, 'stall_healed', STARTED + 56.0, generation_id=2,
+             first_segment_index=2, interrupted_indices=[1], room_identity_status='verified')
+        with store.transaction() as db:
+            db.execute("UPDATE jobs SET stop_reason='anchor_offline', status='finished_with_warnings', exit_code=0, collection_complete=1 WHERE id=?", (jid,))
+            events = [json.loads(r[0]) for r in db.execute("SELECT payload FROM events WHERE job_id=? ORDER BY rowid", (jid,))]
+            segment_checks.settle_tails(db, jid, events, complete=True, scan_interval=30.0)
+            quality_decisions.recompute(db, jid)
+        chk = store.row("SELECT verdict FROM segment_checks WHERE job_id=? AND segment_index=1", (jid,))
+        qual = store.row("SELECT effective_count FROM segment_quality WHERE job_id=? AND segment_index=1", (jid,))
+        assert chk['verdict'] == 'aborted'
+        assert qual['effective_count'] == 1
+    finally:
+        store.close()
+

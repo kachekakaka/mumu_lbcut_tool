@@ -268,7 +268,7 @@ def test_console_rechecks_home_before_reentering(monkeypatch, tmp_path, valid_me
 
     def inspect(nav, **kwargs):
         nonlocal grant_pending
-        if grant_pending and not kwargs:
+        if grant_pending and 'timeout_sec' not in kwargs:
             grant_pending = False
             key = next(waiting_pages)
             after.append((key, h.clock.now))
@@ -280,10 +280,10 @@ def test_console_rechecks_home_before_reentering(monkeypatch, tmp_path, valid_me
         return navigator([states[key]]).inspect_live_surface()
 
     locate = c._locate_target_room
-    def record_route():
+    def record_route(*, force_reset=False):
         assert all(p.stopped for p in h.pipelines)
         routes.append(c.target_room_id)
-        return locate()
+        return locate(force_reset=force_reset)
 
     class Replies:
         def get(self, timeout):
@@ -361,7 +361,7 @@ def test_slow_and_stale_home_probes_cannot_shorten_confirmation():
     home = {'activity': 'com.ss.android.ugc.aweme.main.MainActivity', 'douyin_home': True, 'ui_available': True}
     c = SimpleNamespace(current_generation_id=2, stop_requested=False, target_room_id='123',
                         config=SimpleNamespace(session_key='本场直播'),
-                        _navigator=SimpleNamespace(inspect_live_surface=lambda: home))
+                        _navigator=SimpleNamespace(inspect_live_surface=lambda **kw: home))
     session = ContinuousSession(c, 'serial', None, None, None, clock=clock.monotonic)
     with session.probes, session.identity_probes, session.pool:
         session.last_surface = clock.now
@@ -404,7 +404,7 @@ def test_expired_identity_after_unreadable_home_recheck_waits_without_navigating
     waited = []
     def inspect(nav, **kwargs):
         nonlocal seen_home
-        if kwargs:
+        if 'timeout_sec' in kwargs:
             return surface(nav, **kwargs)
         if not seen_home:
             seen_home = True
@@ -446,7 +446,7 @@ def test_login_activity_takes_priority_over_left_live_page():
         current_generation_id=1, stop_requested=False, target_room_id='123',
         config=SimpleNamespace(session_key='本场直播'),
         action_dispatcher=SimpleNamespace(post_action=actions.append),
-        _navigator=SimpleNamespace(inspect_live_surface=lambda: login),
+        _navigator=SimpleNamespace(inspect_live_surface=lambda **kw: login),
     )
     session = ContinuousSession(c, 'serial', None, None, None, clock=clock.monotonic)
     session.recover = lambda reason, relocate: recoveries.append((reason, relocate))
@@ -629,3 +629,153 @@ def test_surface_probe_5s_budget_and_deadline_handling(monkeypatch):
     now[0] = 400.0
     assert nav_dismiss.dismiss_live_overlay(418.0, lambda: False, require_observed_clear=True) is True
     assert seen_dismiss_timeouts == [5.0]
+
+
+def test_parse_live_video_surface_handles_normal_stalled_mirrored_pk_and_empty():
+    from src.worker.live_overlay import parse_live_video_surface
+
+    normal_dump = """
+  Layer [538] a3b1fbd SurfaceView[com.ss.android.ugc.aweme/com.ss.android.ugc.aweme.live.LivePlayActivity](BLAST)#538
+    visible reason= buffer=271420458270731 frame=1994 color{< 0, 0, 0, 1 >} contentDirty
+  Layer [900] 1122334 SurfaceView[com.ss.android.ugc.aweme/com.ss.android.ugc.aweme.live.LivePlayActivity](BLAST)#900 (mirrored)
+    visible reason= buffer=999 frame=42 color{< 0, 0, 0, 1 >}
+  Layer [296] ffe1234 com.ss.android.ugc.aweme/com.ss.android.ugc.aweme.live.LivePlayActivity#296
+    visible reason= buffer=123 frame=25895
+"""
+    assert parse_live_video_surface(normal_dump) == {'#538': 1994}
+
+    pk_dump = """
+  Layer [538] a3b1fbd SurfaceView[com.ss.android.ugc.aweme/com.ss.android.ugc.aweme.live.LivePlayActivity](BLAST)#538
+    visible reason= buffer=1 frame=496
+  Layer [612] b4c2dce SurfaceView[com.ss.android.ugc.aweme/com.ss.android.ugc.aweme.live.LivePlayActivity](BLAST)#612
+    visible reason= buffer=2 frame=120
+"""
+    assert parse_live_video_surface(pk_dump) == {'#538': 496, '#612': 120}
+    assert parse_live_video_surface('') == {}
+    assert parse_live_video_surface('Layer [296] com.ss.android.ugc.aweme/com.ss.android.ugc.aweme.live.LivePlayActivity#296\n  frame=5208') == {}
+
+    # 目标 BLAST 层缺失 frame= 时，绝不能跨层串读相邻 mirrored 或 UI 弹幕层的 frame=
+    bleed_dump = """
+  Layer [538] a3b1fbd SurfaceView[com.ss.android.ugc.aweme/com.ss.android.ugc.aweme.live.LivePlayActivity](BLAST)#538
+    visible reason= buffer=0
+  Layer [296] ffe1234 com.ss.android.ugc.aweme/com.ss.android.ugc.aweme.live.LivePlayActivity#296
+    visible reason= buffer=123 frame=25895
+"""
+    assert parse_live_video_surface(bleed_dump) == {}
+
+    # 位于头行后第 4 行属性块内也能正常读取
+    fourth_line_dump = """
+  Layer [538] a3b1fbd SurfaceView[com.ss.android.ugc.aweme/com.ss.android.ugc.aweme.live.LivePlayActivity](BLAST)#538
+    visible reason=
+    color{< 0, 0, 0, 1 >}
+    buffer=271420458270731
+    frame=777
+"""
+    assert parse_live_video_surface(fourth_line_dump) == {'#538': 777}
+
+
+def test_inspect_live_surface_merges_video_surface_and_degrades_safely(tmp_path, monkeypatch):
+    from src.worker.adb_client import AdbDeviceClient
+    from src.worker.navigator import SURFACE_VIDEO_SPLIT
+
+    sf_snippet = (
+        "Layer [538] a3b1fbd SurfaceView[com.ss.android.ugc.aweme/com.ss.android.ugc.aweme.live.LivePlayActivity](BLAST)#538\n"
+        "  visible reason= buffer=271420458270731 frame=2042 color{< 0, 0, 0, 1 >}\n"
+    )
+    calls = []
+
+    class CompositeAdb:
+        def run_adb(self, *args, **options):
+            calls.append(args)
+            if args == ('shell', 'dumpsys', 'input'):
+                return SimpleNamespace(exit_code=0, stdout=displays('515af50'))
+            assert len(args) == 2 and args[0] == 'shell'
+            assert 'dumpsys window 515af50' in args[1]
+            assert SURFACE_VIDEO_SPLIT in args[1]
+            assert 'SurfaceFlinger' in args[1]
+            return SimpleNamespace(exit_code=0, stdout=f'{CLEAN}\n{SURFACE_VIDEO_SPLIT}\n{sf_snippet}')
+
+    nav = WorkerNavigator.__new__(WorkerNavigator)
+    nav._operation_deadline = None
+    nav.capture_generation = 1
+    nav.adb_client = CompositeAdb()
+    result = nav.inspect_live_surface(include_video_surface=True)
+    assert result['ui_available'] is True and result['overlay'] is None
+    assert result['video_layers'] == {'#538': 2042}
+    # 仍维持单轮 2 次 ADB 命令（input + 复合 window/SurfaceFlinger）
+    assert len(calls) == 2
+
+    # 复合探针归类为 surface_video_probe，受 _probe_lock 保护且拒绝宽泛窗口选择器
+    fake_exe = tmp_path / 'adb.exe'
+    fake_exe.touch()
+    client = AdbDeviceClient('lb1', fake_exe)
+    assert client._command_kind(calls[1]) == 'surface_video_probe'
+    with pytest.raises(ValueError):
+        client.run_adb('shell', f'dumpsys window windows; echo {SURFACE_VIDEO_SPLIT}; dumpsys SurfaceFlinger')
+
+    # 默认 include_video_surface=False 时绝不额外执行 SurfaceFlinger（即使 capture_generation > 0）
+    plain_calls = []
+
+    class PlainAdb:
+        def run_adb(self, *args, **options):
+            plain_calls.append(args)
+            if args == ('shell', 'dumpsys', 'input'):
+                return SimpleNamespace(exit_code=0, stdout=displays('515af50'))
+            return SimpleNamespace(exit_code=0, stdout=CLEAN)
+
+    nav_plain = WorkerNavigator.__new__(WorkerNavigator)
+    nav_plain._operation_deadline = None
+    nav_plain.capture_generation = 2
+    nav_plain.adb_client = PlainAdb()
+    plain_res = nav_plain.inspect_live_surface()
+    assert plain_res['ui_available'] is True and plain_res['video_layers'] is None
+    assert plain_calls == [('shell', 'dumpsys', 'input'), ('shell', 'dumpsys', 'window', '515af50')]
+
+    # 非直播页或缺失分隔符时静默降级，不报错且 video_layers 为 None
+    home_app = 'ActivityRecord{1 u0 com.ss.android.ugc.aweme/.main.MainActivity t83}'
+    home_calls = []
+
+    class HomeAdb:
+        def run_adb(self, *args, **options):
+            home_calls.append(args)
+            return SimpleNamespace(exit_code=0, stdout=displays('abc', app=home_app,
+                title='com.ss.android.ugc.aweme/com.ss.android.ugc.aweme.main.MainActivity'))
+
+    nav_home = WorkerNavigator.__new__(WorkerNavigator)
+    nav_home._operation_deadline = None
+    nav_home.capture_generation = 1
+    nav_home.adb_client = HomeAdb()
+    home_res = nav_home.inspect_live_surface(include_video_surface=True)
+    assert home_res['douyin_home'] is True and home_res['video_layers'] is None
+    assert len(home_calls) == 1
+
+
+def test_capture_player_stall_diagnostics_is_bounded_and_swallows_errors():
+    recorded = []
+    huge_logcat = ('old_noise_line\n' * 1000) + '12-21 22:13:42 E MediaPlayer: final_root_cause'
+
+    class DiagAdb:
+        def run_adb(self, *args, **options):
+            recorded.append((args, options.get('timeout')))
+            return SimpleNamespace(
+                exit_code=0,
+                stdout=f'AUDIO_FLINGER_TRACK_ACTIVE\n__MUMU_DIAG_SPLIT__\n{huge_logcat}',
+            )
+
+    nav = WorkerNavigator.__new__(WorkerNavigator)
+    nav._operation_deadline = None
+    nav.capture_generation = 3
+    nav.adb_client = DiagAdb()
+    text = nav.capture_player_stall_diagnostics(timeout_sec=2.0)
+    # 即使 logcat 超长，audio_flinger 摘要与 logcat 最新尾部都必须同时保留，且总长适配 4KB 日志行
+    assert 'AUDIO_FLINGER_TRACK_ACTIVE' in text and 'final_root_cause' in text
+    assert len(text) < 3800
+    assert len(recorded) == 1 and recorded[0][1] <= 2.0
+
+    class FailingAdb:
+        def run_adb(self, *args, **options):
+            raise TimeoutError('adb slow')
+
+    nav.adb_client = FailingAdb()
+    assert nav.capture_player_stall_diagnostics(timeout_sec=2.0) == ''
+

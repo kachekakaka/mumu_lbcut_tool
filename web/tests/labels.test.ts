@@ -26,6 +26,7 @@ describe('标签映射规则', () => {
     expect(reasonLabel(r('capture_restart_failed', 'adb timeout'))).toContain('adb timeout')
     expect(reasonLabel(r('unspecified', '录制进程崩溃'))).toContain('录制进程崩溃')
     expect(reasonLabel(r('brand_new', 'detail'))).toBe('brand_new：detail')
+    expect(reasonLabel(r('player_video_stalled'))).toBe('播放器视频层停播')
   })
 
   it('遮挡前缀规则同时兼容已知与未知遮挡类型', () => {

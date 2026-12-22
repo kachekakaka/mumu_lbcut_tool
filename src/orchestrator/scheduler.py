@@ -15,7 +15,7 @@ import time
 import uuid
 
 import psutil
-from . import recording_archive, instance_priority, session_ledger
+from . import recording_archive, recording_tail, instance_priority, session_ledger
 from src.mvp.room_resolver import ResolvedRoom, RoomStatus
 from src.orchestrator.emulator_config import (
     in_idle_shutdown_window,
@@ -332,7 +332,7 @@ class Scheduler:
         if kind in ("worker_failed", "worker_stopped") and event.get("reason") == "recording_write_failed":
             self._admissions.pop(job_id, None)
             self.store.request_stop(job_id, "recording_write_failed")
-        if kind == "stall_detected" and event.get("reason") in ("file_progress_stalled", "video_frozen"):
+        if kind == "stall_detected" and event.get("reason") in recording_tail.TAIL_STALL_REASONS:
             if owner := self.store.row("SELECT target_id FROM jobs WHERE id=?", (job_id,)):
                 if owner["target_id"] not in self._scan_requested:
                     self._scan_requested.append(owner["target_id"])

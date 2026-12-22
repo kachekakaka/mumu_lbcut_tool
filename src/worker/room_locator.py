@@ -194,7 +194,7 @@ def locate_target(navigator, target: str, *, target_kind: str = 'auto',
                   web_rid: str | None = None, anchor_uid: str | None = None,
                   timeout_sec: float = DEFAULT_NAVIGATION_TIMEOUT_SEC, max_attempts: int = 3,
                   stop_requested=lambda: False, on_step=lambda **kw: None,
-                  allow_unconfirmed: bool = False) -> LandingResult:
+                  allow_unconfirmed: bool = False, force_reset_first: bool = False) -> LandingResult:
     """定位阶段共享总截止时间，但为最终返回/画面确认保留预算。
 
     初始只确认直播 Activity；画面就绪在取得独立身份之后检查一次。
@@ -256,7 +256,7 @@ def locate_target(navigator, target: str, *, target_kind: str = 'auto',
             emit('budget_exhausted', last_reason)
             break
         attempted = attempt
-        route = 'primary' if attempt == 1 else ('web' if attempt == 2 and web_rid else 'reset')
+        route = ('reset' if force_reset_first else 'primary') if attempt == 1 else ('web' if attempt == 2 and web_rid else 'reset')
         if last_status == IdentityStatus.MISMATCH:
             route = 'reset'
         # 每一次实际重新导航都使上一页身份依据失效，禁止跨页面复用。
