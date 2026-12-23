@@ -9,7 +9,20 @@ from uuid import uuid4
 from src.orchestrator.baidu_evidence import checked, identity, require
 from src.orchestrator.upload_platform import BridgeError
 from .segments import KEY, PART, fault, folder, source_guard, verified_raw
-from .space import FLOOR, available, available_from_free, disk_free, error_code, planned_peak, retry, used_bytes
+from .space import (
+    FLOOR,
+    WORK_CLEANUP_PENDING_PREFIX,
+    available,
+    available_from_free,
+    disk_free,
+    error_code,
+    format_exception_detail,
+    format_volume_error_detail,
+    planned_peak,
+    retry,
+    sanitize_error_detail,
+    used_bytes,
+)
 from .finalizer_process import ProcessFailure, run_process
 
 SCHEMA = """
@@ -162,7 +175,7 @@ def _try_cleanup(store, pk, row):
     except OSError as exc:
         with store.transaction() as db:
             db.execute(f"""UPDATE origin_stream_volumes SET error_code='sources_cleanup_retry',error_detail=?,
-                retry_at=? WHERE {VOL} AND state='published'""", (type(exc).__name__, time.time() + 300, *pk))
+                retry_at=? WHERE {VOL} AND state='published'""", (format_exception_detail(exc), time.time() + 300, *pk))
     except (BridgeError, ValueError):
         with store.transaction() as db:
             db.execute(f"""UPDATE origin_stream_volumes SET error_code='sources_cleanup_anomaly',retry_at=NULL
@@ -204,17 +217,19 @@ def publish(store, pk, result):
     _published(store, pk, row, identity(checked(target)))
 
 
-def _mark(store, pk, code, detail="", now=None):
+def _mark(store, pk, code, detail="", now=None, *, cleanup_tag=None):
     row = _volume(store, pk)
     original_code = code
-    state, count, when, code = retry(code, row["io_attempts"], time.time() if now is None else now)
-    if code == "io_retry_exhausted":
-        detail = original_code
+    state, count, when, code = retry(
+        code, row["io_attempts"], time.time() if now is None else now, prev_code=row["error_code"]
+    )
+    prefix = original_code if code == "io_retry_exhausted" else None
+    formatted = format_volume_error_detail(detail, prefix=prefix, cleanup_tag=cleanup_tag)
     with store.transaction() as db:
         db.execute(f"""UPDATE origin_stream_volumes SET state=?,io_attempts=?,retry_at=?,error_code=?,
-            error_detail=?,work_dir_used_bytes=0 WHERE {VOL}""", (state, count, when, code, detail, *pk))
+            error_detail=?,work_dir_used_bytes=0 WHERE {VOL}""", (state, count, when, code, formatted, *pk))
         if state == "failed":
-            fault(db, pk[:2], code, detail)
+            fault(db, pk[:2], code, formatted)
             db.execute(f"UPDATE origin_stream_segments SET state='failed' WHERE {VOL} AND state!='published'", pk)
             _notify_session_closed(db, pk[:2], store)
 
@@ -326,7 +341,8 @@ def process_volume(store, pk, check_cancel, *, run=run_process):
         if isinstance(exc, BridgeError):
             code = "foreign_file_conflict"
         row = _volume(store, pk)
-        detail = getattr(exc, "detail", "")
+        detail = sanitize_error_detail(exc.detail) if isinstance(exc, ProcessFailure) else format_exception_detail(exc)
+        cleanup_tag = None
         if row["state"] == "published" or row["candidate_identity"]:
             recover_volume(store, pk)
             if _volume(store, pk)["state"] in ("published", "failed"):
@@ -339,7 +355,6 @@ def process_volume(store, pk, check_cancel, *, run=run_process):
             except BridgeError:
                 code = "foreign_file_conflict"
             except OSError as cleanup_exc:
-                # 清理临时目录遇 Windows 文件占用时保留真实失败码，只在 detail 记待清理告警。
-                tag = f"work_cleanup_pending:{type(cleanup_exc).__name__}"
-                detail = f"{detail}; {tag}" if detail else tag
-        _mark(store, pk, code, detail)
+                # 清理临时目录遇 Windows 文件占用时保留真实失败码，以独立分号段记待清理告警。
+                cleanup_tag = f"{WORK_CLEANUP_PENDING_PREFIX}{format_exception_detail(cleanup_exc)}"
+        _mark(store, pk, code, detail, cleanup_tag=cleanup_tag)

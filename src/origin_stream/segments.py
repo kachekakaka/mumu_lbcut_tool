@@ -12,6 +12,7 @@ from src.orchestrator.upload_platform import BridgeError
 
 from .flv_segmenter import InvalidStream, MissingEntry, scan_flv
 from .hls_recorder import scan_ts
+from .space import compose_error_detail
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS origin_stream_settings(
@@ -113,15 +114,16 @@ def next_run(store, key):
     return store.row(f"SELECT coalesce(max(run_seq),0)+1 AS n FROM origin_stream_segments WHERE {KEY}", key)["n"]
 
 
-def _failed(store, part, code, *, info=None, cause=None):
+def _failed(store, part, code, *, info=None, cause=None, detail=None):
     with store.transaction() as db:
         if info is not None:
             db.execute(f"""UPDATE origin_stream_segments SET file_identity=?,size_bytes=?,has_media=1
                          WHERE {PART} AND state='recording'""", (json.dumps(info), info[2], *part))
-        detail = code if not cause else f"{code}:{cause}"
+        base = code if not cause else f"{code}:{cause}"
+        stored = compose_error_detail(base, detail)
         db.execute(f"""UPDATE origin_stream_segments SET state='failed',error_detail=?,
-                      ended_at=coalesce(ended_at,?),probe_retry_at=NULL WHERE {PART}""", (detail, time.time(), *part))
-        fault(db, part[:2], "crash_truncated_segment" if code == "truncated_on_crash" else code)
+                      ended_at=coalesce(ended_at,?),probe_retry_at=NULL WHERE {PART}""", (stored, time.time(), *part))
+        fault(db, part[:2], "crash_truncated_segment" if code == "truncated_on_crash" else code, stored)
 
 
 def _seal(store, part, path, owner, has_media, forced=False, expected=None):

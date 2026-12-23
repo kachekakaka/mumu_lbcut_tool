@@ -1,8 +1,12 @@
 """有界的单客户端命令：不清理进程树，不接触共享 ADB server。"""
+import logging
 import os
 import subprocess
 import time
 from src.mvp.windows_job import close_process_handle
+
+logger = logging.getLogger(__name__)
+CLIENT_REAP_TIMEOUT_SEC = 5.0
 
 
 def read_windows_output(proc, timeout, cancel=None):
@@ -44,6 +48,17 @@ def decode_output(value):
     return (value or b"").decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
 
 
+def format_exc_code(exc: BaseException) -> str:
+    """仅保留异常类名与经类型校验的整数系统错误码，绝不拼接路径或异常原文。"""
+    name = type(exc).__name__
+    parts = []
+    for attr, label in (("winerror", "winerror"), ("errno", "errno"), ("sqlite_errorcode", "sqlite")):
+        value = getattr(exc, attr, None)
+        if type(value) is int:
+            parts.append(f"{label}={value}")
+    return f"{name}({', '.join(parts)})" if parts else name
+
+
 def run_client(cmd, *, timeout, cwd=None, env=None, binary=False):
     if timeout <= 0:
         raise TimeoutError('命令阶段预算已耗尽')
@@ -56,10 +71,22 @@ def run_client(cmd, *, timeout, cwd=None, env=None, binary=False):
         return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
     except BaseException:
         if proc.poll() is None:
-            proc.kill()
-        proc.wait(timeout=.2)
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=CLIENT_REAP_TIMEOUT_SEC)
+        except (OSError, subprocess.TimeoutExpired) as cleanup_exc:
+            logger.warning("单客户端命令终止回收未完成：%s", type(cleanup_exc).__name__)
         raise
     finally:
-        proc.stdout.close()
-        proc.stderr.close()
-        close_process_handle(proc)
+        for stream in (proc.stdout, proc.stderr):
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
+        try:
+            close_process_handle(proc)
+        except (OSError, ValueError):
+            pass

@@ -312,6 +312,11 @@ class ConsoleServer(uvicorn.Server):
 
 def run_server(config, scheduler_factory=Scheduler):
     config.validate()
+    try:
+        from src.mvp.dep_manager import DependencyManager
+        DependencyManager().get_media_tools()
+    except Exception:
+        pass
     sock = socket.socket(socket.AF_INET6 if ":" in config.host else socket.AF_INET, socket.SOCK_STREAM)
     runtime = Runtime(config, scheduler_factory)
     try:

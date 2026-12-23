@@ -192,7 +192,11 @@ def failure(exc):
         return "temporary", "archive_changed"
     if lock_conflict(exc) and hasattr(exc, "visitor_stage"):
         return "temporary", "visitor_lock"
-    code = getattr(exc, "winerror", None) or getattr(exc, "errno", None) or getattr(exc, "sqlite_errorcode", None)
+    code = next(
+        (value for attr in ("winerror", "errno", "sqlite_errorcode")
+         if type(value := getattr(exc, attr, None)) is int),
+        None,
+    )
     reason = type(exc).__name__
     if code is not None:
         reason += f"_{code}"

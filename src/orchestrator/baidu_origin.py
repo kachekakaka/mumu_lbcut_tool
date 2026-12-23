@@ -11,6 +11,17 @@ LOCAL = {"media_invalid": "媒体不合格", "timeout_killed": "处理超时，�
          "missing_entry_on_crash": "中断时无视频入口", "truncated_on_crash": "中断时未完整封口"}
 
 
+def _detail_head(detail):
+    return (detail or "").split(":", 1)[0].strip()
+
+
+def _probe_exhausted_cause(detail):
+    parts = [part.strip() for part in (detail or "").split(":", 2)]
+    if len(parts) >= 2 and parts[0] == "probe_retry_exhausted":
+        return parts[1]
+    return ""
+
+
 def _published(volume):
     result = json.loads(volume["verification"] or "{}")
     saved = json.loads(volume["file_identity"] or "null")
@@ -87,10 +98,11 @@ def selection(db, row, session, key):
             assigned.setdefault(n, []).append(p)
             continue
         detail = p["error_detail"] or ""
-        code = detail.split(":")[0]
-        require(p["state"] == "failed" and (detail in ("media_invalid", "timeout_killed", "missing_entry_on_crash",
-                "truncated_on_crash") or (detail in ("probe_retry_exhausted:io_error",
-                "probe_retry_exhausted:timeout_killed") and p["probe_attempts"] == len(IO_DELAYS))),
+        code = _detail_head(detail)
+        probe_cause = _probe_exhausted_cause(detail)
+        require(p["state"] == "failed" and (code in ("media_invalid", "timeout_killed", "missing_entry_on_crash",
+                "truncated_on_crash") or (probe_cause in ("io_error", "timeout_killed")
+                and p["probe_attempts"] == len(IO_DELAYS))),
                 "原始流未分卷段失败原因或重试凭据异常")
         causes.add("crash_truncated_segment" if code == "truncated_on_crash" else code)
         warnings.append(f"{label} 未备份，{LOCAL[code]}（{detail}）")
@@ -112,7 +124,7 @@ def selection(db, row, session, key):
         require(v["state"] == "failed" and not v["file_identity"] and not v["published_at"]
                 and not v["sources_cleaned"] and (code in ("media_invalid", "timeout_killed")
                 or (code == "io_retry_exhausted" and v["io_attempts"] == len(IO_DELAYS)
-                    and v["error_detail"] == "io_error")), "原始流失败卷涉及身份、载荷或未确认异常")
+                    and _detail_head(v["error_detail"]) == "io_error")), "原始流失败卷涉及身份、载荷或未确认异常")
         causes.add(code)
         warnings.append(f"原始流缺 {n:03d}，{LOCAL[code]}（{code}）")
     require(missed == stream["hls_missing_segments"], "HLS 漏片计数不符")

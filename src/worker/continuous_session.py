@@ -11,6 +11,7 @@ from pathlib import Path
 import subprocess
 import time
 
+from src.mvp.command import run_client
 from src.worker.continuous_pipeline import ContinuousPipeline, RecoveryTimeout
 from src.worker.events import (BaseWorkerEvent, SegmentStartedEvent, SegmentFinishedEvent,
     SegmentAbortedEvent, SegmentQualityWarningEvent, HeartbeatEvent, StallDetectedEvent, StallHealedEvent,
@@ -494,12 +495,10 @@ class ContinuousSession:
     def _adb_device_online(self):
         try:
             cwd = self.adb.parent if self.adb else None
-            result=subprocess.run([str(self.adb),'-s',self.serial,'get-state'],capture_output=True,text=True,
-                timeout=5,creationflags=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0,
-                cwd=cwd)
-        except (OSError,subprocess.SubprocessError):
+            result = run_client([str(self.adb), '-s', self.serial, 'get-state'], timeout=5.0, cwd=cwd)
+        except (OSError, TimeoutError, subprocess.SubprocessError):
             return False
-        return result.returncode==0 and result.stdout.strip()=='device'
+        return result.returncode == 0 and result.stdout.strip() == 'device'
 
     def device_lost(self):
         c=self.c
@@ -895,7 +894,7 @@ class ContinuousSession:
                 continue
             target=f.path if (c.config.job_id or row.get('interrupted')) else c.task_output_dir/f'{c.target_room_id}_{c.run_id}_{f.index:06d}.mp4'
             self.pending[f.index]=self.pool.submit(finalize_segment,f.path,target,
-                ffprobe_exe=self.media_tools.ffprobe,timeout=8.0,
+                ffprobe_exe=self.media_tools.ffprobe,
                 fragmented=True, salvage=not f.closed)
         self.collect()
 

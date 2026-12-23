@@ -10,9 +10,20 @@ from src.orchestrator.upload_platform import BridgeError
 from .finalizer_process import run_process, ProcessFailure
 from .recorder import _disk_call
 from .segments import KEY, PART, folder, recover_segments, verified_raw, _failed
-from .space import IO_DELAYS, TIMEOUT_RETRY_DELAY, error_code, same_disk
+from .space import (
+    FINALIZER_ERROR_DELAYS,
+    IO_DELAYS,
+    TIMEOUT_RETRY_DELAY,
+    compose_error_detail,
+    error_code,
+    format_exception_detail,
+    same_disk,
+    sanitize_error_detail,
+)
 from .timeline import buckets, MAX_PARTS
 from .volumes import reserve, recover_volume, process_volume, _mark
+
+RETRYABLE_PROBE_CODES = ("io_error", "disk_full", "timeout_killed", "finalizer_error")
 
 
 def recover(store, key):
@@ -25,18 +36,28 @@ def recover(store, key):
         recover_volume(store, (*key, row["volume_index"]))
 
 
-def _retry_probe(store, key, row, code):
+def _retry_probe(store, key, row, code, detail=""):
     # 此时还不知道相邻源段是否兼容，保留原顺序和独立的探测重试预算。
     attempts = row["probe_attempts"]
     space = code == "disk_full"
-    if not space and attempts >= len(IO_DELAYS):
-        _failed(store, (*key, row["run_seq"], row["part_seq"]), "probe_retry_exhausted", cause=code)
+    clean = sanitize_error_detail(detail)
+    max_attempts = len(FINALIZER_ERROR_DELAYS) if code == "finalizer_error" else len(IO_DELAYS)
+    if not space and attempts >= max_attempts:
+        _failed(store, (*key, row["run_seq"], row["part_seq"]), "probe_retry_exhausted", cause=code, detail=clean)
         row["state"] = "failed"
         return
-    delay = 300 if space else (TIMEOUT_RETRY_DELAY if code == "timeout_killed" else IO_DELAYS[attempts])
+    if space:
+        delay = 300
+    elif code == "timeout_killed":
+        delay = TIMEOUT_RETRY_DELAY
+    elif code == "finalizer_error":
+        delay = FINALIZER_ERROR_DELAYS[attempts]
+    else:
+        delay = IO_DELAYS[attempts]
+    stored_detail = compose_error_detail(code, clean)
     with store.transaction() as db:
         db.execute(f"""UPDATE origin_stream_segments SET probe_retry_at=?,probe_attempts=?,error_detail=?
-            WHERE {PART} AND state='ready'""", (time.time() + delay, attempts + int(not space), code,
+            WHERE {PART} AND state='ready'""", (time.time() + delay, attempts + int(not space), stored_detail,
                                                *key, row["run_seq"], row["part_seq"]))
     row["state"] = "recording"  # 仅在本次内存分桶中阻止越过待探测段
 
@@ -55,7 +76,7 @@ def _probe(store, key, session, parts, check_cancel, rows):
                 part["state"] = "failed"
                 continue
             except OSError as exc:
-                _retry_probe(store, key, part, error_code(exc))
+                _retry_probe(store, key, part, error_code(exc), format_exception_detail(exc))
                 break
             entries.append(dict(path=str(path), identity=json.loads(part["file_identity"])))
             rows.append(part)
@@ -73,10 +94,12 @@ def _probe(store, key, session, parts, check_cancel, rows):
     for row, value in zip(rows, result["signatures"], strict=True):
         pk = *key, row["run_seq"], row["part_seq"]
         if value.get("error"):
-            if value["error"] in ("io_error", "disk_full", "timeout_killed"):
-                _retry_probe(store, key, row, value["error"])
+            err_code = value["error"]
+            err_detail = value.get("detail", "")
+            if err_code in RETRYABLE_PROBE_CODES:
+                _retry_probe(store, key, row, err_code, err_detail)
                 continue
-            _failed(store, pk, value["error"])
+            _failed(store, pk, err_code, detail=err_detail)
             row["state"] = "failed"
             continue
         row["signature"] = json.dumps(value["signature"])
@@ -109,12 +132,13 @@ def prepare_next(store, key, live, check_cancel):
         code = exc.code if isinstance(exc, ProcessFailure) else error_code(exc)
         if code == "shutdown":
             return None  # 源段仍为 ready，重启可直接探测，无需消耗重试次数。
+        detail = sanitize_error_detail(exc.detail) if isinstance(exc, ProcessFailure) else format_exception_detail(exc)
         for part in attempted:
             if part["state"] == "ready" and not part["signature"]:
-                if code not in ("io_error", "disk_full", "timeout_killed"):
-                    _failed(store, (*key, part["run_seq"], part["part_seq"]), code)
+                if code not in RETRYABLE_PROBE_CODES:
+                    _failed(store, (*key, part["run_seq"], part["part_seq"]), code, detail=detail)
                     continue
-                _retry_probe(store, key, part, code)
+                _retry_probe(store, key, part, code, detail)
         return None
     batch = next(buckets(parts, live), None)
     if not batch:

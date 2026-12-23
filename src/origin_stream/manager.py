@@ -9,6 +9,7 @@ from src.orchestrator import recording_archive, baidu_ledger
 from .finalization import Finalization, recover
 from .recorder import Recorder, _disk_call
 from .segments import KEY, fault
+from .space import format_exception_detail
 
 log = logging.getLogger(__name__)
 ACTIVE = """SELECT o.*,t.nickname,t.created_at,c.min_tier,c.max_tier
@@ -157,7 +158,7 @@ class OriginStreamManager:
                     await task.run()
                     break
                 except Exception as exc:
-                    log.warning("原始流将重试（%s）", type(exc).__name__)
+                    log.warning("原始流将重试（%s）", format_exception_detail(exc))
                     await asyncio.sleep(60)
         finally:
             await asyncio.to_thread(self._release_writer, key, epoch)
@@ -170,7 +171,7 @@ class OriginStreamManager:
                     task.cancel()
             if task.done():
                 if not task.cancelled() and task.exception():
-                    log.warning("原始流写者异常（%s）", type(task.exception()).__name__)
+                    log.warning("原始流写者异常（%s）", format_exception_detail(task.exception()))
                 self.writers.pop(key)
                 await asyncio.to_thread(self._release_writer, key, epoch)
         for key, row in desired.items():
@@ -261,7 +262,7 @@ class OriginStreamManager:
                     if not live and row["state"] == "finalizing":
                         await asyncio.to_thread(self._finish, key, row["epoch"])
                 except Exception as exc:
-                    log.warning("原始流收尾将在下一轮重试（%s）", type(exc).__name__)
+                    log.warning("原始流收尾将在下一轮重试（%s）", format_exception_detail(exc))
             idle = not pending and not self.writers
             timeout = self.idle_poll_interval_sec if idle else self.finalize_interval_sec
             await self._wait_event_or_stop(stop, self._finalize_wake, timeout)
@@ -278,7 +279,7 @@ class OriginStreamManager:
                 await asyncio.to_thread(self._recover)
                 break
             except Exception as exc:
-                log.warning("原始流启动对账将重试（%s）", type(exc).__name__)
+                log.warning("原始流启动对账将重试（%s）", format_exception_detail(exc))
                 try:
                     await asyncio.wait_for(stop.wait(), 10)
                 except TimeoutError:
@@ -290,7 +291,7 @@ class OriginStreamManager:
                 try:
                     await self.sync()
                 except Exception as exc:
-                    log.warning("原始流调度将重试（%s）", type(exc).__name__)
+                    log.warning("原始流调度将重试（%s）", format_exception_detail(exc))
                 timeout = self.idle_poll_interval_sec if self._last_sync_idle else self.poll_interval_sec
                 await self._wait_event_or_stop(stop, self._wake, timeout)
         finally:

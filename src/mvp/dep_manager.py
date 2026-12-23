@@ -52,7 +52,63 @@ class MediaTools:
     ffprobe: Path
 
 
+MEDIA_TOOLS_ENV = "MUMU_LBCUT_VERIFIED_MEDIA_TOOLS"
+MEDIA_TOOL_VERSION_TIMEOUT_SEC = 20
 _MEDIA_TOOLS_CACHE: dict[Path, tuple[tuple[int, int, int, int], MediaTools]] = {}
+
+
+def export_verified_media_tools_env(ffmpeg_dir: Path = FFMPEG_DIR) -> dict[str, str]:
+    """导出已核验媒体工具路径及文件快照指纹，供子进程廉价 stat 复用，不修改当前进程环境。"""
+    resolved_dir = Path(ffmpeg_dir).resolve()
+    cached = _MEDIA_TOOLS_CACHE.get(resolved_dir)
+    if cached is not None:
+        stamp, tools = cached
+        payload = {
+            "ffmpeg_dir": str(resolved_dir),
+            "ffmpeg": str(tools.ffmpeg),
+            "ffprobe": str(tools.ffprobe),
+            "stamp": list(stamp),
+        }
+        return {MEDIA_TOOLS_ENV: json.dumps(payload, ensure_ascii=False, separators=(",", ":"))}
+    existing = (os.environ.get(MEDIA_TOOLS_ENV) or "").strip()
+    if existing:
+        return {MEDIA_TOOLS_ENV: existing}
+    return {}
+
+
+def publish_verified_media_tools_env(ffmpeg_dir: Path = FFMPEG_DIR) -> None:
+    """将已核验媒体工具快照写入当前进程内部只读环境变量，供后续派生子进程继承。"""
+    exported = export_verified_media_tools_env(ffmpeg_dir)
+    if exported:
+        os.environ.update(exported)
+
+
+def _match_verified_media_tools_env(
+    ffmpeg_dir: Path,
+    paths: list[Path],
+    stamp: tuple[int, int, int, int],
+) -> MediaTools | None:
+    raw = (os.environ.get(MEDIA_TOOLS_ENV) or "").strip()
+    if not raw:
+        return None
+    try:
+        payload = json.loads(raw)
+        if not isinstance(payload, dict):
+            return None
+        if Path(str(payload.get("ffmpeg_dir", ""))).resolve() != ffmpeg_dir:
+            return None
+        if Path(str(payload.get("ffmpeg", ""))).resolve() != paths[0]:
+            return None
+        if Path(str(payload.get("ffprobe", ""))).resolve() != paths[1]:
+            return None
+        env_stamp = payload.get("stamp")
+        if not isinstance(env_stamp, list) or len(env_stamp) != 4:
+            return None
+        if tuple(int(v) for v in env_stamp) != stamp:
+            return None
+    except (ValueError, TypeError, OSError):
+        return None
+    return MediaTools(*paths)
 
 
 class DependencyManager:
@@ -76,6 +132,10 @@ class DependencyManager:
             cached = _MEDIA_TOOLS_CACHE.get(self.ffmpeg_dir)
             if cached is not None and cached[0] == stamp:
                 return cached[1]
+            reused = _match_verified_media_tools_env(self.ffmpeg_dir, paths, stamp)
+            if reused is not None:
+                _MEDIA_TOOLS_CACHE[self.ffmpeg_dir] = (stamp, reused)
+                return reused
         else:
             stamp = None
 
@@ -86,7 +146,7 @@ class DependencyManager:
                 _MEDIA_TOOLS_CACHE.pop(self.ffmpeg_dir, None)
                 raise FileNotFoundError(f"缺少固定媒体工具：{path}；请部署 Gyan {FFMPEG_BUILD} 的 ffmpeg/ffprobe 配套文件")
             try:
-                result = run_client([str(path), "-version"], timeout=8)
+                result = run_client([str(path), "-version"], timeout=MEDIA_TOOL_VERSION_TIMEOUT_SEC)
             except (OSError, subprocess.SubprocessError) as exc:
                 raise RuntimeError(f"固定媒体工具无法执行：{path}：{exc}") from exc
             lines = result.stdout.splitlines()

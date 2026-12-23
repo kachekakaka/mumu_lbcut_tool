@@ -6,6 +6,7 @@ from ctypes import wintypes
 from importlib import import_module
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -21,6 +22,20 @@ import uuid
 BUNDLE = Path(__file__).resolve().parent
 WEB = BUNDLE / "app" / "web" / "dist"
 DB_NAME = "orchestrator.sqlite3"
+UPLOAD_START_TIMEOUT_SEC = 200
+UPLOAD_STOP_TIMEOUT_SEC = 120
+UPLOAD_START_DECLARED_MIN_SEC = 30
+UPLOAD_START_DECLARED_MAX_SEC = 600
+UPLOAD_START_BUFFER_SEC = 20
+_CONTROL_ABORT_LOCK = threading.Lock()
+_ACTIVE_CONTROL_ABORT = None
+
+
+class _ActiveAbort:
+    @staticmethod
+    def is_set():
+        with _CONTROL_ABORT_LOCK:
+            return _ACTIVE_CONTROL_ABORT is not None and _ACTIVE_CONTROL_ABORT.is_set()
 
 
 def _page_priority(value=None):
@@ -98,8 +113,8 @@ def choose_directory(title):
 
 
 def check_tools():
-    from src.mvp.config import detect_mumu_environment
-    from src.mvp.dep_manager import DependencyManager
+    from src.mvp.config import detect_mumu_environment, publish_resolved_mumu_dir_env
+    from src.mvp.dep_manager import DependencyManager, publish_verified_media_tools_env
     env = detect_mumu_environment()
     if env.status == "invalid":
         raise FileNotFoundError(env.message)
@@ -110,9 +125,11 @@ def check_tools():
                                  capture_output=True, encoding="utf-8", errors="replace")
         if version.returncode or not re.match(r"scrcpy 5\.0\.1(?:\s|$)", version.stdout):
             raise ValueError(f"请重新解压完整的 scrcpy 5.0.1 及配套 DLL：{scrcpy}")
+        publish_resolved_mumu_dir_env(env.install_dir)
     else:
         print(env.message, flush=True)
     dep.get_media_tools()
+    publish_verified_media_tools_env()
     index = WEB / "index.html"
     if not index.is_file():
         raise FileNotFoundError(f"缺少控制台网页 {index}")
@@ -288,23 +305,82 @@ def workspace_for(bundle, home, recordings_override=None):
     return data, upload, path
 
 
-def upload_control(action, bundle, data, expected):
+def resolve_upload_control_timeout(action, bundle):
+    """解析上传后台启停超时：start 优先读 release.json 声明并加缓冲，缺失回退 200s；stop 守 120s。"""
+    if action != "start":
+        return UPLOAD_STOP_TIMEOUT_SEC
+    try:
+        manifest = json.loads((Path(bundle) / "release.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return UPLOAD_START_TIMEOUT_SEC
+    if not isinstance(manifest, dict):
+        return UPLOAD_START_TIMEOUT_SEC
+    declared = manifest.get("control_start_timeout_sec")
+    if type(declared) is bool or not isinstance(declared, (int, float)) or not math.isfinite(declared) or declared <= 0:
+        return UPLOAD_START_TIMEOUT_SEC
+    clamped = min(UPLOAD_START_DECLARED_MAX_SEC, max(UPLOAD_START_DECLARED_MIN_SEC, declared))
+    return int(math.ceil(clamped)) + UPLOAD_START_BUFFER_SEC
+
+
+def upload_control(action, bundle, data, expected, *, timeout=None, cancel_event=None):
+    from src.mvp.command import decode_output, read_windows_output
+    from src.mvp.windows_job import close_process_handle
+
+    effective_timeout = resolve_upload_control_timeout(action, bundle) if timeout is None else timeout
     args = [str(bundle / "runtime/python.exe"), "-B", "-X", "utf8", "-m",
             "upload_platform.portable_control", action, "--bundle", str(bundle), "--data-dir", str(data)]
     if expected is not None:
         args += ["--expected-deployment", expected]
-    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("PYTHON")}
-    proc = subprocess.run(args, cwd=bundle, env=env, creationflags=subprocess.CREATE_NO_WINDOW,
-                          stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8")
+    env = {
+        key: value for key, value in os.environ.items()
+        if not key.upper().startswith(("PYTHON", "MUMU_LBCUT_"))
+    }
+    abort = cancel_event if cancel_event is not None else _ActiveAbort()
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    proc = subprocess.Popen(args, cwd=bundle, env=env, creationflags=flags,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+    action_label = "启动" if action == "start" else "停止"
     try:
-        result = json.loads(proc.stdout)
+        if os.name == "nt":
+            raw_out, raw_err = read_windows_output(proc, effective_timeout, cancel=abort)
+        else:
+            raw_out, raw_err = proc.communicate(timeout=effective_timeout)
+        stdout, stderr = decode_output(raw_out), decode_output(raw_err)
+        returncode = proc.returncode
+    except BaseException as exc:
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        if isinstance(exc, subprocess.TimeoutExpired):
+            raise RuntimeError(f"上传后台{action_label}超时（超过 {int(effective_timeout)} 秒）；日志目录：{data}") from None
+        if isinstance(exc, InterruptedError):
+            raise KeyboardInterrupt(f"已按 Ctrl+C 放弃等待上传后台{action_label}") from None
+        raise
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
+        try:
+            close_process_handle(proc)
+        except (OSError, ValueError):
+            pass
+    try:
+        result = json.loads(stdout)
     except ValueError as exc:
-        raise RuntimeError(f"上传后台未返回 JSON（退出码 {proc.returncode}）：{proc.stderr.strip()}") from exc
+        raise RuntimeError(f"上传后台未返回 JSON（退出码 {returncode}）：{stderr.strip()}") from exc
     if not isinstance(result, dict) or result.get("version") != 1:
         raise ValueError("无法识别上传后台的命令回执")
-    if proc.returncode or result.get("ok") is not True:
+    if returncode or result.get("ok") is not True:
         log = result.get("control_log") or result.get("log_dir")
-        raise RuntimeError(f"{result.get('message') or '上传命令失败'}（退出码 {proc.returncode}）"
+        raise RuntimeError(f"{result.get('message') or '上传命令失败'}（退出码 {returncode}）"
                            + (f"\n命令日志：{log}" if log else ""))
     deployment = result.get("deployment_id")
     if (not isinstance(deployment, str) or str(uuid.UUID(deployment, version=4)) != deployment
@@ -318,14 +394,35 @@ def upload_control(action, bundle, data, expected):
 
 @contextmanager
 def defer_console_stop():
-    """让无窗口子进程完成启停和回执交接，再处理终端退出请求。"""
+    """让无窗口子进程完成启停和回执交接；首次 Ctrl+C 提示等待，再次按 Ctrl+C 立即放弃等待。"""
+    global _ACTIVE_CONTROL_ABORT
     requested = []
+    abort = threading.Event()
     previous = {}
+    with _CONTROL_ABORT_LOCK:
+        prev_abort = _ACTIVE_CONTROL_ABORT
+        _ACTIVE_CONTROL_ABORT = abort
+    signals = (signal.SIGINT, signal.SIGBREAK) if hasattr(signal, "SIGBREAK") else (signal.SIGINT,)
+
+    def handle(signum, frame):
+        requested.append(signum)
+        if len(requested) == 1:
+            try:
+                sys.stderr.write("已收到停止请求，正在等待上传后台收尾；再次按 Ctrl+C 将立即放弃等待。\n")
+                sys.stderr.flush()
+            except Exception:
+                pass
+        else:
+            abort.set()
+
     try:
-        for sig in (signal.SIGINT, signal.SIGBREAK):
-            previous[sig] = signal.signal(sig, lambda signum, frame: requested.append(signum))
+        for sig in signals:
+            previous[sig] = signal.signal(sig, handle)
         yield requested
     finally:
+        with _CONTROL_ABORT_LOCK:
+            if _ACTIVE_CONTROL_ABORT is abort:
+                _ACTIVE_CONTROL_ABORT = prev_abort
         for sig, handler in previous.items():
             signal.signal(sig, handler)
 
@@ -378,8 +475,12 @@ def upload_session(bundle, data, settings):
             closing = True
             if owned is not None:
                 print("正在等待本次启动的上传后台收尾…", flush=True)
-                result = upload_control("stop", bundle, data, owned)
-                print(result["message"], flush=True)
+                try:
+                    result = upload_control("stop", bundle, data, owned)
+                    print(result["message"], flush=True)
+                except (OSError, RuntimeError, ValueError, TypeError, KeyboardInterrupt) as exc:
+                    print(f"警告：上传后台停止未在预期内完成（{exc}），可能仍有残留上传进程；请查看日志目录：{data}",
+                          file=sys.stderr, flush=True)
 
 
 def main():
@@ -397,6 +498,8 @@ def main():
         os.environ["OMP_NUM_THREADS"] = "1"
         # 生产独立进程进入前未加载 numpy；记录初态以兼容同进程单测夹具，同时拦截 start 路径新增导入。
         had_numpy = "numpy" in sys.modules
+        # 计划任务可能以低 CPU/I/O/内存页优先级拉起；先恢复自身优先级再做工具自检与后续派生，覆盖 check 与 start。
+        restore_console_priority()
         mumu_mode = check_tools()
         from src.orchestrator.cli import main as run
         from src.orchestrator.scheduler import HostLease
@@ -429,8 +532,6 @@ def main():
                 print("已取消选择工作目录。")
                 return 0
             data, upload, output = workspace
-            # 新子进程会继承计划任务的降权，须在首次启动上传后台前恢复自身。
-            restore_console_priority()
             session = upload_session(bundle / "上传", upload, data / "settings.json") if args.combined else nullcontext()
             with session as retry_upload:
                 os.environ["MUMU_LBCUT_INSTANCE_LOCK_DIR"] = str(home / "instance-locks")

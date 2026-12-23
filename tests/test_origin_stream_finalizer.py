@@ -597,3 +597,151 @@ print('{"result":{"ok":true}}',flush=True)
     assert signatures[0]["signature"][0] == "h264" and signatures[0]["signature"][5] is True
     assert signatures[1]["signature"][0] == "h264" and signatures[1]["signature"][5] is True
     assert "av" not in sys.modules
+
+
+def test_finalize_uses_moov_size_zero_copy_and_180s_decode_timeout(tmp_path, media):
+    # 通过独立子进程验证主路径使用 moov_size 预留目录头零搬移（关文件 read_bytes 增量为 0），并核对 decode 默认 180 秒超时。
+    script = """import inspect, json, sys
+from pathlib import Path
+import av
+import psutil
+from src.mvp.dep_manager import DependencyManager
+from src.origin_stream import timeline
+
+work = Path(sys.argv[1])
+paths = [Path(p) for p in sys.argv[2:]]
+tools = DependencyManager().get_media_tools()
+seen_options = []
+close_reads = []
+orig_open = av.open
+proc = psutil.Process()
+
+class CloseProxy:
+    def __init__(self, inner):
+        self._inner = inner
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+    def close(self):
+        before = proc.io_counters().read_bytes
+        try:
+            return self._inner.close()
+        finally:
+            close_reads.append(proc.io_counters().read_bytes - before)
+
+def spy_open(target, mode="r", **kw):
+    if mode == "w":
+        seen_options.append(dict(kw.get("options") or {}))
+        return CloseProxy(orig_open(target, mode, **kw))
+    return orig_open(target, mode, **kw)
+
+av.open = spy_open
+res = timeline.finalize(av, tools, paths, work, lambda stage=None: None)
+candidate = work / "candidate.mp4"
+timeline.check_mp4_index(candidate)
+strict_errs = timeline.decode(tools, candidate, strict=True, audio=True)
+default_timeout = inspect.signature(timeline.command).parameters["timeout"].default
+print(json.dumps({
+    "seen_options": seen_options,
+    "close_reads": close_reads,
+    "kept": res["kept_counts"],
+    "strict_errs": strict_errs,
+    "default_timeout": default_timeout,
+    "reserved_1000": timeline.reserved_moov_size(1000),
+}))
+"""
+    work = tmp_path / "moov_zero_copy"
+    work.mkdir()
+    out = subprocess.check_output(
+        [sys.executable, "-B", "-c", script, str(work), str(media / "base.flv"), str(media / "base.flv")],
+        cwd=Path(__file__).resolve().parents[1], timeout=60, text=True,
+    )
+    info = json.loads(out.splitlines()[-1])
+    assert info["default_timeout"] == 180
+    assert info["reserved_1000"] >= 256 * 1024
+    assert len(info["seen_options"]) == 1
+    assert "moov_size" in info["seen_options"][0]
+    assert "movflags" not in info["seen_options"][0]
+    assert info["close_reads"] == [0]
+    assert info["kept"] == {"video": 60, "audio": 262}
+    assert info["strict_errs"] == 0
+    assert "av" not in sys.modules
+
+
+def test_finalize_moov_overflow_falls_back_to_faststart_and_io_heartbeat_tracks_real_progress(tmp_path, media):
+    # 1. 强制 moov_size 极小溢出时，自动清理残片并回退一次 +faststart 且产出合格 MP4。
+    script = """import json, sys
+from pathlib import Path
+import av
+from src.mvp.dep_manager import DependencyManager
+from src.origin_stream import timeline
+
+work = Path(sys.argv[1])
+path = Path(sys.argv[2])
+tools = DependencyManager().get_media_tools()
+timeline.reserved_moov_size = lambda count: 500
+stages = []
+res = timeline.finalize(av, tools, [path], work, lambda stage=None: stages.append(stage or "packets"))
+candidate = work / "candidate.mp4"
+timeline.check_mp4_index(candidate)
+strict_errs = timeline.decode(tools, candidate, strict=True, audio=True)
+print(json.dumps({"stages": stages, "kept": res["kept_counts"], "strict_errs": strict_errs}))
+"""
+    work = tmp_path / "moov_fallback"
+    work.mkdir()
+    out = subprocess.check_output(
+        [sys.executable, "-B", "-c", script, str(work), str(media / "base.flv")],
+        cwd=Path(__file__).resolve().parents[1], timeout=60, text=True,
+    )
+    info = json.loads(out.splitlines()[-1])
+    assert "faststart" in info["stages"]
+    assert info["kept"] == {"video": 30, "audio": 131}
+    assert info["strict_errs"] == 0
+
+    # 2. 验证 faststart 心跳监测仅在真实 I/O 字节增长时发送心跳，死锁静止时不假活续命。
+    pulses = []
+    readings = iter([
+        SimpleNamespace(read_bytes=100, write_bytes=100),
+        SimpleNamespace(read_bytes=200, write_bytes=150),
+        SimpleNamespace(read_bytes=200, write_bytes=150),
+        SimpleNamespace(read_bytes=200, write_bytes=150),
+    ])
+
+    def fake_io():
+        return next(readings, SimpleNamespace(read_bytes=200, write_bytes=150))
+
+    with timeline._faststart_io_heartbeat(pulses.append, interval=0.03, io_reader=fake_io):
+        time.sleep(0.18)
+    assert pulses == ["faststart"]
+    assert "av" not in sys.modules
+
+
+def test_finalizer_subprocess_captures_bounded_stderr_and_logs_sanitized_tail(tmp_path, caplog):
+    script = """import sys
+sys.stdin.readline()
+sys.stderr.write("noise " * 2000 + "\\n")
+sys.stderr.write("RuntimeError: fatal boom https://cdn.example/live?token=secret777\\n")
+sys.stderr.flush()
+sys.exit(3)
+"""
+    with caplog.at_level("WARNING", logger="src.origin_stream.finalizer_process"):
+        with pytest.raises(child.ProcessFailure, match="finalizer_error") as exc:
+            child.run_process(tmp_path, command=[sys.executable, "-B", "-c", script], idle=10, hard=15)
+    assert "exit=3" in exc.value.detail
+    assert "fatal boom" in exc.value.detail
+    assert "secret777" not in exc.value.detail and "https://" not in exc.value.detail
+    assert len(exc.value.detail) <= 240
+    assert "fatal boom" in caplog.text and "secret777" not in caplog.text
+
+    # 验证不足 1 KiB 的 stderr 在子进程阻塞直到 timeout_killed 时也能经 read1 立即捕获。
+    hang_script = """import sys, time
+sys.stdin.readline()
+sys.stderr.write("short stderr before hang\\n")
+sys.stderr.flush()
+time.sleep(30)
+"""
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="src.origin_stream.finalizer_process"):
+        with pytest.raises(child.ProcessFailure, match="timeout_killed") as hang_exc:
+            child.run_process(tmp_path, command=[sys.executable, "-B", "-c", hang_script], idle=0.6, hard=5)
+    assert "short stderr before hang" in hang_exc.value.detail
+    assert "short stderr before hang" in caplog.text

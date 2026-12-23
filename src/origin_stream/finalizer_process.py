@@ -2,6 +2,7 @@
 from contextlib import ExitStack, contextmanager
 import ctypes
 import json
+import logging
 import os
 from pathlib import Path
 import queue
@@ -13,9 +14,11 @@ import time
 import psutil
 
 from src.mvp.windows_job import WindowsJob, close_process_handle
-from .space import error_code
+from .space import error_code, format_exception_detail, sanitize_error_detail
 
+logger = logging.getLogger(__name__)
 PROBE_OPTIONS = {"probesize": str(4 * 1024 * 1024), "analyzeduration": "3000000"}
+STDERR_TAIL_BYTES = 4096
 
 
 def _lower_priority():
@@ -126,7 +129,7 @@ def execute(manifest):
                     with av.open(str(path), container_options=PROBE_OPTIONS) as source:
                         results.append(dict(signature=timeline.signature(source)))
                 except Exception as exc:
-                    results.append(dict(error=error_code(exc)))
+                    results.append(dict(error=error_code(exc), detail=format_exception_detail(exc)))
             return dict(signatures=results)
         tools = DependencyManager().get_media_tools()
         return timeline.finalize(av, tools, paths, manifest.parent, pulse)
@@ -143,8 +146,7 @@ def _main():
     except Exception as exc:
         from src.orchestrator.upload_platform import BridgeError
         code = "raw_identity_invalid" if isinstance(exc, BridgeError) else error_code(exc)
-        _send(error=code, detail=str(exc)[:240] if type(exc).__module__.startswith("src.origin_stream")
-              else type(exc).__name__)
+        _send(error=code, detail=format_exception_detail(exc))
         return 1
 
 
@@ -154,6 +156,20 @@ class ProcessFailure(Exception):
         super().__init__(code)
 
 
+def _summarize_stderr(tail_bytes, *, limit=220):
+    if not tail_bytes:
+        return ""
+    lines = [line.strip() for line in tail_bytes.decode("utf-8", "replace").splitlines() if line.strip()]
+    if not lines:
+        return ""
+    last = sanitize_error_detail(lines[-1], limit=limit)
+    if len(lines) >= 2 and len(last) < limit // 2:
+        prev = sanitize_error_detail(lines[-2], limit=max(24, limit - len(last) - 4))
+        if prev:
+            return sanitize_error_detail(f"{prev} | {last}", limit=limit)
+    return last
+
+
 def run_process(manifest, *, progress=None, check_cancel=None, idle=300, hard=1800, command=None, cwd=None):
     """在收尾线程调用。只在确认 Job 整棵进程树已退出后交还工作目录。"""
     cmd = command or [sys.executable, "-B", "-X", "utf8", "-m", "src.origin_stream.finalizer_process", str(manifest)]
@@ -161,8 +177,11 @@ def run_process(manifest, *, progress=None, check_cancel=None, idle=300, hard=18
     proc = None
     assigned = False
     messages = queue.Queue()
+    stderr_tail = bytearray()
+    stderr_lock = threading.Lock()
     start = last = time.monotonic()
     reader = None
+    stderr_reader = None
 
     def receive():
         try:
@@ -171,14 +190,40 @@ def run_process(manifest, *, progress=None, check_cancel=None, idle=300, hard=18
         finally:
             messages.put(None)
 
+    def receive_stderr():
+        read_chunk = getattr(proc.stderr, "read1", proc.stderr.read)
+        try:
+            while True:
+                chunk = read_chunk(1024)
+                if not chunk:
+                    break
+                with stderr_lock:
+                    stderr_tail.extend(chunk)
+                    if len(stderr_tail) > STDERR_TAIL_BYTES:
+                        del stderr_tail[:-STDERR_TAIL_BYTES]
+        except OSError:
+            pass
+
+    def stderr_summary(wait_reader=False):
+        if wait_reader and stderr_reader is not None:
+            stderr_reader.join(timeout=1)
+        with stderr_lock:
+            raw = bytes(stderr_tail)
+        return _summarize_stderr(raw)
+
     try:
-        proc = subprocess.Popen(cmd, cwd=cwd or Path(__file__).resolve().parents[2], stdin=subprocess.PIPE,
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        from src.mvp.dep_manager import export_verified_media_tools_env
+        env = dict(os.environ)
+        env.update(export_verified_media_tools_env())
+        proc = subprocess.Popen(cmd, cwd=cwd or Path(__file__).resolve().parents[2], env=env,
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         job.assign(proc)
         assigned = True
         reader = threading.Thread(target=receive, daemon=True)
+        stderr_reader = threading.Thread(target=receive_stderr, daemon=True)
         reader.start()
+        stderr_reader.start()
         proc.stdin.write(b"go\n")
         proc.stdin.close()
         response = {}
@@ -190,7 +235,10 @@ def run_process(manifest, *, progress=None, check_cancel=None, idle=300, hard=18
             if waiting and now - last >= max(30, idle):
                 raise ProcessFailure("io_error", "队列等待心跳超时")
             if not waiting and (now - start >= hard or now - last >= idle):
-                raise ProcessFailure("timeout_killed")
+                summary = stderr_summary()
+                if summary:
+                    logger.warning("原始流收尾子进程超时强杀 stderr=%s", summary)
+                raise ProcessFailure("timeout_killed", summary)
             try:
                 line = messages.get(timeout=.1)
             except queue.Empty:
@@ -206,9 +254,18 @@ def run_process(manifest, *, progress=None, check_cancel=None, idle=300, hard=18
                 if progress:
                     progress(response["stage"])
         if "error" in response:
-            raise ProcessFailure(response["error"], response.get("detail", ""))
-        if proc.wait(timeout=5) or "result" not in response:
-            raise ProcessFailure("finalizer_error")
+            detail = sanitize_error_detail(response.get("detail", ""))
+            summary = stderr_summary(wait_reader=True)
+            if summary:
+                logger.warning("原始流收尾子进程失败 code=%s detail=%s stderr=%s", response["error"], detail, summary)
+            raise ProcessFailure(response["error"], detail or summary)
+        rc = proc.wait(timeout=5)
+        if rc or "result" not in response:
+            summary = stderr_summary(wait_reader=True)
+            if summary:
+                logger.warning("原始流收尾子进程异常退出 rc=%s stderr=%s", rc, summary)
+            detail = sanitize_error_detail(f"exit={rc}: {summary}" if summary else f"exit={rc}")
+            raise ProcessFailure("finalizer_error", detail)
         return response["result"]
     finally:
         try:
@@ -233,8 +290,11 @@ def run_process(manifest, *, progress=None, check_cancel=None, idle=300, hard=18
                 proc.wait(timeout=5)
                 if reader:
                     reader.join(timeout=2)
+                if stderr_reader:
+                    stderr_reader.join(timeout=2)
                 proc.stdin.close()
                 proc.stdout.close()
+                proc.stderr.close()
                 close_process_handle(proc)
         finally:
             job.close()

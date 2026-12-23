@@ -835,3 +835,182 @@ def test_probe_timeout_uses_300s_backoff_while_io_error_keeps_io_delays(setup, m
     assert final_row["state"] == "failed"
     assert final_row["probe_attempts"] == 5
     assert final_row["error_detail"] == f"probe_retry_exhausted:{reason}"
+
+
+def test_finalizer_error_retries_twice_at_60s_and_300s_for_volume_and_probe(setup, monkeypatch):
+    from src.origin_stream import finalization
+    store, session, key = setup
+    now = 1_700_000_000.0
+    monkeypatch.setattr(finalization.time, "time", lambda: now)
+    monkeypatch.setattr(volumes.time, "time", lambda: now)
+
+    # 1. 探测阶段遇到 finalizer_error：不得首次即连坐标死整批源段，按 60s -> 300s 重试 2 次，恢复后正常分卷。
+    source(store, session)
+    source(store, session)
+    calls = []
+
+    def flaky_probe(manifest, check_cancel):
+        calls.append(len(json.loads(manifest.read_bytes())["sources"]))
+        if len(calls) <= 2:
+            raise ProcessFailure("finalizer_error", "RuntimeError: 启动抖动 https://cdn.example/a?token=secret123")
+        return dict(signatures=[dict(signature=["same"]) for _ in range(calls[-1])])
+
+    monkeypatch.setattr(finalization, "run_process", flaky_probe)
+    probe_delays = []
+    for attempt in range(2):
+        assert finalization.prepare_next(store, key, False, lambda: None) is None
+        r1, r2 = raw_row(store, 1), raw_row(store, 2)
+        assert r1["state"] == "ready" and r2["state"] == "ready"
+        assert r1["probe_attempts"] == attempt + 1 and r2["probe_attempts"] == attempt + 1
+        assert "secret123" not in (r1["error_detail"] or "")
+        assert "https://" not in (r1["error_detail"] or "")
+        probe_delays.append(round(r1["probe_retry_at"] - now))
+        now = r1["probe_retry_at"] + 1.0
+    assert probe_delays == [60, 300]
+    pk = finalization.prepare_next(store, key, False, lambda: None)
+    assert pk == (*key, 1) and volume(store)["source_count"] == 2
+
+    # 2. 合卷阶段遇到 finalizer_error：按 60s -> 300s 重试 2 次，第 3 次耗尽转 failed 并保留脱敏详情。
+    def fail_volume(manifest, progress=None, check_cancel=None):
+        raise ProcessFailure("finalizer_error", "RuntimeError: 临时环境错误 https://cdn.example/x?sign=mysecret")
+
+    vol_delays = []
+    for attempt in range(2):
+        process_volume(store, pk, lambda: None, run=fail_volume)
+        row = volume(store)
+        assert row["state"] == "retry_io" and row["io_attempts"] == attempt + 1
+        assert row["error_code"] == "finalizer_error"
+        assert "临时环境错误" in (row["error_detail"] or "")
+        assert "mysecret" not in (row["error_detail"] or "")
+        vol_delays.append(round(row["retry_at"] - now))
+        now = row["retry_at"] + 1.0
+    assert vol_delays == [60, 300]
+
+    process_volume(store, pk, lambda: None, run=fail_volume)
+    final_vol = volume(store)
+    assert final_vol["state"] == "failed" and final_vol["io_attempts"] == 2
+    assert final_vol["error_code"] == "finalizer_error"
+    assert "临时环境错误" in (final_vol["error_detail"] or "")
+    assert "mysecret" not in (final_vol["error_detail"] or "")
+    assert len(final_vol["error_detail"] or "") <= 240
+
+
+def test_probe_finalizer_error_exhaustion_marks_probe_retry_exhausted_finalizer_error(setup, monkeypatch):
+    from src.origin_stream import finalization
+    store, session, key = setup
+    source(store, session)
+    now = 1_700_000_000.0
+    monkeypatch.setattr(finalization.time, "time", lambda: now)
+
+    def always_fail(manifest, check_cancel):
+        raise ProcessFailure("finalizer_error", "RuntimeError: 工具异常")
+
+    monkeypatch.setattr(finalization, "run_process", always_fail)
+    for _ in range(2):
+        assert finalization.prepare_next(store, key, False, lambda: None) is None
+        now = raw_row(store)["probe_retry_at"] + 1.0
+    assert finalization.prepare_next(store, key, False, lambda: None) is None
+    row = raw_row(store)
+    assert row["state"] == "failed" and row["probe_attempts"] == 2
+    assert (row["error_detail"] or "").startswith("probe_retry_exhausted:finalizer_error")
+
+
+def test_tool_timeout_maps_to_timeout_killed_and_sanitizes_recorder_and_cleanup_details(setup, monkeypatch):
+    import subprocess
+    store, session, key = setup
+
+    # 1. get_media_tools() 超时引发的 RuntimeError 链必须识别为 timeout_killed 且脱敏本机路径与 URL。
+    try:
+        try:
+            raise subprocess.TimeoutExpired(["ffmpeg.exe", "-version"], 20)
+        except subprocess.TimeoutExpired as cause:
+            raise RuntimeError(r"固定媒体工具无法执行：C:\Users\alice\ffmpeg.exe：https://cdn.example/s?cookie=abc") from cause
+    except RuntimeError as wrapped:
+        assert space.error_code(wrapped) == "timeout_killed"
+        detail = space.format_exception_detail(wrapped)
+        assert "alice" not in detail and "https://" not in detail and "cookie=abc" not in detail
+        assert "ffmpeg.exe" in detail and len(detail) <= 240
+
+    # 2. 拉流重连记录错误类与脱敏详情，严禁泄露拉流签名 URL。
+    waits = []
+
+    class FailHTTP:
+        @asynccontextmanager
+        async def open(self, url):
+            raise httpx.ConnectError("连接失败 https://pull.example/live.flv?auth_key=topsecret999")
+            yield  # pragma: no cover
+
+        async def close(self):
+            pass
+
+    async def refresh():
+        return [candidate(3)]
+
+    async def sleep(sec):
+        waits.append(sec)
+
+    task = recorder.Recorder(store, session, lambda: len(waits) < 1, refresh, lambda: None, lambda _: None,
+                             http=FailHTTP(), sleep=sleep)
+    asyncio.run(task.run())
+    sess = store.row("SELECT last_error_code, last_error_detail FROM origin_stream_sessions")
+    assert sess["last_error_code"] == "ConnectError"
+    assert sess["last_error_detail"] and "topsecret999" not in sess["last_error_detail"]
+    assert "https://" not in sess["last_error_detail"]
+
+    # 3. 清源失败记录含 errno 的具体异常摘要，而非裸类名。
+    pk, paths = prepared(setup)
+    cand, target = candidate_made(store)
+    os.link(cand, target)
+    orig_unlink = Path.unlink
+
+    def busy(path, *a, **kw):
+        if path == paths[0]:
+            raise PermissionError(errno.EACCES, "file busy")
+        return orig_unlink(path, *a, **kw)
+
+    monkeypatch.setattr(Path, "unlink", busy)
+    recover_volume(store, pk)
+    vol = volume(store)
+    assert vol["error_code"] == "sources_cleanup_retry"
+    assert "PermissionError" in (vol["error_detail"] or "") and "file busy" in (vol["error_detail"] or "")
+
+
+def test_sanitizer_redacts_bearer_multicookie_spaces_paths_and_preserves_cleanup_pending(setup, monkeypatch):
+    store, session, key = setup
+
+    # 1. 核验 Bearer、多段 Cookie、带空格 Windows 路径与正斜杠路径均脱敏。
+    raw = (
+        r"Authorization: Bearer eyJhbGci.secretJWT | Cookie: a=1; sessionid=topsecret2; ttwid=abc | "
+        r"C:\Users\Alice Smith\Tools\ffmpeg.exe and D:/Users/bob/private/dir"
+    )
+    sanitized = space.sanitize_error_detail(raw)
+    for leaked in ("eyJhbGci", "secretJWT", "topsecret2", "Alice Smith", "bob"):
+        assert leaked not in sanitized
+    assert "ffmpeg.exe" in sanitized
+
+    # 2. 2 次 finalizer_error 后首次遇到 timeout_killed，必须至少获得一次 300s 超时重试，绝不 0 重试直出白名单。
+    pk, _ = prepared(setup)
+    now = 1_700_000_000.0
+    for _ in range(2):
+        volumes._mark(store, pk, "finalizer_error", "RuntimeError: boot", now=now)
+        now += 400
+    assert volume(store)["state"] == "retry_io" and volume(store)["io_attempts"] == 2
+    volumes._mark(store, pk, "timeout_killed", "first timeout", now=now)
+    row = volume(store)
+    assert row["state"] == "retry_io" and row["io_attempts"] == 3 and row["error_code"] == "timeout_killed"
+    volumes._mark(store, pk, "timeout_killed", "second timeout", now=now + 400)
+    assert volume(store)["state"] == "failed" and volume(store)["error_code"] == "timeout_killed"
+
+    # 3. 230 字长错误叠加 io_retry_exhausted 与 work_cleanup_pending 时，标记不被截断且重启恢复可干净剥离。
+    pk2 = reserve(store, key, [source(store, session)])
+    with store.transaction() as db:
+        db.execute("UPDATE origin_stream_volumes SET io_attempts=? WHERE volume_index=?", (len(space.IO_DELAYS), pk2[-1]))
+    long_msg = "x" * 230
+    volumes._mark(store, pk2, "io_error", long_msg, cleanup_tag="work_cleanup_pending:PermissionError(errno=13)")
+    vol2 = volumes._volume(store, pk2)
+    assert vol2["error_code"] == "io_retry_exhausted"
+    assert len(vol2["error_detail"]) <= 240
+    assert vol2["error_detail"].startswith("io_error:")
+    assert "; work_cleanup_pending:PermissionError(errno=13)" in vol2["error_detail"]
+    stripped = volumes._strip_cleanup_pending(vol2["error_detail"])
+    assert stripped and stripped.startswith("io_error:") and "work_cleanup_pending:" not in stripped

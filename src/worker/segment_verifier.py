@@ -119,7 +119,7 @@ def _track_bounds(streams, container):
 
 
 def verify_segment_file(file_path: Path,
-                        ffprobe_exe: Path | None = None, timeout: float = 8.0,
+                        ffprobe_exe: Path | None = None, timeout: float = PROBE_TIMEOUT,
                         *, require_mp4: bool = False, allow_video_only: bool = False,
                         fragment_end=None) -> SegmentValidationResult:
     """校验切片容器与音视频轨道元数据；元完整不代表逐帧解码保证。"""
@@ -486,7 +486,7 @@ def prepare_recorded_mp4(path, ffprobe_exe=None, *, salvage=False, timeout=PROBE
 
 
 def finalize_segment(raw_path: Path, target_path: Path, ffprobe_exe: Path | None = None,
-                     timeout: float = 8.0, *, fragmented=False, salvage=False):
+                     timeout: float = PROBE_TIMEOUT, *, fragmented=False, salvage=False):
     """成功时无覆盖归档；失败保留原始路径和证据，绝不删除已有产物。"""
     if fragmented:
         try:

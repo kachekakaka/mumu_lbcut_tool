@@ -104,6 +104,49 @@ def test_inherited_pipe_does_not_block_timeout_cleanup(tmp_path):
     assert time.monotonic()-started < 2.5  # 不等待三秒后自己退出的专属后代，也不强杀它。
 
 
+def test_run_client_cleanup_timeout_does_not_mask_primary_exception(monkeypatch, tmp_path):
+    import inspect
+    from src.mvp import command
+    from src.mvp.windows_job import WindowsJob
+
+    assert inspect.signature(WindowsJob.terminate_and_wait).parameters["timeout"].default == 5.0
+
+    waits = []
+    real_popen = subprocess.Popen
+
+    class SlowWaitPopen:
+        def __init__(self, *args, **kwargs):
+            self._inner = real_popen(*args, **kwargs)
+            self.args = self._inner.args
+            self.stdout = self._inner.stdout
+            self.stderr = self._inner.stderr
+            self._handle = getattr(self._inner, "_handle", None)
+
+        @property
+        def returncode(self):
+            return self._inner.returncode
+
+        def poll(self):
+            return self._inner.poll()
+
+        def kill(self):
+            return self._inner.kill()
+
+        def communicate(self, timeout=None):
+            return self._inner.communicate(timeout=timeout)
+
+        def wait(self, timeout=None):
+            waits.append(timeout)
+            self._inner.wait(timeout=5)
+            raise subprocess.TimeoutExpired(self.args, timeout)
+
+    monkeypatch.setattr(command.subprocess, "Popen", SlowWaitPopen)
+    with pytest.raises(subprocess.TimeoutExpired) as exc_info:
+        command.run_client([sys.executable, "-c", "import time; time.sleep(60)"], timeout=0.25, cwd=tmp_path)
+    assert exc_info.value.timeout == 0.25
+    assert waits == [5.0]
+
+
 def test_device_lock_busy_does_not_touch_instance_or_output(monkeypatch, tmp_path):
     from scripts._device import device_main
     from src.worker.naming_lock import WorkerInstanceLock, LockAcquisitionError

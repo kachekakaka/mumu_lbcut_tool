@@ -360,3 +360,172 @@ print(json.dumps(dict(rc=rc, **captured)))
         WorkerProcessHandle(spec).start()
     assert seen_env["OPENBLAS_NUM_THREADS"] == "1"
     assert seen_env["OMP_NUM_THREADS"] == "1"
+
+
+@pytest.mark.parametrize("action", ["check", "start"])
+def test_priority_restored_before_check_tools_on_both_start_and_check(tmp_path, monkeypatch, action):
+    from contextlib import nullcontext
+    from src.orchestrator import cli
+
+    steps = []
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    monkeypatch.setenv("MUMU_LBCUT_INSTANCE_LOCK_DIR", str(tmp_path / "locks"))
+    argv = ["launcher.py", action] + (["--combined"] if action == "start" else [])
+    monkeypatch.setattr(launcher.sys, "argv", argv)
+    monkeypatch.setattr(launcher, "restore_console_priority", lambda: steps.append("priority"))
+    monkeypatch.setattr(launcher, "check_tools", lambda: steps.append("check_tools") or "ready")
+    monkeypatch.setattr(launcher, "check_origin_stream", lambda: steps.append("self_check"))
+    monkeypatch.setattr(launcher, "workspace_for", lambda *args: (tmp_path, tmp_path, tmp_path))
+    monkeypatch.setattr(launcher, "upload_session", lambda *args: nullcontext(steps.append("upload")))
+    monkeypatch.setattr(cli, "main", lambda *args, **kw: steps.append("console") or 0)
+    assert launcher.main() == 0
+    assert steps[:2] == ["priority", "check_tools"]
+
+
+def test_upload_control_timeout_kills_hung_child_and_session_degrades_or_exits(tmp_path, monkeypatch, capsys):
+    import inspect
+    import subprocess
+    import sys
+    import time
+
+    assert inspect.signature(launcher.upload_control).parameters["timeout"].default is None
+    assert launcher.resolve_upload_control_timeout("start", tmp_path) == 200
+    assert launcher.resolve_upload_control_timeout("stop", tmp_path) == 120
+
+    manifest = tmp_path / "release.json"
+    manifest.write_text(json.dumps({"control_start_timeout_sec": 150}), encoding="utf-8")
+    assert launcher.resolve_upload_control_timeout("start", tmp_path) == 170
+    assert launcher.resolve_upload_control_timeout("stop", tmp_path) == 120
+
+    manifest.write_text(json.dumps({"control_start_timeout_sec": 180}), encoding="utf-8")
+    assert launcher.resolve_upload_control_timeout("start", tmp_path) == 200
+
+    # 超界值按安全区间 [30, 600] 钳制后 +20s；非法值或损坏 JSON 安全回退 200s。
+    manifest.write_text(json.dumps({"control_start_timeout_sec": 5}), encoding="utf-8")
+    assert launcher.resolve_upload_control_timeout("start", tmp_path) == 50
+    manifest.write_text(json.dumps({"control_start_timeout_sec": 9999}), encoding="utf-8")
+    assert launcher.resolve_upload_control_timeout("start", tmp_path) == 620
+    for bad in (True, -10, 0, "180", None):
+        manifest.write_text(json.dumps({"control_start_timeout_sec": bad}), encoding="utf-8")
+        assert launcher.resolve_upload_control_timeout("start", tmp_path) == 200
+    manifest.write_text("{broken json", encoding="utf-8")
+    assert launcher.resolve_upload_control_timeout("start", tmp_path) == 200
+
+    spawned = []
+    real_popen = subprocess.Popen
+
+    def spawn_sleeper(args, **kw):
+        proc = real_popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                          stdin=kw.get("stdin"), stdout=kw.get("stdout"), stderr=kw.get("stderr"),
+                          creationflags=kw.get("creationflags", 0))
+        spawned.append(proc.pid)
+        return proc
+
+    monkeypatch.setattr(launcher.subprocess, "Popen", spawn_sleeper)
+    t0 = time.monotonic()
+    with pytest.raises(RuntimeError, match="启动超时"):
+        launcher.upload_control("start", tmp_path, tmp_path / "upload", None, timeout=0.4)
+    assert time.monotonic() - t0 < 5.0
+    assert len(spawned) == 1 and not psutil.pid_exists(spawned[0])
+
+    # upload_session 启动超时时自动跳过并继续提供补开回调；停止超时时告警并放行退出。
+    settings = tmp_path / "settings.json"
+    settings.write_text("{}", encoding="utf-8")
+    deployment = str(uuid4())
+    started = dict(status="started", deployment_id=deployment, started_roles=["server", "worker"], message="就绪")
+
+    with patch.object(launcher, "upload_control", side_effect=RuntimeError("上传后台启动超时（超过 60 秒）")):
+        with launcher.upload_session(tmp_path, tmp_path / "upload", settings) as retry:
+            assert callable(retry)
+    assert "启动超时" in capsys.readouterr().err
+
+    with patch.object(launcher, "upload_control", side_effect=[started, RuntimeError("上传后台停止超时（超过 60 秒）")]):
+        with launcher.upload_session(tmp_path, tmp_path / "upload", settings):
+            pass
+    err = capsys.readouterr().err
+    assert "停止超时" in err and "残留" in err
+
+
+def test_defer_console_stop_second_ctrl_c_aborts_hung_upload_control(tmp_path, monkeypatch, capsys):
+    import signal
+    import subprocess
+    import sys
+    import threading
+    import time
+
+    spawned = []
+    real_popen = subprocess.Popen
+
+    def spawn_sleeper(args, **kw):
+        proc = real_popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                          stdin=kw.get("stdin"), stdout=kw.get("stdout"), stderr=kw.get("stderr"),
+                          creationflags=kw.get("creationflags", 0))
+        spawned.append(proc.pid)
+        return proc
+
+    monkeypatch.setattr(launcher.subprocess, "Popen", spawn_sleeper)
+    t0 = time.monotonic()
+    with launcher.defer_console_stop() as interrupted:
+        handler = signal.getsignal(signal.SIGINT)
+
+        def send_two_interrupts():
+            time.sleep(0.15)
+            handler(signal.SIGINT, None)
+            time.sleep(0.15)
+            handler(signal.SIGINT, None)
+
+        trigger = threading.Thread(target=send_two_interrupts, daemon=True)
+        trigger.start()
+        with pytest.raises(KeyboardInterrupt):
+            launcher.upload_control("stop", tmp_path, tmp_path / "upload", str(uuid4()), timeout=30)
+        trigger.join(timeout=2)
+    assert time.monotonic() - t0 < 5.0
+    assert len(interrupted) == 2
+    assert len(spawned) == 1 and not psutil.pid_exists(spawned[0])
+    assert "再次按 Ctrl+C" in capsys.readouterr().err
+
+
+def test_upload_control_strips_mumu_internal_env_and_cross_thread_double_ctrl_c_aborts(tmp_path, monkeypatch):
+    import signal
+    import subprocess
+    import sys
+    import threading
+    import time
+
+    monkeypatch.setenv("MUMU_LBCUT_VERIFIED_MEDIA_TOOLS", '{"ffmpeg":"x"}')
+    monkeypatch.setenv("MUMU_LBCUT_RESOLVED_MUMU_DIR", r"D:\MuMu")
+    seen_envs = []
+    spawned = []
+    started = threading.Event()
+    real_popen = subprocess.Popen
+
+    def spawn_sleeper(args, **kw):
+        seen_envs.append(dict(kw.get("env") or {}))
+        proc = real_popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                          stdin=kw.get("stdin"), stdout=kw.get("stdout"), stderr=kw.get("stderr"),
+                          creationflags=kw.get("creationflags", 0))
+        spawned.append(proc.pid)
+        started.set()
+        return proc
+
+    monkeypatch.setattr(launcher.subprocess, "Popen", spawn_sleeper)
+    errors = []
+
+    def worker_start():
+        try:
+            launcher.upload_control("start", tmp_path, tmp_path / "upload", None, timeout=30)
+        except BaseException as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=worker_start, daemon=True)
+    worker.start()
+    assert started.wait(3)
+    with launcher.defer_console_stop():
+        handler = signal.getsignal(signal.SIGINT)
+        handler(signal.SIGINT, None)
+        handler(signal.SIGINT, None)
+        worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert len(errors) == 1 and isinstance(errors[0], KeyboardInterrupt)
+    assert len(spawned) == 1 and not psutil.pid_exists(spawned[0])
+    assert seen_envs and not any(k.upper().startswith("MUMU_LBCUT_") for k in seen_envs[0])

@@ -15,7 +15,7 @@ from .flv_segmenter import FlvSegmenter, InvalidStream, NoEntry
 from .hls_recorder import HlsSegmenter, playlist
 from .quality import media_url, ordered, tier_rank, LABELS
 from .segments import KEY, SegmentWriter, fault
-from .space import can_record, error_code
+from .space import can_record, error_code, format_exception_detail, sanitize_error_detail
 
 BACKOFF = (3, 6, 12, 24, 30, 60)
 IDLE_SECONDS = 30
@@ -161,15 +161,16 @@ class Recorder:
     def _record_first_media(self, tier, resolution, gap_sec):
         with self.store.transaction() as db:
             db.execute(f"""UPDATE origin_stream_sessions SET actual_tier=?,actual_label=?,actual_resolution=?,
-                estimated_gap_sec=estimated_gap_sec+?,last_error_code=NULL,updated_at=?
+                estimated_gap_sec=estimated_gap_sec+?,last_error_code=NULL,last_error_detail=NULL,updated_at=?
                 WHERE {KEY} AND epoch=?""",
                 (tier, LABELS[tier], resolution, gap_sec, time.time(), *self.key, self.session["epoch"]))
 
-    def _record_reconnect(self, reason):
+    def _record_reconnect(self, reason, detail=None):
+        clean_detail = sanitize_error_detail(detail) or None
         with self.store.transaction() as db:
             db.execute(f"""UPDATE origin_stream_sessions SET reconnect_count=reconnect_count+1,
-                last_error_code=?,updated_at=? WHERE {KEY} AND epoch=?""",
-                (reason, time.time(), *self.key, self.session["epoch"]))
+                last_error_code=?,last_error_detail=?,updated_at=? WHERE {KEY} AND epoch=?""",
+                (reason, clean_detail, time.time(), *self.key, self.session["epoch"]))
 
     def _record_disk_stopped(self):
         with self.store.transaction() as db:
@@ -281,7 +282,7 @@ class Recorder:
         try:
             while self.live():
                 await self.check_space()
-                reason = "no_stream"
+                reason, reason_detail = "no_stream", None
                 upgraded = False
                 if pending_candidates is not None:
                     if self.peek is not None and await self._call_peek() is None:
@@ -302,7 +303,7 @@ class Recorder:
                         return
                     try:
                         await self.attempt(item)
-                        reason = "eof"
+                        reason, reason_detail = "eof", None
                     except SessionClosed:
                         return
                     except UpgradeStream as up:
@@ -310,16 +311,21 @@ class Recorder:
                         upgraded = True
                         break
                     except NoEntry:
-                        reason = "forced_cut_no_entry"
+                        reason, reason_detail = "forced_cut_no_entry", None
                         self._mark_upgrade_cooldown(item, upgrading)
                         if upgrading and self.last_media is None:
                             continue
                         break
                     except (httpx.HTTPError, TimeoutError, ValueError) as exc:
                         reason = type(exc).__name__
+                        if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+                            reason_detail = f"{reason}({exc.response.status_code})"
+                        else:
+                            reason_detail = format_exception_detail(exc)
                         self._mark_upgrade_cooldown(item, upgrading)
                     except OSError as exc:
                         reason = type(exc).__name__
+                        reason_detail = format_exception_detail(exc)
                         if error_code(exc) == "disk_full":
                             root = Path(self.session["recording_root"])
                             await self.defer(root)
@@ -339,7 +345,7 @@ class Recorder:
                 if self.last_media is not None:
                     self.gap_start = self.last_media
                     self.last_media = None
-                await asyncio.to_thread(self._record_reconnect, reason)
+                await asyncio.to_thread(self._record_reconnect, reason, reason_detail)
                 delay = BACKOFF[min(self.failures, len(BACKOFF) - 1)]
                 self.failures += 1
                 await self.sleep(delay)

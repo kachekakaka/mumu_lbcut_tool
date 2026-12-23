@@ -443,6 +443,61 @@ async def test_published_origin_with_conflicting_evidence_never_sends(case, medi
 
 
 @pytest.mark.asyncio
+async def test_baidu_accepts_sanitized_detail_suffix_on_whitelist_and_reviews_finalizer_error(case, media, monkeypatch):
+    c = case
+    setup_case(c)
+    add_raw(c, media, monkeypatch)
+    part = c.store.row("SELECT * FROM origin_stream_segments")
+    reserved = volumes.reserve(c.store, c.key, [part])
+    with c.store.transaction() as db:
+        db.execute("UPDATE origin_stream_volumes SET io_attempts=?", (len(space.IO_DELAYS),))
+    volumes._mark(c.store, reserved, "io_error", "PermissionError(errno=13): busy")
+    add_raw(c, media, monkeypatch, STARTED + 5)
+    end(c)
+    await publish(c)
+    # 1. io_retry_exhausted 带脱敏详情后缀时仍匹配白名单，照常备份其余合格卷。
+    proof = evidence.inspect(c.store, c.row(), c.now)
+    assert set(proof["origin"]) == {"002.mp4"}
+
+    # 2. 未知 finalizer_error 重试耗尽后绝不进入白名单，必须转 review。
+    with c.store.transaction() as db:
+        db.execute("SAVEPOINT bad_fin")
+        db.execute(
+            "UPDATE origin_stream_volumes SET error_code='finalizer_error',io_attempts=2,error_detail='RuntimeError: x' WHERE volume_index=1"
+        )
+        db.execute("UPDATE origin_stream_sessions SET permanent_error_code='finalizer_error'")
+        with pytest.raises(BridgeError):
+            evidence.gate(db, c.row(), c.now)
+        db.execute("ROLLBACK TO bad_fin")
+        db.execute("RELEASE bad_fin")
+
+    # 3. 探测阶段 probe_retry_exhausted:timeout_killed 带脱敏后缀允许放行，而 finalizer_error 必须拦截。
+    seg_raw = add_raw(c, media, monkeypatch, STARTED + 10)
+    extra_part = c.store.row("SELECT * FROM origin_stream_segments WHERE raw_path=?", (str(seg_raw),))
+    with c.store.transaction() as db:
+        db.execute("SAVEPOINT probe_ok")
+        db.execute(
+            "UPDATE origin_stream_segments SET state='failed',probe_attempts=?,error_detail=? WHERE raw_path=?",
+            (len(space.IO_DELAYS), "probe_retry_exhausted:timeout_killed: TimeoutExpired(20s)", str(seg_raw)),
+        )
+        db.execute("UPDATE origin_stream_sessions SET permanent_error_code='probe_retry_exhausted'")
+        assert evidence.gate(db, c.row(), c.now)["origin"]
+        db.execute("ROLLBACK TO probe_ok")
+        db.execute("RELEASE probe_ok")
+
+        db.execute("SAVEPOINT probe_bad")
+        db.execute(
+            "UPDATE origin_stream_segments SET state='failed',probe_attempts=2,error_detail=? WHERE raw_path=?",
+            ("probe_retry_exhausted:finalizer_error: RuntimeError: boom", str(seg_raw)),
+        )
+        db.execute("UPDATE origin_stream_sessions SET permanent_error_code='probe_retry_exhausted'")
+        with pytest.raises(BridgeError):
+            evidence.gate(db, c.row(), c.now)
+        db.execute("ROLLBACK TO probe_bad")
+        db.execute("RELEASE probe_bad")
+
+
+@pytest.mark.asyncio
 async def test_disk_stop_after_media_error_seals_only_current_epoch(case, media, monkeypatch):
     c = case
     setup_case(c)

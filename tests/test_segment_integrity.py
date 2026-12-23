@@ -375,3 +375,50 @@ def test_prepare_recorded_mp4_uses_45s_probe_and_decode_timeouts_and_180s_remux(
     assert [t for k, t in recorded if k == "remux"] == [180.0]
     assert len([t for k, t in recorded if k == "decode"]) == 2
     assert all(t == 45.0 for k, t in recorded if k == "decode")
+
+
+def test_standalone_verifier_and_continuous_session_align_to_45s_probe_timeout(tmp_path, monkeypatch):
+    import inspect
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    from src.worker import continuous_session as cs_mod
+    from src.worker import segment_verifier as verifier
+
+    assert inspect.signature(verifier.verify_segment_file).parameters["timeout"].default == 45.0
+    assert inspect.signature(verifier.finalize_segment).parameters["timeout"].default == 45.0
+
+    # 独立模式提交 finalize_segment 时不再硬编码覆盖为 8.0 秒。
+    submitted = []
+    ctrl = MagicMock()
+    ctrl.config.session_key = None
+    ctrl.config.job_id = None
+    ctrl.task_output_dir = tmp_path
+    ctrl.target_room_id = "123"
+    ctrl.run_id = "run1"
+    session = cs_mod.ContinuousSession(
+        controller=ctrl,
+        serial="127.0.0.1:16384",
+        scrcpy_exe=tmp_path / "scrcpy.exe",
+        adb_exe=tmp_path / "adb.exe",
+        media_tools=SimpleNamespace(ffprobe=tmp_path / "ffprobe.exe"),
+    )
+    try:
+        raw = tmp_path / "part_000001.mp4"
+        raw.write_bytes(b"fake")
+        session.ledger[1] = {
+            "path": raw, "generation": 1, "epoch": 1, "wall": 0.0,
+            "opening": {}, "identity_context": {}, "final": False,
+            "terminal": False, "submitted": False, "tail": {},
+            "start_pts": 0.0, "end_pts": 5.0, "closed": True,
+        }
+        frag = SimpleNamespace(index=1, path=raw, closed=True, start_pts=0.0, end_pts=5.0)
+        session.pipe = SimpleNamespace(fragment_updates=lambda full=False: [frag], media_time=lambda: 5.0)
+        ctrl.current_segment_index = 0
+        ctrl._highest_segment_index = 0
+        session.pool = SimpleNamespace(submit=lambda fn, *a, **kw: (submitted.append(kw), SimpleNamespace(done=lambda: False))[1])
+        session.sync(ending=True)
+        assert len(submitted) == 1
+        assert "timeout" not in submitted[0] or submitted[0]["timeout"] == 45.0
+    finally:
+        session.probes.shutdown(wait=True)
+        session.identity_probes.shutdown(wait=True)

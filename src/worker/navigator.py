@@ -8,6 +8,7 @@ import threading
 import re
 import xml.etree.ElementTree as ET
 
+from src.mvp.command import run_client
 from src.mvp.config import get_adb_exe
 from src.worker.adb_client import AdbDeviceClient
 from src.worker.live_overlay import (LIVE_ACTIVITY, VIDEO_SURFACE_MARKER, classify_live_surface,
@@ -217,7 +218,7 @@ class WorkerNavigator:
                 budget = min(budget, self._operation_deadline - time.monotonic())
                 if budget < 1.0:
                     return None
-            res = subprocess.run(cmd, capture_output=True, timeout=budget, cwd=self.adb_exe.parent)
+            res = run_client(cmd, timeout=budget, cwd=self.adb_exe.parent, binary=True)
             if res.returncode == 0 and len(res.stdout) > 0:
                 img = Image.open(io.BytesIO(res.stdout)).convert("RGB")
                 status = "ok"

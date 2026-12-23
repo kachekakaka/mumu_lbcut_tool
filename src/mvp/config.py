@@ -20,7 +20,8 @@ _COMMON_MUMU_PATHS = (
     Path(r"C:\Program Files\Netease\MuMuPlayer-12.0"),
     Path(r"C:\Program Files\MuMuPlayer"),
 )
-_MUMU_INSTALL_CACHE: tuple[str | None, Path | None] | None = None
+MUMU_RESOLVED_DIR_ENV = "MUMU_LBCUT_RESOLVED_MUMU_DIR"
+_MUMU_INSTALL_CACHE: tuple[str | None, str | None, Path | None] | None = None
 
 
 @dataclass(frozen=True)
@@ -33,25 +34,69 @@ class MumuEnvironment:
     message: str
 
 
+def _is_valid_mumu_dir(path: Path) -> bool:
+    return (
+        path.is_dir()
+        and (path / "nx_main" / "MuMuManager.exe").is_file()
+        and (path / "nx_main" / "adb.exe").is_file()
+    )
+
+
+def export_resolved_mumu_dir_env(install_dir: Path | None = None) -> dict[str, str]:
+    """导出父进程已确认的 MuMu 安装目录供子进程免扫注册表复用，不修改系统或当前进程环境。"""
+    candidate: Path | None = None
+    if install_dir is not None:
+        candidate = Path(install_dir)
+    else:
+        env_raw = (os.environ.get("MUMU_HOME") or "").strip()
+        if env_raw:
+            candidate = Path(env_raw)
+        elif _MUMU_INSTALL_CACHE is not None and _MUMU_INSTALL_CACHE[2] is not None:
+            candidate = _MUMU_INSTALL_CACHE[2]
+        else:
+            hint_raw = (os.environ.get(MUMU_RESOLVED_DIR_ENV) or "").strip()
+            if hint_raw:
+                candidate = Path(hint_raw)
+    if candidate is not None and _is_valid_mumu_dir(candidate):
+        return {MUMU_RESOLVED_DIR_ENV: str(candidate.resolve())}
+    return {}
+
+
+def publish_resolved_mumu_dir_env(install_dir: Path | None = None) -> None:
+    """将已确认的 MuMu 安装目录写入当前进程内部只读环境变量，供后续子进程继承。"""
+    exported = export_resolved_mumu_dir_env(install_dir)
+    if exported:
+        os.environ.update(exported)
+
+
 def get_mumu_install_path() -> Path | None:
     """自动获取或探测 MuMu 模拟器安装路径，保证返回绝对路径。"""
     global _MUMU_INSTALL_CACHE
     env_path = (os.environ.get("MUMU_HOME") or "").strip() or None
-    if _MUMU_INSTALL_CACHE is not None and _MUMU_INSTALL_CACHE[0] == env_path:
-        cached = _MUMU_INSTALL_CACHE[1]
+    resolved_hint = (os.environ.get(MUMU_RESOLVED_DIR_ENV) or "").strip() or None
+    if _MUMU_INSTALL_CACHE is not None and _MUMU_INSTALL_CACHE[:2] == (env_path, resolved_hint):
+        cached = _MUMU_INSTALL_CACHE[2]
         if cached is None or cached.exists():
             return cached
 
-    # 1. 优先读取环境变量（若显式设置了无效路径，不再静默回退到系统探测）
+    # 1. 优先读取环境变量（若显式设置了无效路径，不再静默回退到内部透传或系统探测）
     if env_path:
         if Path(env_path).is_dir():
             resolved = Path(env_path).resolve()
-            _MUMU_INSTALL_CACHE = (env_path, resolved)
+            _MUMU_INSTALL_CACHE = (env_path, resolved_hint, resolved)
             return resolved
-        _MUMU_INSTALL_CACHE = (env_path, None)
+        _MUMU_INSTALL_CACHE = (env_path, resolved_hint, None)
         return None
 
-    # 2. 查询 Windows 注册表
+    # 2. 复用父进程通过内部只读环境变量透传的已核验目录，避免子进程重扫注册表
+    if resolved_hint:
+        hint_dir = Path(resolved_hint)
+        if _is_valid_mumu_dir(hint_dir):
+            resolved = hint_dir.resolve()
+            _MUMU_INSTALL_CACHE = (env_path, resolved_hint, resolved)
+            return resolved
+
+    # 3. 查询 Windows 注册表
     reg_keys = [
         r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
         r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
@@ -69,21 +114,21 @@ def get_mumu_install_path() -> Path | None:
                                     install_loc, _ = winreg.QueryValueEx(app_key, "InstallLocation")
                                     if install_loc and Path(install_loc).exists():
                                         resolved = Path(install_loc).resolve()
-                                        _MUMU_INSTALL_CACHE = (env_path, resolved)
+                                        _MUMU_INSTALL_CACHE = (env_path, resolved_hint, resolved)
                                         return resolved
                         except OSError:
                             continue
             except OSError:
                 continue
 
-    # 3. 常见默认路径兜底
+    # 4. 常见默认路径兜底
     for path in _COMMON_MUMU_PATHS:
         if path.exists():
             resolved = path.resolve()
-            _MUMU_INSTALL_CACHE = (env_path, resolved)
+            _MUMU_INSTALL_CACHE = (env_path, resolved_hint, resolved)
             return resolved
 
-    _MUMU_INSTALL_CACHE = (env_path, None)
+    _MUMU_INSTALL_CACHE = (env_path, resolved_hint, None)
     return None
 
 

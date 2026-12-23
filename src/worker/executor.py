@@ -146,7 +146,7 @@ def run_command(
                 try:
                     if proc.poll() is None:
                         proc.kill()
-                    proc.wait(timeout=.5)
+                    proc.wait(timeout=5.0)
                 except Exception as exc:
                     cleanup_errors.append(str(exc))
                 finally:

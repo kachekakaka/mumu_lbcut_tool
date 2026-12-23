@@ -181,7 +181,7 @@ def test_continuous_session_device_online_cwd(fake_mumu_env):
         return mock_res
 
     try:
-        with patch("subprocess.run", side_effect=mock_run):
+        with patch("src.worker.continuous_session.run_client", side_effect=mock_run):
             assert session._adb_device_online() is True
             assert len(captured_runs) == 1
             assert captured_runs[0][1] == adb_exe.parent
@@ -203,17 +203,18 @@ def test_worker_navigator_frame_capture_cwd(fake_mumu_env):
     captured_runs = []
 
     def mock_frame_run(cmd, *args, **kwargs):
-        captured_runs.append((list(cmd), kwargs.get("cwd")))
+        captured_runs.append((list(cmd), kwargs.get("cwd"), kwargs.get("binary")))
         mock_res = MagicMock()
         mock_res.returncode = 0
         mock_res.stdout = b"raw bytes"
         mock_res.stderr = b""
         return mock_res
 
-    with patch("subprocess.run", side_effect=mock_frame_run):
+    with patch("src.worker.navigator.run_client", side_effect=mock_frame_run):
         nav._capture_frame_array()
         assert len(captured_runs) == 1
         assert captured_runs[0][1] == adb_exe.parent
+        assert captured_runs[0][2] is True
 
     assert os.getcwd() == orig_cwd
 

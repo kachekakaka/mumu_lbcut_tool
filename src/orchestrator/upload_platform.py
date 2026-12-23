@@ -13,7 +13,9 @@ from src.companion.http_context import shared_context
 
 ORIGIN = "http://127.0.0.1:8765"
 API = "/api/v1"
-REQUEST_TIMEOUT = 8
+REQUEST_TIMEOUT = 15
+CONNECT_TIMEOUT = 5
+SUBMIT_TIMEOUT = 60
 PREVIEW_TIMEOUT = 20
 PREVIEW_TOTAL_TIMEOUT = 120
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
@@ -144,7 +146,7 @@ class UploadPlatform:
             return existing
         created = httpx.AsyncClient(
             transport=transport, trust_env=False, follow_redirects=False,
-            verify=verify, timeout=httpx.Timeout(REQUEST_TIMEOUT, connect=2),
+            verify=verify, timeout=httpx.Timeout(REQUEST_TIMEOUT, connect=CONNECT_TIMEOUT),
         )
         self._client = created
         self._client_loop = loop
@@ -168,8 +170,8 @@ class UploadPlatform:
         if deployment:
             headers[DEPLOYMENT_HEADER] = deployment
         limit = PREVIEW_TIMEOUT if preview else REQUEST_TIMEOUT
-        if baidu and body is not None and path == API + "/submissions":
-            limit = 60
+        if body is not None and path == API + "/submissions":
+            limit = SUBMIT_TIMEOUT
         clock = asyncio.get_running_loop().time
         cutoff = clock() + PREVIEW_TOTAL_TIMEOUT
         deadline = asyncio.timeout(limit)
@@ -184,7 +186,7 @@ class UploadPlatform:
                 async with client.stream(
                     "GET" if body is None else "POST", ORIGIN + path,
                     json=body, headers=headers,
-                    timeout=httpx.Timeout(REQUEST_TIMEOUT, connect=2, read=limit),
+                    timeout=httpx.Timeout(REQUEST_TIMEOUT, connect=CONNECT_TIMEOUT, read=limit),
                 ) as response:
                     mime = response.headers.get("content-type", "").split(";")[0].strip().lower()
                     if html:

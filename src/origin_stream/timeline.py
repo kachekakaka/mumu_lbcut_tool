@@ -1,6 +1,7 @@
 """无损时间线。只从已持锁的收尾进程传入 PyAV，所有比较以原始包为基准。"""
 from array import array
 from collections import Counter, OrderedDict, deque
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from fractions import Fraction
 import io
@@ -9,12 +10,20 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import threading
+
+import psutil
 
 from . import MIB, VOLUME_MAX_BYTES, VOLUME_TARGET_BYTES
 from . import reference_repair
 
 TB = Fraction(1, 90000)
 MAX_PARTS = 64
+DECODE_TIMEOUT_SEC = 180
+MOOV_SIZE_MIN_BYTES = 256 * 1024
+MOOV_SIZE_OVERHEAD_BYTES = 512 * 1024
+MOOV_SIZE_BYTES_PER_PACKET = 48
+MOOV_SIZE_MAX_BYTES = (1 << 31) - 1
 
 
 class MediaInvalid(ValueError):
@@ -23,6 +32,10 @@ class MediaInvalid(ValueError):
 
 class PayloadMismatch(MediaInvalid):
     pass
+
+
+class _MoovReservationOverflow(ValueError):
+    """预留 moov_size 空间不足时触发，供 finalize() 清理残片后回退至 +faststart。"""
 
 
 def check(value, reason):
@@ -277,26 +290,93 @@ def _selected(av, source, tracks, replacement, pulse):
     check(all(kept[k] == len(t.kept) for k, t in tracks.items()), "保留包缺失")
 
 
-def _mux(av, sources, output, pulse, *, faststart=True):
+def reserved_moov_size(total_packets):
+    """按整卷保留包总数估算 MP4 头部 moov 预留空间（单趟零搬移，免 6 GiB 机械盘二次读写）。"""
+    estimate = max(MOOV_SIZE_MIN_BYTES, int(total_packets) * MOOV_SIZE_BYTES_PER_PACKET + MOOV_SIZE_OVERHEAD_BYTES)
+    return min(estimate, MOOV_SIZE_MAX_BYTES)
+
+
+def _process_io_total(io_reader=None):
+    try:
+        counters = io_reader() if io_reader is not None else psutil.Process().io_counters()
+        return int(counters.read_bytes) + int(counters.write_bytes)
+    except (psutil.Error, OSError, AttributeError, TypeError, ValueError):
+        return None
+
+
+@contextmanager
+def _faststart_io_heartbeat(pulse, *, interval=10.0, io_reader=None):
+    """+faststart 搬移兜底期仅在进程真实 I/O 字节增长时发心跳，避免死锁假活。"""
+    stop = threading.Event()
+    last_total = _process_io_total(io_reader)
+
+    def watch():
+        nonlocal last_total
+        while not stop.wait(interval):
+            current = _process_io_total(io_reader)
+            if current is not None and (last_total is None or current > last_total):
+                last_total = current
+                pulse("faststart")
+
+    thread = threading.Thread(target=watch, name="origin-faststart-heartbeat", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join(timeout=1.0)
+
+
+def _mux(av, sources, output, pulse, *, faststart=True, moov_size=None):
     written = Counter()
     options = {"movie_timescale": "90000", "use_editlist": "1"}
-    if faststart:
-        options["movflags"] = "+faststart"
     is_memory = hasattr(output, "write")
+    use_moov_size = (not is_memory) and bool(moov_size)
+    use_faststart = (not is_memory) and faststart and not use_moov_size
+    if use_moov_size:
+        options["moov_size"] = str(int(moov_size))
+    elif use_faststart:
+        options["movflags"] = "+faststart"
     open_kwargs = {"format": "mp4", "options": options} if is_memory else {"options": options}
     target = output if is_memory else str(output)
-    with av.open(str(sources[0][0])) as first, av.open(target, "w", **open_kwargs) as dest:
-        targets = {s.type: dest.add_stream(template=s) for s in first.streams if s.type in ("video", "audio")}
-        if len(sources) > 1:
-            targets["video"].codec_context.codec_tag = "avc3"
-        for path, tracks, replacement, offset in sources:
-            for kind, pkt, dts, pts, duration in _selected(av, path, tracks, replacement, pulse):
-                pkt.stream = targets[kind]
-                pkt.time_base = TB
-                pkt.dts, pkt.pts = dts + offset, pts + offset
-                pkt.duration = duration
-                dest.mux(pkt)
-                written[kind] += 1
+    with av.open(str(sources[0][0])) as first:
+        dest = av.open(target, "w", **open_kwargs)
+        closed = False
+        try:
+            targets = {s.type: dest.add_stream(template=s) for s in first.streams if s.type in ("video", "audio")}
+            if len(sources) > 1:
+                targets["video"].codec_context.codec_tag = "avc3"
+            for path, tracks, replacement, offset in sources:
+                for kind, pkt, dts, pts, duration in _selected(av, path, tracks, replacement, pulse):
+                    pkt.stream = targets[kind]
+                    pkt.time_base = TB
+                    pkt.dts, pkt.pts = dts + offset, pts + offset
+                    pkt.duration = duration
+                    dest.mux(pkt)
+                    written[kind] += 1
+            if use_faststart:
+                pulse("faststart")
+                with _faststart_io_heartbeat(pulse):
+                    dest.close()
+                closed = True
+            elif use_moov_size:
+                try:
+                    dest.close()
+                except ValueError as exc:
+                    if isinstance(exc, MediaInvalid):
+                        raise
+                    raise _MoovReservationOverflow(str(exc)) from exc
+                finally:
+                    closed = True
+            else:
+                dest.close()
+                closed = True
+        finally:
+            if not closed:
+                try:
+                    dest.close()
+                except Exception:
+                    pass
     return written
 
 
@@ -372,7 +452,7 @@ def check_mp4_index(path):
     raise MediaInvalid("缺少媒体数据")
 
 
-def command(args, *, timeout=60):
+def command(args, *, timeout=DECODE_TIMEOUT_SEC):
     try:
         return subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -476,7 +556,12 @@ def finalize(av, tools, paths, work, pulse):
         base_seeks.append(max(0.0, (offset + min(duration - 90000, last_common - 9000)) / 90000))
         offset += duration
     pulse("remux" if len(items) == 1 else "join")
-    written = _mux(av, items, candidate, pulse, faststart=True)
+    try:
+        written = _mux(av, items, candidate, pulse, faststart=False,
+                       moov_size=reserved_moov_size(sum(total.values())))
+    except _MoovReservationOverflow:
+        candidate.unlink(missing_ok=True)
+        written = _mux(av, items, candidate, pulse, faststart=True, moov_size=None)
     pulse("verify")
     if dict(written) != dict(total):
         raise PayloadMismatch("写入包计数不一致")

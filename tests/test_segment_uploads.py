@@ -260,11 +260,11 @@ def test_only_preview_extends_total_and_read_timeout(monkeypatch):
 
     monkeypatch.setattr(asyncio, "timeout", deadline)
     asyncio.run(run())
-    normal = {"connect": 2, "read": 8, "write": 8, "pool": 8}
-    assert limits == [20, 8]
+    normal = {"connect": 5, "read": 15, "write": 15, "pool": 15}
+    assert limits == [20, 60]
     assert requests == [
         ("/api/v1/submissions/preview", normal | {"read": 20}),
-        ("/api/v1/submissions", normal),
+        ("/api/v1/submissions", normal | {"read": 60}),
     ]
 
 
@@ -482,7 +482,7 @@ def test_upload_cold_start_shares_worker_and_survives_cancel(monkeypatch):
 
     async def reply(client, request, **kwargs):
         if request.url.host == "127.0.0.1":
-            assert request.extensions["timeout"]["connect"] == 2
+            assert request.extensions["timeout"]["connect"] == 5
         return httpx.Response(200, request=request, text="ready", headers={"content-type": "text/html"})
 
     async def run():
@@ -532,7 +532,7 @@ def test_upload_cold_start_shares_worker_and_survives_cancel(monkeypatch):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("is_preview,first_limit", [(False, 8), (True, 20)])
+@pytest.mark.parametrize("is_preview,first_limit", [(False, 60), (True, 20)])
 def test_upload_init_timeout_sends_nothing_and_failure_can_retry(monkeypatch, is_preview, first_limit):
     monkeypatch.setattr(http_context, "_context", None)
     original_timeout = asyncio.timeout
@@ -572,7 +572,7 @@ def test_upload_init_timeout_sends_nothing_and_failure_can_retry(monkeypatch, is
         assert not sent and not http_context._loading
         monkeypatch.setattr(ssl, "create_default_context", lambda **kw: ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
         assert await core.request("/api/v1/system/health") == {"ok": True}
-        assert limits == [first_limit, 8, 8] and sent == ["/api/v1/system/health"]
+        assert limits == [first_limit, 15, 15] and sent == ["/api/v1/system/health"]
 
     asyncio.run(run())
 
@@ -847,3 +847,32 @@ def test_manual_preview_sets_assets_verified_and_confirm_uses_preview_id(host):
         assert len(posts) == 1 and "preview_id" in posts[0][2]
         assert "assets_verified" not in posts[0][2]
         assert Path(preview_body["asset_root"]) == clip.parent
+
+
+def test_upload_platform_http_timeouts_align_with_20261223_contract(monkeypatch):
+    seen_timeouts = []
+
+    async def handle(request):
+        seen_timeouts.append((request.method, request.url.path, request.extensions.get("timeout")))
+        headers = {api.DEPLOYMENT_HEADER: DEPLOYMENT}
+        if request.url.path.endswith("/submissions"):
+            return httpx.Response(201, json={"status": "accepted"}, headers=headers)
+        return httpx.Response(200, json={"items": []}, headers=headers)
+
+    async def run():
+        core = UploadPlatform(transport=httpx.MockTransport(handle))
+        try:
+            await core.bound_request(DEPLOYMENT, "/accounts?view=summary")
+            await core.bound_request(DEPLOYMENT, "/submissions", body={"k": 1})
+            await core.bound_request(DEPLOYMENT, "/submissions", body={"k": 2}, baidu=True)
+        finally:
+            await core.aclose()
+
+    asyncio.run(run())
+    assert len(seen_timeouts) == 3
+    general_to = seen_timeouts[0][2]
+    bili_submit_to = seen_timeouts[1][2]
+    baidu_submit_to = seen_timeouts[2][2]
+    assert general_to["connect"] == 5 and general_to["read"] == 15
+    assert bili_submit_to["connect"] == 5 and bili_submit_to["read"] == 60
+    assert baidu_submit_to["connect"] == 5 and baidu_submit_to["read"] == 60

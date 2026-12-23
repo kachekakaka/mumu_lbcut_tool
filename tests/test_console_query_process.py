@@ -103,20 +103,166 @@ def test_repeated_timeouts_keep_process_and_thread_count_bounded():
         queries.close()
 
 
-def test_reclaim_failure_reports_fatal_without_returning_slot():
-    queries = QueryProcesses(timeout=.3, reclaim_timeout=.2, child_command=[sys.executable, str(CHILD)])
-    kill = queries._kill
-    queries._kill = lambda slot: None
+def test_single_reclaim_timeout_detaches_recovers_slot_and_deduplicates_warnings(caplog):
+    import inspect
+    assert inspect.signature(QueryProcesses.__init__).parameters["reclaim_timeout"].default == 15.0
+
+    queries = QueryProcesses(timeout=.25, reclaim_timeout=.2, child_command=[sys.executable, str(CHILD)])
+    real_kill = queries._kill_proc
+    blocked_pids = set()
+
+    def selective_kill(proc):
+        if proc is not None and proc.pid in blocked_pids:
+            return
+        real_kill(proc)
+
+    queries._kill_proc = selective_kill
     try:
-        future = queries.submit('verify', 'block_dns')
-        wait_for(lambda: queries.fatal_error, 3)
-        assert not future.done()
-        assert not queries.available('verify')
+        with caplog.at_level("INFO", logger="src.orchestrator.room_query_process"):
+            f1 = queries.submit('verify', 'block_dns')
+            wait_for(lambda: any(s.proc for s in queries.slots))
+            stuck_pid = next(s.proc.pid for s in queries.slots if s.proc)
+            blocked_pids.add(stuck_pid)
+
+            # 单个查房子进程回收超时后：不触发 fatal_error、Future 立即超时返回、单槽位 verify 秒恢复接单。
+            assert f1.result(3).error == 'live_query_timeout'
+            assert not queries.fatal_error
+            wait_for(lambda: queries.available('verify'), timeout=2)
+            fresh = queries.submit('verify', 'ok').result(5)
+            assert fresh.error is None
+            assert int(fresh.room.room_id.split(':')[0]) != stuck_pid
+
+            # 在监控 20ms 高频循环期间等待一段窗口，滞留告警只记录 1 次，绝不刷屏。
+            time.sleep(0.25)
+            stuck_warns = [r for r in caplog.records if r.levelname == "WARNING" and "滞留" in r.getMessage()]
+            assert len(stuck_warns) == 1
+
+            # 解除强杀阻断后，滞留进程自动回收出队并记录 1 条恢复日志。
+            blocked_pids.clear()
+            wait_for(lambda: not psutil.pid_exists(stuck_pid), timeout=5)
+            wait_for(lambda: any("恢复回收" in r.getMessage() for r in caplog.records), timeout=5)
+            assert not queries.fatal_error
     finally:
-        queries._kill = kill
+        blocked_pids.clear()
         queries.reclaim_timeout = 5
-        with pytest.raises(RuntimeError, match='回收预算'):
+        queries.close()
+
+
+def test_three_concurrent_stuck_reclaims_trip_fatal_circuit_breaker(caplog):
+    queries = QueryProcesses(timeout=.2, reclaim_timeout=.15, child_command=[sys.executable, str(CHILD)])
+    real_kill = queries._kill_proc
+    queries._kill_proc = lambda proc: None
+    try:
+        with caplog.at_level("ERROR", logger="src.orchestrator.room_query_process"):
+            for source in ('verify', 'login', 'manual'):
+                res = queries.submit(source, 'block_dns').result(3)
+                assert res.error == 'live_query_timeout'
+            wait_for(lambda: queries.fatal_error, timeout=3)
+            assert "上限" in queries.fatal_error
+            assert not queries.available('scan')
+            time.sleep(0.15)
+            fatal_errs = [r for r in caplog.records if r.levelname == "ERROR" and "上限" in r.getMessage()]
+            assert len(fatal_errs) == 1
+    finally:
+        queries._kill_proc = real_kill
+        queries.reclaim_timeout = 5
+        with pytest.raises(RuntimeError):
             queries.close()
+
+
+def test_stderr_diagnostics_sanitized_and_in_memory_ttwid_reused_across_respawns(caplog):
+    queries = QueryProcesses(timeout=30, idle_timeout=0.35, child_command=[sys.executable, str(CHILD)])
+    try:
+        with caplog.at_level("WARNING", logger="src.orchestrator.room_query_process"):
+            # 1. 子进程崩溃写入敏感 stderr：日志保留脱敏线索但绝不泄露 URL、ttwid 或本机路径。
+            bad = queries.submit('manual', 'stderr_exit').result(5)
+            assert bad.error == 'live_query_failed'
+            wait_for(lambda: any("boom" in r.getMessage() for r in caplog.records), timeout=3)
+            assert "SECRET_TTWID_999" not in caplog.text
+            assert "https://live.douyin.com" not in caplog.text
+            assert r"C:\Users\demo" not in caplog.text
+
+            # 2. 首次产生 ttwid -> 等空闲子进程过期退出 -> 拉起新子进程自动复用父进程内存 ttwid。
+            first = queries.submit('scan', 'ttwid_echo').result(5)
+            assert first.error is None
+            assert first.room.room_id.startswith('reused:0:')
+            pid1 = int(first.room.room_id.split(':')[-1])
+            wait_for(lambda: not psutil.pid_exists(pid1), timeout=3)
+
+            second = queries.submit('verify', 'ttwid_echo').result(5)
+            assert second.error is None
+            assert second.room.room_id.startswith('reused:1:')
+            pid2 = int(second.room.room_id.split(':')[-1])
+            assert pid2 != pid1
+
+            # 3. 子进程刷新 ttwid 后父进程内存中更新并传递给下一个重建子进程，且全程不落日志、不进 ResolvedRoom。
+            refreshed = queries.submit('scan', 'ttwid_refresh').result(5)
+            assert refreshed.error is None
+            pid_ref = int(refreshed.room.room_id.split(':')[-1])
+            wait_for(lambda: not psutil.pid_exists(pid_ref), timeout=3)
+            after_refresh = queries.submit('verify', 'ttwid_echo').result(5)
+            assert after_refresh.error is None
+            assert after_refresh.room.room_id.startswith('reused:refreshed:')
+            assert "TTWID_TOKEN_" not in caplog.text
+            assert "REFRESHED_TTWID_" not in caplog.text
+            assert "TTWID_TOKEN_" not in repr(second.room)
+    finally:
+        queries.close()
+
+
+def test_job_object_assign_failure_triggers_fatal_and_logs_error_once(caplog):
+    queries = QueryProcesses(timeout=10, reclaim_timeout=2, child_command=[sys.executable, str(CHILD)])
+    queries.job.assign = lambda proc: (_ for _ in ()).throw(OSError("job assign denied"))
+    try:
+        with caplog.at_level("ERROR", logger="src.orchestrator.room_query_process"):
+            res = queries.submit('manual', 'ok').result(5)
+            assert res.error == 'live_query_failed'
+            wait_for(lambda: queries.fatal_error, timeout=3)
+            assert "Job Object" in queries.fatal_error
+            assert not queries.available('scan')
+            errs = [r for r in caplog.records if r.levelname == "ERROR" and "Job Object" in r.getMessage()]
+            assert len(errs) == 1
+    finally:
+        with pytest.raises(RuntimeError, match="Job Object"):
+            queries.close()
+
+
+def test_room_resolver_seeded_ttwid_auto_refreshes_on_empty_body_and_sanitizer_strips_pipe_ttwid(monkeypatch):
+    from types import SimpleNamespace
+    from src.mvp import room_resolver as rr
+    from src.origin_stream.space import sanitize_error_detail
+
+    # 1. 带竖线和 JSON 引号的 ttwid/Cookie 必须被完整脱敏。
+    sample = (
+        r'{"ttwid": "1|PIPE_SECRET|9"} ttwid="1|QUOTED_SECRET|8" '
+        r'Cookie: a=1; ttwid=1|COOKIE_PIPE|7 | C:\Users\demo\ffmpeg.exe'
+    )
+    cleaned = sanitize_error_detail(sample)
+    for secret in ("PIPE_SECRET", "QUOTED_SECRET", "COOKIE_PIPE", r"C:\Users\demo"):
+        assert secret not in cleaned
+    assert "ffmpeg.exe" in cleaned
+
+    # 2. RoomResolver 复用已注入的 ttwid；空正文时自动重新注册刷新。
+    used_ttwids = []
+    monkeypatch.setattr(rr, "register_guest_ttwid", lambda timeout=8: "FRESH_TTWID_2")
+
+    def fake_enter(self, web_rid, ttwid):
+        used_ttwids.append(ttwid)
+        if ttwid == "SEEDED_STALE_1":
+            return SimpleNamespace(content=b"", status_code=200, json=lambda: {})
+        return SimpleNamespace(
+            content=b'{"status_code": 0, "data": {"data": [{"status": 2, "id_str": "999", "title": "hi"}]}}',
+            status_code=200,
+            json=lambda: {"status_code": 0, "data": {"data": [{"status": 2, "id_str": "999", "title": "hi"}]}},
+        )
+
+    monkeypatch.setattr(rr.RoomResolver, "_enter", fake_enter)
+    resolver = rr.RoomResolver()
+    resolver.seed_ttwid("SEEDED_STALE_1")
+    room = resolver.resolve("12345")
+    assert used_ttwids == ["SEEDED_STALE_1", "FRESH_TTWID_2"]
+    assert resolver.current_ttwid() == "FRESH_TTWID_2"
+    assert room.status == rr.RoomStatus.LIVE
 
 
 def test_close_waits_for_active_ipc_to_return_its_process(monkeypatch):

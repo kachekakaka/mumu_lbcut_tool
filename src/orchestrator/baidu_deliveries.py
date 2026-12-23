@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 import sqlite3
 import time
+
+from src.mvp.command import format_exc_code
 from uuid import uuid4
 
 from src.companion.archive_writer import COMPANION_SUBDIR
@@ -261,7 +263,7 @@ class BaiduDeliveries:
                 exc = BridgeError("file_busy", "录像盘暂时不可用，将自动重试", 503)
         if not isinstance(exc, BridgeError):
             if isinstance(exc, (OSError, sqlite3.Error)):
-                exc = BridgeError("file_busy", "读写暂时失败，将自动重试（" + type(exc).__name__ + "）", 503)
+                exc = BridgeError("file_busy", "读写暂时失败，将自动重试（" + format_exc_code(exc) + "）", 503)
             else:
                 exc = BridgeError("invalid_data", "本地档案或平台回执格式异常，请核对")
         retry = exc.status >= 500 and exc.code != "protocol"

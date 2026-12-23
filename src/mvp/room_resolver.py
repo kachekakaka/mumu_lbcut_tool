@@ -105,6 +105,17 @@ class RoomResolver:
         self._ttwid: str | None = None
         self._ttwid_lock = threading.Lock()
 
+    def current_ttwid(self) -> str | None:
+        with self._ttwid_lock:
+            return self._ttwid
+
+    def seed_ttwid(self, value: str | None) -> None:
+        if not isinstance(value, str) or not value:
+            return
+        with self._ttwid_lock:
+            if not self._ttwid:
+                self._ttwid = value
+
     def extract_web_rid(self, text: str) -> str:
         """从输入的文本或 URL 中提取 web_rid。"""
         text = text.strip()

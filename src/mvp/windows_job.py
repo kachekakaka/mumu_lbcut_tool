@@ -61,7 +61,7 @@ class WindowsJob:
             self.api.CloseHandle(self.handle)
             self.handle = None
 
-    def terminate_and_wait(self, timeout=.5):
+    def terminate_and_wait(self, timeout=5.0):
         if not self.api.TerminateJobObject(self.handle, 1):
             raise ctypes.WinError(ctypes.get_last_error())
         info = _Accounting()
