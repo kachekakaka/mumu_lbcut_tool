@@ -1179,36 +1179,39 @@ class Scheduler:
             )
         )
 
-        # 特等／一等先检查空闲已登录机，其次拉起已登录离线机或换出已登录机上的更低优非绑定任务，最后才落到非登录空机。
-        if high:
-            logged_idle = [s for s in idle_pool if s["douyin_logged_in"]]
-            best_logged, aborted = self._first_available(logged_idle, lambda s: int(s["vmindex"]), job, now, unavailable)
-            if aborted:
-                return False
-            if best_logged is not None:
-                chosen = int(best_logged["vmindex"])
-                if self._claim_and_verify(job, target, chosen, now):
-                    claimed_vms.add(chosen)
-                return True
-            logged_booting = any(
-                inst_map[vm]["douyin_logged_in"] and vm not in pending_bound_vms
-                for vm in ctx["booting_vms"]
-            )
-            logged_offline = sorted(
-                [vm for vm, slot in inst_map.items() if slot["douyin_logged_in"] and bootable(vm) and vm not in pending_bound_vms],
-                key=lambda vm: (1 if vm in bound_vms else 0, inst_map[vm]["boot_attempts"], vm),
-            )
-            best_logged_off, aborted = self._first_available(logged_offline, lambda vm: vm, job, now, unavailable)
-            if aborted:
-                return False
-            if logged_booting or best_logged_off is not None:
-                if best_logged_off is not None:
-                    ctx["queue_boot"](best_logged_off)
-                return True
-            if victim := find_victim(priority, logged_in_only=True, high_pref=True):
-                self._initiate_preempt(victim["id"], int(victim["vmindex"]), job_id, now)
-                return True
-            idle_pool = [s for s in idle_pool if not s["douyin_logged_in"]]
+        # 对称偏好选机：特等／一等优先已登录机，二等优先未登录机（先空机、次拉起同偏好离线机；仅高优可换出已登录机上的更低优借用者），最后才兜底异类空机。
+        want_logged = high
+        pref_idle = [s for s in idle_pool if bool(s["douyin_logged_in"]) == want_logged]
+        best_pref, aborted = self._first_available(pref_idle, lambda s: int(s["vmindex"]), job, now, unavailable)
+        if aborted:
+            return False
+        if best_pref is not None:
+            chosen = int(best_pref["vmindex"])
+            if self._claim_and_verify(job, target, chosen, now):
+                claimed_vms.add(chosen)
+            return True
+        pref_booting = any(
+            bool(inst_map[vm]["douyin_logged_in"]) == want_logged and vm not in pending_bound_vms
+            for vm in ctx["booting_vms"]
+        )
+        pref_offline = sorted(
+            [
+                vm for vm, slot in inst_map.items()
+                if bool(slot["douyin_logged_in"]) == want_logged and bootable(vm) and vm not in pending_bound_vms
+            ],
+            key=lambda vm: (1 if vm in bound_vms else 0, inst_map[vm]["boot_attempts"], vm),
+        )
+        best_pref_off, aborted = self._first_available(pref_offline, lambda vm: vm, job, now, unavailable)
+        if aborted:
+            return False
+        if pref_booting or best_pref_off is not None:
+            if best_pref_off is not None:
+                ctx["queue_boot"](best_pref_off)
+            return True
+        if high and (victim := find_victim(priority, logged_in_only=True, high_pref=True)):
+            self._initiate_preempt(victim["id"], int(victim["vmindex"]), job_id, now)
+            return True
+        idle_pool = [s for s in idle_pool if bool(s["douyin_logged_in"]) != want_logged]
 
         best_idle, aborted = self._first_available(idle_pool, lambda s: int(s["vmindex"]), job, now, unavailable)
         if aborted:

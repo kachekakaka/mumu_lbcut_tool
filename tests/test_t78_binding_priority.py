@@ -655,5 +655,42 @@ def test_review_edge_cases_not_discovered_cooldown_demand_and_pending_bound(tmp_
         env3.store.close()
 
 
+def test_tier2_boots_offline_unlogged_before_using_idle_logged_and_falls_back_when_none_available(tmp_path):
+    # 场景 1 & 2：#1 已登录开机空闲，#0 未登录关机（已启用）-> 二等 A 优先拉起 #0；#0 忙后二等 B 兜底借用 #1。
+    env = make_env(tmp_path / "boot_unlogged", vms={0: False, 1: True}, preset=[0, 1])
+    try:
+        assert run_cmd(env, "instance", "1", {"douyin_logged_in": True})["status"] == "succeeded"
 
+        t1 = env.store.add_target("low_1", auto_record=True)
+        rm1 = live_room("low_1", "7801", "8801")
+        env.network.rooms["low_1"] = rm1
+        observe_room(env.store, t1, rm1, env.clock())
+        pump(env, lambda: (env.store.active_job(t1) or {}).get("status") == "running")
+        assert env.store.active_job(t1)["vmindex"] == 0
+        assert env.boot_calls == [0]
+
+        t2 = env.store.add_target("low_2", auto_record=True)
+        rm2 = live_room("low_2", "7802", "8802")
+        env.network.rooms["low_2"] = rm2
+        observe_room(env.store, t2, rm2, env.clock())
+        pump(env, lambda: (env.store.active_job(t2) or {}).get("status") == "running")
+        assert env.store.active_job(t2)["vmindex"] == 1
+    finally:
+        env.scheduler.close()
+        env.store.close()
+
+    # 场景 3：未登录 #0 未启用时，二等不干等也不开机，直接兜底借用已登录空闲 #1。
+    env2 = make_env(tmp_path / "disabled_unlogged", vms={0: False, 1: True}, preset=[1])
+    try:
+        assert run_cmd(env2, "instance", "1", {"douyin_logged_in": True})["status"] == "succeeded"
+        t3 = env2.store.add_target("low_3", auto_record=True)
+        rm3 = live_room("low_3", "7803", "8803")
+        env2.network.rooms["low_3"] = rm3
+        observe_room(env2.store, t3, rm3, env2.clock())
+        pump(env2, lambda: (env2.store.active_job(t3) or {}).get("status") == "running")
+        assert env2.store.active_job(t3)["vmindex"] == 1
+        assert env2.boot_calls == []
+    finally:
+        env2.scheduler.close()
+        env2.store.close()
 
