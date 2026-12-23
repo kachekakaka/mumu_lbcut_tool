@@ -14,6 +14,8 @@ import threading
 import time
 from typing import Any, Iterator
 
+from src.mvp.command import format_exc_code
+
 from src.origin_stream.space import FLOOR as DISK_SPACE_FLOOR
 
 logger = logging.getLogger(__name__)
@@ -77,6 +79,7 @@ class RawArchiveWriter:
         self._ws_stream = None
         self._ws_path: Path | None = None
         self._rank_streams: dict[str, tuple[Any, Path]] = {}
+        self._pk_http_stream: tuple[Any, Path] | None = None
 
     def _check_space_locked(self, target_dir: Path) -> bool:
         if self._disabled:
@@ -91,7 +94,7 @@ class RawArchiveWriter:
             probe = target_dir if target_dir.exists() else target_dir.parent
             free = shutil.disk_usage(probe).free
         except OSError as exc:
-            logger.warning("伴随原始报文检测磁盘空间失败，本轮暂停原始报文留存：%s", type(exc).__name__)
+            logger.warning("伴随原始报文检测磁盘空间失败，本轮暂停原始报文留存：%s", format_exc_code(exc))
             self._disable_locked()
             return False
         if free < self._disk_floor:
@@ -119,7 +122,7 @@ class RawArchiveWriter:
             try:
                 self._flush_ws_locked()
             except OSError as exc:
-                logger.warning("刷盘伴随 WS 原始报文失败：%s", type(exc).__name__)
+                logger.warning("刷盘伴随 WS 原始报文失败：%s", format_exc_code(exc))
                 self._ws_buf.clear()
         if self._ws_stream is not None:
             try:
@@ -138,6 +141,17 @@ class RawArchiveWriter:
             except OSError:
                 pass
         self._rank_streams.clear()
+        if self._pk_http_stream is not None:
+            pk_stream, _ = self._pk_http_stream
+            self._pk_http_stream = None
+            try:
+                pk_stream.flush()
+            except OSError:
+                pass
+            try:
+                pk_stream.close()
+            except OSError:
+                pass
 
     def write_ws(self, companion_dir: Path, kind: int, payload: bytes, received_at: float) -> bool:
         """写入一条原始 WS 下行帧或 im/fetch 响应体；任何磁盘错误均内部降级不抛出。"""
@@ -159,7 +173,7 @@ class RawArchiveWriter:
                     self._flush_ws_locked()
                 return True
             except OSError as exc:
-                logger.warning("写入伴随 WS 原始报文失败，本轮降级暂停：%s", type(exc).__name__)
+                logger.warning("写入伴随 WS 原始报文失败，本轮降级暂停：%s", format_exc_code(exc))
                 self._disable_locked()
                 return False
 
@@ -209,7 +223,58 @@ class RawArchiveWriter:
                 stream.flush()
                 return True
             except OSError as exc:
-                logger.warning("写入伴随榜单原始 JSON 失败，本轮降级暂停：%s", type(exc).__name__)
+                logger.warning("写入伴随榜单原始 JSON 失败，本轮降级暂停：%s", format_exc_code(exc))
+                self._disable_locked()
+                return False
+
+    def write_pk_http(
+        self,
+        companion_dir: Path,
+        *,
+        source: str,
+        battle_id: str | None,
+        channel_id: str | None,
+        target_anchor_id: str | None,
+        observed_at: float,
+        observed_at_bj: str,
+        raw_body: bytes,
+    ) -> bool:
+        """无损归档 PK 双通道 HTTP 原始响应（不含任何 Cookie/请求头/签名 URL）。"""
+        if not raw_body or source not in ("pk_linkmic_list", "pk_ranklist_armies"):
+            return False
+        # 锁外完成大包 JSON 解析、序列化与 gzip 压缩，避免阻塞高频 WS 原始帧落盘。
+        try:
+            parsed_body: Any = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeError, ValueError):
+            parsed_body = raw_body.decode("utf-8", errors="replace")
+        line = json.dumps(
+            {
+                "schema_version": 1,
+                "source": source,
+                "battle_id": battle_id,
+                "channel_id": channel_id,
+                "target_anchor_id": target_anchor_id,
+                "observed_at": observed_at,
+                "observed_at_bj": observed_at_bj,
+                "body": parsed_body,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ) + "\n"
+        compressed = gzip.compress(line.encode("utf-8"), compresslevel=6)
+        with self._lock:
+            if not self._check_space_locked(companion_dir):
+                return False
+            try:
+                if self._pk_http_stream is None:
+                    raw_dir = companion_dir / RAW_SUBDIR
+                    self._pk_http_stream = _open_next_immutable_part(raw_dir, "pk_http", ".jsonl.gz")
+                stream, _ = self._pk_http_stream
+                stream.write(compressed)
+                stream.flush()
+                return True
+            except OSError as exc:
+                logger.warning("写入伴随 PK 原始 HTTP JSON 失败，本轮降级暂停：%s", format_exc_code(exc))
                 self._disable_locked()
                 return False
 
@@ -219,7 +284,7 @@ class RawArchiveWriter:
                 try:
                     self._flush_ws_locked()
                 except OSError as exc:
-                    logger.warning("刷盘伴随 WS 原始报文失败，本轮降级暂停：%s", type(exc).__name__)
+                    logger.warning("刷盘伴随 WS 原始报文失败，本轮降级暂停：%s", format_exc_code(exc))
                     self._disable_locked()
 
     def close(self) -> None:

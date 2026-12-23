@@ -382,7 +382,7 @@ describe('第 4 批 T95：跨场搜观众、单场查历史与神秘人隔离', 
         thousand_count: 0, thousand_online_count: 0, audience34_count: 0,
         gap_count: 0, gap_total_sec: 0, total_messages: 1, effective_messages: 1,
       },
-      type_counts: { chat: 1, emoji_chat: 0, gift: 0, light_gift: 0, member: 0, social: 0, fansclub: 0, thousand_milestone: 0 },
+      type_counts: { chat: 1, emoji_chat: 0, gift: 0, light_gift: 0, member: 0, social: 0, fansclub: 0, thousand_milestone: 0, pk: 0 },
       bucket_sec: 60, buckets: [], highlights: [], top_gifters: [], segments: [], gaps: [], generated_at: 100,
     })
     const msgSpy = vi.spyOn(roomsApi, 'messages').mockResolvedValue({

@@ -110,8 +110,9 @@ describe('房间数据纯逻辑：格式化与 ECharts 图表配置', () => {
 
   it('默认筛选排除进场，切片偏移和礼物连击文案准确', () => {
     expect(DEFAULT_MESSAGE_TYPES).not.toContain('member')
-    expect(DEFAULT_MESSAGE_TYPES).toEqual(['chat', 'emoji_chat', 'gift', 'light_gift', 'social', 'fansclub', 'thousand_milestone'])
+    expect(DEFAULT_MESSAGE_TYPES).toEqual(['chat', 'emoji_chat', 'gift', 'light_gift', 'social', 'fansclub', 'thousand_milestone', 'pk'])
     expect(eventTypeLabel('chat')).toBe('聊天')
+    expect(eventTypeLabel('pk')).toBe('PK')
     expect(eventTypeLabel('light_gift')).toBe('轻量礼物')
 
     expect(fmtSegmentOffset({ session_index: 3, segment_kind: 'normal', file_name: '003.mp4', offset_sec: 754.99 })).toBe('003.mp4 · 约12:34')

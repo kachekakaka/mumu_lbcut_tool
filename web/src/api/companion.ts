@@ -6,6 +6,7 @@ export interface CompanionItems {
   gift: boolean
   social: boolean
   fansclub: boolean
+  pk: boolean
   rank_thousand: boolean
   rank_34: boolean
   rank_30: boolean
@@ -20,6 +21,7 @@ export const DEFAULT_COMPANION_ITEMS: CompanionItems = {
   gift: true,
   social: true,
   fansclub: true,
+  pk: true,
   rank_thousand: true,
   rank_34: true,
   rank_30: true,
@@ -40,6 +42,7 @@ export const COMPANION_ITEM_META: CompanionItemMeta[] = [
   { key: 'gift', label: '礼物与千钻里程碑', group: 'chat', needsLogin: true, hint: '标准礼物、轻量礼物与千钻达标，需登录凭据' },
   { key: 'social', label: '关注 / 分享', group: 'chat', needsLogin: false, hint: '关注与分享互动，支持纯游客' },
   { key: 'fansclub', label: '粉丝团通知', group: 'chat', needsLogin: false, hint: '粉丝团加入与升级，支持纯游客' },
+  { key: 'pk', label: 'PK 战局（含贡献榜）', group: 'chat', needsLogin: false, hint: '记录 2～9+ 人 PK 里程碑、比分与贡献榜；纯游客可采集，配本机凭据可自动补全终局百人榜' },
   { key: 'rank_thousand', label: '千钻排行', group: 'rank', needsLogin: true, hint: '千钻榜快照，需登录凭据' },
   { key: 'rank_34', label: '34 榜单', group: 'rank', needsLogin: false, hint: '始终纯游客拉取（含下播终版补拉）' },
   { key: 'rank_30', label: '30 在线榜', group: 'rank', needsLogin: false, hint: '始终纯游客拉取、不取分值（仅在播期）' },

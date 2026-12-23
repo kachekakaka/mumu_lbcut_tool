@@ -1,4 +1,4 @@
-import type { CompanionEventType, GiftSummary, RankDiffStatus, RoomUserInfo, SegmentRef } from '../api/rooms'
+import type { CompanionEventType, GiftSummary, PkContributorScope, RankDiffStatus, RoomUserInfo, SegmentRef } from '../api/rooms'
 
 export const DEFAULT_MESSAGE_TYPES: CompanionEventType[] = [
   'chat',
@@ -8,6 +8,7 @@ export const DEFAULT_MESSAGE_TYPES: CompanionEventType[] = [
   'social',
   'fansclub',
   'thousand_milestone',
+  'pk',
 ]
 
 export const ALL_MESSAGE_TYPES: CompanionEventType[] = [
@@ -18,6 +19,7 @@ export const ALL_MESSAGE_TYPES: CompanionEventType[] = [
   'social',
   'fansclub',
   'thousand_milestone',
+  'pk',
   'member',
 ]
 
@@ -30,6 +32,7 @@ const EVENT_LABELS: Record<CompanionEventType, string> = {
   social: '关注/分享',
   fansclub: '粉丝团',
   thousand_milestone: '千钻达标',
+  pk: 'PK',
 }
 
 const EVENT_TAG_TYPES: Record<CompanionEventType, 'primary' | 'success' | 'warning' | 'danger' | 'info'> = {
@@ -41,6 +44,7 @@ const EVENT_TAG_TYPES: Record<CompanionEventType, 'primary' | 'success' | 'warni
   social: 'success',
   fansclub: 'danger',
   thousand_milestone: 'warning',
+  pk: 'danger',
 }
 
 const pad = (n: number) => String(n).padStart(2, '0')
@@ -186,4 +190,38 @@ export function stableHistoryKey(
     return `${key.slice(0, 4)}${key.slice(4).trim()}`
   }
   return null
+}
+
+const PK_SCOPE_LABELS: Record<string, string> = {
+  full_top100: '百人完整榜',
+  ws_top20: '实时榜（前20）',
+  anchor_map: '对侧简榜',
+  finish_top3: '结算简榜（前3）',
+  guest_top3: '游客概览（前3）',
+}
+
+const PK_PHASE_LABELS: Record<string, string> = {
+  running: '进行中',
+  punish: '惩罚中',
+  ended: '已结束',
+}
+
+const PK_UNAVAILABLE_REASONS: Record<string, string> = {
+  no_credential: '未配置或已失效本机网页凭据，已平滑展示实时前 20 榜',
+  credential_invalid: '未配置或已失效本机网页凭据，已平滑展示实时前 20 榜',
+  rate_limited: '终局处于抖音限流冷却，已保留实时前 20 榜',
+  timeout: '终局完整榜拉取超时，已保留实时前 20 榜',
+}
+
+export function pkScopeLabel(scope: PkContributorScope | string | null | undefined): string {
+  return (scope && PK_SCOPE_LABELS[scope]) || '贡献榜'
+}
+
+export function pkPhaseLabel(phase: string | null | undefined): string {
+  return (phase && PK_PHASE_LABELS[phase]) || '已结束'
+}
+
+export function pkUnavailableReasonText(reason: string | null | undefined): string {
+  if (!reason) return '未获取终局百人完整榜，已展示实时前 20 榜'
+  return PK_UNAVAILABLE_REASONS[reason] || '终局完整榜拉取未成功，已保留实时前 20 榜'
 }

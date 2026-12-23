@@ -55,7 +55,7 @@ function mockBaseRoom(isLive = false) {
       thousand_count: 1, thousand_online_count: 1, audience34_count: 3, audience30_count: 2,
       gap_count: 0, gap_total_sec: 0, total_messages: 11, effective_messages: 11,
     },
-    type_counts: { chat: 8, emoji_chat: 0, gift: 1, light_gift: 0, member: 2, social: 0, fansclub: 0, thousand_milestone: 0 },
+    type_counts: { chat: 8, emoji_chat: 0, gift: 1, light_gift: 0, member: 2, social: 0, fansclub: 0, thousand_milestone: 0, pk: 0 },
     bucket_sec: 60,
     buckets: [],
     highlights: [],
@@ -196,7 +196,7 @@ describe('T118/T121/T123 公屏正序、独立进场小窗、游客卡片与单�
           offset: 0,
           collapse_gifts: true,
           order: (q.order as 'asc' | 'desc') || 'asc',
-          user_type_counts: { chat: 1, emoji_chat: 0, gift: 0, light_gift: 0, member: 1, social: 0, fansclub: 0, thousand_milestone: 0 },
+          user_type_counts: { chat: 1, emoji_chat: 0, gift: 0, light_gift: 0, member: 1, social: 0, fansclub: 0, thousand_milestone: 0, pk: 0 },
           generated_at: t0 + 20,
         }
       }

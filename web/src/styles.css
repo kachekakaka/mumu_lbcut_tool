@@ -109,6 +109,7 @@ body { font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei",
 .danmu-row.feed-row-light-gift { background: #fffdf5; border-left: 3px solid #fcd34d; }
 .danmu-row.feed-row-fansclub { background: #fdf2f8; border-left: 3px solid #ec4899; }
 .danmu-row.feed-row-social { background: #f0fdf4; border-left: 3px solid #22c55e; }
+.danmu-row.feed-row-pk { background: linear-gradient(90deg, #fff1f2 0%, #ffe4e6 100%); border-left: 3px solid #e11d48; padding: 6px 10px; }
 .danmu-row.feed-row-member { color: #94a3b8; font-size: 12px; padding: 3px 8px; }
 .danmu-time { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11px; color: #94a3b8; flex-shrink: 0; }
 .danmu-kind-dot { font-size: 11px; padding: 0 6px; border-radius: 4px; flex-shrink: 0; font-weight: 500; }
@@ -118,6 +119,7 @@ body { font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei",
 .danmu-kind-dot.kind-light_gift { background: #fef3c7; color: #b45309; }
 .danmu-kind-dot.kind-fansclub { background: #fce7f3; color: #be185d; }
 .danmu-kind-dot.kind-social { background: #dcfce7; color: #15803d; }
+.danmu-kind-dot.kind-pk { background: #e11d48; color: #fff; }
 .danmu-kind-dot.kind-member { background: #f1f5f9; color: #64748b; }
 .danmu-content-wrap { flex: 1; min-width: 0; word-break: break-word; }
 .danmu-user { font-weight: 600; }

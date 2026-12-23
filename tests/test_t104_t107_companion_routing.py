@@ -446,7 +446,7 @@ def test_all_ws_disabled_runs_ranks_only_and_midstream_hot_reload_switches_ws_mo
             mgr.runtime.config.data_dir,
             target,
             CompanionItems(
-                chat=False, member=False, gift=False, social=False, fansclub=False, like_visitors=False,
+                chat=False, member=False, gift=False, social=False, fansclub=False, pk=False, like_visitors=False,
                 rank_thousand=False, rank_34=True, rank_30=True,
             ),
         )
@@ -528,7 +528,7 @@ def test_api_contracts_global_target_overrides_rank30_and_collecting_guest_tasks
             assert res.status_code == 200
             body = res.json()
             assert body["audience30_interval_sec"] == 30
-            assert all(body["default_items"].values()) and len(body["default_items"]) == 9
+            assert all(body["default_items"].values()) and len(body["default_items"]) == 10
 
             # 2) 全关 9 项被 422 拒绝，周期 < 10 被 422 拒绝
             all_off = {k: False for k in body["default_items"]}
@@ -826,7 +826,7 @@ def test_review_edge_cases_sorted_gaps_legacy_fallback_guest_fail_and_hot_degrad
         mgr.notify_credential_updated()
         mgr.guest_gate._ttwid_provider = lambda: "guest-hot-edge"
         items_ranks_only = CompanionItems(
-            chat=False, member=False, gift=False, social=False, fansclub=False,
+            chat=False, member=False, gift=False, social=False, fansclub=False, pk=False,
             rank_thousand=False, rank_34=True, rank_30=False, like_visitors=False,
         )
         save_companion_config(mgr.runtime.config.data_dir, CompanionConfig(default_items=items_ranks_only))

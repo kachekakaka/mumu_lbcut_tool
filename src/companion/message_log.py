@@ -6,7 +6,7 @@ import threading
 from pathlib import Path
 
 
-ALL_EVENT_TYPES = ("chat", "emoji_chat", "gift", "light_gift", "member", "social", "fansclub", "thousand_milestone")
+ALL_EVENT_TYPES = ("chat", "emoji_chat", "gift", "light_gift", "member", "social", "fansclub", "thousand_milestone", "pk")
 TYPE_CODE = {name: index for index, name in enumerate(ALL_EVENT_TYPES)}
 
 
@@ -16,7 +16,8 @@ def message_key(event_type, mid):
         return None
     if len(mid) > 20:  # 超出协议整数范围时仍作精确字符串比较。
         return event_type, mid
-    return (int(mid) << 3) | TYPE_CODE[event_type]
+    # 9 类事件需占低 4 位（<< 4），避免新增类型编码 8 与相邻 mid 的 chat 编码 0 碰撞。
+    return (int(mid) << 4) | TYPE_CODE[event_type]
 
 
 def parse_line(line: bytes):

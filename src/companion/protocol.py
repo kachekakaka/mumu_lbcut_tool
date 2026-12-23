@@ -29,6 +29,8 @@ ACCOUNT_ME_PATH = "/webcast/user/me/"
 IM_FETCH_PATH = "/webcast/im/fetch/"
 RANK_THOUSAND_PATH = "/webcast/ranklist/paygrade_seats/"
 RANK_AUDIENCE_PATH = "/webcast/ranklist/audience/"
+PK_LINKMIC_LIST_PATH = "/webcast/linkmic/list/"
+PK_RANKLIST_ARMIES_PATH = "/webcast/linkmic/battle/ranklist_armies/"
 WS_PUSH_URL = "wss://webcast5-ws-web-hl.douyin.com/webcast/im/push/v2/"
 
 VENDOR_DIR = Path(__file__).resolve().parents[1] / "mvp" / "vendor"
@@ -240,6 +242,55 @@ def audience30_rank_request(
         rank_type=30,
     )
     return signed_http(RANK_AUDIENCE_PATH, params, cookie, user_agent)
+
+
+def linkmic_list_request(
+    web_rid: str,
+    room_id: str,
+    anchor_uid: str,
+    channel_id: str | None,
+    cookie: str,
+    user_agent: str = USER_AGENT,
+) -> PreparedRequest:
+    """中途进房 PK 冷启动单次补查（ADR 0037：仅走纯游客通道，绝不携带登录 Cookie）。"""
+    params = dict(
+        _live_params(),
+        web_rid=web_rid,
+        room_id=room_id,
+        room_id_str=room_id,
+        anchor_id=anchor_uid or "",
+        webcast_sdk_version="2450",
+    )
+    if channel_id:
+        params["channel_id"] = str(channel_id)
+    return signed_http(PK_LINKMIC_LIST_PATH, params, cookie, user_agent)
+
+
+def battle_ranklist_armies_request(
+    web_rid: str,
+    room_id: str,
+    anchor_uid: str,
+    sec_anchor_uid: str | None,
+    channel_id: str | None,
+    battle_id: str | None,
+    cookie: str,
+    user_agent: str = USER_AGENT,
+) -> PreparedRequest:
+    """PK 完整贡献榜（前 100 名与全员映射）：ADR 0037 仅走登录采集通道。"""
+    params = dict(
+        _live_params(),
+        web_rid=web_rid,
+        room_id=room_id,
+        room_id_str=room_id,
+        anchor_id=anchor_uid or "",
+        sec_anchor_id=sec_anchor_uid or "",
+        webcast_sdk_version="2450",
+    )
+    if channel_id:
+        params["channel_id"] = str(channel_id)
+    if battle_id:
+        params["battle_id"] = str(battle_id)
+    return signed_http(PK_RANKLIST_ARMIES_PATH, params, cookie, user_agent)
 
 
 def generate_guest_uid() -> str:

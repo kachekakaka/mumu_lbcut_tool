@@ -1,7 +1,7 @@
 """伴随摘要的后台增量批次。消息写入和 WS 回执均不进入此模块。"""
 from __future__ import annotations
 
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 import json
 import logging
 import os
@@ -12,8 +12,10 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
+from .archive_writer import PK_EVENTS_FILE
 from .message_log import parse_line
-from .visitors import MILESTONES, VISITORS, as_profile, book_path, connect, observe
+from .pk_parser import is_anonymous_uid
+from .visitors import MILESTONES, VISITORS, account, as_profile, book_path, connect, observe
 
 WRITE_BATCH = threading.Lock()
 logger = logging.getLogger(__name__)
@@ -26,6 +28,7 @@ SOURCES = (
     "rank_34_history.jsonl",
     "rank_30_history.jsonl",
     "like_visitors.jsonl",
+    PK_EVENTS_FILE,
 )
 LATEST = (
     "rank_thousand_latest.json",
@@ -37,7 +40,7 @@ _LATEST_TO_HISTORY = {
     LATEST[1]: SOURCES[2],
     LATEST[2]: SOURCES[3],
 }
-_LINE_SOURCES = frozenset(("messages.jsonl", "like_visitors.jsonl"))
+_LINE_SOURCES = frozenset(("messages.jsonl", "like_visitors.jsonl", PK_EVENTS_FILE))
 MAX_ALLOWED_INVALID_ROWS = 5
 MAX_ALLOWED_INVALID_RATIO = 0.001
 
@@ -264,6 +267,54 @@ def _advance(db, root, state, anchor, room, final, current):
                     if observation not in seen_batch:
                         seen_batch.add(observation)
                         state["visitor_count"] += observe(db, user, at, anchor)
+                elif name == PK_EVENTS_FILE:
+                    try:
+                        record = json.loads(line)
+                    except (ValueError, UnicodeError):
+                        record = None
+                    pk = record.get("pk") if isinstance(record, dict) else None
+                    at = record.get("received_at") if isinstance(record, dict) else None
+                    if not isinstance(pk, dict) or type(at) not in (int, float):
+                        state["invalid_rows"] = state.get("invalid_rows", 0) + 1
+                        continue
+                    state["valid_rows"] = state.get("valid_rows", 0) + 1
+                    anchor_str = str(anchor).strip() if anchor else ""
+                    if not anchor_str:
+                        continue
+                    for group in pk.get("contributors") or ():
+                        if not isinstance(group, dict):
+                            continue
+                        if str(group.get("anchor_id") or "").strip() != anchor_str:
+                            # 严格只收录本房主播侧 PK 贡献者；外房侧绝不污染本场 visitors.jsonl
+                            continue
+                        for raw_user in group.get("users") or ():
+                            if not isinstance(raw_user, dict):
+                                continue
+                            clean_sec = account(raw_user.get("sec_uid"))
+                            if raw_user.get("is_anonymous") or (is_anonymous_uid(raw_user.get("uid")) and not clean_sec):
+                                continue
+                            fc_anchor = raw_user.get("fans_club_anchor_id")
+                            fc_level = (
+                                raw_user.get("fans_club_level")
+                                if (fc_anchor is None or str(fc_anchor).strip() == anchor_str)
+                                else None
+                            )
+                            obs_user = {
+                                "uid": raw_user.get("uid"),
+                                "sec_uid": raw_user.get("sec_uid"),
+                                "webcast_uid": raw_user.get("webcast_uid"),
+                                "nickname": raw_user.get("nickname"),
+                                "display_name": raw_user.get("nickname"),
+                                "pay_grade_level": raw_user.get("pay_grade_level"),
+                                "fans_club_level": fc_level,
+                                "hidden": raw_user.get("hidden"),
+                                "mystery_man": raw_user.get("mystery_man"),
+                                "is_anonymous": raw_user.get("is_anonymous"),
+                            }
+                            observation = (at, *obs_user.items())
+                            if observation not in seen_batch:
+                                seen_batch.add(observation)
+                                state["visitor_count"] += observe(db, obs_user, at, anchor)
                 else:
                     rank = json.loads(line)
                     if not isinstance(rank, dict):

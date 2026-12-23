@@ -11,6 +11,14 @@ import {
   stableHistoryKey,
 } from '../rooms/formatting'
 
+export interface VisitorCardPkContext {
+  anchorNickname: string | null
+  isHost: boolean
+  modeLabel: string
+  scoreValue: string | null
+  rankPosition: number | null
+}
+
 const model = defineModel<boolean>({ required: true })
 const props = defineProps<{
   targetId: string | null
@@ -18,6 +26,7 @@ const props = defineProps<{
   userKey: string | null
   fallbackLabel: string
   fallbackUser?: Partial<RoomUserInfo> | null
+  pkContext?: VisitorCardPkContext | null
 }>()
 
 const emit = defineEmits<{
@@ -44,6 +53,13 @@ const displayTitle = computed(() => {
 })
 const badge = computed(() => rankPrivacyBadge(effectiveUser.value))
 const historyKey = computed(() => stableHistoryKey(effectiveUser.value, props.userKey))
+const canFilterInRoom = computed(() => {
+  if (!props.userKey) return false
+  if (props.pkContext && !props.pkContext.isHost) {
+    return Boolean(card.value?.activity?.is_active || card.value?.in_visitor_archive)
+  }
+  return true
+})
 const realNickname = computed(() => {
   const real = effectiveUser.value.nickname?.trim()
   const shown = effectiveUser.value.display_name?.trim()
@@ -109,6 +125,15 @@ function lookupHistory() {
           <strong class="vc-name">{{ displayTitle }}</strong>
           <span v-if="badge" :class="privacyBadgeClass(badge)">{{ badge }}</span>
           <el-tag v-if="card?.in_visitor_archive" size="small" type="info" effect="plain">已入本场游客库</el-tag>
+          <el-tag v-else-if="pkContext && !pkContext.isHost" size="small" type="warning" effect="plain">
+            外房 PK 贡献者
+          </el-tag>
+        </div>
+        <div v-if="pkContext" class="vc-pk-context">
+          <span>{{ pkContext.modeLabel }}</span>
+          <span v-if="pkContext.anchorNickname">· {{ pkContext.isHost ? '本房' : '对方主播' }} {{ pkContext.anchorNickname }}</span>
+          <span v-if="pkContext.rankPosition">· 榜 #{{ pkContext.rankPosition }}</span>
+          <span v-if="pkContext.scoreValue">· {{ pkContext.scoreValue }} 分</span>
         </div>
         <div v-if="realNickname" class="muted vc-sub">已关联真名：{{ realNickname }}</div>
         <div class="muted vc-sub">
@@ -159,8 +184,17 @@ function lookupHistory() {
     <template #footer>
       <div class="vc-footer">
         <el-button size="small" @click="model = false">关闭</el-button>
-        <el-button v-if="historyKey" size="small" @click="lookupHistory">查 TA 跨场历史</el-button>
-        <el-button v-if="userKey" size="small" type="primary" @click="filterRoom">只看 TA 本场</el-button>
+        <el-button
+          v-if="historyKey"
+          size="small"
+          :type="canFilterInRoom ? 'default' : 'primary'"
+          @click="lookupHistory"
+        >
+          查 TA 跨场历史
+        </el-button>
+        <el-button v-if="canFilterInRoom" size="small" type="primary" @click="filterRoom">
+          {{ pkContext && !pkContext.isHost ? '在本房公屏仅看 TA' : '只看 TA 本场' }}
+        </el-button>
       </div>
     </template>
   </el-dialog>
@@ -172,6 +206,17 @@ function lookupHistory() {
 .vc-title-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .vc-name { font-size: 16px; color: #0f172a; }
 .vc-sub { font-size: 12px; }
+.vc-pk-context {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 12px;
+  color: #9a3412;
+  background: #fff7ed;
+  border: 1px solid #fed7aa;
+  border-radius: 6px;
+  padding: 4px 8px;
+}
 .vc-alert { margin: 0; }
 .vc-stats {
   display: grid;

@@ -2,7 +2,127 @@ import { request, type Query } from './client'
 import { localCompanionRequest, type CompanionItems } from './companion'
 import type { OpenFolderResponse, Page, Reason } from './types'
 
-export type CompanionEventType = 'chat' | 'emoji_chat' | 'gift' | 'light_gift' | 'member' | 'social' | 'fansclub' | 'thousand_milestone'
+export type CompanionEventType = 'chat' | 'emoji_chat' | 'gift' | 'light_gift' | 'member' | 'social' | 'fansclub' | 'thousand_milestone' | 'pk'
+export type VisitorScope = 'room' | 'all' | 'pk_external'
+export type PkContributorScope = 'full_top100' | 'ws_top20' | 'anchor_map' | 'finish_top3' | 'guest_top3'
+
+export interface PkAnchorItem {
+  anchor_id: string
+  sec_anchor_id?: string | null
+  nickname: string | null
+  room_id?: string | null
+  team_id: number | null
+  team_score?: string | null
+  value: string | null
+  display: string | null
+  quality?: string | null
+  battle_rank: number | null
+  relative_text?: string | null
+  is_host: boolean
+}
+
+export interface PkContributorUser extends Partial<RoomUserInfo> {
+  uid: string | null
+  sec_uid: string | null
+  nickname: string | null
+  position: number | null
+  value: string | null
+  is_anonymous: boolean
+  user_key: string | null
+}
+
+export interface PkContributorGroup {
+  anchor_id: string
+  source_scope: PkContributorScope
+  total_uv: number | null
+  relative_score?: string | null
+  observed_at_ms?: number | null
+  full_ranklist_status?: string | null
+  full_ranklist_reason?: string | null
+  users: PkContributorUser[]
+}
+
+export interface PkScoreChange {
+  timestamp_ms: number
+  received_at: number
+  kind: string | null
+  scores: {
+    anchor_id: string
+    nickname: string | null
+    value: string | null
+    display: string | null
+    delta: number | null
+    battle_rank: number | null
+  }[]
+  recent_helpers: {
+    anchor_id: string
+    uid: string | null
+    sec_uid: string | null
+    nickname: string | null
+    value: string | null
+    delta: number | null
+    is_anonymous: boolean
+    user_key: string | null
+  }[]
+  segment_ref: SegmentRef | null
+  position_unavailable_reason: string | null
+}
+
+export interface PkBattleBrief {
+  index?: number
+  battle_id: string
+  channel_id: string | null
+  mode_label: string
+  is_team_mode: boolean
+  phase: 'running' | 'punish' | 'ended'
+  state: string
+  anchor_count: number
+  start_time_ms: number | null
+  end_time_ms: number | null
+  punish_start_ms: number | null
+  duration_seconds: number | null
+  punish_duration_seconds: number | null
+  full_ranklist_status: string | null
+  full_ranklist_reason: string | null
+  first_received_at: number | null
+  last_received_at: number | null
+  start_segment_ref: SegmentRef | null
+  end_segment_ref: SegmentRef | null
+  anchors: PkAnchorItem[]
+}
+
+export interface PkBattleDetail extends PkBattleBrief {
+  season_hint?: string | null
+  pk_value_unit_type?: string | null
+  anchor_relative_score?: string | null
+  contributer_total_uv?: number | null
+  contributors_by_anchor: Record<string, PkContributorGroup>
+  score_changes: PkScoreChange[]
+}
+
+export interface PkSummary {
+  battle_count: number
+  active_battle: PkBattleBrief | null
+}
+
+export interface RoomPkResponse {
+  battle_count: number
+  battles: PkBattleBrief[]
+  selected_battle: PkBattleDetail | null
+  host_anchor_id: string | null
+  can_manual_fetch: boolean
+  generated_at: number
+}
+
+export interface PkRanklistFetchResponse {
+  ok: boolean
+  battle_id: string
+  anchor_id: string
+  total_uv: number | null
+  user_count: number
+  fetched_at: number
+  pk?: RoomPkResponse
+}
 
 export interface RoomListItem {
   target_id: string
@@ -136,6 +256,7 @@ export interface RoomSummaryResponse {
     effective_messages: number | null
   }
   type_counts: Record<CompanionEventType, number>
+  pk_summary?: PkSummary
   bucket_sec: 60 | 300
   buckets: RoomBucket[]
   highlights?: RoomHighlight[]
@@ -327,6 +448,7 @@ export interface CrossSessionVisitor {
   first_seen_at: number
   last_seen_at: number
   session_count: number
+  external_pk_count?: number
   years: number[]
 }
 
@@ -335,15 +457,19 @@ export interface CrossSessionVisitorsResponse {
   total: number
   limit: number
   offset: number
+  scope?: VisitorScope
   available_years: number[]
 }
 
 export interface VisitorAppearance {
+  appearance_kind?: 'room' | 'pk_external'
   target_id: string
   room_id: string
   anchor_uid: string | null
   anchor_nickname: string | null
   started_at: number
+  session_started_at?: number
+  observed_at?: number
   year: number
   display_name: string | null
   nickname: string | null
@@ -352,6 +478,13 @@ export interface VisitorAppearance {
   hidden: boolean | null
   mystery_man: number | null
   user_key: string | null
+  battle_id?: string | null
+  peer_anchor_id?: string | null
+  peer_anchor_nickname?: string | null
+  peer_room_id?: string | null
+  mode_label?: string | null
+  score_value?: number | null
+  rank_position?: number | null
 }
 
 export interface VisitorAppearancesResponse {
@@ -360,6 +493,7 @@ export interface VisitorAppearancesResponse {
   total: number
   limit: number
   offset: number
+  scope?: VisitorScope
   available_years: number[]
 }
 
@@ -400,9 +534,24 @@ export const roomsApi = {
       `/api/companion/rooms/${enc(targetId)}/${enc(roomId)}/ranks/${source}`,
       changeSeq !== undefined ? { change_seq: changeSeq } : undefined,
     ),
+  pk: (targetId: string, roomId: string, battleId?: string) =>
+    get<RoomPkResponse>(
+      `/api/companion/rooms/${enc(targetId)}/${enc(roomId)}/pk`,
+      battleId ? { battle_id: battleId } : undefined,
+    ),
+  fetchPkRanklist: (
+    targetId: string,
+    roomId: string,
+    payload: { battle_id: string; anchor_id: string; sec_anchor_id?: string | null; channel_id?: string | null },
+  ) =>
+    localCompanionRequest<PkRanklistFetchResponse>(
+      'POST',
+      `/rooms/${enc(targetId)}/${enc(roomId)}/pk/ranklist`,
+      payload,
+    ),
   openFolder: (targetId: string, roomId: string) =>
     localCompanionRequest<OpenFolderResponse>('POST', `/rooms/${enc(targetId)}/${enc(roomId)}/open-folder`),
-  searchVisitors: (query: { q: string; target_id?: string; year?: number; limit?: number; offset?: number }) =>
+  searchVisitors: (query: { q: string; target_id?: string; year?: number; scope?: VisitorScope; limit?: number; offset?: number }) =>
     get<CrossSessionVisitorsResponse>('/api/companion/visitors/search', query),
   visitorAppearances: (query: {
     uid?: string
@@ -410,6 +559,7 @@ export const roomsApi = {
     user_key?: string
     target_id?: string
     year?: number
+    scope?: VisitorScope
     limit?: number
     offset?: number
   }) => get<VisitorAppearancesResponse>('/api/companion/visitors/appearances', query),

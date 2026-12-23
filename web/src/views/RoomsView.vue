@@ -6,10 +6,12 @@ import { api } from '../api'
 import {
   roomsApi,
   type CompanionEventType,
+  type PkContributorUser,
   type RankSource,
   type RoomHighlight,
   type RoomListItem,
   type RoomMessageItem,
+  type RoomPkResponse,
   type RoomRanksResponse,
   type RoomSummaryResponse,
   type RoomUserInfo,
@@ -36,12 +38,13 @@ import {
   rankPrivacyBadge,
   stableHistoryKey,
 } from '../rooms/formatting'
+import RoomPkBar from '../components/RoomPkBar.vue'
 import RoomRankPanel, { type RankPanelTab } from '../components/RoomRankPanel.vue'
 import RoomTrendChart from '../components/RoomTrendChart.vue'
-import VisitorCardDialog from '../components/VisitorCardDialog.vue'
+import VisitorCardDialog, { type VisitorCardPkContext } from '../components/VisitorCardDialog.vue'
 import VisitorSearchDrawer, { type TargetOption } from '../components/VisitorSearchDrawer.vue'
 
-type FeedPreset = 'highlights' | 'chat' | 'gifts' | 'all' | 'custom'
+type FeedPreset = 'highlights' | 'chat' | 'gifts' | 'pk' | 'all' | 'custom'
 
 const route = useRoute()
 const router = useRouter()
@@ -110,24 +113,31 @@ const memberTotal = ref(0)
 const memberScrollRef = ref<HTMLElement | null>(null)
 let memberGen = 0
 
-// T121 轻量游客信息卡片弹窗
+// T121 轻量游客信息卡片弹窗（T134 支持外房 PK 贡献者上下文）
 const visitorCard = reactive<{
   open: boolean
   userKey: string | null
   label: string
   user: Partial<RoomUserInfo> | null
+  pkContext: VisitorCardPkContext | null
 }>({
   open: false,
   userKey: null,
   label: '',
   user: null,
+  pkContext: null,
 })
 
-// 右侧榜单与送礼榜状态
+// 右侧榜单、送礼榜与 PK 战局状态
 const rankTab = ref<RankPanelTab>('thousand')
 const selectedRankSeq = ref<number | null>(null)
 const rankData = ref<RoomRanksResponse | null>(null)
 const rankLoading = ref(false)
+const pkData = ref<RoomPkResponse | null>(null)
+const pkLoading = ref(false)
+const selectedPkBattleId = ref<string | null>(null)
+const selectedPkAnchorId = ref<string | null>(null)
+const pkFetchingAnchorId = ref<string | null>(null)
 
 // 手机窄屏底部双 Tab（公屏 / 榜单）
 const mobileSectionTab = ref<'feed' | 'ranks'>('feed')
@@ -158,6 +168,7 @@ let pollTimer: ReturnType<typeof setInterval> | null = null
 let detailGen = 0
 let msgGen = 0
 let rankGen = 0
+let pkGen = 0
 
 const currentRoomMeta = computed(() =>
   rooms.value.find((r) => r.target_id === selectedTargetId.value && r.room_id === selectedRoomId.value) ?? null,
@@ -167,6 +178,8 @@ const isFinalizing = computed(() => Boolean(summary.value?.room.finalizing ?? cu
 const needsPolling = computed(() => isCurrentLive.value || isFinalizing.value || refreshFailed.value)
 const highlights = computed(() => summary.value?.highlights ?? [])
 const topGifters = computed(() => summary.value?.top_gifters ?? [])
+const activePkBattle = computed(() => summary.value?.pk_summary?.active_battle ?? null)
+const pkBattleCount = computed(() => summary.value?.pk_summary?.battle_count ?? pkData.value?.battle_count ?? 0)
 const activeTypeCounts = computed<Record<CompanionEventType, number> | null>(() => {
   if (selectedUser.value && userTypeCounts.value) return userTypeCounts.value
   return summary.value?.type_counts ?? null
@@ -208,6 +221,7 @@ const activePreset = computed<FeedPreset>(() => {
   if (cur === [...DEFAULT_MESSAGE_TYPES].sort().join(',')) return 'highlights'
   if (cur === ['chat', 'emoji_chat'].sort().join(',')) return 'chat'
   if (cur === ['gift', 'light_gift'].sort().join(',')) return 'gifts'
+  if (cur === 'pk') return 'pk'
   if (cur === [...ALL_MESSAGE_TYPES].sort().join(',')) return 'all'
   return 'custom'
 })
@@ -221,6 +235,7 @@ function applyPreset(preset: Exclude<FeedPreset, 'custom'>) {
   if (preset === 'highlights') selectedTypes.value = [...DEFAULT_MESSAGE_TYPES]
   else if (preset === 'chat') selectedTypes.value = ['chat', 'emoji_chat']
   else if (preset === 'gifts') selectedTypes.value = ['gift', 'light_gift']
+  else if (preset === 'pk') selectedTypes.value = ['pk']
   else selectedTypes.value = [...ALL_MESSAGE_TYPES]
   resetPageAndLoadMessages()
 }
@@ -274,6 +289,7 @@ function selectRoom(
   roomId: string,
   pushRoute = true,
   initialSelectedUser: { userKey: string; label: string } | null = null,
+  initialPkFocus: { battleId: string; peerAnchorId?: string | null } | null = null,
 ) {
   const changed = selectedTargetId.value !== targetId || selectedRoomId.value !== roomId
   selectedTargetId.value = targetId
@@ -293,9 +309,14 @@ function selectRoom(
     memberMessages.value = []
     memberTotal.value = 0
     visitorCard.open = false
+    visitorCard.pkContext = null
     isFeedPinnedBottom.value = true
     rankData.value = null
     selectedRankSeq.value = null
+    pkData.value = null
+    selectedPkBattleId.value = null
+    selectedPkAnchorId.value = null
+    pkFetchingAnchorId.value = null
     timeWindow.value = null
     selectedUser.value = initialSelectedUser
     msgPage.value = 1
@@ -307,6 +328,12 @@ function selectRoom(
     selectedUser.value = initialSelectedUser
     selectedTypes.value = [...ALL_MESSAGE_TYPES]
     msgPage.value = 1
+  }
+  if (initialPkFocus) {
+    selectedPkBattleId.value = initialPkFocus.battleId
+    selectedPkAnchorId.value = initialPkFocus.peerAnchorId ?? null
+    rankTab.value = 'pk'
+    if (mobile.value) mobileSectionTab.value = 'ranks'
   }
   if (pushRoute) {
     const nextPath = `/rooms/${encodeURIComponent(targetId)}/${encodeURIComponent(roomId)}`
@@ -467,7 +494,13 @@ function visibilityChanged() {
 }
 
 async function loadRanks() {
-  if (!selectedTargetId.value || !selectedRoomId.value || rankTab.value === 'gifters' || rankTab.value === 'visitors') return
+  if (
+    !selectedTargetId.value
+    || !selectedRoomId.value
+    || rankTab.value === 'gifters'
+    || rankTab.value === 'visitors'
+    || rankTab.value === 'pk'
+  ) return
   const tid = selectedTargetId.value
   const rid = selectedRoomId.value
   const src: RankSource = rankTab.value
@@ -488,6 +521,74 @@ async function loadRanks() {
   }
 }
 
+async function loadPk(battleId = selectedPkBattleId.value) {
+  if (!selectedTargetId.value || !selectedRoomId.value) return
+  const tid = selectedTargetId.value
+  const rid = selectedRoomId.value
+  const gen = ++pkGen
+  pkLoading.value = true
+  try {
+    const res = await roomsApi.pk(tid, rid, battleId ?? undefined)
+    if (gen !== pkGen || tid !== selectedTargetId.value || rid !== selectedRoomId.value) return
+    pkData.value = res
+    if (res.selected_battle && !selectedPkBattleId.value) {
+      selectedPkBattleId.value = res.selected_battle.battle_id
+    }
+  } catch (err) {
+    if (gen === pkGen) {
+      ElMessage.error(`加载 PK 战局失败：${errorText(err)}`)
+      return false
+    }
+  } finally {
+    if (gen === pkGen) pkLoading.value = false
+  }
+}
+
+function openPkBattle(battleId: string, anchorId?: string | null) {
+  selectedPkBattleId.value = battleId
+  selectedPkAnchorId.value = anchorId ?? null
+  if (mobile.value) mobileSectionTab.value = 'ranks'
+  if (rankTab.value !== 'pk') {
+    rankTab.value = 'pk'
+  } else {
+    void loadPk(battleId)
+  }
+}
+
+function handleSelectPkBattle(battleId: string) {
+  selectedPkBattleId.value = battleId
+  selectedPkAnchorId.value = null
+  void loadPk(battleId)
+}
+
+async function handleFetchPkRanklist(payload: {
+  battleId: string
+  anchorId: string
+  secAnchorId?: string | null
+  channelId?: string | null
+}) {
+  if (!selectedTargetId.value || !selectedRoomId.value || pkFetchingAnchorId.value) return
+  const tid = selectedTargetId.value
+  const rid = selectedRoomId.value
+  pkFetchingAnchorId.value = payload.anchorId
+  try {
+    const res = await roomsApi.fetchPkRanklist(tid, rid, {
+      battle_id: payload.battleId,
+      anchor_id: payload.anchorId,
+      sec_anchor_id: payload.secAnchorId ?? undefined,
+      channel_id: payload.channelId ?? undefined,
+    })
+    if (tid !== selectedTargetId.value || rid !== selectedRoomId.value) return
+    if (res.pk) pkData.value = res.pk
+    else void loadPk(payload.battleId)
+    ElMessage.success(`已刷新完整榜（展示 ${res.user_count} 人${res.total_uv ? ` / 总助力 ${res.total_uv} 人` : ''}）`)
+  } catch (err) {
+    ElMessage.error(errorText(err))
+  } finally {
+    if (pkFetchingAnchorId.value === payload.anchorId) pkFetchingAnchorId.value = null
+  }
+}
+
 async function refreshSelectedRoom(isAuto = false) {
   if (!selectedTargetId.value || !selectedRoomId.value) return
   if (isAuto && refreshing.value) return
@@ -499,7 +600,8 @@ async function refreshSelectedRoom(isAuto = false) {
     if (!memberBoxCollapsed.value) tasks.push(loadMemberMessages(!isAuto))
     tasks.push(loadMessages(!isAuto))
     if (withList) tasks.push(loadRoomList())
-    if (visitorVisible.value) tasks.push(loadVisitors())
+    if (rankTab.value === 'pk') tasks.push(loadPk())
+    else if (visitorVisible.value) tasks.push(loadVisitors())
     else if (rankTab.value !== 'gifters' && (!isAuto || selectedRankSeq.value === null)) tasks.push(loadRanks())
     return !(await Promise.all(tasks)).includes(false)
   }
@@ -553,6 +655,37 @@ function openVisitorCard(payload: { userKey: string; label: string; user?: Parti
   visitorCard.userKey = payload.userKey
   visitorCard.label = payload.label
   visitorCard.user = payload.user ?? null
+  visitorCard.pkContext = null
+  visitorCard.open = true
+}
+
+function openPkContributorCard(payload: {
+  user: PkContributorUser
+  anchorId: string
+  anchorNickname: string | null
+  isHost: boolean
+  battleId: string
+  modeLabel: string
+}) {
+  const key = payload.user.user_key || stableHistoryKey(payload.user)
+  if (!key) return
+  visitorCard.userKey = key
+  visitorCard.label = payload.user.nickname || payload.user.display_name || (payload.user.uid ? `UID:${payload.user.uid}` : '未知观众')
+  visitorCard.user = {
+    uid: payload.user.uid,
+    sec_uid: payload.user.sec_uid,
+    nickname: payload.user.nickname,
+    display_name: payload.user.display_name ?? payload.user.nickname,
+    pay_grade_level: payload.user.pay_grade_level ?? null,
+    fans_club_level: payload.isHost ? (payload.user.fans_club_level ?? null) : null,
+  }
+  visitorCard.pkContext = {
+    anchorNickname: payload.anchorNickname,
+    isHost: payload.isHost,
+    modeLabel: payload.modeLabel,
+    scoreValue: payload.user.value,
+    rankPosition: payload.user.position,
+  }
   visitorCard.open = true
 }
 
@@ -600,6 +733,19 @@ function handleJumpFromVisitor(payload: { targetId: string; roomId: string; user
   selectRoom(payload.targetId, payload.roomId, true, { userKey: payload.userKey, label: payload.label })
 }
 
+function handleJumpFromVisitorPk(payload: {
+  targetId: string
+  roomId: string
+  battleId: string
+  peerAnchorId: string | null
+}) {
+  visitorDrawerOpen.value = false
+  selectRoom(payload.targetId, payload.roomId, true, null, {
+    battleId: payload.battleId,
+    peerAnchorId: payload.peerAnchorId,
+  })
+}
+
 function clearTargetFilter() {
   void router.push({ path: '/rooms' })
 }
@@ -630,6 +776,7 @@ function feedRowClass(row: RoomMessageItem): string {
   if (row.event_type === 'light_gift') return 'feed-row-light-gift'
   if (row.event_type === 'fansclub') return 'feed-row-fansclub'
   if (row.event_type === 'social') return 'feed-row-social'
+  if (row.event_type === 'pk') return 'feed-row-pk'
   if (row.event_type === 'member') return 'feed-row-member'
   return 'feed-row-chat'
 }
@@ -665,6 +812,7 @@ watch(rankTab, (next) => {
   rankData.value = null
   if (selectedRankSeq.value !== null) selectedRankSeq.value = null
   else if (next === 'thousand' || next === 'audience34' || next === 'audience30') void loadRanks()
+  if (next === 'pk') void loadPk()
 })
 watch(visitorVisible, (visible) => {
   if (visible) void loadVisitors()
@@ -686,6 +834,7 @@ onBeforeUnmount(() => {
   msgGen++
   memberGen++
   rankGen++
+  pkGen++
   if (pollTimer !== null) {
     clearInterval(pollTimer)
     pollTimer = null
@@ -850,6 +999,9 @@ onBeforeUnmount(() => {
         </div>
       </details>
 
+      <!-- T134 顶部紧凑 PK 实时条（位于 KPI 条与趋势图之间，仅进行中 / 惩罚期挂载渲染，平时零占位零定时器） -->
+      <RoomPkBar v-if="activePkBattle" :battle="activePkBattle" @open-pk="openPkBattle($event)" />
+
       <!-- 紧凑互动趋势图 + 高能时段直达 -->
       <section v-if="summary" class="wb-trend-box">
         <div class="wb-trend-head">
@@ -952,6 +1104,14 @@ onBeforeUnmount(() => {
                 <button
                   type="button"
                   class="seg-pill"
+                  :class="{ active: activePreset === 'pk' }"
+                  @click="applyPreset('pk')"
+                >
+                  仅 PK
+                </button>
+                <button
+                  type="button"
+                  class="seg-pill"
                   :class="{ active: activePreset === 'all' }"
                   @click="applyPreset('all')"
                 >
@@ -1027,35 +1187,48 @@ onBeforeUnmount(() => {
                 <span class="danmu-time">{{ fmtClock(row.received_at) }}</span>
                 <span class="danmu-kind-dot" :class="`kind-${row.event_type}`">{{ eventTypeLabel(row.event_type) }}</span>
                 <div class="danmu-content-wrap">
-                  <button
-                    v-if="row.user_key"
-                    type="button"
-                    class="user-filter-link danmu-user"
-                    @click="openVisitorCard({ userKey: row.user_key, label: fmtUserDisplay(row.sender), user: row.sender })"
-                  >
-                    {{ fmtUserDisplay(row.sender) }}
-                  </button>
-                  <span v-else class="danmu-user muted">
-                    {{ row.event_type === 'light_gift' ? '轻量礼物' : fmtUserDisplay(row.sender) }}
-                  </span>
-                  <span v-if="rankPrivacyBadge(row.sender)" :class="privacyBadgeClass(rankPrivacyBadge(row.sender))">
-                    {{ rankPrivacyBadge(row.sender) }}
-                  </span>
-                  <button
-                    v-if="stableHistoryKey(row.sender, row.user_key)"
-                    type="button"
-                    class="danmu-history-btn"
-                    title="查看该观众历史出场记录"
-                    @click.stop="openVisitorHistory({ userKey: stableHistoryKey(row.sender, row.user_key)!, label: fmtUserDisplay(row.sender) })"
-                  >
-                    历史
-                  </button>
-                  <small v-if="fmtLevels(row.sender)" class="muted">{{ fmtLevels(row.sender) }}</small>
-                  <span v-if="row.recipient" class="danmu-user"> → {{ fmtUserDisplay(row.recipient) }} {{ fmtLevels(row.recipient) }}</span>
-                  <span class="danmu-sep">{{ row.gift_summary ? '送出' : '：' }}</span>
-                  <span class="danmu-body" :class="{ 'gift-highlight-text': Boolean(row.gift_summary) }">
-                    {{ formatMessageContent(row) }}
-                  </span>
+                  <template v-if="row.event_type === 'pk'">
+                    <span class="danmu-body pk-milestone-text">{{ formatMessageContent(row) }}</span>
+                    <button
+                      v-if="typeof row.detail?.battle_id === 'string' && row.detail.battle_id"
+                      type="button"
+                      class="danmu-pk-btn"
+                      @click="openPkBattle(String(row.detail.battle_id))"
+                    >
+                      看战局 →
+                    </button>
+                  </template>
+                  <template v-else>
+                    <button
+                      v-if="row.user_key"
+                      type="button"
+                      class="user-filter-link danmu-user"
+                      @click="openVisitorCard({ userKey: row.user_key, label: fmtUserDisplay(row.sender), user: row.sender })"
+                    >
+                      {{ fmtUserDisplay(row.sender) }}
+                    </button>
+                    <span v-else class="danmu-user muted">
+                      {{ row.event_type === 'light_gift' ? '轻量礼物' : fmtUserDisplay(row.sender) }}
+                    </span>
+                    <span v-if="rankPrivacyBadge(row.sender)" :class="privacyBadgeClass(rankPrivacyBadge(row.sender))">
+                      {{ rankPrivacyBadge(row.sender) }}
+                    </span>
+                    <button
+                      v-if="stableHistoryKey(row.sender, row.user_key)"
+                      type="button"
+                      class="danmu-history-btn"
+                      title="查看该观众历史出场记录"
+                      @click.stop="openVisitorHistory({ userKey: stableHistoryKey(row.sender, row.user_key)!, label: fmtUserDisplay(row.sender) })"
+                    >
+                      历史
+                    </button>
+                    <small v-if="fmtLevels(row.sender)" class="muted">{{ fmtLevels(row.sender) }}</small>
+                    <span v-if="row.recipient" class="danmu-user"> → {{ fmtUserDisplay(row.recipient) }} {{ fmtLevels(row.recipient) }}</span>
+                    <span class="danmu-sep">{{ row.gift_summary ? '送出' : '：' }}</span>
+                    <span class="danmu-body" :class="{ 'gift-highlight-text': Boolean(row.gift_summary) }">
+                      {{ formatMessageContent(row) }}
+                    </span>
+                  </template>
                 </div>
                 <span
                   v-if="row.segment_ref"
@@ -1118,7 +1291,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <!-- 右侧：常驻榜单与本场送礼榜 -->
+        <!-- 右侧：常驻榜单、本场送礼榜与 PK 战局 -->
         <RoomRankPanel
           v-show="!mobile || mobileSectionTab === 'ranks'"
           v-model:tab="rankTab"
@@ -1133,12 +1306,23 @@ onBeforeUnmount(() => {
           :visitor-active-only="visitorActiveOnly"
           :visitor-error="visitorError"
           :effective-items="summary?.room.effective_items ?? null"
+          :pk-data="pkData"
+          :pk-loading="pkLoading"
+          :pk-battle-count="pkBattleCount"
+          :selected-pk-battle-id="selectedPkBattleId"
+          :selected-pk-anchor-id="selectedPkAnchorId"
+          :is-local="isLocal"
+          :pk-fetching-anchor-id="pkFetchingAnchorId"
           @visitor-page="loadVisitors"
           @update:visitor-sort="handleVisitorSortChange"
           @update:visitor-active-only="handleVisitorActiveOnlyChange"
           @select-seq="selectedRankSeq = $event"
           @select-user="openVisitorCard"
           @lookup-history="openVisitorHistory"
+          @select-pk-battle="handleSelectPkBattle"
+          @select-pk-anchor="selectedPkAnchorId = $event"
+          @fetch-pk-ranklist="handleFetchPkRanklist"
+          @select-pk-contributor="openPkContributorCard"
         />
       </section>
     </template>
@@ -1196,16 +1380,17 @@ onBeforeUnmount(() => {
       </div>
     </el-drawer>
 
-    <!-- 跨场搜观众与历史出场抽屉（T95） -->
+    <!-- 跨场搜观众与历史出场抽屉（T95 / T134 含外房 PK 联动） -->
     <VisitorSearchDrawer
       v-model="visitorDrawerOpen"
       :targets="targetOptions"
       :initial-user="visitorDrawerUser"
       :mobile="mobile"
       @jump="handleJumpFromVisitor"
+      @jump-pk="handleJumpFromVisitorPk"
     />
 
-    <!-- T121 轻量游客信息卡片 -->
+    <!-- T121 / T134 轻量游客信息卡片 -->
     <VisitorCardDialog
       v-model="visitorCard.open"
       :target-id="selectedTargetId"
@@ -1213,6 +1398,7 @@ onBeforeUnmount(() => {
       :user-key="visitorCard.userKey"
       :fallback-label="visitorCard.label"
       :fallback-user="visitorCard.user"
+      :pk-context="visitorCard.pkContext"
       @filter-room="handleSelectUser"
       @lookup-history="openVisitorHistory"
     />
@@ -1233,5 +1419,24 @@ onBeforeUnmount(() => {
 }
 .danmu-history-btn:hover {
   border-color: var(--el-color-primary);
+}
+.pk-milestone-text {
+  color: #9f1239;
+  font-weight: 600;
+}
+.danmu-pk-btn {
+  margin-left: 8px;
+  padding: 1px 7px;
+  font-size: 11px;
+  line-height: 1.5;
+  border: 1px solid #fda4af;
+  border-radius: 4px;
+  background: #fff;
+  color: #be123c;
+  cursor: pointer;
+}
+.danmu-pk-btn:hover {
+  border-color: #e11d48;
+  background: #fff1f2;
 }
 </style>

@@ -57,6 +57,7 @@ class VisitorSearchQuery(_StrictQuery):
     q: str = Field(min_length=1, max_length=200)
     target_id: str | None = Field(default=None, max_length=128)
     year: int | None = Field(default=None, ge=2000, le=2100)
+    scope: Literal["room", "all", "pk_external"] = "room"
     limit: int = Field(default=30, ge=1, le=100)
     offset: int = Field(default=0, ge=0)
 
@@ -73,6 +74,7 @@ class VisitorAppearancesQuery(_StrictQuery):
     user_key: str | None = Field(default=None, max_length=256)
     target_id: str | None = Field(default=None, max_length=128)
     year: int | None = Field(default=None, ge=2000, le=2100)
+    scope: Literal["all", "room", "pk_external"] = "all"
     limit: int = Field(default=50, ge=1, le=200)
     offset: int = Field(default=0, ge=0)
 
@@ -86,6 +88,10 @@ class VisitorAppearancesQuery(_StrictQuery):
 
 class RankQuery(_StrictQuery):
     change_seq: int | None = Field(default=None, ge=1)
+
+
+class PkQuery(_StrictQuery):
+    battle_id: str | None = Field(default=None, max_length=128)
 
 
 class MessagesQuery(_StrictQuery):
@@ -211,6 +217,15 @@ def install_companion_rooms_api(app, runtime) -> CompanionRoomReader:
         q = _parse_query(request, RankQuery)
         return await asyncio.to_thread(reader.get_ranks, target_id, room_id, source, change_seq=q.change_seq)
 
+    @router.get("/{target_id}/{room_id}/pk")
+    async def room_pk(
+        request: Request,
+        target_id: str = Path(min_length=1, max_length=128),
+        room_id: str = Path(min_length=1, max_length=128),
+    ):
+        q = _parse_query(request, PkQuery)
+        return await asyncio.to_thread(reader.get_pk, target_id, room_id, battle_id=q.battle_id)
+
     app.include_router(router)
 
     visitors_router = APIRouter(prefix="/api/companion/visitors")
@@ -224,6 +239,7 @@ def install_companion_rooms_api(app, runtime) -> CompanionRoomReader:
             q=q.q,
             target_id=q.target_id,
             year=q.year,
+            scope=q.scope,
             limit=q.limit,
             offset=q.offset,
         )
@@ -240,6 +256,7 @@ def install_companion_rooms_api(app, runtime) -> CompanionRoomReader:
                 user_key=q.user_key,
                 target_id=q.target_id,
                 year=q.year,
+                scope=q.scope,
                 limit=q.limit,
                 offset=q.offset,
             )

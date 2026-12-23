@@ -212,6 +212,7 @@ async def test_real_archive_to_full_receipt_and_cleanup(case, valid_media, inclu
             "rank_30_history.jsonl",
             "rank_30_latest.json",
             "like_visitors.jsonl",
+            "pk_events.jsonl",
         }
         assert {Path(p).name for p in sources[1:]} == expected_companion
         assert not (path.parent / "伴随数据").exists()
@@ -856,3 +857,15 @@ async def test_baidu_submission_replays_legacy_request_without_assets_verified(c
     assert len(c.sim.posts) == 2
     assert c.sim.posts[1][0] == sending["request_key"]
     assert c.sim.posts[1][1] == c.sim.posts[0][1] and "assets_verified" not in c.sim.posts[1][1]
+
+
+def test_baidu_delivery_failed_formats_integer_error_codes_without_leaking_paths(case, valid_media):
+    c = case
+    record(c, valid_media, include=False, capture_data=False)
+    row = c.store.row("SELECT * FROM baidu_deliveries WHERE target_id=? AND session_key=?", c.key)
+    exc = PermissionError(13, "private_marker", r"D:\secret\user\clip.mp4")
+    exc.winerror = 32
+    c.cloud.failed(row, exc)
+    updated = c.store.row("SELECT reason FROM baidu_deliveries WHERE id=?", (row["id"],))
+    assert "PermissionError(winerror=32, errno=13)" in updated["reason"]
+    assert "private_marker" not in updated["reason"] and "secret" not in updated["reason"]

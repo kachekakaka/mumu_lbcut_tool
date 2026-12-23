@@ -20,6 +20,7 @@ from .raw_archive import RawArchiveWriter
 COMPANION_SUBDIR = "伴随数据"
 MESSAGES_FILE = "messages.jsonl"
 LIKE_VISITORS_FILE = "like_visitors.jsonl"
+PK_EVENTS_FILE = "pk_events.jsonl"
 THOUSAND_HISTORY_FILE = "rank_thousand_history.jsonl"
 THOUSAND_LATEST_FILE = "rank_thousand_latest.json"
 AUDIENCE34_HISTORY_FILE = "rank_34_history.jsonl"
@@ -182,6 +183,8 @@ class CompanionArchiveWriter:
         self._msg_stream_path: Path | None = None
         self._like_stream = None
         self._like_stream_path: Path | None = None
+        self._pk_stream = None
+        self._pk_stream_path: Path | None = None
         self._seen_like_visitors: OrderedDict[str, tuple[Any, ...]] = OrderedDict()
         self._raw_enabled = raw_enabled or (lambda: True)
         self._raw = RawArchiveWriter()
@@ -191,6 +194,7 @@ class CompanionArchiveWriter:
         self.state: str = "connecting"
         self.message_count: int = 0
         self.like_visitor_count: int = 0
+        self.pk_event_count: int = 0
         self.thousand_checks: int = 0
         self.thousand_changes: int = 0
         self.thousand_updated_at: float | None = None
@@ -230,6 +234,7 @@ class CompanionArchiveWriter:
                 self._has_written_data
                 or self.message_count > 0
                 or self.like_visitor_count > 0
+                or self.pk_event_count > 0
                 or self.thousand_checks > 0
                 or self.audience34_checks > 0
                 or self.audience30_checks > 0
@@ -250,6 +255,7 @@ class CompanionArchiveWriter:
                 self.started_at = float(meta["started_at"])
             self.message_count = int(meta.get("message_count") or 0)
             self.like_visitor_count = int(meta.get("like_visitor_count") or 0)
+            self.pk_event_count = int(meta.get("pk_event_count") or 0)
             self.thousand_checks = int(meta.get("thousand_checks") or 0)
             self.thousand_changes = int(meta.get("thousand_changes") or 0)
             if isinstance(meta.get("thousand_updated_at"), (int, float)):
@@ -271,6 +277,9 @@ class CompanionArchiveWriter:
         like_lines = _count_jsonl_lines(self._dir / LIKE_VISITORS_FILE)
         if like_lines > self.like_visitor_count:
             self.like_visitor_count = like_lines
+        pk_lines = _count_jsonl_lines(self._dir / PK_EVENTS_FILE)
+        if pk_lines > self.pk_event_count:
+            self.pk_event_count = pk_lines
 
         t_latest = _read_json(self._dir / THOUSAND_LATEST_FILE)
         if t_latest and isinstance(t_latest.get("entries"), list):
@@ -314,6 +323,7 @@ class CompanionArchiveWriter:
         if (
             self.message_count > 0
             or self.like_visitor_count > 0
+            or self.pk_event_count > 0
             or self._prev_thousand_entries is not None
             or self._prev_audience34_entries is not None
             or self._prev_audience30_entries is not None
@@ -406,6 +416,39 @@ class CompanionArchiveWriter:
         self._like_stream_path = path
         return stream
 
+    def _close_pk_stream_locked(self) -> None:
+        stream = self._pk_stream
+        self._pk_stream = None
+        self._pk_stream_path = None
+        if stream is not None:
+            try:
+                stream.flush()
+            except OSError:
+                pass
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    def _ensure_pk_stream_locked(self, directory: Path):
+        path = directory / PK_EVENTS_FILE
+        if self._pk_stream is not None and not self._pk_stream.closed and self._pk_stream_path == path:
+            return self._pk_stream
+        self._close_pk_stream_locked()
+        try:
+            stream = path.open("a+b")
+        except FileNotFoundError:
+            self._checked_directory(directory.parent).mkdir(parents=True, exist_ok=True)
+            stream = path.open("a+b")
+        try:
+            separate_partial_line(stream)
+        except BaseException:
+            stream.close()
+            raise
+        self._pk_stream = stream
+        self._pk_stream_path = path
+        return stream
+
     def flush_messages(self) -> None:
         with self._lock:
             if self._msg_stream is not None and not self._msg_stream.closed:
@@ -420,12 +463,19 @@ class CompanionArchiveWriter:
                 except OSError:
                     self._close_like_stream_locked()
                     raise
+            if self._pk_stream is not None and not self._pk_stream.closed:
+                try:
+                    self._pk_stream.flush()
+                except OSError:
+                    self._close_pk_stream_locked()
+                    raise
             self._raw.flush()
 
     def close(self) -> None:
         with self._lock:
             self._close_message_stream_locked()
             self._close_like_stream_locked()
+            self._close_pk_stream_locked()
             self._raw.close()
 
     def record_raw_ws(self, kind: int, payload: bytes, received_at: float) -> bool:
@@ -447,8 +497,46 @@ class CompanionArchiveWriter:
             self.revision += 1
         return written
 
+    def record_raw_pk_http(
+        self,
+        *,
+        source: str,
+        battle_id: str | None,
+        channel_id: str | None,
+        target_anchor_id: str | None,
+        observed_at: float,
+        raw_body: bytes,
+    ) -> bool:
+        """按全局原始报文开关记录无凭据 PK HTTP 原始 JSON 响应。"""
+        if not raw_body or not self._raw_enabled():
+            return False
+        directory = self._dir
+        if directory is None:
+            with self._lock:
+                directory = self._dir
+                if directory is None:
+                    try:
+                        directory = self._ensure_directory()
+                    except Exception:
+                        return False
+        written = self._raw.write_pk_http(
+            directory,
+            source=source,
+            battle_id=battle_id,
+            channel_id=channel_id,
+            target_anchor_id=target_anchor_id,
+            observed_at=observed_at,
+            observed_at_bj=format_bj_iso(observed_at),
+            raw_body=raw_body,
+        )
+        if written:
+            with self._lock:
+                self._has_written_data = True
+                self.revision += 1
+        return written
+
     def __del__(self) -> None:
-        for attr in ("_msg_stream", "_like_stream"):
+        for attr in ("_msg_stream", "_like_stream", "_pk_stream"):
             try:
                 stream = getattr(self, attr, None)
                 if stream is not None and not stream.closed:
@@ -516,16 +604,49 @@ class CompanionArchiveWriter:
         with self._lock:
             return self._append_like_visitors_locked(self._dir, records)
 
+    def _append_pk_events_locked(self, directory: Path | None, records: list[dict[str, Any]]) -> int:
+        if not records:
+            return 0
+        lines = "".join(
+            json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n"
+            for rec in records
+        ).encode("utf-8")
+        if directory is None:
+            directory = self._dir
+        if directory is None:
+            directory = self._ensure_directory()
+        try:
+            stream = self._ensure_pk_stream_locked(directory)
+            stream.write(lines)
+            stream.flush()
+        except OSError:
+            self._close_pk_stream_locked()
+            raise
+        self.pk_event_count += len(records)
+        self.revision += 1
+        self._has_written_data = True
+        return len(records)
+
+    def append_pk_events(self, records: list[dict[str, Any]]) -> int:
+        """追加单场全量 PK 结构化观察至独立 pk_events.jsonl。"""
+        if not records:
+            return 0
+        with self._lock:
+            return self._append_pk_events_locked(self._dir, records)
+
     def append_messages(
         self,
         records: list[dict[str, Any]],
         *,
         timing: FrameTiming | None = None,
         like_visitors: list[dict[str, Any]] | None = None,
+        pk_events: list[dict[str, Any]] | None = None,
     ) -> int:
         if not records:
             if like_visitors:
                 self.append_like_visitors(like_visitors)
+            if pk_events:
+                self.append_pk_events(pk_events)
             return 0
         timing = timing or FrameTiming()
         encoding = time.perf_counter()
@@ -564,6 +685,8 @@ class CompanionArchiveWriter:
             self._has_written_data = True
             if like_visitors:
                 self._append_like_visitors_locked(directory, like_visitors)
+            if pk_events:
+                self._append_pk_events_locked(directory, pk_events)
             return len(records)
 
     def flush_ranks(self, *, current=lambda: True) -> None:
@@ -711,6 +834,7 @@ class CompanionArchiveWriter:
         with self._lock:
             self._close_message_stream_locked()
             self._close_like_stream_locked()
+            self._close_pk_stream_locked()
             self._raw.reset_for_new_run()
             self.owner = owner
             self.session_key = session_key
@@ -759,6 +883,7 @@ class CompanionArchiveWriter:
                 "state": self.state,
                 "message_count": self.message_count,
                 "like_visitor_count": self.like_visitor_count,
+                "pk_event_count": self.pk_event_count,
                 "thousand_checks": self.thousand_checks,
                 "thousand_changes": self.thousand_changes,
                 "thousand_updated_at": self.thousand_updated_at,

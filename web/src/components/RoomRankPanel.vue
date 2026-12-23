@@ -2,8 +2,10 @@
 import { computed, ref } from 'vue'
 import type { CompanionItems } from '../api/companion'
 import type {
+  PkContributorUser,
   RankEntry,
   RankSource,
+  RoomPkResponse,
   RoomRanksResponse,
   RoomVisitorsResponse,
   TopGifter,
@@ -22,8 +24,9 @@ import {
   rankPrivacyBadge,
   stableHistoryKey,
 } from '../rooms/formatting'
+import RoomPkPanel from './RoomPkPanel.vue'
 
-export type RankPanelTab = RankSource | 'gifters' | 'visitors'
+export type RankPanelTab = RankSource | 'gifters' | 'visitors' | 'pk'
 
 const props = withDefaults(
   defineProps<{
@@ -39,10 +42,20 @@ const props = withDefaults(
     visitorSort?: VisitorSortMode
     visitorActiveOnly?: boolean
     effectiveItems?: CompanionItems | null
+    pkData?: RoomPkResponse | null
+    pkLoading?: boolean
+    pkBattleCount?: number
+    selectedPkBattleId?: string | null
+    selectedPkAnchorId?: string | null
+    isLocal?: boolean
+    pkFetchingAnchorId?: string | null
   }>(),
   {
     visitorSort: 'weight',
     visitorActiveOnly: false,
+    pkBattleCount: 0,
+    isLocal: false,
+    pkFetchingAnchorId: null,
   },
 )
 
@@ -54,6 +67,17 @@ const emit = defineEmits<{
   'select-seq': [seq: number | null]
   'select-user': [payload: { userKey: string; label: string; user?: Visitor }]
   'lookup-history': [payload: { userKey: string; label: string }]
+  'select-pk-battle': [battleId: string]
+  'select-pk-anchor': [anchorId: string]
+  'fetch-pk-ranklist': [payload: { battleId: string; anchorId: string; secAnchorId?: string | null; channelId?: string | null }]
+  'select-pk-contributor': [payload: {
+    user: PkContributorUser
+    anchorId: string
+    anchorNickname: string | null
+    isHost: boolean
+    battleId: string
+    modeLabel: string
+  }]
 }>()
 
 const onlineFilter = ref<'all' | 'online' | 'offline'>('all')
@@ -169,10 +193,29 @@ function lookupHistory(row: Partial<Visitor>) {
         <button type="button" class="seg-pill" :class="{ active: tab === 'visitors' }" @click="$emit('update:tab', 'visitors')">
           房间游客
         </button>
+        <button type="button" class="seg-pill" :class="{ active: tab === 'pk' }" @click="$emit('update:tab', 'pk')">
+          PK 战局<span v-if="pkBattleCount" class="pill-count">{{ pkBattleCount }}</span>
+        </button>
       </div>
     </div>
 
-    <template v-if="tab === 'visitors'">
+    <RoomPkPanel
+      v-if="tab === 'pk'"
+      :data="pkData ?? null"
+      :loading="Boolean(pkLoading)"
+      :selected-battle-id="selectedPkBattleId ?? null"
+      :selected-anchor-id="selectedPkAnchorId ?? null"
+      :is-local="isLocal"
+      :fetching-anchor-id="pkFetchingAnchorId ?? null"
+      :disabled="effectiveItems?.pk === false"
+      @select-battle="$emit('select-pk-battle', $event)"
+      @select-anchor="$emit('select-pk-anchor', $event)"
+      @fetch-ranklist="$emit('fetch-pk-ranklist', $event)"
+      @select-contributor="$emit('select-pk-contributor', $event)"
+      @lookup-history="$emit('lookup-history', $event)"
+    />
+
+    <template v-else-if="tab === 'visitors'">
       <div class="wb-pane-subbar">
         <div class="visitor-meta-line muted">
           <span v-if="visitors?.available">

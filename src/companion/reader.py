@@ -32,11 +32,13 @@ from .archive_writer import (
     LIKE_VISITORS_FILE,
     MESSAGES_FILE,
     META_FILE,
+    PK_EVENTS_FILE,
     THOUSAND_HISTORY_FILE,
     THOUSAND_LATEST_FILE,
 )
 
 from .message_log import ALL_EVENT_TYPES, TYPE_CODE, count_messages, message_key, parse_line
+from .pk_projection import build_battles_from_records, compact_battle_brief, summarize_pk_for_room
 from .visitor_index import (
     connect_year,
     ensure_session_indexed,
@@ -236,8 +238,10 @@ def _matches_query(rec: dict[str, Any], needle: str) -> bool:
             if sender.get(k):
                 parts.append(str(sender[k]))
     detail = rec.get("detail")
-    if isinstance(detail, dict) and detail.get("gift_name"):
-        parts.append(str(detail["gift_name"]))
+    if isinstance(detail, dict):
+        for dk in ("gift_name", "mode_label", "battle_id"):
+            if detail.get(dk):
+                parts.append(str(detail[dk]))
     return needle in " ".join(parts).lower()
 
 
@@ -591,6 +595,9 @@ class _ParsedRoomCache:
         self.profile_sizes = {}
         self.enriched = {}
         self.profile_bytes = self.visitor_bytes = self.projecting = 0
+        self.pk_stamp = None
+        self.pk_records: list[dict[str, Any]] = []
+        self.pk_bytes = 0
         self._reset(directory, None)
 
     def _reset(self, directory, path):
@@ -619,6 +626,9 @@ class _ParsedRoomCache:
         self.activity_bytes = 0
         self.sorted_visitors_cache = None
         self.sorted_visitors_bytes = 0
+        self.pk_stamp = None
+        self.pk_records = []
+        self.pk_bytes = 0
         self.allowance = 0
 
     @property
@@ -632,7 +642,7 @@ class _ParsedRoomCache:
                 + len(self.blocks) * 768 + sum(map(len, self.trend.values())) * 640
                 + sum(self.rank_bytes.values()) + sum(v[2] for v in self.enriched.values())
                 + self.profile_bytes + self.visitor_bytes + self.activity_bytes + self.sorted_visitors_bytes
-                + self.projecting + 8192
+                + self.pk_bytes + self.projecting + 8192
                 + sum(len(rows) * 384 for rows, _ in self.cached_trend.values()))
 
     def trim_idle(self):
@@ -643,6 +653,9 @@ class _ParsedRoomCache:
         self.activity_privacy_by_key.clear()
         self.sorted_visitors_cache = None
         self.activity_bytes = self.sorted_visitors_bytes = 0
+        self.pk_stamp = None
+        self.pk_records = []
+        self.pk_bytes = 0
         self.page_bytes = self.visitor_bytes = self.profile_bytes = self.activity_bytes = self.sorted_visitors_bytes = 0
         self.cached_trend.clear()
         self.profiles.clear()
@@ -2419,6 +2432,49 @@ class CompanionRoomReader:
                                 break
                 except OSError:
                     pass
+            # 仍未命中时检索本场 PK 事件（支持点击外房 PK 贡献者直接弹出轻量信息卡，不带外房粉丝牌）
+            if profile is None:
+                host_uid = str((meta or {}).get("anchor_uid") or "").strip()
+                pk_records = self._load_pk_records(entry, directory)
+                for rec in reversed(pk_records):
+                    pk = rec.get("pk") if isinstance(rec, dict) else None
+                    if not isinstance(pk, dict):
+                        continue
+                    for grp in pk.get("contributors") or ():
+                        if not isinstance(grp, dict):
+                            continue
+                        is_external = bool(host_uid and str(grp.get("anchor_id") or "").strip() != host_uid)
+                        for u in grp.get("users") or ():
+                            if not isinstance(u, dict) or u.get("is_anonymous"):
+                                continue
+                            if ukey in self._identity_keys(u):
+                                raw_disp = u.get("nickname")
+                                safe_nick = valid_name({
+                                    "display_name": raw_disp,
+                                    "nickname": raw_disp,
+                                    "uid": u.get("uid"),
+                                    "sec_uid": u.get("sec_uid"),
+                                    "hidden": u.get("hidden"),
+                                    "mystery_man": u.get("mystery_man"),
+                                    "is_anonymous": u.get("is_anonymous"),
+                                })
+                                profile = {
+                                    "uid": u.get("uid"),
+                                    "sec_uid": u.get("sec_uid"),
+                                    "webcast_uid": u.get("webcast_uid"),
+                                    "display_name": raw_disp,
+                                    "nickname": safe_nick,
+                                    "hidden": u.get("hidden"),
+                                    "mystery_man": u.get("mystery_man"),
+                                    "is_anonymous": u.get("is_anonymous"),
+                                    "pay_grade_level": u.get("pay_grade_level"),
+                                    "fans_club_level": None if is_external else u.get("fans_club_level"),
+                                }
+                                break
+                        if profile is not None:
+                            break
+                    if profile is not None:
+                        break
             if profile is None:
                 profile = {
                     "uid": probe.get("uid"),
@@ -2770,6 +2826,132 @@ class CompanionRoomReader:
             "generated_at": now,
         }
 
+    def _lookup_host_anchor_uid(self, target_id: str, room_id: str) -> str | None:
+        store = self._require_store()
+        with store.read_snapshot() as db:
+            row = db.execute(
+                """SELECT COALESCE(
+                       (SELECT anchor_uid FROM companion_sessions WHERE target_id=? AND room_id=? AND anchor_uid IS NOT NULL ORDER BY updated_at DESC LIMIT 1),
+                       (SELECT anchor_uid FROM targets WHERE id=?)
+                   ) AS anchor_uid""",
+                (target_id, room_id, target_id),
+            ).fetchone()
+            return str(row["anchor_uid"]) if (row and row["anchor_uid"]) else None
+
+    def _load_pk_records(self, entry: _ParsedRoomCache, directory: Path) -> list[dict[str, Any]]:
+        """按文件戳缓存单场 pk_events.jsonl 记录（受读层总预算约束，空载 trim_idle 时释放）。"""
+        path = directory / PK_EVENTS_FILE
+        try:
+            st = path.stat()
+        except OSError:
+            entry.pk_stamp = None
+            entry.pk_records = []
+            entry.pk_bytes = 0
+            return []
+        file_stamp = (st.st_ino, st.st_size, st.st_mtime_ns)
+        if entry.pk_stamp == file_stamp:
+            return entry.pk_records
+        records: list[dict[str, Any]] = []
+        charged = entry.pk_bytes
+        bytes_read = 0
+        if st.st_size > 0:
+            try:
+                with path.open("rb") as stream:
+                    while True:
+                        raw_line = stream.readline(MAX_LINE + 1)
+                        if not raw_line:
+                            break
+                        if len(raw_line) > MAX_LINE or not raw_line.endswith(b"\n"):
+                            break
+                        bytes_read += len(raw_line)
+                        try:
+                            obj = json.loads(raw_line)
+                        except ValueError:
+                            continue
+                        if isinstance(obj, dict) and isinstance(obj.get("pk"), dict):
+                            records.append(obj)
+                            est_now = max(bytes_read * 2, len(records) * 512)
+                            if est_now - charged >= 65536:
+                                entry._charge(est_now - charged)
+                                charged = est_now
+            except OSError:
+                return entry.pk_records
+        est = max(st.st_size * 2, len(records) * 512)
+        if est > charged:
+            entry._charge(est - charged)
+            charged = est
+        entry.pk_bytes = charged
+        entry.pk_records = records
+        entry.pk_stamp = file_stamp
+        return records
+
+    @_read_batch
+    def get_pk(self, target_id: str, room_id: str, *, battle_id: str | None = None) -> dict[str, Any]:
+        """读取单场全部 PK 战局摘要与所选战局详情（含 2～9+ 主播榜与分值跳变录像定位）。"""
+        now = self.clock()
+        ident, segments, origin_volumes, parsed = self._load_room_with_retry(target_id, room_id)
+        meta = ident.archive_meta or {}
+        host_anchor_id = meta.get("anchor_uid") or self._lookup_host_anchor_uid(target_id, room_id)
+        if parsed is None or ident.directory is None:
+            if battle_id:
+                raise ControlError("pk_battle_not_found", "找不到指定的 PK 战局", 404)
+            return {
+                "battle_count": 0,
+                "battles": [],
+                "selected_battle": None,
+                "host_anchor_id": host_anchor_id,
+                "can_manual_fetch": bool(ident.is_live),
+                "generated_at": now,
+            }
+        with parsed.lock:
+            pk_records = self._load_pk_records(parsed, ident.directory)
+            battles = build_battles_from_records(
+                pk_records,
+                host_anchor_id=host_anchor_id,
+                segments=segments,
+                origin_volumes=origin_volumes,
+            )
+            briefs = [compact_battle_brief(b, index=i + 1) for i, b in enumerate(battles)]
+            selected: dict[str, Any] | None = None
+            if battle_id:
+                selected = next((b for b in battles if b["battle_id"] == battle_id), None)
+                if selected is None:
+                    raise ControlError("pk_battle_not_found", "找不到指定的 PK 战局", 404)
+            elif battles:
+                selected = battles[-1]
+            if selected is not None and host_anchor_id and meta.get("visitor_generation"):
+                host_key = str(host_anchor_id)
+                host_grp = (selected.get("contributors_by_anchor") or {}).get(host_key)
+                if isinstance(host_grp, dict) and host_grp.get("users"):
+                    non_anon = [u for u in host_grp["users"] if isinstance(u, dict) and not u.get("is_anonymous")]
+                    if non_anon:
+                        with self._lookup(parsed, meta) as find:
+                            find.prefetch(non_anon)
+                            enriched_users = []
+                            for u in host_grp["users"]:
+                                if not isinstance(u, dict) or u.get("is_anonymous"):
+                                    enriched_users.append(u)
+                                    continue
+                                prof = find(u)
+                                merged = public_user(u, prof) or dict(u)
+                                merged["user_key"] = self._safe_key(u.get("user_key"), u, prof)
+                                enriched_users.append(merged)
+                            selected = {
+                                **selected,
+                                "contributors_by_anchor": {
+                                    **selected["contributors_by_anchor"],
+                                    host_key: {**host_grp, "users": enriched_users},
+                                },
+                            }
+            return {
+                "battle_count": len(battles),
+                "battles": briefs,
+                "selected_battle": selected,
+                "host_anchor_id": host_anchor_id,
+                "can_manual_fetch": bool(ident.is_live),
+                "generated_at": now,
+            }
+
     @_read_batch
     def get_summary(self, target_id: str, room_id: str, *, bucket_sec: int = 60) -> dict[str, Any]:
         now = self.clock()
@@ -2825,6 +3007,15 @@ class CompanionRoomReader:
                 first_msg_ts = parsed.first_msg_ts
                 last_msg_ts = parsed.last_msg_ts
                 partial_skipped = parsed.has_partial_line_skipped
+                try:
+                    pk_records = self._load_pk_records(parsed, ident.directory) if ident.directory else []
+                    pk_battles = build_battles_from_records(
+                        pk_records,
+                        host_anchor_id=(meta or {}).get("anchor_uid"),
+                    ) if pk_records else []
+                    pk_summary = summarize_pk_for_room(pk_battles, is_live=ident.is_live)
+                except _Full:
+                    pk_summary = {"battle_count": 0, "active_battle": None}
         else:
             type_counts = {k: 0 for k in ALL_EVENT_TYPES}
             std_diamonds = light_diamonds = std_groups = light_cnt = gift_senders = unique_members = 0
@@ -2835,6 +3026,7 @@ class CompanionRoomReader:
             highlights = []
             first_msg_ts = last_msg_ts = None
             partial_skipped = False
+            pk_summary = {"battle_count": 0, "active_battle": None}
 
         started_at = ident.started_at if ident.started_at is not None else first_msg_ts
         ended_at = ident.ended_at
@@ -2897,6 +3089,7 @@ class CompanionRoomReader:
                 "effective_messages": effective_msgs,
             },
             "type_counts": type_counts,
+            "pk_summary": pk_summary,
             "bucket_sec": bucket_sec,
             "buckets": buckets,
             "highlights": highlights,

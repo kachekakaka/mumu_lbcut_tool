@@ -235,8 +235,12 @@ _Avoid_: 外部运维面板, 前端直连数据库
 ### 场次互动与榜单伴随采集
 
 **Session Companion Capture (场次伴随采集)**:
-按主播独立总开关启用、并支持全局默认与单主播覆盖按项开关的旁路网页数据采集，绑定直播场次跨单次任务重试运行，涵盖公屏互动（弹幕、进场、礼物／千钻里程碑、关注/分享、粉丝团）、千钻排行、34 榜单、30 在线榜（纯游客、不取分值）及仅写入观众归档的点赞游客提取（不写入公屏消息流）；按接口能力自动分流纯游客通道与登录通道（34 榜与 30 榜始终走纯游客），异常或凭据失效只记告警与缺口，绝不中断视频录制或阻断自动投稿。[伴随按项开关与游客登录分流决定](docs/adr/0033-companion-selective-collection-and-guest-auth-routing.md)
+按主播独立总开关启用、并支持全局默认与单主播覆盖按项开关的旁路网页数据采集，绑定直播场次跨单次任务重试运行，涵盖公屏互动（弹幕、进场、礼物／千钻里程碑、关注/分享、粉丝团）、`PK Battle Capture (PK 战局伴随采集)`、千钻排行、34 榜单、30 在线榜（纯游客、不取分值）及仅写入观众归档的点赞游客提取（不写入公屏消息流）；按接口能力自动分流纯游客通道与登录通道（34 榜、30 榜始终纯游客，PK 归游客可用并在有登录凭据时自动补终局百人榜），异常或凭据失效只记告警与缺口，绝不中断视频录制或阻断自动投稿。[伴随按项开关与游客登录分流决定](docs/adr/0033-companion-selective-collection-and-guest-auth-routing.md) / [多人 PK 与外房观众索引决定](docs/adr/0037-multi-anchor-pk-companion-capture-and-external-visitor-index.md)
 _Avoid_: 录制主链路, 单次任务绑定, 把点赞写入公屏消息流, 重型复盘系统, 跨场人物画像库
+
+**PK Battle Capture (PK 战局伴随采集)**:
+伴随采集的独立按项开关能力（归游客可用项，默认开），支持 2～9+ 位主播个人混战与双阵营团战及平台原文玩法识别（巅峰赛／比拼／投票／团战／PK）：公屏 `messages.jsonl` 仅记每局开打／结束进惩罚／惩罚结束里程碑，完整比分跳变与助力榜独立落盘 `pk_events.jsonl`；平时零 HTTP 轮询，仅中途进房用纯游客通道单次补查 `/webcast/linkmic/list/`、PK 结束在持有有效登录凭据时自动留存本房 `/webcast/linkmic/battle/ranklist_armies/` 终局百人榜（遇临时失败短间隔补试 1 次、顺带吸收 `anchor_users_map`）并支持在播期录制机本机手动按需查榜，无凭据或补试仍败平滑降级留 WS 前 20 名且不告警、不阻断录制或网盘交付。[多人 PK 与外房观众索引决定](docs/adr/0037-multi-anchor-pk-companion-capture-and-external-visitor-index.md)
+_Avoid_: 周期轮询 PK 接口, 9 人局循环连查 9 次登录接口, 把高频比分与百人榜写入公屏消息流, 局域网触发本机登录查榜, 游客直连 WS 替代登录录播, 因终榜失败阻断或告警网盘备份
 
 **Guest Fallback Capture (纯游客降级采集 / `collecting_guest`)**:
 本场伴随配置启用了需登录项（礼物／千钻里程碑或千钻排行），但本机缺少有效网页采集凭据或凭据失效时自动切入的保底采集状态：暂停需登录项并改用纯游客通道续采其余互动、点赞游客、34 榜与 30 在线榜，保留凭据告警与 `credential_degraded` 缺口，凭据恢复后自动回升；与主动关闭全部需登录项后正常处于 `collecting`（「纯游客模式」、零凭据告警）相区分。[伴随按项开关与游客登录分流决定](docs/adr/0033-companion-selective-collection-and-guest-auth-routing.md)
@@ -247,7 +251,7 @@ _Avoid_: 主动纯游客模式, 凭据失效全停伴随, 游客通道静默借�
 _Avoid_: 无脑定时覆盖, 按分值或名次微调刷屏, 落盘保留同场号未整合双行, 改写平台原始名次序号, 全量在线名单, 礼物消息累加代替榜单
 
 **Companion Raw Archive (伴随原始报文归档)**:
-按全局伴随设置开关（默认开启）随场次存放在 `<场次目录>/伴随数据/raw/` 下的无凭据原始下行报文归档，涵盖流式分块 `gzip` 压缩的 WebSocket 原始二进制帧（含初始化响应、点赞与未解析消息）及上榜人员集合变动时的榜单原始 HTTP JSON；按续播段次编号只读落盘、封口后永不追加，绝不落盘 Cookie、请求头或签名 URL，写入失败仅记告警不阻断录播或业务伴随，并支持通过百度网盘独立子选项（默认勾选）直接引用原件上传。[第 4 批伴随演进决定](docs/adr/0032-companion-raw-archive-annual-visitor-index-and-direct-baidu-delivery.md)
+按全局伴随设置开关（默认开启）随场次存放在 `<场次目录>/伴随数据/raw/` 下的无凭据原始下行报文归档，涵盖流式分块 `gzip` 压缩的 WebSocket 原始二进制帧（含初始化响应、点赞与未解析消息）、上榜人员集合变动时的榜单原始 HTTP JSON 及 PK 双通道 HTTP 原始响应（`pk_http_NNN.jsonl.gz`）；按续播段次编号只读落盘、封口后永不追加，绝不落盘 Cookie、请求头或签名 URL，写入失败仅记告警不阻断录播或业务伴随，并支持通过百度网盘独立子选项（默认勾选）直接引用原件上传。[第 4 批伴随演进决定](docs/adr/0032-companion-raw-archive-annual-visitor-index-and-direct-baidu-delivery.md) / [多人 PK 与外房观众索引决定](docs/adr/0037-multi-anchor-pk-companion-capture-and-external-visitor-index.md)
 _Avoid_: 保存本机 Cookie 或请求头, 覆盖或向已封口旧段追加, 写入失败阻断录制
 
 **Web Collector Credential (网页采集凭据)**:
@@ -267,8 +271,8 @@ _Avoid_: 等待期满, 开始核对, 上传平台已受理
 _Avoid_: 重型跨场营收统计库, 主播历史总榜, 平台精确营收报表, 单次任务视图
 
 **Annual Visitor Index (自然年观众索引库)**:
-按场次开始时间对应的自然年分卷维护在工作数据目录（`visitor_index/visitors_YYYY.sqlite3`）下的可重建轻量检索索引，在场次封口导出 `visitors.jsonl` 时一次性批量写入，保存按有效 `uid`/`sec_uid` 归并的人物花名册（最新昵称、曾用名、已知财富等级）与场次打卡记录（场次、主播、时间、当场展示名与等级）；用于跨场搜人及替代单场临时 `.read.sqlite3` 加速资料补齐，各场次目录内的 `visitors.jsonl` 仍为唯一权威原档，既无有效 `uid` 也无有效 `sec_uid` 的纯神秘人不强行跨场合并。[第 4 批伴随演进决定](docs/adr/0032-companion-raw-archive-annual-visitor-index-and-direct-baidu-delivery.md)
-_Avoid_: 跨场营收统计库, 取代 `visitors.jsonl` 的主存, 录像根目录内年库, 按单场号跨场拼神秘人, 直播中高频抢写年库
+按场次开始时间对应的自然年分卷维护在工作数据目录（`visitor_index/visitors_YYYY.sqlite3`）下的可重建轻量检索索引，在场次封口导出 `visitors.jsonl` 时一次性批量写入，保存按有效 `uid`/`sec_uid` 归并的人物花名册（最新昵称、曾用名、已知财富等级）、本监控主播场次打卡记录（`session_appearance`，含本房主播侧非匿名 PK 贡献者）及独立分表的外房 PK 出场记录（`pk_external_appearance`，记录对面主播侧非匿名 PK 贡献者、对面主播与分值／排位，与本房场次计数彻底分开，不混入单场游客列表且不把对面粉丝团混作本主播粉丝团）；跨场搜人默认仅检索来过本方监控主播的观众并支持一键切换包含纯外房 PK 观众，各场次目录内的 `visitors.jsonl` 与 `pk_events.jsonl` 仍为权威原档，既无有效 `uid` 也无有效 `sec_uid` 的纯神秘人及 `uid=111111` 匿名位绝不跨场合并。[第 4 批伴随演进决定](docs/adr/0032-companion-raw-archive-annual-visitor-index-and-direct-baidu-delivery.md) / [多人 PK 与外房观众索引决定](docs/adr/0037-multi-anchor-pk-companion-capture-and-external-visitor-index.md)
+_Avoid_: 跨场营收统计库, 取代 `visitors.jsonl` 的主存, 录像根目录内年库, 按单场号或 111111 跨场拼匿名人, 直播中高频抢写年库, 把外房 PK 观众混进本场游客统计
 
 **Platform Anonymous Alias (平台匿名马甲)**:
 带有平台显式神秘人／匿名标记（`mystery_man = 2` 或 `is_anonymous = true`）、脱敏掩码（如 `***`）或任意前缀占位隐身形态（不限 `dou+数字`、`王者...` 等前缀，统一以占位账号 `id/sec_uid = 111111/0/-1` 或平台隐身头像 `webcast/private/` 物理信号判定；普通实名观众仅隐藏荣耀等级图标不误判为占位隐身）的现场昵称；仅作当条记录的现场展示名（`display_name`），严禁写入本场游客档案与自然年观众索引库的真实昵称（`nickname`）主槽位。携带有效 `uid`/`sec_uid` 时照常关联账号并在页面双显已知真名；占位隐身在业务与前台醒目标示上与神秘人同类，房间整体匿名导致的 `is_anonymous = true` 仅隔离不覆写真名、不在前台逐人高亮强调。[榜单整合与匿名马甲隔离决定](docs/adr/0035-rank-webcast-uid-consolidation-and-mystery-alias-isolation.md)

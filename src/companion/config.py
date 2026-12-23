@@ -22,6 +22,7 @@ ITEM_KEYS: tuple[str, ...] = (
     "gift",
     "social",
     "fansclub",
+    "pk",
     "rank_thousand",
     "rank_34",
     "rank_30",
@@ -34,6 +35,7 @@ _MESSAGE_TYPE_MAP: dict[str, tuple[str, ...]] = {
     "gift": ("gift", "light_gift", "thousand_milestone"),
     "social": ("social",),
     "fansclub": ("fansclub",),
+    "pk": ("pk",),
 }
 
 _CONFIG_LOCK = threading.RLock()
@@ -61,13 +63,14 @@ def _stat_stamp(path: Path) -> tuple[tuple[int, int, int] | None, bool]:
 
 @dataclass(frozen=True)
 class CompanionItems:
-    """伴随采集 9 项开关：全局默认全开，禁止全部关闭。"""
+    """伴随采集 10 项开关：全局默认全开，禁止全部关闭。"""
 
     chat: bool = True
     member: bool = True
     gift: bool = True
     social: bool = True
     fansclub: bool = True
+    pk: bool = True
     rank_thousand: bool = True
     rank_34: bool = True
     rank_30: bool = True
@@ -114,10 +117,10 @@ class CompanionItems:
         return any(bool(getattr(self, key)) for key in ITEM_KEYS)
 
     def needs_ws(self) -> bool:
-        return any((self.chat, self.member, self.gift, self.social, self.fansclub, self.like_visitors))
+        return any((self.chat, self.member, self.gift, self.social, self.fansclub, self.pk, self.like_visitors))
 
     def needs_guest_ws_if_degraded(self) -> bool:
-        return any((self.chat, self.member, self.social, self.fansclub, self.like_visitors))
+        return any((self.chat, self.member, self.social, self.fansclub, self.pk, self.like_visitors))
 
     def needs_auth_ws(self) -> bool:
         return bool(self.gift)
@@ -126,7 +129,7 @@ class CompanionItems:
         return bool(self.gift or self.rank_thousand)
 
     def any_guest_capable(self) -> bool:
-        return any((self.chat, self.member, self.social, self.fansclub, self.like_visitors, self.rank_34, self.rank_30))
+        return any((self.chat, self.member, self.social, self.fansclub, self.pk, self.like_visitors, self.rank_34, self.rank_30))
 
     def enabled_message_types(self) -> frozenset[str]:
         result: set[str] = set()
@@ -146,8 +149,8 @@ class CompanionItems:
 
 
 DEFAULT_ITEMS = CompanionItems()
-# 历史旧场次未记录 effective_items 时回退为 T104/T107 之前的原 7 项（不含 30 在线榜与点赞游客）。
-LEGACY_ITEMS = CompanionItems(rank_30=False, like_visitors=False)
+# 历史旧场次未记录 effective_items 时回退为早期原 7 项（不含 30 在线榜、点赞游客与 PK）。
+LEGACY_ITEMS = CompanionItems(rank_30=False, like_visitors=False, pk=False)
 
 
 @dataclass(frozen=True)

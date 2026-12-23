@@ -4,9 +4,11 @@ import {
   roomsApi,
   type CrossSessionVisitor,
   type VisitorAppearance,
+  type VisitorScope,
 } from '../api/rooms'
 import { fmtTime } from '../format'
 import { errorText } from '../poller'
+import { fmtNumber } from '../rooms/formatting'
 
 export interface TargetOption {
   id: string
@@ -24,11 +26,14 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   jump: [payload: { targetId: string; roomId: string; userKey: string; label: string }]
+  'jump-pk': [payload: { targetId: string; roomId: string; battleId: string; peerAnchorId: string | null }]
 }>()
 
 const queryText = ref('')
 const filterTargetId = ref<string | undefined>(undefined)
 const filterYear = ref<number | undefined>(undefined)
+const searchScope = ref<VisitorScope>('room')
+const appearanceScope = ref<VisitorScope>('all')
 const availableYears = ref<number[]>([])
 
 const searchLoading = ref(false)
@@ -79,6 +84,7 @@ async function runSearch() {
       q,
       target_id: filterTargetId.value || undefined,
       year: typeof filterYear.value === 'number' ? filterYear.value : undefined,
+      scope: searchScope.value,
       limit: 50,
       offset: 0,
     })
@@ -107,6 +113,7 @@ async function loadAppearances(userKey: string, label = '') {
       user_key: userKey,
       target_id: filterTargetId.value || undefined,
       year: typeof filterYear.value === 'number' ? filterYear.value : undefined,
+      scope: appearanceScope.value,
       limit: 100,
       offset: 0,
     })
@@ -139,6 +146,16 @@ function backToSearch() {
 }
 
 function jumpToAppearance(item: VisitorAppearance) {
+  if (item.appearance_kind === 'pk_external' && item.battle_id) {
+    model.value = false
+    emit('jump-pk', {
+      targetId: item.target_id,
+      roomId: item.room_id,
+      battleId: item.battle_id,
+      peerAnchorId: item.peer_anchor_id ?? null,
+    })
+    return
+  }
   const key = item.user_key || activeUserKey.value
   if (!key) return
   const label = item.nickname || item.display_name || visitorTitle(activeProfile.value, activeUserLabel.value)
@@ -158,6 +175,7 @@ watch(
     if (props.initialUser?.userKey) {
       filterTargetId.value = undefined
       filterYear.value = undefined
+      appearanceScope.value = 'all'
       void loadAppearances(props.initialUser.userKey, props.initialUser.label)
     } else {
       backToSearch()
@@ -166,7 +184,7 @@ watch(
   { immediate: true },
 )
 
-watch([filterTargetId, filterYear], () => {
+watch([filterTargetId, filterYear, searchScope, appearanceScope], () => {
   if (!model.value) return
   if (activeUserKey.value) {
     void loadAppearances(activeUserKey.value, activeUserLabel.value)
@@ -210,13 +228,66 @@ watch([filterTargetId, filterYear], () => {
             <el-option v-for="y in availableYears" :key="y" :value="y" :label="`${y} 年`" />
           </el-select>
         </div>
+
+        <div v-if="!inAppearanceView" class="vs-scope-pills">
+          <button
+            type="button"
+            class="mini-pill"
+            :class="{ active: searchScope === 'room' }"
+            @click="searchScope = 'room'"
+          >
+            仅本房观众（默认）
+          </button>
+          <button
+            type="button"
+            class="mini-pill"
+            :class="{ active: searchScope === 'all' }"
+            @click="searchScope = 'all'"
+          >
+            全部（含纯外房）
+          </button>
+          <button
+            type="button"
+            class="mini-pill"
+            :class="{ active: searchScope === 'pk_external' }"
+            @click="searchScope = 'pk_external'"
+          >
+            仅外房 PK
+          </button>
+        </div>
+        <div v-else class="vs-scope-pills">
+          <button
+            type="button"
+            class="mini-pill"
+            :class="{ active: appearanceScope === 'all' }"
+            @click="appearanceScope = 'all'"
+          >
+            全部记录
+          </button>
+          <button
+            type="button"
+            class="mini-pill"
+            :class="{ active: appearanceScope === 'room' }"
+            @click="appearanceScope = 'room'"
+          >
+            仅本房
+          </button>
+          <button
+            type="button"
+            class="mini-pill"
+            :class="{ active: appearanceScope === 'pk_external' }"
+            @click="appearanceScope = 'pk_external'"
+          >
+            仅外房 PK
+          </button>
+        </div>
       </div>
 
       <!-- 模式 A：单个观众历史出场详情 -->
       <template v-if="inAppearanceView">
         <div class="vs-nav-row">
           <el-button size="small" link type="primary" @click="backToSearch">← 返回跨场搜索</el-button>
-          <span class="muted">共 {{ appearancesTotal }} 场记录</span>
+          <span class="muted">共 {{ appearancesTotal }} 条记录</span>
         </div>
 
         <el-alert v-if="appearancesError" type="error" :title="appearancesError" :closable="false" show-icon />
@@ -224,7 +295,10 @@ watch([filterTargetId, filterYear], () => {
         <div v-if="activeProfile" class="vs-profile-card">
           <div class="vs-card-head">
             <strong>{{ visitorTitle(activeProfile, activeUserLabel) }}</strong>
-            <el-tag size="small" type="primary" effect="light">{{ activeProfile.session_count }} 场</el-tag>
+            <el-tag size="small" type="primary" effect="light">本房 {{ activeProfile.session_count }} 场</el-tag>
+            <el-tag v-if="activeProfile.external_pk_count" size="small" type="danger" effect="light">
+              外房 PK {{ activeProfile.external_pk_count }} 次
+            </el-tag>
             <el-tag v-if="activeProfile.pay_grade_level" size="small" type="warning" effect="light">
               荣耀 {{ activeProfile.pay_grade_level }} 级
             </el-tag>
@@ -253,27 +327,50 @@ watch([filterTargetId, filterYear], () => {
             当前筛选条件下暂无已封口历史出场记录
           </div>
           <button
-            v-for="item in appearances"
-            :key="`${item.target_id}:${item.room_id}`"
+            v-for="(item, idx) in appearances"
+            :key="`${item.appearance_kind ?? 'room'}:${item.target_id}:${item.room_id}:${item.battle_id ?? ''}:${item.peer_anchor_id ?? idx}`"
             type="button"
             class="vs-appearance-row"
+            :class="{ 'is-pk-external': item.appearance_kind === 'pk_external' }"
             @click="jumpToAppearance(item)"
           >
-            <div class="vs-app-top">
-              <span class="vs-anchor">{{ item.anchor_nickname || item.target_id }}</span>
-              <span class="muted">{{ fmtTime(item.started_at) }}</span>
-            </div>
-            <div class="vs-app-mid">
-              <span>当场名：{{ item.display_name || item.nickname || '—' }}</span>
-              <span v-if="item.nickname && item.display_name && item.nickname !== item.display_name" class="muted">
-                （{{ item.nickname }}）
-              </span>
-              <span v-if="appearanceLevels(item)" class="muted"> · {{ appearanceLevels(item) }}</span>
-            </div>
-            <div class="vs-app-foot muted">
-              <span>房号 {{ item.room_id }}</span>
-              <span class="vs-jump-hint">进入该场并筛选 TA →</span>
-            </div>
+            <template v-if="item.appearance_kind === 'pk_external'">
+              <div class="vs-app-top">
+                <span class="vs-anchor-wrap">
+                  <el-tag size="small" type="danger" effect="light">外房 PK</el-tag>
+                  <span class="vs-anchor">{{ item.peer_anchor_nickname || item.peer_anchor_id || '对方主播' }}</span>
+                  <span v-if="item.mode_label" class="muted">· {{ item.mode_label }}</span>
+                </span>
+                <span class="muted">{{ fmtTime(item.observed_at ?? item.started_at) }}</span>
+              </div>
+              <div class="vs-app-mid">
+                <span>当场名：{{ item.display_name || item.nickname || '—' }}</span>
+                <span v-if="item.rank_position" class="muted"> · 榜 #{{ item.rank_position }}</span>
+                <span v-if="item.score_value != null" class="muted"> · {{ fmtNumber(item.score_value) }} 分</span>
+                <span v-if="item.pay_grade_level" class="muted"> · 荣耀 {{ item.pay_grade_level }}级</span>
+              </div>
+              <div class="vs-app-foot muted">
+                <span>捕获自 {{ item.anchor_nickname || item.target_id }}（房号 {{ item.room_id }}）</span>
+                <span class="vs-jump-hint">进入看 PK 战局 →</span>
+              </div>
+            </template>
+            <template v-else>
+              <div class="vs-app-top">
+                <span class="vs-anchor">{{ item.anchor_nickname || item.target_id }}</span>
+                <span class="muted">{{ fmtTime(item.started_at) }}</span>
+              </div>
+              <div class="vs-app-mid">
+                <span>当场名：{{ item.display_name || item.nickname || '—' }}</span>
+                <span v-if="item.nickname && item.display_name && item.nickname !== item.display_name" class="muted">
+                  （{{ item.nickname }}）
+                </span>
+                <span v-if="appearanceLevels(item)" class="muted"> · {{ appearanceLevels(item) }}</span>
+              </div>
+              <div class="vs-app-foot muted">
+                <span>房号 {{ item.room_id }}</span>
+                <span class="vs-jump-hint">进入该场并筛选 TA →</span>
+              </div>
+            </template>
           </button>
         </div>
       </template>
@@ -282,7 +379,7 @@ watch([filterTargetId, filterYear], () => {
       <template v-else>
         <el-alert v-if="searchError" type="error" :title="searchError" :closable="false" show-icon />
         <p class="muted vs-tip">
-          仅检索已封口场次中带稳定账号标识（UID / sec_uid）的观众，纯匿名神秘人不跨场合并。
+          仅检索已封口场次中带稳定账号标识（UID / sec_uid）的观众，默认仅搜本房观众；可切换范围查看外房 PK 贡献者。
         </p>
 
         <div class="vs-list" v-loading="searchLoading">
@@ -301,7 +398,12 @@ watch([filterTargetId, filterYear], () => {
           >
             <div class="vs-card-head">
               <strong>{{ visitorTitle(person) }}</strong>
-              <el-tag size="small" type="primary" effect="light">{{ person.session_count }} 场</el-tag>
+              <el-tag v-if="person.session_count > 0 || !person.external_pk_count" size="small" type="primary" effect="light">
+                本房 {{ person.session_count }} 场
+              </el-tag>
+              <el-tag v-if="person.external_pk_count" size="small" type="danger" effect="light">
+                外房 PK {{ person.external_pk_count }} 次
+              </el-tag>
               <el-tag v-if="person.pay_grade_level" size="small" type="warning" effect="light">
                 荣耀 {{ person.pay_grade_level }} 级
               </el-tag>
@@ -346,6 +448,20 @@ watch([filterTargetId, filterYear], () => {
 }
 .vs-select-year {
   width: 112px;
+}
+.vs-scope-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.vs-anchor-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.vs-appearance-row.is-pk-external {
+  border-left: 3px solid #e11d48;
 }
 .vs-tip {
   margin: 0;

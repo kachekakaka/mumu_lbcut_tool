@@ -13,9 +13,11 @@ import threading
 import time
 from typing import Any
 
-from .archive_writer import META_FILE
+from .archive_writer import META_FILE, PK_EVENTS_FILE
 from .parser import _clean_id, _positive
-from .visitors import LEVELS, VISITORS, account, as_profile, remove_book, valid_name
+from .pk_parser import is_anonymous_uid
+from .pk_projection import extract_external_pk_appearances
+from .visitors import VISITORS, account, as_profile, remove_book, valid_name
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +37,8 @@ CREATE TABLE IF NOT EXISTS person (
     pay_grade_level INTEGER,
     first_seen_at REAL NOT NULL,
     last_seen_at REAL NOT NULL,
-    session_count INTEGER NOT NULL DEFAULT 0
+    session_count INTEGER NOT NULL DEFAULT 0,
+    external_pk_count INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX IF NOT EXISTS person_uid ON person(uid) WHERE uid IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS person_sec ON person(sec_uid) WHERE sec_uid IS NOT NULL;
@@ -88,6 +91,30 @@ CREATE INDEX IF NOT EXISTS sa_person_started ON session_appearance(person_id, st
 CREATE INDEX IF NOT EXISTS sa_room_uid ON session_appearance(target_id, room_id, uid) WHERE uid IS NOT NULL;
 CREATE INDEX IF NOT EXISTS sa_room_sec ON session_appearance(target_id, room_id, substr(sec_uid, -12)) WHERE sec_uid IS NOT NULL;
 CREATE INDEX IF NOT EXISTS sa_room_wuid ON session_appearance(target_id, room_id, substr(webcast_uid, -12)) WHERE webcast_uid IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS pk_external_appearance (
+    id INTEGER PRIMARY KEY,
+    source_target_id TEXT NOT NULL,
+    source_room_id TEXT NOT NULL,
+    battle_id TEXT NOT NULL,
+    peer_anchor_id TEXT NOT NULL,
+    peer_anchor_nickname TEXT,
+    peer_room_id TEXT,
+    mode_label TEXT,
+    person_id INTEGER REFERENCES person(id) ON DELETE SET NULL,
+    uid TEXT,
+    sec_uid TEXT,
+    display_name TEXT,
+    nickname TEXT,
+    pay_grade_level INTEGER,
+    score_value INTEGER,
+    rank_position INTEGER,
+    observed_at REAL NOT NULL,
+    started_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pkea_source_room ON pk_external_appearance(source_target_id, source_room_id);
+CREATE INDEX IF NOT EXISTS pkea_person_obs ON pk_external_appearance(person_id, observed_at DESC) WHERE person_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS pkea_peer_anchor ON pk_external_appearance(peer_anchor_id, observed_at DESC);
 """
 
 
@@ -139,6 +166,9 @@ def connect_year(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
             for col in ("rank_hidden", "is_anonymous", "placeholder_privacy"):
                 if col not in existing_cols:
                     db.execute(f"ALTER TABLE session_appearance ADD COLUMN {col} INTEGER")
+            person_cols = {r["name"] for r in db.execute("PRAGMA table_info(person)")}
+            if "external_pk_count" not in person_cols:
+                db.execute("ALTER TABLE person ADD COLUMN external_pk_count INTEGER NOT NULL DEFAULT 0")
     except BaseException:
         db.close()
         raise
@@ -173,29 +203,67 @@ def _appearance_user_key(row: dict[str, Any]) -> str | None:
     return f"nick:{nick}" if nick else None
 
 
+def _has_external_pk_schema(db: sqlite3.Connection) -> bool:
+    """只读打开历史未升级年库时优雅降级，避免缺表/缺列报错。"""
+    return (
+        db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pk_external_appearance'"
+        ).fetchone()
+        is not None
+    )
+
+
+def _int_score(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().lstrip("-").isdigit():
+        return int(value.strip())
+    return None
+
+
 def _recompute_person(db: sqlite3.Connection, person_id: int) -> None:
-    """当人物经历重封口删除或双键合并时，从现存打卡行精确重算汇总与曾用名。"""
-    rows = db.execute(
+    """当人物经历重封口删除、双键合并或含外房 PK 打卡时，从两表精确重算计数、昵称、通用财富等级与曾用名。"""
+    room_rows = db.execute(
         """SELECT target_id, room_id, nickname, display_name, pay_grade_level, started_at
            FROM session_appearance
            WHERE person_id=?
            ORDER BY started_at ASC, id ASC""",
         (person_id,),
     ).fetchall()
-    if not rows:
+    ext_rows = db.execute(
+        """SELECT source_target_id, source_room_id, battle_id, peer_anchor_id,
+                  nickname, display_name, pay_grade_level, observed_at, started_at
+           FROM pk_external_appearance
+           WHERE person_id=?
+           ORDER BY observed_at ASC, id ASC""",
+        (person_id,),
+    ).fetchall()
+    if not room_rows and not ext_rows:
         db.execute("DELETE FROM person WHERE id=?", (person_id,))
         return
-    distinct_sessions = {(r["target_id"], r["room_id"]) for r in rows}
-    first_seen = min(float(r["started_at"]) for r in rows)
-    last_seen = max(float(r["started_at"]) for r in rows)
+    distinct_sessions = {(r["target_id"], r["room_id"]) for r in room_rows}
+    distinct_ext = {
+        (r["source_target_id"], r["source_room_id"], r["battle_id"], r["peer_anchor_id"])
+        for r in ext_rows
+    }
+    timeline: list[tuple[float, int, str | None, str | None, int | None]] = []
+    for idx, r in enumerate(room_rows):
+        timeline.append((float(r["started_at"]), idx, r["nickname"], r["display_name"], r["pay_grade_level"]))
+    base_idx = len(room_rows)
+    for idx, r in enumerate(ext_rows):
+        ts = float(r["observed_at"] or r["started_at"])
+        timeline.append((ts, base_idx + idx, r["nickname"], r["display_name"], r["pay_grade_level"]))
+    timeline.sort(key=lambda item: (item[0], item[1]))
+
+    first_seen = timeline[0][0]
+    last_seen = timeline[-1][0]
     latest_nick: str | None = None
     latest_display: str | None = None
     max_pay: int | None = None
     aliases: dict[str, float] = {}
-    for r in rows:
-        ts = float(r["started_at"])
-        nick = r["nickname"]
-        disp = r["display_name"]
+    for ts, _ord, nick, disp, pay in timeline:
         if nick:
             latest_nick = nick
             prev_ts = aliases.get(nick)
@@ -203,15 +271,23 @@ def _recompute_person(db: sqlite3.Connection, person_id: int) -> None:
                 aliases[nick] = ts
         if disp:
             latest_display = disp
-        pay = r["pay_grade_level"]
         if isinstance(pay, int) and pay > 0:
             max_pay = pay if max_pay is None else max(max_pay, pay)
     db.execute(
         """UPDATE person
            SET latest_nickname=?, latest_display_name=?, pay_grade_level=?,
-               first_seen_at=?, last_seen_at=?, session_count=?
+               first_seen_at=?, last_seen_at=?, session_count=?, external_pk_count=?
            WHERE id=?""",
-        (latest_nick, latest_display, max_pay, first_seen, last_seen, len(distinct_sessions), person_id),
+        (
+            latest_nick,
+            latest_display,
+            max_pay,
+            first_seen,
+            last_seen,
+            len(distinct_sessions),
+            len(distinct_ext),
+            person_id,
+        ),
     )
     db.execute("DELETE FROM person_alias WHERE person_id=?", (person_id,))
     if aliases:
@@ -239,8 +315,8 @@ def _resolve_or_create_person(
     if p_uid is None and p_sec is None:
         cur = db.execute(
             """INSERT INTO person(uid, sec_uid, latest_nickname, latest_display_name, pay_grade_level,
-                                  first_seen_at, last_seen_at, session_count)
-               VALUES(?,?,?,?,?,?,?,0)""",
+                                  first_seen_at, last_seen_at, session_count, external_pk_count)
+               VALUES(?,?,?,?,?,?,?,0,0)""",
             (uid, sec_uid, nickname, display_name, pay_grade, started_at, started_at),
         )
         pid = int(cur.lastrowid)
@@ -254,6 +330,7 @@ def _resolve_or_create_person(
             "first_seen_at": started_at,
             "last_seen_at": started_at,
             "session_count": 0,
+            "external_pk_count": 0,
         }
 
     if p_uid is not None and p_sec is not None and p_uid["id"] != p_sec["id"]:
@@ -263,6 +340,7 @@ def _resolve_or_create_person(
         keep_id = min(int(p_uid["id"]), int(p_sec["id"]))
         drop_id = max(int(p_uid["id"]), int(p_sec["id"]))
         db.execute("UPDATE session_appearance SET person_id=? WHERE person_id=?", (keep_id, drop_id))
+        db.execute("UPDATE pk_external_appearance SET person_id=? WHERE person_id=?", (keep_id, drop_id))
         db.execute(
             """INSERT INTO person_alias(person_id, name, name_lower, last_seen_at)
                SELECT ?, name, name_lower, last_seen_at FROM person_alias WHERE person_id=?
@@ -301,6 +379,7 @@ def _update_person_incremental(
     pay_grade: int | None,
     started_at: float,
     increment_session: bool,
+    increment_external_pk: bool = False,
 ) -> None:
     first_seen = min(float(row["first_seen_at"]), started_at)
     last_seen = max(float(row["last_seen_at"]), started_at)
@@ -321,13 +400,21 @@ def _update_person_incremental(
     if pay_grade is not None:
         new_pay = pay_grade if cur_pay is None else max(int(cur_pay), pay_grade)
     session_count = int(row["session_count"]) + (1 if increment_session else 0)
+    external_pk_count = int(row.get("external_pk_count") or 0) + (1 if increment_external_pk else 0)
     db.execute(
         """UPDATE person
            SET latest_nickname=?, latest_display_name=?, pay_grade_level=?,
-               first_seen_at=?, last_seen_at=?, session_count=?
+               first_seen_at=?, last_seen_at=?, session_count=?, external_pk_count=?
            WHERE id=?""",
-        (latest_nick, latest_display, new_pay, first_seen, last_seen, session_count, person_id),
+        (latest_nick, latest_display, new_pay, first_seen, last_seen, session_count, external_pk_count, person_id),
     )
+    row["first_seen_at"] = first_seen
+    row["last_seen_at"] = last_seen
+    row["latest_nickname"] = latest_nick
+    row["latest_display_name"] = latest_display
+    row["pay_grade_level"] = new_pay
+    row["session_count"] = session_count
+    row["external_pk_count"] = external_pk_count
     if nickname:
         db.execute(
             """INSERT INTO person_alias(person_id, name, name_lower, last_seen_at)
@@ -348,9 +435,10 @@ def ingest_session(
     session_started_at: float | None,
     visitor_generation: str | None,
     visitors_path: Path,
+    pk_events_path: Path | None = None,
     now: float | None = None,
 ) -> int:
-    """将单场已封口 visitors.jsonl 幂等批量写入对应自然年观众索引库，返回写入游客行数。"""
+    """将单场已封口 visitors.jsonl 与外房 PK 贡献者幂等批量写入对应自然年观众索引库，返回本房游客行数。"""
     started_at = float(session_started_at) if isinstance(session_started_at, (int, float)) and session_started_at > 0 else time.time()
     year = beijing_year(started_at)
     db_path = year_db_path(data_dir, year)
@@ -370,10 +458,28 @@ def ingest_session(
                 if isinstance(item, dict):
                     parsed_rows.append(item)
 
+    resolved_pk_path = pk_events_path if pk_events_path is not None else (visitors_path.parent / PK_EVENTS_FILE)
+    external_pk_rows: list[dict[str, Any]] = []
+    if resolved_pk_path.is_file():
+        pk_records: list[dict[str, Any]] = []
+        with resolved_pk_path.open("rb") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    item = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(item, dict):
+                    pk_records.append(item)
+        if pk_records:
+            external_pk_rows = extract_external_pk_appearances(pk_records, host_anchor_id=anchor_uid)
+
     with _WRITE_LOCK:
         with closing(connect_year(db_path)) as db:
             with db:
-                # 1. 幂等覆写：若该场已入库，先清除旧打卡行并登记受影响的人物待重算。
+                # 1. 幂等覆写：若该场已入库，先清除旧本房与外房打卡行并登记受影响的人物待重算。
                 prev_pids = {
                     int(r["person_id"])
                     for r in db.execute(
@@ -381,11 +487,19 @@ def ingest_session(
                         (target_id, room_id),
                     )
                 }
+                prev_pids.update(
+                    int(r["person_id"])
+                    for r in db.execute(
+                        "SELECT DISTINCT person_id FROM pk_external_appearance WHERE source_target_id=? AND source_room_id=? AND person_id IS NOT NULL",
+                        (target_id, room_id),
+                    )
+                )
                 if prev_pids or db.execute(
                     "SELECT 1 FROM indexed_session WHERE target_id=? AND room_id=?",
                     (target_id, room_id),
                 ).fetchone():
                     db.execute("DELETE FROM session_appearance WHERE target_id=? AND room_id=?", (target_id, room_id))
+                    db.execute("DELETE FROM pk_external_appearance WHERE source_target_id=? AND source_room_id=?", (target_id, room_id))
                     db.execute("DELETE FROM indexed_session WHERE target_id=? AND room_id=?", (target_id, room_id))
 
                 recompute_ids: set[int] = set(prev_pids)
@@ -475,6 +589,91 @@ def ingest_session(
                                 increment_session=first_in_room,
                             )
 
+                # 2. 外房 PK 贡献者独立入 pk_external_appearance（与本房 session_appearance 物理分表、共用 person）
+                seen_ext_in_session: set[tuple[int, str, str]] = set()
+                for ext in external_pk_rows:
+                    if ext.get("is_anonymous"):
+                        continue
+                    uid = account(ext.get("uid"), True)
+                    if is_anonymous_uid(uid):
+                        uid = None
+                    sec_uid = account(ext.get("sec_uid"))
+                    if not uid and not sec_uid:
+                        continue
+                    display_raw = ext.get("display_name", ext.get("nickname"))
+                    display_name = display_raw.strip() if isinstance(display_raw, str) and display_raw.strip() else None
+                    raw_nick = ext.get("nickname")
+                    nickname = valid_name({
+                        "display_name": display_name,
+                        "nickname": raw_nick,
+                        "uid": uid,
+                        "sec_uid": sec_uid,
+                        "hidden": ext.get("hidden"),
+                        "mystery_man": ext.get("mystery_man"),
+                        "is_anonymous": ext.get("is_anonymous"),
+                    }) if isinstance(raw_nick, str) else None
+                    pay_level = _positive(ext.get("pay_grade_level"))
+                    obs_raw = ext.get("observed_at")
+                    obs_at = float(obs_raw) if isinstance(obs_raw, (int, float)) and obs_raw > 0 else started_at
+                    person_id, cross_conflict, person_row = _resolve_or_create_person(
+                        db,
+                        uid=uid,
+                        sec_uid=sec_uid,
+                        nickname=nickname,
+                        display_name=display_name,
+                        pay_grade=pay_level,
+                        started_at=obs_at,
+                        recompute_ids=recompute_ids,
+                    )
+                    if cross_conflict:
+                        person_id = None
+                        person_row = None
+                    bid_str = str(ext.get("battle_id") or "")
+                    peer_str = str(ext.get("peer_anchor_id") or "")
+                    db.execute(
+                        """INSERT INTO pk_external_appearance(
+                               source_target_id, source_room_id, battle_id, peer_anchor_id,
+                               peer_anchor_nickname, peer_room_id, mode_label, person_id,
+                               uid, sec_uid, display_name, nickname, pay_grade_level,
+                               score_value, rank_position, observed_at, started_at
+                           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (
+                            target_id,
+                            room_id,
+                            bid_str,
+                            peer_str,
+                            ext.get("peer_anchor_nickname"),
+                            ext.get("peer_room_id"),
+                            ext.get("mode_label"),
+                            person_id,
+                            uid,
+                            sec_uid,
+                            display_name,
+                            nickname,
+                            pay_level,
+                            _int_score(ext.get("score_value")),
+                            ext.get("rank_position") if type(ext.get("rank_position")) is int else None,
+                            obs_at,
+                            started_at,
+                        ),
+                    )
+                    if person_id is not None:
+                        ext_key = (person_id, bid_str, peer_str)
+                        first_ext = ext_key not in seen_ext_in_session
+                        seen_ext_in_session.add(ext_key)
+                        if person_id not in recompute_ids and person_row is not None:
+                            _update_person_incremental(
+                                db,
+                                person_id,
+                                person_row,
+                                nickname=nickname,
+                                display_name=display_name,
+                                pay_grade=pay_level,
+                                started_at=obs_at,
+                                increment_session=False,
+                                increment_external_pk=first_ext,
+                            )
+
                 for pid in recompute_ids:
                     _recompute_person(db, pid)
 
@@ -517,7 +716,8 @@ def ensure_session_indexed(
                     return db_path
         except sqlite3.Error:
             pass
-    if not visitors_path.is_file():
+    pk_path = visitors_path.parent / PK_EVENTS_FILE
+    if not visitors_path.is_file() and not pk_path.is_file():
         return None
     ingest_session(
         data_dir,
@@ -528,6 +728,7 @@ def ensure_session_indexed(
         session_started_at=started_at,
         visitor_generation=visitor_generation,
         visitors_path=visitors_path,
+        pk_events_path=pk_path,
     )
     return db_path
 
@@ -726,6 +927,7 @@ def _merge_cross_year_persons(records: list[dict[str, Any]]) -> list[dict[str, A
                 "first_seen_at": float(rec["first_seen_at"]),
                 "last_seen_at": float(rec["last_seen_at"]),
                 "session_count": int(rec["session_count"]),
+                "external_pk_count": int(rec.get("external_pk_count") or 0),
                 "alias_map": dict(rec.get("alias_map") or {}),
                 "years": {int(rec["year"])},
             }
@@ -741,6 +943,7 @@ def _merge_cross_year_persons(records: list[dict[str, Any]]) -> list[dict[str, A
                 "first_seen_at": float(rec["first_seen_at"]),
                 "last_seen_at": float(rec["last_seen_at"]),
                 "session_count": int(rec["session_count"]),
+                "external_pk_count": int(rec.get("external_pk_count") or 0),
                 "alias_map": dict(rec.get("alias_map") or {}),
                 "years": {int(rec["year"])},
             })
@@ -771,6 +974,7 @@ def _merge_cross_year_persons(records: list[dict[str, Any]]) -> list[dict[str, A
             "first_seen_at": grp["first_seen_at"],
             "last_seen_at": grp["last_seen_at"],
             "session_count": grp["session_count"],
+            "external_pk_count": grp["external_pk_count"],
             "years": sorted(grp["years"], reverse=True),
         })
     return merged
@@ -794,6 +998,7 @@ def _merge_group_into(dest: dict[str, Any], incoming: dict[str, Any]) -> None:
     dest["first_seen_at"] = min(dest["first_seen_at"], incoming["first_seen_at"])
     dest["last_seen_at"] = max(dest["last_seen_at"], incoming["last_seen_at"])
     dest["session_count"] += incoming["session_count"]
+    dest["external_pk_count"] = int(dest.get("external_pk_count") or 0) + int(incoming.get("external_pk_count") or 0)
     if incoming["pay_grade_level"] is not None:
         dest["pay_grade_level"] = (
             incoming["pay_grade_level"]
@@ -824,8 +1029,10 @@ def _hydrate_year_rows(
             chunk,
         ):
             alias_by_pid.setdefault(int(a["person_id"]), {})[a["name"]] = float(a["last_seen_at"])
-    return [
-        {
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        cols = set(r.keys())
+        out.append({
             "pid": int(r["id"]),
             "uid": r["uid"],
             "sec_uid": r["sec_uid"],
@@ -835,11 +1042,110 @@ def _hydrate_year_rows(
             "first_seen_at": float(r["first_seen_at"]),
             "last_seen_at": float(r["last_seen_at"]),
             "session_count": int(r["session_count"]),
+            "external_pk_count": int(r["external_pk_count"]) if "external_pk_count" in cols and r["external_pk_count"] is not None else 0,
             "alias_map": alias_by_pid.get(int(r["id"]), {}),
             "year": year,
-        }
-        for r in rows
-    ]
+        })
+    return out
+
+
+def _search_year_rows(
+    db: sqlite3.Connection,
+    *,
+    scope: str,
+    target_id: str | None,
+    has_ext: bool,
+    where_clause: str,
+    where_params: list[Any],
+) -> list[sqlite3.Row]:
+    if scope == "pk_external" and not has_ext:
+        return []
+    ext_col = "p.external_pk_count" if has_ext else "0 AS external_pk_count"
+    if not target_id:
+        if scope == "room":
+            scope_cond = "p.session_count > 0"
+        elif scope == "pk_external":
+            scope_cond = "p.external_pk_count > 0"
+        else:
+            scope_cond = "(p.session_count > 0 OR p.external_pk_count > 0)" if has_ext else "p.session_count > 0"
+        sql = f"""SELECT p.id, p.uid, p.sec_uid, p.latest_nickname, p.latest_display_name,
+                         p.pay_grade_level, p.first_seen_at, p.last_seen_at,
+                         p.session_count, {ext_col}
+                  FROM person p
+                  WHERE {scope_cond} AND ({where_clause})"""
+        return db.execute(sql, where_params).fetchall()
+
+    if scope == "room" or not has_ext:
+        ext_sub = (
+            "(SELECT COUNT(DISTINCT e.source_room_id || ':' || e.battle_id || ':' || e.peer_anchor_id) "
+            "FROM pk_external_appearance e WHERE e.person_id = p.id AND e.source_target_id = ?)"
+            if has_ext
+            else "0"
+        )
+        sql = f"""SELECT p.id, p.uid, p.sec_uid, p.latest_nickname, p.latest_display_name,
+                         p.pay_grade_level,
+                         MIN(sa.started_at) AS first_seen_at,
+                         MAX(sa.started_at) AS last_seen_at,
+                         COUNT(DISTINCT sa.room_id) AS session_count,
+                         {ext_sub} AS external_pk_count
+                  FROM person p
+                  JOIN session_appearance sa ON sa.person_id = p.id AND sa.target_id = ?
+                  WHERE ({where_clause})
+                  GROUP BY p.id"""
+        params = ([target_id] if has_ext else []) + [target_id, *where_params]
+        return db.execute(sql, params).fetchall()
+
+    if scope == "pk_external":
+        sql = f"""SELECT p.id, p.uid, p.sec_uid, p.latest_nickname, p.latest_display_name,
+                         p.pay_grade_level,
+                         MIN(e.observed_at) AS first_seen_at,
+                         MAX(e.observed_at) AS last_seen_at,
+                         (SELECT COUNT(DISTINCT sa.room_id) FROM session_appearance sa
+                          WHERE sa.person_id = p.id AND sa.target_id = ?) AS session_count,
+                         COUNT(DISTINCT e.source_room_id || ':' || e.battle_id || ':' || e.peer_anchor_id) AS external_pk_count
+                  FROM person p
+                  JOIN pk_external_appearance e ON e.person_id = p.id AND e.source_target_id = ?
+                  WHERE ({where_clause})
+                  GROUP BY p.id"""
+        return db.execute(sql, [target_id, target_id, *where_params]).fetchall()
+
+    # scope == "all" 且指定 target_id：用单次 GROUP BY CTE 聚合本房与外房打卡，避免逐行相关子查询。
+    sql = f"""WITH room_agg AS (
+                  SELECT person_id,
+                         MIN(started_at) AS min_ts,
+                         MAX(started_at) AS max_ts,
+                         COUNT(DISTINCT room_id) AS cnt
+                  FROM session_appearance
+                  WHERE target_id = ? AND person_id IS NOT NULL
+                  GROUP BY person_id
+              ),
+              ext_agg AS (
+                  SELECT person_id,
+                         MIN(observed_at) AS min_ts,
+                         MAX(observed_at) AS max_ts,
+                         COUNT(DISTINCT source_room_id || ':' || battle_id || ':' || peer_anchor_id) AS cnt
+                  FROM pk_external_appearance
+                  WHERE source_target_id = ? AND person_id IS NOT NULL
+                  GROUP BY person_id
+              )
+              SELECT p.id, p.uid, p.sec_uid, p.latest_nickname, p.latest_display_name,
+                     p.pay_grade_level,
+                     CASE
+                         WHEN r.min_ts IS NOT NULL AND e.min_ts IS NOT NULL THEN MIN(r.min_ts, e.min_ts)
+                         ELSE COALESCE(r.min_ts, e.min_ts, p.first_seen_at)
+                     END AS first_seen_at,
+                     CASE
+                         WHEN r.max_ts IS NOT NULL AND e.max_ts IS NOT NULL THEN MAX(r.max_ts, e.max_ts)
+                         ELSE COALESCE(r.max_ts, e.max_ts, p.last_seen_at)
+                     END AS last_seen_at,
+                     COALESCE(r.cnt, 0) AS session_count,
+                     COALESCE(e.cnt, 0) AS external_pk_count
+              FROM person p
+              LEFT JOIN room_agg r ON r.person_id = p.id
+              LEFT JOIN ext_agg e ON e.person_id = p.id
+              WHERE (r.person_id IS NOT NULL OR e.person_id IS NOT NULL)
+                AND ({where_clause})"""
+    return db.execute(sql, [target_id, target_id, *where_params]).fetchall()
 
 
 def search_visitors(
@@ -848,10 +1154,13 @@ def search_visitors(
     q: str,
     target_id: str | None = None,
     year: int | None = None,
+    scope: str = "room",
     limit: int = 30,
     offset: int = 0,
 ) -> dict[str, Any]:
-    """跨场、跨年按昵称/曾用名/UID/sec_uid 检索观众。"""
+    """跨场、跨年按昵称/曾用名/UID/sec_uid 检索观众；默认 scope='room' 仅搜本房观众，不混入纯外房 PK 路人。"""
+    if scope not in ("room", "all", "pk_external"):
+        raise ValueError("scope 必须为 room、all 或 pk_external")
     needle = q.strip()
     needle_lower = needle.lower()
     like_pat = f"%{_escape_like(needle_lower)}%"
@@ -864,53 +1173,32 @@ def search_visitors(
     matched_uids: set[str] = set()
     matched_secs: set[str] = set()
 
+    needle_where = """p.uid = ?
+       OR p.sec_uid = ?
+       OR (p.uid IS NOT NULL AND length(?) >= 4 AND p.uid LIKE ? ESCAPE '\\')
+       OR (p.sec_uid IS NOT NULL AND length(?) >= 4 AND p.sec_uid LIKE ? ESCAPE '\\')
+       OR lower(COALESCE(p.latest_nickname, '')) LIKE ? ESCAPE '\\'
+       OR EXISTS (
+           SELECT 1 FROM person_alias a
+           WHERE a.person_id = p.id AND a.name_lower LIKE ? ESCAPE '\\'
+       )"""
+    needle_params: list[Any] = [needle, needle, needle, like_exact, needle, like_exact, like_pat, like_pat]
+
     for y in scan_years:
         db_path = year_db_path(data_dir, y)
         if not db_path.is_file():
             continue
         try:
             with closing(connect_year(db_path, readonly=True)) as db:
-                if target_id:
-                    rows = db.execute(
-                        """SELECT p.id, p.uid, p.sec_uid, p.latest_nickname, p.latest_display_name,
-                                  p.pay_grade_level,
-                                  MIN(sa.started_at) AS first_seen_at,
-                                  MAX(sa.started_at) AS last_seen_at,
-                                  COUNT(DISTINCT sa.room_id) AS session_count
-                           FROM person p
-                           JOIN session_appearance sa ON sa.person_id = p.id AND sa.target_id = ?
-                           WHERE (
-                               p.uid = ?
-                               OR p.sec_uid = ?
-                               OR (p.uid IS NOT NULL AND length(?) >= 4 AND p.uid LIKE ? ESCAPE '\\')
-                               OR (p.sec_uid IS NOT NULL AND length(?) >= 4 AND p.sec_uid LIKE ? ESCAPE '\\')
-                               OR lower(COALESCE(p.latest_nickname, '')) LIKE ? ESCAPE '\\'
-                               OR EXISTS (
-                                   SELECT 1 FROM person_alias a
-                                   WHERE a.person_id = p.id AND a.name_lower LIKE ? ESCAPE '\\'
-                               )
-                           )
-                           GROUP BY p.id""",
-                        (target_id, needle, needle, needle, like_exact, needle, like_exact, like_pat, like_pat),
-                    ).fetchall()
-                else:
-                    rows = db.execute(
-                        """SELECT p.id, p.uid, p.sec_uid, p.latest_nickname, p.latest_display_name,
-                                  p.pay_grade_level, p.first_seen_at, p.last_seen_at, p.session_count
-                           FROM person p
-                           WHERE p.session_count > 0 AND (
-                               p.uid = ?
-                               OR p.sec_uid = ?
-                               OR (p.uid IS NOT NULL AND length(?) >= 4 AND p.uid LIKE ? ESCAPE '\\')
-                               OR (p.sec_uid IS NOT NULL AND length(?) >= 4 AND p.sec_uid LIKE ? ESCAPE '\\')
-                               OR lower(COALESCE(p.latest_nickname, '')) LIKE ? ESCAPE '\\'
-                               OR EXISTS (
-                                   SELECT 1 FROM person_alias a
-                                   WHERE a.person_id = p.id AND a.name_lower LIKE ? ESCAPE '\\'
-                               )
-                           )""",
-                        (needle, needle, needle, like_exact, needle, like_exact, like_pat, like_pat),
-                    ).fetchall()
+                has_ext = _has_external_pk_schema(db)
+                rows = _search_year_rows(
+                    db,
+                    scope=scope,
+                    target_id=target_id,
+                    has_ext=has_ext,
+                    where_clause=needle_where,
+                    where_params=needle_params,
+                )
                 hydrated = _hydrate_year_rows(db, y, rows)
                 per_year_records.extend(hydrated)
                 seen_set = seen_year_pids.setdefault(y, set())
@@ -932,52 +1220,33 @@ def search_visitors(
             already = seen_year_pids.setdefault(y, set())
             try:
                 with closing(connect_year(db_path, readonly=True)) as db:
+                    has_ext = _has_external_pk_schema(db)
                     found_by_id: dict[int, sqlite3.Row] = {}
                     for uid_chunk_start in range(0, len(matched_uids), _BATCH_KEYS):
                         chunk = list(matched_uids)[uid_chunk_start : uid_chunk_start + _BATCH_KEYS]
                         marks = ",".join("?" for _ in chunk)
-                        if target_id:
-                            q_sql = f"""SELECT p.id, p.uid, p.sec_uid, p.latest_nickname, p.latest_display_name,
-                                               p.pay_grade_level,
-                                               MIN(sa.started_at) AS first_seen_at,
-                                               MAX(sa.started_at) AS last_seen_at,
-                                               COUNT(DISTINCT sa.room_id) AS session_count
-                                        FROM person p
-                                        JOIN session_appearance sa ON sa.person_id = p.id AND sa.target_id = ?
-                                        WHERE p.uid IN ({marks})
-                                        GROUP BY p.id"""
-                            q_params = [target_id, *chunk]
-                        else:
-                            q_sql = f"""SELECT p.id, p.uid, p.sec_uid, p.latest_nickname, p.latest_display_name,
-                                               p.pay_grade_level, p.first_seen_at, p.last_seen_at, p.session_count
-                                        FROM person p
-                                        WHERE p.session_count > 0 AND p.uid IN ({marks})"""
-                            q_params = chunk
-                        for r in db.execute(q_sql, q_params):
+                        for r in _search_year_rows(
+                            db,
+                            scope=scope,
+                            target_id=target_id,
+                            has_ext=has_ext,
+                            where_clause=f"p.uid IN ({marks})",
+                            where_params=chunk,
+                        ):
                             pid = int(r["id"])
                             if pid not in already:
                                 found_by_id[pid] = r
                     for sec_chunk_start in range(0, len(matched_secs), _BATCH_KEYS):
                         chunk = list(matched_secs)[sec_chunk_start : sec_chunk_start + _BATCH_KEYS]
                         marks = ",".join("?" for _ in chunk)
-                        if target_id:
-                            q_sql = f"""SELECT p.id, p.uid, p.sec_uid, p.latest_nickname, p.latest_display_name,
-                                               p.pay_grade_level,
-                                               MIN(sa.started_at) AS first_seen_at,
-                                               MAX(sa.started_at) AS last_seen_at,
-                                               COUNT(DISTINCT sa.room_id) AS session_count
-                                        FROM person p
-                                        JOIN session_appearance sa ON sa.person_id = p.id AND sa.target_id = ?
-                                        WHERE p.sec_uid IN ({marks})
-                                        GROUP BY p.id"""
-                            q_params = [target_id, *chunk]
-                        else:
-                            q_sql = f"""SELECT p.id, p.uid, p.sec_uid, p.latest_nickname, p.latest_display_name,
-                                               p.pay_grade_level, p.first_seen_at, p.last_seen_at, p.session_count
-                                        FROM person p
-                                        WHERE p.session_count > 0 AND p.sec_uid IN ({marks})"""
-                            q_params = chunk
-                        for r in db.execute(q_sql, q_params):
+                        for r in _search_year_rows(
+                            db,
+                            scope=scope,
+                            target_id=target_id,
+                            has_ext=has_ext,
+                            where_clause=f"p.sec_uid IN ({marks})",
+                            where_params=chunk,
+                        ):
                             pid = int(r["id"])
                             if pid not in already:
                                 found_by_id[pid] = r
@@ -994,7 +1263,7 @@ def search_visitors(
             1 if (p["uid"] == needle or p["sec_uid"] == needle) else 0,
             1 if ((p["latest_nickname"] or "").lower() == needle_lower) else 0,
             p["last_seen_at"],
-            p["session_count"],
+            p["session_count"] + p["external_pk_count"],
         ),
         reverse=True,
     )
@@ -1004,6 +1273,7 @@ def search_visitors(
         "total": total,
         "limit": limit,
         "offset": offset,
+        "scope": scope,
         "available_years": years,
     }
 
@@ -1016,10 +1286,13 @@ def list_visitor_appearances(
     user_key: str | None = None,
     target_id: str | None = None,
     year: int | None = None,
+    scope: str = "all",
     limit: int = 50,
     offset: int = 0,
 ) -> dict[str, Any]:
-    """按有效 uid/sec_uid/user_key 查询某观众跨场出场记录（按开播时间倒序）。"""
+    """按有效 uid/sec_uid/user_key 查询某观众跨场出场记录（默认 scope='all' 含本房与外房 PK 打卡，按时间倒序）。"""
+    if scope not in ("all", "room", "pk_external"):
+        raise ValueError("scope 必须为 all、room 或 pk_external")
     clean_uid = account(uid, True)
     clean_sec = account(sec_uid)
     if user_key:
@@ -1068,6 +1341,7 @@ def list_visitor_appearances(
     per_year_profiles: list[dict[str, Any]] = []
     appearances: list[dict[str, Any]] = []
     seen_rooms: set[tuple[str, str]] = set()
+    seen_ext: set[tuple[str, str, str, str]] = set()
 
     for y in scan_years:
         db_path = year_db_path(data_dir, y)
@@ -1075,6 +1349,7 @@ def list_visitor_appearances(
             continue
         try:
             with closing(connect_year(db_path, readonly=True)) as db:
+                has_ext = _has_external_pk_schema(db)
                 clauses = []
                 params = []
                 if known_uids:
@@ -1099,45 +1374,94 @@ def list_visitor_appearances(
                     if prev is None or ts > prev:
                         alias_map[a["name"]] = ts
 
-                app_sql = f"""SELECT sa.*, s.anchor_uid, s.anchor_nickname, s.session_started_at
-                              FROM session_appearance sa
-                              LEFT JOIN indexed_session s ON s.target_id=sa.target_id AND s.room_id=sa.room_id
-                              WHERE sa.person_id IN ({marks})"""
-                app_params: list[Any] = list(pids)
-                if target_id:
-                    app_sql += " AND sa.target_id=?"
-                    app_params.append(target_id)
-                app_sql += " ORDER BY sa.started_at DESC, sa.id DESC"
-                app_rows = db.execute(app_sql, app_params).fetchall()
-
                 room_count_year = 0
-                for ar in app_rows:
-                    rkey = (ar["target_id"], ar["room_id"])
-                    if rkey in seen_rooms:
-                        continue
-                    seen_rooms.add(rkey)
-                    room_count_year += 1
-                    row_uid = ar["uid"]
-                    row_sec = ar["sec_uid"]
-                    jump_key = _stable_user_key(row_uid, row_sec) or _appearance_user_key(dict(ar))
-                    appearances.append({
-                        "target_id": ar["target_id"],
-                        "room_id": ar["room_id"],
-                        "anchor_uid": ar["anchor_uid"],
-                        "anchor_nickname": ar["anchor_nickname"],
-                        "started_at": float(ar["session_started_at"] or ar["started_at"]),
-                        "year": y,
-                        "display_name": ar["display_name"],
-                        "nickname": ar["nickname"],
-                        "fans_club_level": ar["fans_club_level"],
-                        "pay_grade_level": ar["pay_grade_level"],
-                        "hidden": bool(ar["hidden"]) if ar["hidden"] is not None else None,
-                        "mystery_man": ar["mystery_man"],
-                        "user_key": jump_key,
-                    })
+                if scope in ("all", "room"):
+                    app_sql = f"""SELECT sa.*, s.anchor_uid, s.anchor_nickname, s.session_started_at
+                                  FROM session_appearance sa
+                                  LEFT JOIN indexed_session s ON s.target_id=sa.target_id AND s.room_id=sa.room_id
+                                  WHERE sa.person_id IN ({marks})"""
+                    app_params: list[Any] = list(pids)
+                    if target_id:
+                        app_sql += " AND sa.target_id=?"
+                        app_params.append(target_id)
+                    app_sql += " ORDER BY sa.started_at DESC, sa.id DESC"
+                    for ar in db.execute(app_sql, app_params).fetchall():
+                        rkey = (ar["target_id"], ar["room_id"])
+                        if rkey in seen_rooms:
+                            continue
+                        seen_rooms.add(rkey)
+                        room_count_year += 1
+                        row_uid = ar["uid"]
+                        row_sec = ar["sec_uid"]
+                        jump_key = _stable_user_key(row_uid, row_sec) or _appearance_user_key(dict(ar))
+                        appearances.append({
+                            "appearance_kind": "room",
+                            "target_id": ar["target_id"],
+                            "room_id": ar["room_id"],
+                            "anchor_uid": ar["anchor_uid"],
+                            "anchor_nickname": ar["anchor_nickname"],
+                            "started_at": float(ar["session_started_at"] or ar["started_at"]),
+                            "year": y,
+                            "display_name": ar["display_name"],
+                            "nickname": ar["nickname"],
+                            "fans_club_level": ar["fans_club_level"],
+                            "pay_grade_level": ar["pay_grade_level"],
+                            "hidden": bool(ar["hidden"]) if ar["hidden"] is not None else None,
+                            "mystery_man": ar["mystery_man"],
+                            "user_key": jump_key,
+                        })
 
-                if room_count_year > 0:
+                ext_count_year = 0
+                if scope in ("all", "pk_external") and has_ext:
+                    ext_sql = f"""SELECT e.*, s.anchor_uid AS source_anchor_uid,
+                                         s.anchor_nickname AS source_anchor_nickname,
+                                         s.session_started_at
+                                  FROM pk_external_appearance e
+                                  LEFT JOIN indexed_session s
+                                    ON s.target_id=e.source_target_id AND s.room_id=e.source_room_id
+                                  WHERE e.person_id IN ({marks})"""
+                    ext_params: list[Any] = list(pids)
+                    if target_id:
+                        ext_sql += " AND e.source_target_id=?"
+                        ext_params.append(target_id)
+                    ext_sql += " ORDER BY e.observed_at DESC, e.id DESC"
+                    for er in db.execute(ext_sql, ext_params).fetchall():
+                        ekey = (er["source_target_id"], er["source_room_id"], er["battle_id"], er["peer_anchor_id"])
+                        if ekey in seen_ext:
+                            continue
+                        seen_ext.add(ekey)
+                        ext_count_year += 1
+                        jump_key = _stable_user_key(er["uid"], er["sec_uid"])
+                        obs_ts = float(er["observed_at"] or er["session_started_at"] or er["started_at"])
+                        appearances.append({
+                            "appearance_kind": "pk_external",
+                            "target_id": er["source_target_id"],
+                            "room_id": er["source_room_id"],
+                            "anchor_uid": er["source_anchor_uid"],
+                            "anchor_nickname": er["source_anchor_nickname"],
+                            "started_at": obs_ts,
+                            "session_started_at": float(er["session_started_at"] or er["started_at"]),
+                            "observed_at": obs_ts,
+                            "year": y,
+                            "display_name": er["display_name"],
+                            "nickname": er["nickname"],
+                            "fans_club_level": None,
+                            "pay_grade_level": er["pay_grade_level"],
+                            "hidden": False,
+                            "mystery_man": None,
+                            "user_key": jump_key,
+                            "battle_id": er["battle_id"],
+                            "peer_anchor_id": er["peer_anchor_id"],
+                            "peer_anchor_nickname": er["peer_anchor_nickname"],
+                            "peer_room_id": er["peer_room_id"],
+                            "mode_label": er["mode_label"],
+                            "score_value": er["score_value"],
+                            "rank_position": er["rank_position"],
+                        })
+
+                if room_count_year > 0 or ext_count_year > 0:
                     for pr in prows:
+                        cols = set(pr.keys())
                         per_year_profiles.append({
                             "uid": pr["uid"],
                             "sec_uid": pr["sec_uid"],
@@ -1146,14 +1470,19 @@ def list_visitor_appearances(
                             "pay_grade_level": pr["pay_grade_level"],
                             "first_seen_at": float(pr["first_seen_at"]),
                             "last_seen_at": float(pr["last_seen_at"]),
-                            "session_count": room_count_year,
+                            "session_count": room_count_year if scope in ("all", "room") else int(pr["session_count"] or 0),
+                            "external_pk_count": (
+                                ext_count_year
+                                if scope in ("all", "pk_external")
+                                else (int(pr["external_pk_count"] or 0) if "external_pk_count" in cols else 0)
+                            ),
                             "alias_map": alias_map,
                             "year": y,
                         })
         except sqlite3.Error:
             logger.warning("查询观众出场记录失败 year=%s", y)
 
-    appearances.sort(key=lambda it: (it["started_at"], it["room_id"]), reverse=True)
+    appearances.sort(key=lambda it: (it["started_at"], it["room_id"], it.get("battle_id") or ""), reverse=True)
     profile: dict[str, Any] | None = None
     if per_year_profiles:
         # 同一人的跨年/同年度未合并分片按非冲突原则归并为单一档案（即使按单年筛选不含桥接年也能完整汇总）
@@ -1166,6 +1495,7 @@ def list_visitor_appearances(
             "first_seen_at": float(per_year_profiles[0]["first_seen_at"]),
             "last_seen_at": float(per_year_profiles[0]["last_seen_at"]),
             "session_count": int(per_year_profiles[0]["session_count"]),
+            "external_pk_count": int(per_year_profiles[0].get("external_pk_count") or 0),
             "alias_map": dict(per_year_profiles[0]["alias_map"]),
             "years": {int(per_year_profiles[0]["year"])},
         }
@@ -1182,6 +1512,7 @@ def list_visitor_appearances(
                 "first_seen_at": float(rec["first_seen_at"]),
                 "last_seen_at": float(rec["last_seen_at"]),
                 "session_count": int(rec["session_count"]),
+                "external_pk_count": int(rec.get("external_pk_count") or 0),
                 "alias_map": dict(rec.get("alias_map") or {}),
                 "years": {int(rec["year"])},
             })
@@ -1190,6 +1521,8 @@ def list_visitor_appearances(
             name for name, _ in sorted(acc["alias_map"].items(), key=lambda kv: (-kv[1], kv[0]))
             if name != latest_nick
         ]
+        room_matched = sum(1 for a in appearances if a["appearance_kind"] == "room")
+        ext_matched = sum(1 for a in appearances if a["appearance_kind"] == "pk_external")
         profile = {
             "uid": acc["uid"],
             "sec_uid": acc["sec_uid"],
@@ -1200,7 +1533,8 @@ def list_visitor_appearances(
             "pay_grade_level": acc["pay_grade_level"],
             "first_seen_at": acc["first_seen_at"],
             "last_seen_at": acc["last_seen_at"],
-            "session_count": len(appearances),
+            "session_count": room_matched if scope in ("all", "room") else acc["session_count"],
+            "external_pk_count": ext_matched if scope in ("all", "pk_external") else acc["external_pk_count"],
             "years": sorted(acc["years"], reverse=True),
         }
     total = len(appearances)
@@ -1210,6 +1544,7 @@ def list_visitor_appearances(
         "total": total,
         "limit": limit,
         "offset": offset,
+        "scope": scope,
         "available_years": years,
     }
 
@@ -1245,7 +1580,8 @@ def rebuild_index(store: Any, data_dir: Path, *, year: int | None = None) -> dic
         directory = Path(row["directory"])
         meta_path = directory / META_FILE
         visitors_path = directory / VISITORS
-        if not meta_path.is_file() or not visitors_path.is_file():
+        pk_path = directory / PK_EVENTS_FILE
+        if not meta_path.is_file() or (not visitors_path.is_file() and not pk_path.is_file()):
             skipped += 1
             continue
         try:
@@ -1271,6 +1607,7 @@ def rebuild_index(store: Any, data_dir: Path, *, year: int | None = None) -> dic
             session_started_at=started_at,
             visitor_generation=meta.get("visitor_generation"),
             visitors_path=visitors_path,
+            pk_events_path=pk_path,
         )
         rebuilt_sessions += 1
         rebuilt_visitors += count

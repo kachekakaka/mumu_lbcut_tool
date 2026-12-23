@@ -119,7 +119,7 @@ def test_dual_names_alias_rules_and_t57_keys():
         assert not valid_name(dict(nickname="dou2171743", **flag))
     for bad in (True, False, "0", 0, "-1", 111111, "＊*＊", "  "):
         assert not account(bad)
-    assert [message_key(t, "3") for t in ALL_EVENT_TYPES] == list(range(24, 32))
+    assert [message_key(t, "3") for t in ALL_EVENT_TYPES] == list(range(48, 48 + len(ALL_EVENT_TYPES)))
     for mid in ("03", "0", "３", "", 1, None):
         assert message_key("chat", mid) is None
 
@@ -359,10 +359,10 @@ def test_all_eight_share_number_and_original_search_keys(rank_room, tmp_path):
     writer.append_messages(rows + rows)
     persist(writer, tmp_path)
     summary = get("summary")
-    assert list(summary["type_counts"].values()) == [1] * 8
-    assert summary["metrics"]["effective_messages"] == 8
-    assert summary["metrics"]["total_messages"] == 16
-    assert get("messages", q="sec-search")["total"] == get("messages", q="w-search")["total"] == 8
+    assert list(summary["type_counts"].values()) == [1] * len(ALL_EVENT_TYPES)
+    assert summary["metrics"]["effective_messages"] == len(ALL_EVENT_TYPES)
+    assert summary["metrics"]["total_messages"] == len(ALL_EVENT_TYPES) * 2
+    assert get("messages", q="sec-search")["total"] == get("messages", q="w-search")["total"] == len(ALL_EVENT_TYPES)
     assert len(get("ranks/thousand")["supplements"]) == 1
 
 

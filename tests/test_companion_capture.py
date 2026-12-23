@@ -1099,7 +1099,7 @@ def test_no_credential_or_valid_data_keeps_ledger_without_creating_directory(tmp
                 manager.runtime.config.data_dir,
                 CompanionConfig(
                     default_items=CompanionItems(
-                        chat=False, member=False, social=False, fansclub=False,
+                        chat=False, member=False, social=False, fansclub=False, pk=False,
                         rank_34=False, rank_30=False, like_visitors=False,
                         gift=True, rank_thousand=True,
                     )
@@ -2066,4 +2066,39 @@ def test_fansclub_and_social_extract_common_display_text():
     soc_fallback.user.nickname = "关注粉"
     soc_fallback.action = 1
     assert parse_webcast_message(_raw("WebcastSocialMessage", 906, soc_fallback), room_id="1200", received_at=105.0)["content"] == "关注了主播"
+
+
+def test_companion_error_diagnostics_include_integer_codes_and_never_leak_paths(tmp_path, monkeypatch, caplog):
+    from src.companion import archive_repair, raw_archive
+
+    bad = PermissionError(13, "private_marker", r"E:\secret\raw.bin.gz")
+    bad.winerror = 32
+    assert archive_repair.failure(bad) == ("temporary", "PermissionError_32")
+
+    spoofed = PermissionError(13, "private_marker", r"E:\secret\raw.bin.gz")
+    spoofed.winerror = "private_marker"
+    spoofed.errno = "private_marker"
+    assert archive_repair.failure(spoofed) == ("temporary", "PermissionError")
+
+    writer = raw_archive.RawArchiveWriter(disk_floor_bytes=1024)
+    monkeypatch.setattr(raw_archive.shutil, "disk_usage", lambda _p: (_ for _ in ()).throw(bad))
+    with caplog.at_level("WARNING"):
+        assert writer.write_ws(tmp_path, 1, b"payload", 100.0) is False
+    assert "PermissionError(winerror=32, errno=13)" in caplog.text
+    assert "private_marker" not in caplog.text and "secret" not in caplog.text
+
+    # companion/manager 的游客封口异常携带 sqlite_errorcode 且不泄露路径或自定义正文。
+    from src.companion import manager as comp_mgr
+    from src.companion.manager import _SessionRunner
+    mgr, _, _ = _capture_env(tmp_path / "mgr")
+    try:
+        runner = _SessionRunner(mgr, next(iter(mgr._discover_active_targets().values())))
+        sql_exc = sqlite3.OperationalError("private_marker E:\\secret\\db.sqlite")
+        sql_exc.sqlite_errorcode = 5
+        monkeypatch.setattr(comp_mgr, "advance", lambda *a, **kw: (_ for _ in ()).throw(sql_exc))
+        runner._advance_visitors(True)
+        assert "OperationalError(sqlite=5)" in (runner.visitor_error or "")
+        assert "private_marker" not in (runner.visitor_error or "") and "secret" not in (runner.visitor_error or "")
+    finally:
+        mgr.store.close()
 

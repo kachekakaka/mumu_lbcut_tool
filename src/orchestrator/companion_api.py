@@ -52,6 +52,7 @@ class CompanionItemsPayload(_StrictDTO):
     gift: bool = Field(strict=True)
     social: bool = Field(strict=True)
     fansclub: bool = Field(strict=True)
+    pk: bool = Field(strict=True)
     rank_thousand: bool = Field(strict=True)
     rank_34: bool = Field(strict=True)
     rank_30: bool = Field(strict=True)
@@ -76,6 +77,13 @@ class CompanionSettingsPayload(_StrictDTO):
 
 class VisitorIndexRebuildPayload(_StrictDTO):
     year: int | None = Field(default=None, strict=True, ge=2000, le=2100)
+
+
+class PkRanklistFetchPayload(_StrictDTO):
+    battle_id: str = Field(min_length=1, max_length=128)
+    anchor_id: str = Field(min_length=1, max_length=128)
+    sec_anchor_id: str | None = Field(default=None, max_length=256)
+    channel_id: str | None = Field(default=None, max_length=128)
 
 
 class CredentialUpdatePayload(_StrictDTO):
@@ -258,6 +266,27 @@ def install_companion_api(app, config, manager):
         if store is None:
             raise ControlError("service_unavailable", "控制台尚未就绪", 503)
         return await asyncio.to_thread(rebuild_visitor_index, store, config.data_dir, year=body.year)
+
+    @router.post("/rooms/{target_id}/{room_id}/pk/ranklist")
+    async def fetch_room_pk_ranklist(
+        body: PkRanklistFetchPayload,
+        target_id: str = ApiPath(min_length=1, max_length=128),
+        room_id: str = ApiPath(min_length=1, max_length=128),
+    ):
+        fetch_res = await manager.fetch_pk_ranklist(
+            target_id,
+            room_id,
+            battle_id=body.battle_id,
+            anchor_id=body.anchor_id,
+            sec_anchor_id=body.sec_anchor_id,
+            channel_id=body.channel_id,
+        )
+        reader = getattr(app.state, "companion_reader", None)
+        if reader is not None:
+            fetch_res["pk"] = await asyncio.to_thread(
+                reader.get_pk, target_id, room_id, battle_id=body.battle_id
+            )
+        return fetch_res
 
     @router.post("/rooms/{target_id}/{room_id}/open-folder")
     async def open_room_folder(

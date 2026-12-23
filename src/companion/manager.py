@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from dataclasses import dataclass
 from functools import partial
 import logging
 import sqlite3
+import threading
 from uuid import uuid4
 from pathlib import Path
 import time
 from typing import Any, Callable
 
+from src.mvp.command import format_exc_code
 from src.orchestrator import baidu_ledger, recording_archive, playback
+from src.orchestrator.storage import ControlError
 
 from . import archive_repair, rank_health
 from .visitor_archive import LOCK_DELAYS, VisitorWorkbook, advance, lock_conflict, log_sqlite, stamp
@@ -20,7 +24,7 @@ from .visitor_index import ingest_session as ingest_visitor_index
 from .visitors import VISITORS, book_path, remove_book
 from .account_gate import AccountGate, GateError, GuestGate, SharedRateLimiter
 from .archive_writer import (
-    META_FILE, MESSAGES_FILE, CompanionArchiveWriter, FrameTiming, _atomic_write_json, _read_json,
+    META_FILE, MESSAGES_FILE, PK_EVENTS_FILE, CompanionArchiveWriter, FrameTiming, _atomic_write_json, _read_json,
 )
 from .message_log import count_messages
 from .raw_archive import RECORD_IM_FETCH, RECORD_WS_FRAME
@@ -36,15 +40,25 @@ from .parser import (
     parse_thousand_rank,
     parse_webcast_message,
 )
+from .pk_parser import (
+    PK_METHODS,
+    build_pk_milestone_message,
+    decode_linkmic_list_json,
+    decode_ranklist_armies_json,
+    decode_ws_pk,
+    pk_dedupe_signature,
+)
 from .protocol import (
     CompanionTransport,
     DefaultCompanionTransport,
     audience30_rank_request,
     audience34_rank_request,
+    battle_ranklist_armies_request,
     build_ack_frame,
     build_heartbeat_frame,
     generate_guest_uid,
     im_fetch_request,
+    linkmic_list_request,
     parse_im_fetch_response,
     thousand_rank_request,
     websocket_request,
@@ -104,6 +118,9 @@ FINAL_RANK_TIMEOUT_SEC = 10.0
 SUMMARY_INTERVAL_SEC = 15.0
 META_WRITE_INTERVAL_SEC = 60.0
 SLOW_FRAME_SEC = 0.5
+PK_HTTP_TIMEOUT_SEC = 10.0
+PK_STOP_WAIT_SEC = 5.0
+PK_TRACK_LIMIT = 128
 
 
 async def _disk(fn, *args, **kwargs):
@@ -192,6 +209,20 @@ class _SessionRunner:
         self._degraded_code: str | None = None
         self._degraded_detail: str | None = None
         self._degraded_gap_started: float | None = None
+        # T134：有界 PK 运行态（跨线程读取/写入均通过 _pk_lock 保护）
+        self._pk_lock = threading.Lock()
+        self._pk_dedupe: OrderedDict[tuple[str, str], Any] = OrderedDict()
+        self._pk_anchors: OrderedDict[str, dict[str, dict[str, Any]]] = OrderedDict()
+        self._pk_battle_channels: OrderedDict[str, str] = OrderedDict()
+        self._pk_has_meta: OrderedDict[str, bool] = OrderedDict()
+        self._pk_active_battle_id: str | None = None
+        self._pk_active_channel_id: str | None = None
+        self._pk_cold_done: OrderedDict[str, bool] = OrderedDict()
+        self._pk_finish_done: OrderedDict[str, bool] = OrderedDict()
+        self._pk_inflight: set[tuple[str, str]] = set()
+        self._pk_manual_recent: OrderedDict[tuple[str, str], float] = OrderedDict()
+        self._pk_manual_inflight: set[tuple[str, str]] = set()
+        self._pk_tasks: set[asyncio.Task[Any]] = set()
         self._sync_meta_channel(self._items())
         if resumed_gap is not None:
             now = manager.clock()
@@ -288,6 +319,9 @@ class _SessionRunner:
         self.stop_event.set()
         if self.final_rank and not self.final_rank.done():
             self.final_rank.cancel()
+        for task in list(self._pk_tasks):
+            if not task.done():
+                task.cancel()
 
     def _collect_segments(self) -> list[dict[str, Any]]:
         store = self.manager.store
@@ -325,7 +359,7 @@ class _SessionRunner:
                 self._visitor_retry = 0.0
                 self.visitor_error = None
         except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
-            self.visitor_error = "游客档案尚未封口，将重试：" + type(exc).__name__
+            self.visitor_error = "游客档案尚未封口，将重试：" + format_exc_code(exc)
             self._visitor_locks = self._visitor_locks + 1 if lock_conflict(exc) else 0
             delay = LOCK_DELAYS[min(self._visitor_locks, len(LOCK_DELAYS))-1] if self._visitor_locks else 60
             self._visitor_retry = self.manager.clock() + delay
@@ -542,7 +576,7 @@ class _SessionRunner:
                            code, detail, getattr(exc, "companion_step", "summary"),
                            errno if type(errno) is int else None, winerror if type(winerror) is int else None)
         else:
-            logger.warning("伴随采集异常 %s，正在恢复：%s", code, detail)
+            logger.warning("伴随采集异常 %s，正在恢复：%s", code, format_exc_code(exc))
         def report():
             now = self.manager.clock()
             with self.manager.store.transaction() as db:
@@ -808,15 +842,417 @@ class _SessionRunner:
             if waiter is not None:
                 await asyncio.wait_for(waiter, timeout=10.0)
 
-    def _parse_and_append_messages(self, raw_messages: Any, now: float, timing: FrameTiming, *, parse_started: float) -> int:
+    @staticmethod
+    def _pk_mark_bounded(store: OrderedDict[str, bool], key: str) -> None:
+        store[key] = True
+        store.move_to_end(key)
+        while len(store) > PK_TRACK_LIMIT:
+            store.popitem(last=False)
+
+    def _pk_remember_locked(self, pk: dict[str, Any]) -> None:
+        bid = pk.get("battle_id")
+        cid = pk.get("channel_id")
+        if bid:
+            self._pk_active_battle_id = bid
+            if cid:
+                self._pk_battle_channels[bid] = cid
+                self._pk_battle_channels.move_to_end(bid)
+                while len(self._pk_battle_channels) > PK_TRACK_LIMIT:
+                    self._pk_battle_channels.popitem(last=False)
+        if cid:
+            self._pk_active_channel_id = cid
+        anchors = pk.get("anchors") or []
+        if bid and anchors:
+            entry = self._pk_anchors.setdefault(bid, {})
+            self._pk_anchors.move_to_end(bid)
+            for item in anchors:
+                aid = item.get("anchor_id")
+                if not aid:
+                    continue
+                merged = dict(entry.get(aid) or {"anchor_id": aid})
+                for key in ("sec_anchor_id", "nickname", "room_id", "team_id", "is_host"):
+                    if item.get(key) is not None:
+                        merged[key] = item[key]
+                entry[aid] = merged
+            self._pk_mark_bounded(self._pk_has_meta, bid)
+            if cid:
+                self._pk_mark_bounded(self._pk_has_meta, f"ch:{cid}")
+            while len(self._pk_anchors) > PK_TRACK_LIMIT:
+                self._pk_anchors.popitem(last=False)
+        elif pk.get("kind") in ("start", "http_snapshot"):
+            if bid:
+                self._pk_mark_bounded(self._pk_has_meta, bid)
+            if cid:
+                self._pk_mark_bounded(self._pk_has_meta, f"ch:{cid}")
+        if pk.get("kind") == "punish_end" and bid and bid == self._pk_active_battle_id:
+            self._pk_active_battle_id = None
+
+    def _pk_lookup_anchor_meta(self, battle_id: str, anchor_id: str) -> tuple[str | None, str | None]:
+        with self._pk_lock:
+            anchor = (self._pk_anchors.get(battle_id) or {}).get(anchor_id) or {}
+            sec_anchor_id = anchor.get("sec_anchor_id")
+            channel_id = self._pk_battle_channels.get(battle_id) or self._pk_active_channel_id
+            return sec_anchor_id, channel_id
+
+    def _schedule_pk_actions(self, actions: list[tuple[str, str, str | None]]) -> None:
+        if not actions or self.stop_event.is_set() or not self.current():
+            return
+        for action, track_key, channel_id in actions:
+            key = (action, track_key)
+            with self._pk_lock:
+                if key in self._pk_inflight:
+                    continue
+                self._pk_inflight.add(key)
+            battle_id = None if track_key.startswith("ch:") else track_key
+            coro = (
+                self._run_pk_cold_start(track_key, battle_id, channel_id)
+                if action == "cold"
+                else self._run_pk_finish_ranklist(track_key, channel_id)
+            )
+            task = asyncio.create_task(coro)
+            self._pk_tasks.add(task)
+            task.add_done_callback(self._pk_tasks.discard)
+
+    async def _record_pk_ranklist_status(
+        self,
+        battle_id: str,
+        channel_id: str | None,
+        anchor_id: str,
+        *,
+        status: str,
+        reason: str,
+        attempts: int,
+    ) -> None:
+        if not self.current():
+            return
+        now = self.manager.clock()
+        rec = {
+            "schema_version": 1,
+            "received_at": now,
+            "received_at_bj": format_bj_iso(now),
+            "method": "HttpRanklistStatus",
+            "message_id": None,
+            "pk": {
+                "kind": "ranklist_status",
+                "battle_id": battle_id,
+                "channel_id": channel_id,
+                "target_anchor_id": anchor_id,
+                "status": status,
+                "reason": reason,
+                "attempts": attempts,
+            },
+        }
+        try:
+            await _disk(self.writer.append_pk_events, [rec])
+            self.summary_needed.set()
+        except Exception:
+            logger.debug("记录 PK 终榜状态失败，忽略", exc_info=True)
+
+    async def _run_pk_cold_start(self, track_key: str, battle_id: str | None, channel_id: str | None) -> None:
+        """中途进房低频游客补查（纯 GuestGate，单局最多 1 次，绝不回退登录 Cookie）。"""
+        try:
+            if not self.spec.anchor_uid or not self.current() or self.stop_event.is_set():
+                return
+            _, cached_cid = self._pk_lookup_anchor_meta(battle_id or "", self.spec.anchor_uid)
+            eff_channel_id = channel_id or cached_cid or ""
+
+            def build_req(cookie: str):
+                return linkmic_list_request(
+                    self.spec.web_rid,
+                    self.spec.room_id,
+                    self.spec.anchor_uid,
+                    eff_channel_id,
+                    cookie,
+                )
+
+            resp = await asyncio.wait_for(
+                self.manager.guest_gate.http_get(build_req, timeout=PK_HTTP_TIMEOUT_SEC),
+                timeout=PK_HTTP_TIMEOUT_SEC,
+            )
+            if not self.current():
+                return
+            now = self.manager.clock()
+            await _disk(
+                self.writer.record_raw_pk_http,
+                source="pk_linkmic_list",
+                battle_id=battle_id,
+                channel_id=eff_channel_id or None,
+                target_anchor_id=self.spec.anchor_uid,
+                observed_at=now,
+                raw_body=resp.body,
+            )
+            snap = await asyncio.to_thread(
+                decode_linkmic_list_json,
+                resp.body,
+                room_id=self.spec.room_id,
+                battle_id=battle_id,
+                channel_id=eff_channel_id or None,
+                received_at=now,
+            )
+            if snap is not None and self.current():
+                with self._pk_lock:
+                    self._pk_remember_locked(snap)
+                rec = {
+                    "schema_version": 1,
+                    "received_at": now,
+                    "received_at_bj": format_bj_iso(now),
+                    "method": "HttpLinkMicList",
+                    "message_id": None,
+                    "pk": snap,
+                }
+                await _disk(self.writer.append_pk_events, [rec])
+                self.summary_needed.set()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug("PK 游客冷启动补查失败，已忽略降级 track_key=%s", track_key, exc_info=True)
+        finally:
+            with self._pk_lock:
+                self._pk_inflight.discard(("cold", track_key))
+
+    async def _run_pk_finish_ranklist(self, battle_id: str, channel_id: str | None) -> None:
+        """单局 PK 结算后低频自动查本房主播百人完整榜（单局仅 1 锚点；临时异常自动补试 1 次；绝不发总览告警）。"""
+        try:
+            anchor_id = self.spec.anchor_uid
+            if not anchor_id or not self.current() or self.stop_event.is_set():
+                return
+            cred = await self._load_ready_credential()
+            if (
+                cred is None
+                or cred.state != "valid"
+                or not cred.cookie
+                or not cred.collector_uid
+                or self.manager.gate.is_credential_invalid
+            ):
+                await self._record_pk_ranklist_status(
+                    battle_id, channel_id, anchor_id, status="unavailable", reason="no_credential", attempts=0
+                )
+                return
+            if self.manager.rate_limiter.is_rate_limited_at(self.manager.monotonic()):
+                await self._record_pk_ranklist_status(
+                    battle_id, channel_id, anchor_id, status="unavailable", reason="rate_limited", attempts=0
+                )
+                return
+
+            last_reason = "unknown"
+            for attempt in (1, 2):
+                if attempt == 2:
+                    if self.stop_event.is_set() or not self.current():
+                        return
+                    if not await self._sleep_or_stop(self.manager.pk_finish_retry_delay_sec):
+                        return
+                    if not self.current():
+                        return
+                    cred = await self._load_ready_credential()
+                    if (
+                        cred is None
+                        or cred.state != "valid"
+                        or not cred.cookie
+                        or not cred.collector_uid
+                        or self.manager.gate.is_credential_invalid
+                    ):
+                        await self._record_pk_ranklist_status(
+                            battle_id, channel_id, anchor_id, status="unavailable", reason="no_credential", attempts=1
+                        )
+                        return
+                    if self.manager.rate_limiter.is_rate_limited_at(self.manager.monotonic()):
+                        await self._record_pk_ranklist_status(
+                            battle_id, channel_id, anchor_id, status="unavailable", reason="rate_limited", attempts=1
+                        )
+                        return
+
+                sec_anchor_id, cached_cid = self._pk_lookup_anchor_meta(battle_id, anchor_id)
+                eff_channel_id = channel_id or cached_cid or ""
+                req = battle_ranklist_armies_request(
+                    self.spec.web_rid,
+                    self.spec.room_id,
+                    anchor_id,
+                    sec_anchor_id or "",
+                    eff_channel_id,
+                    battle_id,
+                    cred.cookie,
+                )
+                transient = False
+                try:
+                    resp = await asyncio.wait_for(
+                        self.manager.gate.http_get(req, timeout=PK_HTTP_TIMEOUT_SEC, version=cred.version),
+                        timeout=PK_HTTP_TIMEOUT_SEC,
+                    )
+                    if not self.current() or cred.version != self.manager.gate.credential_version:
+                        return
+                    now = self.manager.clock()
+                    await _disk(
+                        self.writer.record_raw_pk_http,
+                        source="pk_ranklist_armies",
+                        battle_id=battle_id,
+                        channel_id=eff_channel_id or None,
+                        target_anchor_id=anchor_id,
+                        observed_at=now,
+                        raw_body=resp.body,
+                    )
+                    snap = await asyncio.to_thread(
+                        decode_ranklist_armies_json,
+                        resp.body,
+                        room_id=self.spec.room_id,
+                        battle_id=battle_id,
+                        channel_id=eff_channel_id or None,
+                        target_anchor_id=anchor_id,
+                        received_at=now,
+                    )
+                    if snap is not None and self.current():
+                        with self._pk_lock:
+                            self._pk_remember_locked(snap)
+                        rec = {
+                            "schema_version": 1,
+                            "received_at": now,
+                            "received_at_bj": format_bj_iso(now),
+                            "method": "HttpRanklistArmies",
+                            "message_id": None,
+                            "pk": snap,
+                        }
+                        await _disk(self.writer.append_pk_events, [rec])
+                        self.summary_needed.set()
+                        return
+                    last_reason = "parse_failed"
+                    transient = True
+                except TimeoutError:
+                    last_reason = "timeout"
+                    transient = True
+                except GateError as exc:
+                    if exc.code == "rate_limited":
+                        last_reason = "rate_limited"
+                        transient = False
+                    elif exc.code in ("credential_invalid", "credential_changed"):
+                        last_reason = "credential_invalid"
+                        transient = False
+                    elif exc.code == "http_error":
+                        status_code = getattr(exc, "http_status", None)
+                        last_reason = f"http_{status_code}" if status_code else "http_error"
+                        transient = status_code is None or status_code >= 500
+                    else:
+                        last_reason = exc.code or "network_error"
+                        transient = True
+                except (OSError, ValueError):
+                    last_reason = "network_error"
+                    transient = True
+
+                if not transient or attempt == 2:
+                    if self.current() and not self.stop_event.is_set():
+                        await self._record_pk_ranklist_status(
+                            battle_id,
+                            eff_channel_id or None,
+                            anchor_id,
+                            status="unavailable",
+                            reason=last_reason,
+                            attempts=attempt,
+                        )
+                    return
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug("PK 终局完整榜拉取异常，已平滑降级 battle_id=%s", battle_id, exc_info=True)
+        finally:
+            with self._pk_lock:
+                self._pk_inflight.discard(("finish", battle_id))
+
+    def _parse_and_append_messages(
+        self, raw_messages: Any, now: float, timing: FrameTiming, *, parse_started: float
+    ) -> tuple[int, list[tuple[str, str, str | None]]]:
         items = self._items()
         enabled_types = items.enabled_message_types()
         want_likes = items.like_visitors
+        want_pk = items.pk
         parsed_batch: list[dict[str, Any]] = []
         like_batch: list[dict[str, Any]] = []
+        pk_batch: list[dict[str, Any]] = []
+        pk_actions: list[tuple[str, str, str | None]] = []
         for raw in raw_messages:
             try:
                 method = str(getattr(raw, "method", "") or "")
+                short_method = method[7:] if method.startswith("Webcast") else method
+                if short_method in PK_METHODS:
+                    if want_pk:
+                        pk = decode_ws_pk(method, bytes(getattr(raw, "payload", b"") or b""))
+                        if pk is not None:
+                            duplicate = False
+                            pk_for_milestone = pk
+                            with self._pk_lock:
+                                if not pk.get("battle_id") and self._pk_active_battle_id:
+                                    pk["battle_id"] = self._pk_active_battle_id
+                                bid = pk.get("battle_id")
+                                if not pk.get("channel_id"):
+                                    cached_cid = (
+                                        self._pk_battle_channels.get(bid)
+                                        if bid
+                                        else None
+                                    ) or self._pk_active_channel_id
+                                    if cached_cid:
+                                        pk["channel_id"] = cached_cid
+                                self._pk_remember_locked(pk)
+                                sig = pk_dedupe_signature(pk)
+                                if sig is not None:
+                                    dkey = (bid or "_", str(pk.get("kind") or ""))
+                                    if self._pk_dedupe.get(dkey) == sig:
+                                        self._pk_dedupe.move_to_end(dkey)
+                                        duplicate = True
+                                    else:
+                                        self._pk_dedupe[dkey] = sig
+                                        self._pk_dedupe.move_to_end(dkey)
+                                        while len(self._pk_dedupe) > PK_TRACK_LIMIT * 4:
+                                            self._pk_dedupe.popitem(last=False)
+                                cid = pk.get("channel_id") or (
+                                    self._pk_battle_channels.get(bid) if bid else None
+                                ) or self._pk_active_channel_id
+                                cold_key = bid or (f"ch:{cid}" if cid else None)
+                                has_meta = (
+                                    (bid in self._pk_has_meta if bid else False)
+                                    or (f"ch:{cid}" in self._pk_has_meta if cid else False)
+                                )
+                                if (
+                                    cold_key
+                                    and pk.get("kind") in ("scores", "status", "contributors")
+                                    and not has_meta
+                                    and cold_key not in self._pk_cold_done
+                                    and ("cold", cold_key) not in self._pk_inflight
+                                ):
+                                    self._pk_mark_bounded(self._pk_cold_done, cold_key)
+                                    pk_actions.append(("cold", cold_key, cid))
+                                if (
+                                    bid
+                                    and (
+                                        pk.get("kind") == "finish"
+                                        or (pk.get("kind") == "status" and pk.get("status_raw") in (2, 3))
+                                    )
+                                    and bid not in self._pk_finish_done
+                                    and ("finish", bid) not in self._pk_inflight
+                                ):
+                                    self._pk_mark_bounded(self._pk_finish_done, bid)
+                                    pk_actions.append(("finish", bid, cid))
+                                if pk.get("milestone") and not pk.get("anchors") and bid and bid in self._pk_anchors:
+                                    pk_for_milestone = {**pk, "anchors": list(self._pk_anchors[bid].values())}
+                            if not duplicate:
+                                msg_id = str(getattr(raw, "msg_id", "") or "")
+                                pk_batch.append(
+                                    {
+                                        "schema_version": 1,
+                                        "received_at": now,
+                                        "received_at_bj": format_bj_iso(now),
+                                        "method": method,
+                                        "message_id": msg_id or None,
+                                        "pk": pk,
+                                    }
+                                )
+                                if pk.get("milestone"):
+                                    milestone = build_pk_milestone_message(
+                                        pk_for_milestone,
+                                        method=method,
+                                        message_id=msg_id,
+                                        room_id=self.spec.room_id,
+                                        received_at=now,
+                                    )
+                                    if milestone is not None:
+                                        parsed_batch.append(milestone)
+                    continue
                 if method == "WebcastLikeMessage" and want_likes:
                     like_item = parse_like_visitor(raw, received_at=now, anchor_uid=self.spec.anchor_uid)
                     if like_item is not None:
@@ -837,12 +1273,22 @@ class _SessionRunner:
                 logger.debug("单条互动消息解析失败，跳过", exc_info=True)
         timing.parse = time.perf_counter() - parse_started
         if parsed_batch:
-            return self.writer.append_messages(parsed_batch, timing=timing, like_visitors=like_batch)
+            added = self.writer.append_messages(
+                parsed_batch,
+                timing=timing,
+                like_visitors=like_batch,
+                pk_events=pk_batch,
+            )
+            return added, pk_actions
         if like_batch:
             self.writer.append_like_visitors(like_batch)
-        return 0
+        if pk_batch:
+            self.writer.append_pk_events(pk_batch)
+        return 0, pk_actions
 
-    def _consume_messages(self, raw_messages: Any, queued_at: float, timing: FrameTiming) -> int:
+    def _consume_messages(
+        self, raw_messages: Any, queued_at: float, timing: FrameTiming
+    ) -> tuple[int, list[tuple[str, str, str | None]]]:
         started = time.perf_counter()
         timing.queue = started - queued_at
         return self._parse_and_append_messages(raw_messages, self.manager.clock(), timing, parse_started=started)
@@ -850,8 +1296,10 @@ class _SessionRunner:
     async def _append_batch(self, batch, version, timing):
         if version is not None:
             self.manager.gate.check_version(version)
-        added = await _disk(self._consume_messages, batch, time.perf_counter(), timing)
-        if added and self._first_batch:
+        added, pk_actions = await _disk(self._consume_messages, batch, time.perf_counter(), timing)
+        if pk_actions:
+            self._schedule_pk_actions(pk_actions)
+        if (added or self.writer.has_data) and self._first_batch:
             self._first_batch = False
             self.summary_needed.set()
         return added
@@ -863,10 +1311,13 @@ class _SessionRunner:
         now = self.manager.clock()
         decoded = decode_push_frame(frame_data)
         unpacked = time.perf_counter()
-        added = self._parse_and_append_messages(decoded.messages, now, timing, parse_started=unpacked) if decoded.messages else 0
+        if decoded.messages:
+            added, pk_actions = self._parse_and_append_messages(decoded.messages, now, timing, parse_started=unpacked)
+        else:
+            added, pk_actions = 0, []
         if frame_data:
             self.writer.record_raw_ws(RECORD_WS_FRAME, frame_data, now)
-        return decoded, added, unpacked - started
+        return decoded, added, pk_actions, unpacked - started
 
     async def _prepare_ack(self, frame_data: bytes, version: int | None) -> bytes | None:
         """计时到回执就绪，不含网络发送。快帧不格式化日志，也不保留帧历史。"""
@@ -878,7 +1329,9 @@ class _SessionRunner:
         try:
             if version is not None:
                 self.manager.gate.check_version(version)
-            decoded, added, decode_sec = await _disk(self._process_ws_frame, frame_data, started, timing)
+            decoded, added, pk_actions, decode_sec = await _disk(self._process_ws_frame, frame_data, started, timing)
+            if pk_actions:
+                self._schedule_pk_actions(pk_actions)
             if (added or self.writer.has_data) and self._first_batch:
                 self._first_batch = False
                 self.summary_needed.set()
@@ -1224,6 +1677,19 @@ class _SessionRunner:
         try:
             if not self.current():
                 return
+            if self._pk_tasks:
+                pending_pk = [t for t in list(self._pk_tasks) if not t.done()]
+                if pending_pk:
+                    if self.shutdown_requested:
+                        for t in pending_pk:
+                            t.cancel()
+                        await asyncio.gather(*pending_pk, return_exceptions=True)
+                    else:
+                        _, still_pk = await asyncio.wait(pending_pk, timeout=PK_STOP_WAIT_SEC)
+                        for t in still_pk:
+                            t.cancel()
+                        if still_pk:
+                            await asyncio.gather(*still_pk, return_exceptions=True)
             if self._degraded_gap_started is not None:
                 started = self._degraded_gap_started
                 self._degraded_gap_started = None
@@ -1286,6 +1752,8 @@ class CompanionManager:
         monotonic: Callable[[], float] = time.perf_counter,
         poll_interval_sec: float = 1.0,
         idle_poll_interval_sec: float | None = None,
+        pk_finish_retry_delay_sec: float = 4.0,
+        pk_manual_cooldown_sec: float = 5.0,
     ):
         self.runtime = runtime
         self.transport: CompanionTransport = transport or DefaultCompanionTransport()
@@ -1293,6 +1761,8 @@ class CompanionManager:
         self.clock = clock
         self.monotonic = monotonic
         self.poll_interval_sec = poll_interval_sec
+        self.pk_finish_retry_delay_sec = max(0.0, float(pk_finish_retry_delay_sec))
+        self.pk_manual_cooldown_sec = max(0.0, float(pk_manual_cooldown_sec))
         self.idle_poll_interval_sec = (
             idle_poll_interval_sec
             if idle_poll_interval_sec is not None
@@ -1369,6 +1839,146 @@ class CompanionManager:
     def notify_credential_updated(self) -> None:
         self.gate.notify_credential_updated()
         self._set_wake_threadsafe()
+
+    async def fetch_pk_ranklist(
+        self,
+        target_id: str,
+        room_id: str,
+        *,
+        battle_id: str,
+        anchor_id: str,
+        sec_anchor_id: str | None = None,
+        channel_id: str | None = None,
+    ) -> dict[str, Any]:
+        """本机显式点查直播中场次的某位主播 PK 完整贡献榜（单飞 + 5 秒防抖 + 登录通道）。"""
+        bid = str(battle_id or "").strip()
+        aid = str(anchor_id or "").strip()
+        if not bid or not aid:
+            raise ControlError("invalid_params", "缺少 battle_id 或 anchor_id", 400)
+        runner = next(
+            (
+                r
+                for r in self._runners.values()
+                if r.spec.target_id == target_id
+                and r.spec.room_id == room_id
+                and not r.stop_event.is_set()
+                and r.state != "closing"
+                and r.current()
+            ),
+            None,
+        )
+        if runner is None:
+            raise ControlError("room_not_live", "仅直播中且伴随采集中场次支持手动补查完整榜", 409)
+
+        key = (bid, aid)
+        now_mono = self.monotonic()
+        with runner._pk_lock:
+            if key in runner._pk_manual_inflight:
+                raise ControlError("rate_limited", "该主播完整榜正在查询中，请稍候", 429)
+            prev_mono = runner._pk_manual_recent.get(key)
+            if prev_mono is not None and (now_mono - prev_mono) < self.pk_manual_cooldown_sec:
+                remain = max(1, int(round(self.pk_manual_cooldown_sec - (now_mono - prev_mono))))
+                raise ControlError("rate_limited", f"查询过于频繁，请 {remain} 秒后再试", 429)
+            anchor_meta = (runner._pk_anchors.get(bid) or {}).get(aid) or {}
+            eff_sec_anchor = (sec_anchor_id or "").strip() or str(anchor_meta.get("sec_anchor_id") or "")
+            eff_channel_id = (
+                (channel_id or "").strip()
+                or runner._pk_battle_channels.get(bid)
+                or runner._pk_active_channel_id
+                or ""
+            )
+            runner._pk_manual_inflight.add(key)
+
+        try:
+            if self.rate_limiter.is_rate_limited_at(self.monotonic()):
+                raise ControlError("rate_limited", "触发抖音限流冷却中，请稍后再试", 429)
+            cred = await runner._load_ready_credential()
+            if (
+                cred is None
+                or cred.state != "valid"
+                or not cred.cookie
+                or not cred.collector_uid
+                or self.gate.is_credential_invalid
+            ):
+                raise ControlError("credential_unavailable", "未配置或已失效的本机网页采集凭据，无法查询百人完整榜", 409)
+
+            req = battle_ranklist_armies_request(
+                runner.spec.web_rid,
+                runner.spec.room_id,
+                aid,
+                eff_sec_anchor,
+                eff_channel_id,
+                bid,
+                cred.cookie,
+            )
+            try:
+                resp = await asyncio.wait_for(
+                    self.gate.http_get(req, timeout=PK_HTTP_TIMEOUT_SEC, version=cred.version),
+                    timeout=PK_HTTP_TIMEOUT_SEC,
+                )
+            except TimeoutError:
+                raise ControlError("upstream_timeout", "查询完整榜超时，请稍后重试", 504) from None
+            except GateError as exc:
+                if exc.code == "rate_limited":
+                    raise ControlError("rate_limited", str(exc), 429) from None
+                if exc.code in ("credential_invalid", "credential_changed"):
+                    raise ControlError("credential_unavailable", str(exc), 409) from None
+                raise ControlError("upstream_failed", str(exc), 502) from None
+            except (OSError, ValueError):
+                raise ControlError("upstream_failed", "查询完整榜网络异常", 502) from None
+
+            if not runner.current():
+                raise ControlError("room_not_live", "场次伴随采集已结束", 409)
+            now = self.clock()
+            with runner._pk_lock:
+                runner._pk_manual_recent[key] = self.monotonic()
+                runner._pk_manual_recent.move_to_end(key)
+                while len(runner._pk_manual_recent) > PK_TRACK_LIMIT * 2:
+                    runner._pk_manual_recent.popitem(last=False)
+            await _disk(
+                runner.writer.record_raw_pk_http,
+                source="pk_ranklist_armies",
+                battle_id=bid,
+                channel_id=eff_channel_id or None,
+                target_anchor_id=aid,
+                observed_at=now,
+                raw_body=resp.body,
+            )
+            snap = await asyncio.to_thread(
+                decode_ranklist_armies_json,
+                resp.body,
+                room_id=runner.spec.room_id,
+                battle_id=bid,
+                channel_id=eff_channel_id or None,
+                target_anchor_id=aid,
+                received_at=now,
+            )
+            if snap is None:
+                raise ControlError("ranklist_empty", "平台暂未返回该主播完整榜数据", 502)
+            with runner._pk_lock:
+                runner._pk_remember_locked(snap)
+            rec = {
+                "schema_version": 1,
+                "received_at": now,
+                "received_at_bj": format_bj_iso(now),
+                "method": "HttpRanklistArmiesManual",
+                "message_id": None,
+                "pk": snap,
+            }
+            await _disk(runner.writer.append_pk_events, [rec])
+            runner.summary_needed.set()
+            users = ((snap.get("contributors") or [{}])[0]).get("users") or []
+            return {
+                "ok": True,
+                "battle_id": bid,
+                "anchor_id": aid,
+                "total_uv": snap.get("contributer_total_uv"),
+                "user_count": len(users),
+                "fetched_at": now,
+            }
+        finally:
+            with runner._pk_lock:
+                runner._pk_manual_inflight.discard(key)
 
     def lookup_formal_session_dir(self, spec: ActiveSessionTarget) -> Path | None:
         """仅在新建写者时加载已有绑定，避免巡检和热写逐次找目录。"""
@@ -1516,7 +2126,7 @@ class CompanionManager:
                     runner = await _disk(_SessionRunner, self, spec, resumed_gap=resumed_gap)
                 except Exception as exc:
                     self._retry_after[key] = self.monotonic() + 2
-                    await _disk(self._record_open_failure, spec, type(exc).__name__)
+                    await _disk(self._record_open_failure, spec, format_exc_code(exc))
                     continue
             self._retry_after.pop(key, None)
             runner.task = asyncio.create_task(runner.run())
@@ -1534,11 +2144,12 @@ class CompanionManager:
         )
 
     def _index_sealed_visitors(self, target_id, room_id, anchor_uid, anchor_nickname, directory, meta):
-        """场次游客封口后，单事务批量写入自然年观众索引库；失败仅告警不阻断封口主链。"""
+        """场次游客封口后，单事务批量写入自然年观众索引库（含外房 PK 分表）；失败仅告警不阻断封口主链。"""
         if directory is None or not meta.get("visitors_sealed"):
             return
         visitors_path = directory / VISITORS
-        if not visitors_path.is_file():
+        pk_events_path = directory / PK_EVENTS_FILE
+        if not visitors_path.is_file() and not pk_events_path.is_file():
             return
         try:
             ingest_visitor_index(
@@ -1550,10 +2161,11 @@ class CompanionManager:
                 session_started_at=meta.get("started_at"),
                 visitor_generation=meta.get("visitor_generation"),
                 visitors_path=visitors_path,
+                pk_events_path=pk_events_path,
                 now=self.clock(),
             )
         except (OSError, ValueError, sqlite3.Error) as exc:
-            logger.warning("写入自然年观众索引库失败 room_id=%s err=%s", room_id, type(exc).__name__)
+            logger.warning("写入自然年观众索引库失败 room_id=%s err=%s", room_id, format_exc_code(exc))
 
     def _retire_book(self, key, directory, meta):
         """仅在摘要、台账和游客文件一致后释放可重建的工作库。"""
@@ -1787,7 +2399,7 @@ class CompanionManager:
             results = await asyncio.gather(*tasks, return_exceptions=True)
             for result in results:
                 if isinstance(result, Exception):
-                    logger.warning("伴随停机收尾失败：%s", type(result).__name__)
+                    logger.warning("伴随停机收尾失败：%s", format_exc_code(result))
         self._retired.clear()
         self._runners.clear()
         aclose = getattr(self.transport, "aclose", None)
