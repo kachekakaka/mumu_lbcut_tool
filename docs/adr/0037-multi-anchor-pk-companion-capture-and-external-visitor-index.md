@@ -2,7 +2,7 @@
 
 ## Status
 
-accepted（2026-12-23 经用户两轮访谈确认并落入实施方案，见 [T134 实施方案](../方案/20261223-T134多人PK伴随采集双通道完整榜与外房观众同库索引方案.md) 与 [待办 T134](../待办.md#功能开发)，待实施与新候选包实机短长测验收后同步现行文档；演进 [ADR 0032](0032-companion-raw-archive-annual-visitor-index-and-direct-baidu-delivery.md) 与 [ADR 0033](0033-companion-selective-collection-and-guest-auth-routing.md)）
+accepted（2026-12-23 经用户两轮访谈确认并完成实施，已随候选 72 通过[非带货真实 PK 短长测验收](../证据/验证/20261223-候选72台式机E盘非带货PK实机短长测验收.md)、[近 4 小时全链路与双端真传验收](../证据/验证/20261224-候选72台式机E盘近4小时双机让位与自然下播双端真传验收.md)及[台式机日常版换版上线](../证据/验证/20261224-候选72台式机日常版换版验收.md)并归档[T134 实施方案](../../archive/docs/方案/20261223-T134多人PK伴随采集双通道完整榜与外房观众同库索引方案.md)；现行行为已同步至[需求说明](../需求说明.md)、[设计说明](../设计说明.md)与[控制台接口契约](../控制台接口契约.md)；演进 [ADR 0032](0032-companion-raw-archive-annual-visitor-index-and-direct-baidu-delivery.md) 与 [ADR 0033](0033-companion-selective-collection-and-guest-auth-routing.md)）
 
 ## Context
 
