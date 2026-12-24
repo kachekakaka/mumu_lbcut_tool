@@ -32,6 +32,7 @@ class WatchdogSnapshot:
     confirming_progress: bool = False
     static_interval: int | None = None
     frozen_frame_seq: int | None = None
+    embedded_card_static_sec: float = 0.0
 
 
 class StallWatchdog:
@@ -63,12 +64,14 @@ class StallWatchdog:
 
     def _reset(self):
         self._previous_roi = None
+        self._previous_card_roi = None
         self._last_size_mb = None
         self._last_media = None
         self._media_stall_since = None
         self._stall_start_time = None
         self._frozen_since = None
         self._static_since = None
+        self._embedded_card_static_since = None
         self._interval_number = 0
         self._frozen_interval = self._frozen_frame = None
         self._reset_at = None
@@ -97,20 +100,29 @@ class StallWatchdog:
             return self._snapshot
 
     @staticmethod
-    def _roi(frame):
-        """灰度小图的画面上中部，避开底部弹幕区。"""
+    def _crop_roi(frame, y0: float, y1: float, x0: float, x1: float):
         if frame is None or not isinstance(frame, np.ndarray) or frame.ndim != 2:
             return None
         h, w = frame.shape
-        crop = frame[int(h * .15):int(h * .65), int(w * .05):int(w * .95)]
+        crop = frame[int(h * y0):int(h * y1), int(w * x0):int(w * x1)]
         if crop.size == 0:
             return None
         return crop.astype(np.float32)
 
+    @classmethod
+    def _roi(cls, frame):
+        """灰度小图的画面上中部，避开底部弹幕区。"""
+        return cls._crop_roi(frame, .15, .65, .05, .95)
+
+    @classmethod
+    def _center_card_roi(cls, frame):
+        """灰度小图的居中卡片区域，用于零截屏探测静止白底内嵌弹窗。"""
+        return cls._crop_roi(frame, .28, .72, .15, .85)
+
     def _sample_view(self, view, now):
         if view is None or not view.available:
-            self._previous_roi = self._frame_seq = self._motion = None
-            self._frozen_since = self._static_since = None
+            self._previous_roi = self._previous_card_roi = self._frame_seq = self._motion = None
+            self._frozen_since = self._static_since = self._embedded_card_static_since = None
             self._frozen_interval = self._frozen_frame = None
             return
         if view.frozen_since is not None:
@@ -126,6 +138,8 @@ class StallWatchdog:
                 self._frozen_interval = self._interval_number if same else None
                 self._frozen_frame = view.frame_seq
             self._static_since = None
+            self._previous_card_roi = None
+            self._embedded_card_static_since = None
             self._motion = 0.0
             return
         self._frozen_since = None
@@ -136,6 +150,7 @@ class StallWatchdog:
         roi = self._roi(view.frame)
         if roi is None:
             self._static_since = self._previous_roi = None
+            self._embedded_card_static_since = self._previous_card_roi = None
             return
         if self._previous_roi is not None and roi.shape == self._previous_roi.shape:
             self._motion = float(np.mean(np.abs(roi - self._previous_roi)) / 255.0)
@@ -148,6 +163,20 @@ class StallWatchdog:
         else:
             self._static_since = None
         self._previous_roi = roi
+
+        card_roi = self._center_card_roi(view.frame)
+        if (card_roi is not None and self._previous_card_roi is not None
+                and card_roi.shape == self._previous_card_roi.shape):
+            white_ratio = float(np.mean(card_roi >= 225.0))
+            card_motion = float(np.mean(np.abs(card_roi - self._previous_card_roi)) / 255.0)
+            if white_ratio >= 0.55 and card_motion < 0.004:
+                if self._embedded_card_static_since is None:
+                    self._embedded_card_static_since = now
+            else:
+                self._embedded_card_static_since = None
+        else:
+            self._embedded_card_static_since = None
+        self._previous_card_roi = card_roi
 
     def _is_current(self) -> bool:
         return not self._stop.is_set() and self._generation_id == self.generation_provider()
@@ -231,11 +260,16 @@ class StallWatchdog:
             self._frozen_since = max(view.frozen_since, self._reset_at)
         frozen = now - self._frozen_since if self._frozen_since is not None else 0.0
         static = now - self._static_since if self._static_since is not None else 0.0
+        embedded_card_static = (
+            now - self._embedded_card_static_since
+            if self._embedded_card_static_since is not None else 0.0
+        )
         self._snapshot = WatchdogSnapshot(self._generation_id, now, self._motion, frozen,
                                           max(byte_age, media_age), self._visual_stall_count > 0, static,
                                           self._confirm_since is not None,
                                           self._interval_number if self._static_since is not None else self._frozen_interval,
-                                          self._frozen_frame)
+                                          self._frozen_frame,
+                                          embedded_card_static_sec=embedded_card_static)
         return MediaProgress(now, size, media, view.frame_seq if view else None, byte_age, media_age, frozen)
 
     def _level(self, duration):

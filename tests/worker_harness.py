@@ -186,7 +186,7 @@ def build_worker(monkeypatch, tmp_path, valid_media, *, total=4, segment=2,
             from src.worker.runtime_identity import IdentityObservation
             evidence=RoomEvidence('7704666294802123554',uid,source='live_fragment_arguments',observed_at=clock.time())
             return IdentityObservation(evidence,'',clock.monotonic(),clock.monotonic(),clock.time())
-        def wait_live_picture(self, **kwargs):
+        def wait_live_picture(self, *args, **kwargs):
             return gate
         def get_current_focus_activity(self):
             return 'com.ss.android.ugc.aweme.LivePlayActivity'
@@ -195,6 +195,10 @@ def build_worker(monkeypatch, tmp_path, valid_media, *, total=4, segment=2,
         def inspect_live_surface(self, **kwargs):
             return {'activity': 'com.ss.android.ugc.aweme.LivePlayActivity', 'overlay': None,
                     'ui_available': True, 'observed_at': time.time()}
+        def dismiss_login_prompt(self, deadline, stop_requested):
+            return False
+        def dismiss_embedded_popup(self, deadline, stop_requested):
+            return False
 
     monkeypatch.setattr(cm, "time", clock)
     import src.worker.room_locator as locator

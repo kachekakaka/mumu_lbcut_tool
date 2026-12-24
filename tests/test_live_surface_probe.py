@@ -435,31 +435,69 @@ def test_expired_identity_after_unreadable_home_recheck_waits_without_navigating
 def test_login_activity_takes_priority_over_left_live_page():
     from concurrent.futures import Future
     from src.worker.continuous_session import ContinuousSession
-    from src.worker.state_machine import ActionType
+    from src.worker.state_machine import WorkerState, WorkerStateMachine
     from worker_harness import FakeClock
 
     clock = FakeClock()
-    actions = []
+    emitted = []
     recoveries = []
     login = {'activity': 'com.ss.android.ugc.aweme.login.LoginActivity', 'douyin_home': False, 'ui_available': True}
     c = SimpleNamespace(
-        current_generation_id=1, stop_requested=False, target_room_id='123',
-        config=SimpleNamespace(session_key='本场直播'),
-        action_dispatcher=SimpleNamespace(post_action=actions.append),
-        _navigator=SimpleNamespace(inspect_live_surface=lambda **kw: login),
+        current_generation_id=1, stop_requested=False, target_room_id='123', _watchdog=None,
+        config=SimpleNamespace(session_key='本场直播', stall_timeout_sec=10),
+        state_machine=WorkerStateMachine(WorkerState.RECORDING),
+        emitter=SimpleNamespace(emit=emitted.append),
+        action_dispatcher=SimpleNamespace(post_action=lambda a: None),
+        _navigator=SimpleNamespace(
+            inspect_live_surface=lambda **kw: login,
+            dismiss_login_prompt=lambda dl, stop: False,
+            wait_live_picture=lambda *a, **kw: False,
+        ),
     )
     session = ContinuousSession(c, 'serial', None, None, None, clock=clock.monotonic)
+    session.sync = lambda **kw: None
     session.recover = lambda reason, relocate: recoveries.append((reason, relocate))
     with session.probes, session.identity_probes, session.pool:
-        for _ in range(2):
-            session.surface_gen = 1
-            session.surface_future = Future()
-            session.surface_future.set_result(login)
-            session.poll_surface()
-            clock.sleep(1.6)
-        assert [a.action_type for a in actions] == [ActionType.IN_PLACE_HEAL, ActionType.FATAL_STOP]
-        assert [a.reason for a in actions] == ['login_prompt_detected', 'login_blocked']
-        assert recoveries == []
+        session.surface_gen = 1
+        session.surface_future = Future()
+        session.surface_future.set_result(login)
+        session.poll_surface()
+        assert recoveries == [('login_prompt_detected', True)]
+        assert [(e.action, e.overlay_kind, e.success) for e in emitted if e.event == 'overlay_recovery'] == [
+            ('detected', 'login_prompt', False),
+            ('failed', 'login_prompt', False),
+        ]
+
+
+def test_account_expired_only_triggers_on_explicit_expired_activity_not_ordinary_login():
+    """明确掉线页 LoginExpiredActivity 触发 account_expired；普通 DYLoginActivity 不误报掉线。"""
+    from src.worker.navigator import WorkerNavigator
+
+    expired_events = []
+    nav = WorkerNavigator.__new__(WorkerNavigator)
+    nav._focus_revision = 0
+    nav.capture_generation = 1
+    nav.adb_client = SimpleNamespace(run_adb=None, on_account_expired=lambda: expired_events.append(True))
+
+    ordinary_focus = displays(
+        'abc',
+        app='ActivityRecord{1 u0 com.ss.android.ugc.aweme/.account.business.login.DYLoginActivity t83}',
+        title='com.ss.android.ugc.aweme/.account.business.login.DYLoginActivity',
+    )
+    nav.adb_client.run_adb = lambda *a, **kw: SimpleNamespace(exit_code=0, stdout=ordinary_focus, stderr='')
+    obs_normal = nav.inspect_live_surface()
+    assert 'DYLoginActivity' in obs_normal['activity']
+    assert expired_events == []
+
+    expired_focus = displays(
+        'def',
+        app='ActivityRecord{2 u0 com.ss.android.ugc.aweme/.account.LoginExpiredActivity t83}',
+        title='com.ss.android.ugc.aweme/.account.LoginExpiredActivity',
+    )
+    nav.adb_client.run_adb = lambda *a, **kw: SimpleNamespace(exit_code=0, stdout=expired_focus, stderr='')
+    obs_expired = nav.inspect_live_surface()
+    assert obs_expired['activity'].endswith('.LoginExpiredActivity')
+    assert expired_events == [True]
 
 
 def _run_with_navigator_diagnostics(job_id, clock_value, action):

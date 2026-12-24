@@ -93,7 +93,11 @@ export const QUALITY_FLAG: Record<string, string> = {
   audio_unavailable: '音频启动失败，正在保留画面',
   identity_mismatch: '身份不符',
 }
-const OVERLAY_KIND: Record<string, string> = { live_panel_window: '直播面板' }
+const OVERLAY_KIND: Record<string, string> = {
+  live_panel_window: '直播面板',
+  login_prompt: '登录提示',
+  embedded_popup: '内嵌弹窗',
+}
 
 export const ALERT_TYPE: Record<string, string> = {
   retrying: '失败重试中', needs_fix: '需要修正', needs_reconcile: '需要对账', archive_failed: '录像归档失败',

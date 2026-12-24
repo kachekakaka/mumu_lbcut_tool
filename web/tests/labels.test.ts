@@ -30,7 +30,9 @@ describe('标签映射规则', () => {
   })
 
   it('遮挡前缀规则同时兼容已知与未知遮挡类型', () => {
-    expect(qualityFlagLabel('overlay_live_panel_window')).toContain('遮挡：')
+    expect(qualityFlagLabel('overlay_live_panel_window')).toBe('遮挡：直播面板')
+    expect(qualityFlagLabel('overlay_login_prompt')).toBe('遮挡：登录提示')
+    expect(qualityFlagLabel('overlay_embedded_popup')).toBe('遮挡：内嵌弹窗')
     expect(qualityFlagLabel('overlay_new_kind')).toBe('遮挡：new_kind')
     expect(qualityFlagLabel('brand_new_flag')).toBe('brand_new_flag')
   })

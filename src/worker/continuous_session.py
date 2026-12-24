@@ -28,6 +28,9 @@ log=logging.getLogger(__name__)
 
 STATIC_MARK_SEC=10.0
 STATIC_RELOCATE_SEC=120.0
+EMBEDDED_POPUP_STATIC_SEC = 30.0
+EMBEDDED_POPUP_COOLDOWN_SEC = 300.0
+EMBEDDED_POPUP_TIMEOUT_SEC = 6.0
 EXIT_DEVICE_UNAVAILABLE=20
 SURFACE_INTERVAL = 20.0
 HOME_RECHECK_INTERVAL = 1.5
@@ -169,11 +172,14 @@ class ContinuousSession:
         self.low_frame_rate=False
         self.frame_rate_ok_since=None
         self.on_live_page=False
-        self.login_prompt_count=0
         self._health_probe_warned=False
         self.next_static_probe = 0.0
         self.static_samples = []
         self.static_future = None
+        self.embedded_popup_future = None
+        self.embedded_popup_gen = None
+        self.embedded_popup_since_wall = 0.0
+        self.next_embedded_popup_probe = 0.0
         self.media_done=0.0
         self.limit_reached=False
         self.epoch_accepted=False
@@ -564,6 +570,14 @@ class ContinuousSession:
                 if self.startup_reason=='startup_identity_risk_boundary_reset':
                     # 身份已重新确认；旧准备媒体不发布，也不消费运行期恢复额度。
                     continue
+                if self.startup_reason=='login_prompt_detected':
+                    if c._navigator.dismiss_login_prompt(time.monotonic()+15.0,lambda:c.stop_requested):
+                        if c.stop_requested:return False
+                        # 原地关掉登录页后仍须重新核验当前房间双标识，严禁沿用弹窗前旧身份。
+                        self.identity.invalidate_samples()
+                        self.identity.suspect(self.clock(),'startup_login_recheck')
+                        continue
+                    if c.stop_requested:return False
                 landing=c._locate_target_room()
                 if c.stop_requested:return False
                 if not landing.success:
@@ -695,8 +709,11 @@ class ContinuousSession:
         self.low_frame_rate=False
         self.frame_rate_ok_since=None
         self.on_live_page=False
-        self.login_prompt_count=0
         self._health_probe_warned=False
+        self.embedded_popup_future = None
+        self.embedded_popup_gen = None
+        self.embedded_popup_since_wall = 0.0
+        self.next_embedded_popup_probe = 0.0
         c.current_generation_id = c.action_dispatcher.advance_generation()
         if hasattr(c._navigator, 'begin_capture'):
             c._navigator.begin_capture(c.current_generation_id)
@@ -1351,6 +1368,125 @@ class ContinuousSession:
             self.static_generation = self.epoch
             self.static_future = self.probes.submit(self.c._navigator.capture_subject_sample)
 
+    def _emit_overlay_warnings(self, overlay_kind, since_wall, *, min_index=None, exclude=()):
+        """为本代受遮挡影响的切片发射温和质量标记，返回本次新标记的片号列表。"""
+        marked = []
+        for idx, row in self.ledger.items():
+            if row['epoch'] != self.epoch or idx in exclude:
+                continue
+            if min_index is not None:
+                if idx < min_index:
+                    continue
+            elif row['terminal'] and row['wall'] < since_wall:
+                continue
+            self.c.emitter.emit(SegmentQualityWarningEvent(
+                segment_index=idx, flag='overlay_' + overlay_kind, suspected_start_time=since_wall,
+            ))
+            marked.append(idx)
+        return marked
+
+    def check_embedded_popup(self):
+        """复用免费灰度小图居中白底静止信号，带长冷却尽力消解内嵌白底弹窗；未命中零副作用。"""
+        c = self.c
+        if c.stop_requested:
+            return
+        now = self.clock()
+        if self.embedded_popup_future is not None and self.embedded_popup_future.done():
+            try:
+                dismissed = bool(self.embedded_popup_future.result())
+            except Exception:
+                dismissed = False
+            self.embedded_popup_future = None
+            if self.embedded_popup_gen != c.current_generation_id or c.stop_requested:
+                return
+            if dismissed:
+                self.sync()
+                since_wall = self.embedded_popup_since_wall or self.last_clear_wall
+                self._emit_overlay_warnings('embedded_popup', since_wall)
+                c.emitter.emit(OverlayRecoveryEvent(
+                    action='closed', overlay_kind='embedded_popup', success=True,
+                    suspected_start_time=since_wall,
+                ))
+                self.invalidate_identity_probe()
+                self.identity.next_at = min(self.identity.next_at, now)
+                self.last_clear_wall = time.time()
+            return
+        if (self.embedded_popup_future is not None or self.surface_future is not None
+                or self.static_future is not None or self.identity_future is not None
+                or not self.on_live_page or self.probe_failures > 0):
+            return
+        if now < self.next_embedded_popup_probe:
+            return
+        snap = self.watchdog_snapshot()
+        card_static = getattr(snap, 'embedded_card_static_sec', 0.0) if snap is not None else 0.0
+        if card_static < EMBEDDED_POPUP_STATIC_SEC:
+            return
+        self.next_embedded_popup_probe = now + EMBEDDED_POPUP_COOLDOWN_SEC
+        self.embedded_popup_gen = c.current_generation_id
+        self.embedded_popup_since_wall = time.time() - card_static
+        gen = c.current_generation_id
+        deadline = time.monotonic() + EMBEDDED_POPUP_TIMEOUT_SEC
+        self.embedded_popup_future = self.probes.submit(
+            c._navigator.dismiss_embedded_popup, deadline,
+            lambda: c.stop_requested or c.current_generation_id != gen,
+        )
+
+    def _recover_overlay_in_place(self, *, overlay_kind, dismiss_fn, fail_reason):
+        """不停录原地关闭独立遮挡窗口或独立登录页；成功则无缝续录并促发身份复核，失败再回退重进房。"""
+        c = self.c
+        self._reset_video_layer_tracking()
+        self.invalidate_identity_probe()
+        self.sync()
+        affected = self._emit_overlay_warnings(overlay_kind, self.last_clear_wall)
+        c.emitter.emit(OverlayRecoveryEvent(
+            action='detected', overlay_kind=overlay_kind, suspected_start_time=self.last_clear_wall,
+        ))
+        c.state_machine.transition_to(WorkerState.RECOVERING)
+        if c._watchdog:
+            c._watchdog.stop()
+        # 遮挡或登录提示关闭不停止采集；持续保留原始媒体，风险区间通过质量标记说明。
+        identity_remaining = max(0.0, self.identity.deadline() - self.clock())
+        recovery_deadline = time.monotonic() + min(30.0, identity_remaining)
+        def interrupted():
+            return c.stop_requested or self.clock() >= self.identity.deadline()
+        ok = dismiss_fn(min(recovery_deadline, time.monotonic() + 18.0), interrupted)
+        if ok and not c.stop_requested:
+            # 上一步已确认遮挡或登录页消失，画面检查不再重复遮挡检查。
+            ok = c._navigator.wait_live_picture(recovery_deadline, interrupted, check_overlay=False)
+        self.sync()
+        # 确认关闭期间采集仍在轮转；新发现的片段也必须保守标记，不能只标检测时那一片。
+        if affected:
+            self._emit_overlay_warnings(
+                overlay_kind, self.last_clear_wall, min_index=min(affected), exclude=affected,
+            )
+        c.emitter.emit(OverlayRecoveryEvent(
+            action='closed' if ok else 'failed', overlay_kind=overlay_kind, success=ok,
+            suspected_start_time=self.last_clear_wall,
+        ))
+        if not c.stop_requested:
+            reason = self.identity.recovery_reason(self.clock())
+            if reason:
+                self.identity.suspect(self.clock(), reason)
+                self.mark_identity_risk()
+                self.identity_context()
+                self.recover(reason, True)
+            elif ok:
+                self.on_live_page = True
+                self.last_readable_page = 'live'
+                self.probe_failures = 0
+                self.identity.next_at = min(self.identity.next_at, self.clock())
+                c.state_machine.transition_to(WorkerState.RECORDING)
+                c._watchdog = self.watchdog_factory(
+                    pipeline=self.pipe, navigator=c._navigator, room_id=c.target_room_id,
+                    stall_threshold_sec=c.config.stall_timeout_sec,
+                    generation_provider=lambda: c.current_generation_id,
+                    on_post_action=c.action_dispatcher.post_action,
+                )
+                c._watchdog.start()
+                self.last_clear_wall = time.time()
+            else:
+                self.recover(fail_reason, True)
+
     def heartbeat_fps(self):
         monitor=getattr(self.pipe,'monitor',None)
         fps=monitor.fps(10) if monitor else None
@@ -1372,20 +1508,14 @@ class ContinuousSession:
                 self.home_admission = None
                 self.on_live_page = False
                 self.probe_failures = 0
-                self.login_prompt_count += 1
-                if self.login_prompt_count == 1:
-                    self.last_surface = now
-                    c.action_dispatcher.post_action(PipelineAction(
-                        action_type=ActionType.IN_PLACE_HEAL, generation_id=c.current_generation_id,
-                        reason='login_prompt_detected'))
-                elif self.login_prompt_count >= 2:
-                    c.action_dispatcher.post_action(PipelineAction(
-                        action_type=ActionType.FATAL_STOP, generation_id=c.current_generation_id,
-                        reason='login_blocked'))
-                    return
+                self.last_surface = now
+                self._recover_overlay_in_place(
+                    overlay_kind='login_prompt',
+                    dismiss_fn=c._navigator.dismiss_login_prompt,
+                    fail_reason='login_prompt_detected',
+                )
+                return
             else:
-                if page is not None:
-                    self.login_prompt_count = 0
                 if page != 'home':
                     self.home_admission = None
                 if page is None:
@@ -1417,50 +1547,13 @@ class ContinuousSession:
                     self.probe_failures=0
                     kind=observation.get('overlay')
                     if kind:
-                        self._reset_video_layer_tracking()
-                        self.invalidate_identity_probe()
-                        self.sync()
-                        affected=[idx for idx,row in self.ledger.items()
-                                  if row['epoch']==self.epoch and (not row['terminal'] or row['wall']>=self.last_clear_wall)]
-                        for idx in affected:
-                            c.emitter.emit(SegmentQualityWarningEvent(segment_index=idx,flag='overlay_'+kind,
-                                suspected_start_time=self.last_clear_wall))
-                        c.emitter.emit(OverlayRecoveryEvent(action='detected',overlay_kind=kind,
-                            suspected_start_time=self.last_clear_wall))
-                        c.state_machine.transition_to(WorkerState.RECOVERING)
-                        if c._watchdog:c._watchdog.stop()
-                        # 遮挡关闭不停止采集；持续保留原始媒体，风险区间通过事件说明。
-                        recovery_deadline=min(time.monotonic()+30,self.identity.deadline())
-                        def interrupted():
-                            return c.stop_requested or self.clock()>=self.identity.deadline()
-                        ok=c._navigator.dismiss_live_overlay(min(recovery_deadline,time.monotonic()+18),
-                            interrupted,require_observed_clear=True)
-                        if ok and not c.stop_requested:
-                            # 上一步已确认面板消失，画面检查不再重复遮挡检查。
-                            ok=c._navigator.wait_live_picture(recovery_deadline,interrupted,
-                                                             check_overlay=False)
-                        self.sync()
-                        # 确认关闭期间采集仍在轮转；新发现的片段也必须保守标记，不能只标检测时那一片。
-                        if affected:
-                            for idx,row in self.ledger.items():
-                                if row['epoch']==self.epoch and idx>=min(affected) and idx not in affected:
-                                    c.emitter.emit(SegmentQualityWarningEvent(segment_index=idx,flag='overlay_'+kind,
-                                        suspected_start_time=self.last_clear_wall))
-                        c.emitter.emit(OverlayRecoveryEvent(action='closed' if ok else 'failed',overlay_kind=kind,success=ok,
-                            suspected_start_time=self.last_clear_wall))
-                        if not c.stop_requested:
-                            reason=self.identity.recovery_reason(self.clock())
-                            if reason:
-                                self.identity.suspect(self.clock(),reason)
-                                self.mark_identity_risk();self.identity_context()
-                                self.recover(reason,True)
-                            elif ok:
-                                c.state_machine.transition_to(WorkerState.RECORDING)
-                                c._watchdog=self.watchdog_factory(pipeline=self.pipe,navigator=c._navigator,
-                                    room_id=c.target_room_id,stall_threshold_sec=c.config.stall_timeout_sec,
-                                    generation_provider=lambda:c.current_generation_id,on_post_action=c.action_dispatcher.post_action)
-                                c._watchdog.start();self.last_clear_wall=time.time()
-                            else:self.recover('overlay_not_recovered',True)
+                        self._recover_overlay_in_place(
+                            overlay_kind=kind,
+                            dismiss_fn=lambda dl, stop: c._navigator.dismiss_live_overlay(
+                                dl, stop, require_observed_clear=True,
+                            ),
+                            fail_reason='overlay_not_recovered',
+                        )
                     elif observation.get('ui_available'):
                         self.last_clear_wall=observation.get('observed_at',time.time())
                         if self._observe_video_layers(observation, now):
@@ -1487,14 +1580,14 @@ class ContinuousSession:
         self.surface_admitted = bool(self.home_admission and c.take_live_admission(self.home_admission))
         if c.stop_requested:
             return
-        fast_check = ((self.last_readable_page == 'home' and not self.probe_failures) or self.login_prompt_count > 0) and not self.home_admission
+        fast_check = (self.last_readable_page == 'home' and not self.probe_failures) and not self.home_admission
         if fast_check:
             interval = HOME_RECHECK_INTERVAL
         elif self.video_stall_suspected_since is not None:
             interval = PLAYER_STALL_RECHECK_INTERVAL
         else:
             interval = SURFACE_INTERVAL
-        if self.surface_admitted or (now-self.last_surface>=interval and self.identity_future is None):
+        if self.surface_admitted or (now-self.last_surface>=interval and self.identity_future is None and self.embedded_popup_future is None):
             if self.surface_admitted:
                 self.home_admission = None
             self.last_surface=now;self.surface_gen=c.current_generation_id
@@ -1581,6 +1674,8 @@ class ContinuousSession:
             self.poll_surface()
             if c.stop_requested or self.limit_reached:break
             self.check_static_picture()
+            if c.stop_requested or self.limit_reached:break
+            self.check_embedded_popup()
             if c.stop_requested or self.limit_reached:break
             now=self.clock()
             if now-self.last_heartbeat>=c.config.heartbeat_interval_sec:

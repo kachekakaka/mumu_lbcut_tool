@@ -644,3 +644,324 @@ def test_player_video_stall_recovery_forces_reset_and_escalates_force_stop_withi
                and h_ev['tail'].get('last_media_at') is not None
                and h_ev['tail'].get('last_media_mono') is not None for h_ev in stalled_handoffs)
 
+
+def test_runtime_login_prompt_dismissed_in_place_keeps_capture_and_marks_quality(tmp_path):
+    """录中弹出独立登录页时原地关闭续录：不断采集、补记温和质量标记并促发身份复核。"""
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+    from src.worker.continuous_session import ContinuousSession
+    from src.worker.state_machine import WorkerState, WorkerStateMachine
+
+    now = [1000.0]
+    emitted = []
+    nav = SimpleNamespace(
+        dismiss_login_prompt=Mock(return_value=True),
+        wait_live_picture=Mock(return_value=True),
+    )
+    c = SimpleNamespace(
+        stop_requested=False,
+        current_generation_id=1,
+        _navigator=nav,
+        _watchdog=None,
+        config=SimpleNamespace(stall_timeout_sec=10),
+        target_room_id='123',
+        state_machine=WorkerStateMachine(WorkerState.RECORDING),
+        emitter=SimpleNamespace(emit=emitted.append),
+        action_dispatcher=SimpleNamespace(post_action=lambda a: None),
+    )
+
+    class Watchdog:
+        def __init__(self, **kw):
+            pass
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+    s = ContinuousSession(
+        c, 'serial', Path('scrcpy'), Path('adb'),
+        MediaTools(Path('ffmpeg.exe'), Path('ffprobe.exe')),
+        watchdog_factory=Watchdog, clock=lambda: now[0],
+    )
+    s.pipe = object()
+    original = s.pipe
+    s.epoch = 1
+    s.last_clear_wall = time.time() - 5
+    s.last_surface = now[0]
+    s.identity.next_at = now[0] + 25.0
+    s.ledger = {1: {'epoch': 1, 'terminal': False, 'wall': time.time()}}
+    s.recover = Mock()
+    sync_count = [0]
+
+    def sync(**kwargs):
+        sync_count[0] += 1
+        if sync_count[0] >= 2:
+            s.ledger[2] = {'epoch': 1, 'terminal': False, 'wall': time.time()}
+
+    s.sync = sync
+    s.surface_future = Future()
+    s.surface_future.set_result({
+        'activity': 'com.ss.android.ugc.aweme.DYLoginActivity',
+        'overlay': None,
+        'ui_available': True,
+    })
+    s.surface_gen = 1
+    try:
+        s.poll_surface()
+        assert s.pipe is original
+        assert c.state_machine.state == WorkerState.RECORDING
+        assert nav.dismiss_login_prompt.call_count == 1
+        assert nav.wait_live_picture.call_count == 1
+        assert s.recover.call_count == 0
+        assert s.identity.next_at <= now[0]
+        assert [(e.action, e.overlay_kind) for e in emitted if e.event == 'overlay_recovery'] == [
+            ('detected', 'login_prompt'),
+            ('closed', 'login_prompt'),
+        ]
+        warn_events = [e for e in emitted if e.event == 'segment_quality_warning']
+        assert {e.segment_index for e in warn_events} == {1, 2}
+        assert all(e.flag == 'overlay_login_prompt' for e in warn_events)
+    finally:
+        s.identity_probes.shutdown(wait=True)
+        s.probes.shutdown(wait=True)
+        s.pool.shutdown(wait=True)
+
+
+def test_runtime_login_prompt_dismiss_failure_falls_back_to_relocate_recovery(tmp_path):
+    """录中独立登录页原地关闭失败或退回首页时，立即回退到既有切段重进房恢复。"""
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+    from src.worker.continuous_session import ContinuousSession
+    from src.worker.state_machine import WorkerState, WorkerStateMachine
+
+    now = [1000.0]
+    emitted = []
+    nav = SimpleNamespace(
+        dismiss_login_prompt=Mock(return_value=False),
+        wait_live_picture=Mock(return_value=True),
+    )
+    c = SimpleNamespace(
+        stop_requested=False,
+        current_generation_id=1,
+        _navigator=nav,
+        _watchdog=None,
+        config=SimpleNamespace(stall_timeout_sec=10),
+        target_room_id='123',
+        state_machine=WorkerStateMachine(WorkerState.RECORDING),
+        emitter=SimpleNamespace(emit=emitted.append),
+        action_dispatcher=SimpleNamespace(post_action=lambda a: None),
+    )
+    s = ContinuousSession(
+        c, 'serial', Path('scrcpy'), Path('adb'),
+        MediaTools(Path('ffmpeg.exe'), Path('ffprobe.exe')),
+        clock=lambda: now[0],
+    )
+    s.pipe = object()
+    s.epoch = 1
+    s.last_clear_wall = time.time() - 5
+    s.last_surface = now[0]
+    s.ledger = {1: {'epoch': 1, 'terminal': False, 'wall': time.time()}}
+    s.sync = lambda **kw: None
+    s.recover = Mock()
+    s.surface_future = Future()
+    s.surface_future.set_result({
+        'activity': 'com.ss.android.ugc.aweme.DYLoginActivity',
+        'overlay': None,
+        'ui_available': True,
+    })
+    s.surface_gen = 1
+    try:
+        s.poll_surface()
+        assert nav.dismiss_login_prompt.call_count == 1
+        assert nav.wait_live_picture.call_count == 0
+        assert [(e.action, e.overlay_kind, e.success) for e in emitted if e.event == 'overlay_recovery'] == [
+            ('detected', 'login_prompt', False),
+            ('failed', 'login_prompt', False),
+        ]
+        s.recover.assert_called_once_with('login_prompt_detected', True)
+    finally:
+        s.identity_probes.shutdown(wait=True)
+        s.probes.shutdown(wait=True)
+        s.pool.shutdown(wait=True)
+
+
+def test_runtime_login_prompt_aborts_cleanly_when_stop_requested_during_dismiss(tmp_path):
+    """原地关闭登录页期间收到停录信号（如主播刚好下播）时，立即中止且不触发重进房恢复。"""
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+    from src.worker.continuous_session import ContinuousSession
+    from src.worker.state_machine import WorkerState, WorkerStateMachine
+
+    emitted = []
+    c = SimpleNamespace(
+        stop_requested=False,
+        current_generation_id=1,
+        _navigator=None,
+        _watchdog=None,
+        config=SimpleNamespace(stall_timeout_sec=10),
+        target_room_id='123',
+        state_machine=WorkerStateMachine(WorkerState.RECORDING),
+        emitter=SimpleNamespace(emit=emitted.append),
+        action_dispatcher=SimpleNamespace(post_action=lambda a: None),
+    )
+
+    def dismiss_and_stop(deadline, interrupted):
+        c.stop_requested = True
+        return False
+
+    c._navigator = SimpleNamespace(
+        dismiss_login_prompt=Mock(side_effect=dismiss_and_stop),
+        wait_live_picture=Mock(return_value=True),
+    )
+    s = ContinuousSession(
+        c, 'serial', Path('scrcpy'), Path('adb'),
+        MediaTools(Path('ffmpeg.exe'), Path('ffprobe.exe')),
+    )
+    s.pipe = object()
+    s.epoch = 1
+    s.last_clear_wall = time.time() - 5
+    s.last_surface = time.monotonic()
+    s.ledger = {1: {'epoch': 1, 'terminal': False, 'wall': time.time()}}
+    s.sync = lambda **kw: None
+    s.recover = Mock()
+    s.surface_future = Future()
+    s.surface_future.set_result({
+        'activity': 'com.ss.android.ugc.aweme.DYLoginActivity',
+        'overlay': None,
+        'ui_available': True,
+    })
+    s.surface_gen = 1
+    try:
+        s.poll_surface()
+        assert c._navigator.dismiss_login_prompt.call_count == 1
+        assert c._navigator.wait_live_picture.call_count == 0
+        assert s.recover.call_count == 0
+    finally:
+        s.identity_probes.shutdown(wait=True)
+        s.probes.shutdown(wait=True)
+        s.pool.shutdown(wait=True)
+
+
+@pytest.mark.parametrize('dismissed', [True, False], ids=['whitelisted_closed', 'unmatched_silent'])
+def test_runtime_embedded_popup_triggers_with_cooldown_and_marks_only_on_close(tmp_path, dismissed):
+    """居中白底长静止触发内嵌探测：命中关闭打温和标记；未命中零标记零中断；冷却内不重查。"""
+    from types import SimpleNamespace
+    from src.worker.continuous_session import ContinuousSession
+    from src.worker.state_machine import WorkerState, WorkerStateMachine
+    from src.worker.watchdog import WatchdogSnapshot
+
+    now = [1000.0]
+    emitted = []
+    nav = SimpleNamespace(dismiss_embedded_popup=Mock(return_value=dismissed))
+    snap = WatchdogSnapshot(
+        generation_id=1, sampled_at=1000.0, video_motion=0.02, video_frozen_sec=0.0,
+        file_stall_sec=0.0, embedded_card_static_sec=35.0,
+    )
+    c = SimpleNamespace(
+        stop_requested=False,
+        current_generation_id=1,
+        _navigator=nav,
+        _watchdog=SimpleNamespace(snapshot=lambda: snap),
+        config=SimpleNamespace(stall_timeout_sec=10),
+        target_room_id='123',
+        state_machine=WorkerStateMachine(WorkerState.RECORDING),
+        emitter=SimpleNamespace(emit=emitted.append),
+        action_dispatcher=SimpleNamespace(post_action=lambda a: None),
+    )
+    s = ContinuousSession(
+        c, 'serial', Path('scrcpy'), Path('adb'),
+        MediaTools(Path('ffmpeg.exe'), Path('ffprobe.exe')),
+        clock=lambda: now[0],
+    )
+    s.pipe = object()
+    original = s.pipe
+    s.epoch = 1
+    s.on_live_page = True
+    s.probe_failures = 0
+    s.last_clear_wall = time.time() - 40
+    s.identity.next_at = now[0] + 25.0
+    s.ledger = {1: {'epoch': 1, 'terminal': False, 'wall': time.time()}}
+    s.sync = lambda **kw: None
+    s.recover = Mock()
+    try:
+        s.check_embedded_popup()
+        assert s.embedded_popup_future is not None
+        s.embedded_popup_future.result(timeout=5)
+        s.check_embedded_popup()
+
+        assert s.pipe is original
+        assert s.recover.call_count == 0
+        assert nav.dismiss_embedded_popup.call_count == 1
+        if dismissed:
+            assert [(e.action, e.overlay_kind, e.success) for e in emitted if e.event == 'overlay_recovery'] == [
+                ('closed', 'embedded_popup', True),
+            ]
+            assert [(e.segment_index, e.flag) for e in emitted if e.event == 'segment_quality_warning'] == [
+                (1, 'overlay_embedded_popup'),
+            ]
+            assert s.identity.next_at <= now[0]
+        else:
+            assert emitted == []
+
+        # 冷却期内不重复提交探测
+        now[0] += 60.0
+        s.check_embedded_popup()
+        assert s.embedded_popup_future is None
+        assert nav.dismiss_embedded_popup.call_count == 1
+
+        # 冷却期满后允许再次探测
+        now[0] += 250.0
+        s.check_embedded_popup()
+        assert s.embedded_popup_future is not None
+        s.embedded_popup_future.result(timeout=5)
+        s.check_embedded_popup()
+        assert nav.dismiss_embedded_popup.call_count == 2
+    finally:
+        s.identity_probes.shutdown(wait=True)
+        s.probes.shutdown(wait=True)
+        s.pool.shutdown(wait=True)
+
+
+def test_controller_end_to_end_runtime_login_dismissed_in_place_archives_finished_segment(
+    monkeypatch, tmp_path, valid_media
+):
+    """端到端 Controller 验收：录中弹出 DYLoginActivity 原地关掉续录，单代采完并归档为 segment_finished。"""
+    from worker_harness import assert_paired, build_worker
+
+    h = build_worker(monkeypatch, tmp_path, valid_media, total=26, segment=10)
+    dismiss_calls = []
+    injected = [False]
+    orig_surface = h.navigator_type.inspect_live_surface
+
+    def surface(nav, **kw):
+        res = orig_surface(nav, **kw)
+        if h.pipelines and not injected[0] and h.clock.monotonic() - h.pipelines[0].begin >= 20.0:
+            injected[0] = True
+            res['activity'] = 'com.ss.android.ugc.aweme.DYLoginActivity'
+        return res
+
+    monkeypatch.setattr(h.navigator_type, 'inspect_live_surface', surface)
+    monkeypatch.setattr(
+        h.navigator_type, 'dismiss_login_prompt',
+        lambda nav, deadline, stop: dismiss_calls.append(True) or True,
+    )
+
+    assert h.controller.run() == 0
+    events = h.events()
+    assert len(h.pipelines) == 1
+    assert dismiss_calls == [True]
+    assert not any(e['event'] in ('stall_detected', 'segment_aborted') for e in events)
+    assert [(e['action'], e['overlay_kind']) for e in events if e['event'] == 'overlay_recovery'] == [
+        ('detected', 'login_prompt'),
+        ('closed', 'login_prompt'),
+    ]
+    assert any(
+        e['event'] == 'segment_quality_warning' and e['flag'] == 'overlay_login_prompt'
+        for e in events
+    )
+    terminals = assert_paired(events)
+    assert len(terminals) >= 2
+    assert all(e['event'] == 'segment_finished' for e in terminals)
+

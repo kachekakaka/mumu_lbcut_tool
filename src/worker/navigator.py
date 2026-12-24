@@ -295,20 +295,28 @@ class WorkerNavigator:
         finally:
             self._operation_deadline = old
 
-    def wait_live_page(self, deadline, stop_requested):
+    def _dismiss_whitelisted_popup(self, deadline, *, patterns=None, dump_timeout_sec=4.0) -> bool:
+        """统一执行白名单控件树点击并在命中后失效焦点缓存，预算耗尽时安全返回 False。"""
         from src.worker.popup_bypasser import PopupBypasser
+        remaining = deadline - time.monotonic()
+        if remaining < 1.0:
+            return False
+        bypasser = PopupBypasser(self.adb_client)
+        bypasser.dump_timeout_sec = min(dump_timeout_sec, max(1.0, remaining - 1.0))
+        bypasser.deadline = min(deadline, time.monotonic() + max(dump_timeout_sec + 1.0, 4.0))
+        if bypasser.detect_and_dismiss_popups(patterns=patterns):
+            self._invalidate_focus_cache()
+            return True
+        return False
+
+    def wait_live_page(self, deadline, stop_requested):
+        from src.worker.popup_bypasser import LOGIN_DISMISS_PATTERNS
         old = self._operation_deadline
         self._operation_deadline = deadline
         main_seen_since = None
         next_home_popup_check = 0.0
-
-        def dismiss_popup():
-            bypasser = PopupBypasser(self.adb_client)
-            bypasser.deadline = min(deadline, time.monotonic()+4)
-            if bypasser.detect_and_dismiss_popups():
-                self._invalidate_focus_cache()
-                return True
-            return False
+        login_backs = 0
+        login_popup_tried = False
 
         try:
             while time.monotonic() < deadline and not stop_requested():
@@ -317,16 +325,34 @@ class WorkerNavigator:
                     self.last_gate_reason = ''
                     return True
                 if 'login' in act.lower():
+                    main_seen_since = None
                     self.last_gate_reason = 'login_blocked'
-                    self._adb('shell', 'input', 'keyevent', '4')
+                    if login_backs < 2:
+                        self._adb('shell', 'input', 'keyevent', '4')
+                        login_backs += 1
+                    elif not login_popup_tried:
+                        login_popup_tried = True
+                        if self._dismiss_whitelisted_popup(
+                            min(deadline, time.monotonic() + 5.0),
+                            patterns=LOGIN_DISMISS_PATTERNS,
+                            dump_timeout_sec=3.0,
+                        ):
+                            login_backs = 0
+                            login_popup_tried = False
+                            continue
                 elif 'MainActivity' in act:
+                    login_backs = 0
+                    login_popup_tried = False
                     if main_seen_since is None:
                         main_seen_since = time.monotonic()
                     self.last_gate_reason = 'navigation_failed'
                     # 首次启动的协议框、青少年模式等白名单弹窗叠在首页上，会吞掉直播 Intent。
                     if time.monotonic() >= next_home_popup_check:
                         next_home_popup_check = time.monotonic() + 3
-                        if dismiss_popup():
+                        if self._dismiss_whitelisted_popup(
+                            min(deadline, time.monotonic() + 5.0),
+                            dump_timeout_sec=3.0,
+                        ):
                             main_seen_since = None
                             continue
                     if time.monotonic()-main_seen_since >= 10:
@@ -335,7 +361,12 @@ class WorkerNavigator:
                     main_seen_since = None
                     self.last_gate_reason = 'page_probe_unavailable'
                 else:
-                    dismiss_popup()
+                    login_backs = 0
+                    login_popup_tried = False
+                    self._dismiss_whitelisted_popup(
+                        min(deadline, time.monotonic() + 5.0),
+                        dump_timeout_sec=3.0,
+                    )
                 self._navigation_sleep(.5, deadline, stop_requested)
             return False
         finally:
@@ -839,3 +870,78 @@ class WorkerNavigator:
             if not self._navigation_sleep(.6, deadline, stop_requested):
                 return False
         return False
+
+    def dismiss_login_prompt(self, deadline, stop_requested):
+        """录中或准备期遇独立登录页时优先原地安全关闭并确认回到直播页。"""
+        old = getattr(self, '_operation_deadline', None)
+        self._operation_deadline = min(old, deadline) if old is not None else deadline
+        try:
+            return self._dismiss_login_prompt(self._operation_deadline, stop_requested)
+        finally:
+            self._operation_deadline = old
+
+    def _dismiss_login_prompt(self, deadline, stop_requested):
+        """每次 BACK 前复核新鲜焦点确在登录页；2 次 BACK 无效时补试 1 次白名单点击跳过／关闭。"""
+        from src.worker.popup_bypasser import LOGIN_DISMISS_PATTERNS
+        backs = 0
+        popup_tried = False
+        for _ in range(7):
+            if stop_requested() or time.monotonic() >= deadline:
+                return False
+            current = self.inspect_live_surface(
+                timeout_sec=max(.001, min(5, deadline - time.monotonic())))
+            activity = current.get('activity', '') or ''
+            if 'LivePlayActivity' in activity:
+                if current.get('overlay'):
+                    return False
+                if current.get('ui_available'):
+                    return True
+                if not self._navigation_sleep(.3, deadline, stop_requested):
+                    return False
+                continue
+            if not activity:
+                if not self._navigation_sleep(.3, deadline, stop_requested):
+                    return False
+                continue
+            if 'login' not in activity.lower():
+                return False
+            if backs < 2:
+                if stop_requested() or time.monotonic() >= deadline:
+                    return False
+                logger.info('关闭独立登录提示页: activity=%s，使用返回键 (%d/2)', activity, backs + 1)
+                self._adb('shell', 'input', 'keyevent', '4',
+                          timeout=min(2, max(.001, deadline - time.monotonic())))
+                backs += 1
+                if not self._navigation_sleep(.6, deadline, stop_requested):
+                    return False
+                continue
+            if popup_tried:
+                return False
+            popup_tried = True
+            if not self._dismiss_whitelisted_popup(
+                min(deadline, time.monotonic() + 5.0),
+                patterns=LOGIN_DISMISS_PATTERNS,
+                dump_timeout_sec=4.0,
+            ):
+                return False
+            if not self._navigation_sleep(.6, deadline, stop_requested):
+                return False
+        return False
+
+    def dismiss_embedded_popup(self, deadline, stop_requested):
+        """录中内嵌静态白底卡片的尽力安全消解：仅命中白名单才点击，绝不发 BACK。"""
+        from src.worker.popup_bypasser import EMBEDDED_POPUP_PATTERNS
+        if stop_requested() or time.monotonic() >= deadline:
+            return False
+        current = self.inspect_live_surface(
+            timeout_sec=max(.001, min(3.0, deadline - time.monotonic())))
+        activity = current.get('activity', '') or ''
+        if not (current.get('ui_available') and 'LivePlayActivity' in activity and not current.get('overlay')):
+            return False
+        if stop_requested() or time.monotonic() >= deadline:
+            return False
+        return self._dismiss_whitelisted_popup(
+            min(deadline, time.monotonic() + 5.0),
+            patterns=EMBEDDED_POPUP_PATTERNS,
+            dump_timeout_sec=4.0,
+        )

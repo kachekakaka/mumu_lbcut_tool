@@ -242,3 +242,120 @@ def test_after_recovery_observation_unavailable_retry_and_conservative_reject(
     healed = [e for e in events if e['event'] == 'stall_healed']
     assert len(healed) == 1 and healed[0]['action'] == 'capture_recovered'
     assert healed[0]['generation_id'] == expected_pipelines
+
+
+@pytest.mark.parametrize('bad_probe,phase', [(1, 'before_capture'), (2, 'capture_starting'), (3, 'before_recording')])
+def test_startup_login_dismissed_in_place_discards_temp_media_and_rechecks_identity(
+    monkeypatch, tmp_path, valid_media, bad_probe, phase
+):
+    """T135：准备期遇登录页先丢弃脏临时媒体，原地关回直播页省去重导航，但仍强制复核身份。"""
+    h = build_worker(monkeypatch, tmp_path, valid_media, total=1)
+    calls = []
+    dismiss_calls = []
+    identity_calls = []
+    original_surface = h.navigator_type.inspect_live_surface
+    original_identity = h.navigator_type.inspect_live_identity
+
+    def surface(nav, **kw):
+        calls.append(kw)
+        result = original_surface(nav, **kw)
+        if len(calls) == bad_probe:
+            result['activity'] = 'com.ss.android.ugc.aweme.DYLoginActivity'
+        return result
+
+    def dismiss_login(nav, deadline, stop_requested):
+        dismiss_calls.append(True)
+        return True
+
+    def spy_identity(nav, deadline, stop_requested=lambda: False):
+        identity_calls.append(True)
+        return original_identity(nav, deadline, stop_requested)
+
+    monkeypatch.setattr(h.navigator_type, 'inspect_live_surface', surface)
+    monkeypatch.setattr(h.navigator_type, 'dismiss_login_prompt', dismiss_login, raising=False)
+    monkeypatch.setattr(h.navigator_type, 'inspect_live_identity', spy_identity)
+    start = h.pipeline_type.start
+
+    def start_with_media(pipe):
+        start(pipe)
+        pipe.fragment_updates()
+
+    monkeypatch.setattr(h.pipeline_type, 'start', start_with_media)
+    assert h.controller.run() == 0
+    events = h.events()
+    rejected = [e for e in events if e['event'] == 'capture_startup' and e['action'] == 'rejected']
+    assert len(rejected) == 1 and rejected[0]['phase'] == phase and rejected[0]['reason'] == 'login_prompt_detected'
+    assert len(dismiss_calls) == 1
+    # 原地关回直播页，省去第二次整套重新进房导航
+    assert len([e for e in events if e['event'] == 'room_navigation' and e['action'] == 'target_ready']) == 1
+    # 仍强制执行了新鲜只读身份复核，不允许沿用登录弹窗前的旧身份直接开录
+    assert len(identity_calls) >= 2
+    assert all(e['event'] == 'segment_finished' for e in assert_paired(events))
+    if bad_probe == 3:
+        assert list(h.pipelines[0].directory.glob('*.mp4'))
+        assert all(str(h.pipelines[0].directory) not in e['file_path'] for e in events if e['event'] == 'segment_started')
+
+
+def test_startup_login_dismissed_in_place_still_blocks_on_identity_mismatch(monkeypatch, tmp_path, valid_media):
+    """T135：准备期原地关掉登录页后若回到了错误直播间，身份门禁必须仍以错房阻断。"""
+    from src.worker.room_locator import RoomEvidence
+    from src.worker.runtime_identity import IdentityObservation
+
+    h = build_worker(monkeypatch, tmp_path, valid_media, total=1)
+    first_probe = [True]
+    original_surface = h.navigator_type.inspect_live_surface
+
+    def surface(nav, **kw):
+        res = original_surface(nav, **kw)
+        if first_probe[0]:
+            first_probe[0] = False
+            res['activity'] = 'com.ss.android.ugc.aweme.DYLoginActivity'
+        return res
+
+    identity_calls = []
+
+    def wrong_identity(nav, deadline, stop_requested=lambda: False):
+        identity_calls.append(True)
+        ev = RoomEvidence('7704666294802123554', '456', source='live_fragment_arguments', observed_at=h.clock.time())
+        return IdentityObservation(ev, '', h.clock.monotonic(), h.clock.monotonic(), h.clock.time())
+
+    def wrong_observe(nav, **kw):
+        # 模拟关掉登录页后设备实际停在错误直播间，后续重定位取证同样读到错房 UID
+        if not first_probe[0]:
+            return RoomEvidence(room_id='7704666294802123554', anchor_uid='456', source='synthetic-device-observation')
+        return RoomEvidence(room_id='7704666294802123554', anchor_uid='900001', source='synthetic-device-observation')
+
+    monkeypatch.setattr(h.navigator_type, 'inspect_live_surface', surface)
+    monkeypatch.setattr(h.navigator_type, 'dismiss_login_prompt', lambda nav, d, s: True, raising=False)
+    monkeypatch.setattr(h.navigator_type, 'inspect_live_identity', wrong_identity)
+    monkeypatch.setattr(h.navigator_type, 'observe_live_room', wrong_observe)
+    assert h.controller.run() == 18
+    assert len(identity_calls) >= 2
+    assert not h.pipelines
+    assert not any(e['event'] == 'segment_started' for e in h.events())
+
+
+def test_startup_login_dismiss_failure_falls_back_to_navigation(monkeypatch, tmp_path, valid_media):
+    """T135：准备期原地关闭登录页失败时，仍回退到完整重新进房导航并正常开录。"""
+    h = build_worker(monkeypatch, tmp_path, valid_media, total=1)
+    calls = []
+    dismiss_calls = []
+    orig_surface = h.navigator_type.inspect_live_surface
+
+    def surface(nav, **kw):
+        calls.append(kw)
+        res = orig_surface(nav, **kw)
+        if len(calls) == 1:
+            res['activity'] = 'com.ss.android.ugc.aweme.DYLoginActivity'
+        return res
+
+    monkeypatch.setattr(h.navigator_type, 'inspect_live_surface', surface)
+    monkeypatch.setattr(
+        h.navigator_type, 'dismiss_login_prompt',
+        lambda nav, deadline, stop: dismiss_calls.append(True) or False,
+    )
+    assert h.controller.run() == 0
+    events = h.events()
+    assert dismiss_calls == [True]
+    assert len([e for e in events if e['event'] == 'room_navigation' and e['action'] == 'target_ready']) == 2
+    assert all(e['event'] == 'segment_finished' for e in assert_paired(events))

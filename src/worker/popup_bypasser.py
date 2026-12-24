@@ -1,29 +1,97 @@
-"""开录前常见干扰弹窗白名单自动穿透器 (Ticket 08)。"""
+"""开录前及运行期安全白名单弹窗穿透器。"""
 import logging
 import re
 import time
 import uuid
 import xml.etree.ElementTree as ET
-from typing import Optional
+from typing import Iterable
 
 from src.worker.adb_client import AdbDeviceClient
 from src.mvp.ui_dump import ui_dump_args
 
 logger = logging.getLogger("PopupBypasser")
 
+_BOUNDS_RE = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
+
+_YOUTH_RULE = (r"青少年模式|未成年人模式", r"不再提醒|我知道了|暂不开启|取消")
+_UPDATE_RULE = (r"更新|发现新版本", r"以后再说|暂不更新|取消")
+_EMBEDDED_UPDATE_RULE = (r"发现新版本", r"以后再说|暂不更新|取消")
+_PRIVACY_RULE = (r"服务协议|隐私政策", r"同意并继续|同意|我知道了")
+_FRIENDS_RULE = (r"通讯录|朋友推荐|发现抖音朋友", r"拒绝|暂不|取消|关闭")
+_NOTIFICATION_RULE = (r"向您发送通知", r"不允许")
+_SYSTEM_PERMISSION_RULE = (
+    r"位置信息|定位|访问.*(?:照片|媒体|文件|存储)|拨打和管理电话|设备信息|拍摄照片|录制视频|录制音频|悬浮窗",
+    r"不允许|拒绝|禁止|暂不开启|取消",
+)
+
+# 登录引导页与半屏引导卡的非登录安全退出白名单（严禁匹配继续／登录／同意）
+LOGIN_DISMISS_PATTERNS: tuple[tuple[str, str], ...] = (
+    (r"登录后体验完整功能|登录后.*(?:推荐|精彩|互动)", r"跳过|关闭|暂不登录|以后再说|暂不"),
+    (r"一键登录|手机号登录|密码登录|扫码登录", r"跳过|关闭|暂不登录|以后再说|暂不"),
+)
+
+# 录中内嵌静态白底弹窗安全子集（不含协议规则，版本更新仅认“发现新版本”防误伤歌单文字）
+EMBEDDED_POPUP_PATTERNS: tuple[tuple[str, str], ...] = (
+    _YOUTH_RULE,
+    _EMBEDDED_UPDATE_RULE,
+    _FRIENDS_RULE,
+    *LOGIN_DISMISS_PATTERNS,
+)
+
+
+def _parse_bounds(raw: str) -> tuple[int, int, int, int] | None:
+    match = _BOUNDS_RE.fullmatch((raw or "").strip())
+    if not match:
+        return None
+    x1, y1, x2, y2 = (int(group) for group in match.groups())
+    if x1 < 0 or y1 < 0 or x2 <= x1 or y2 <= y1:
+        return None
+    return x1, y1, x2, y2
+
+
+def _bounds_area(bounds: tuple[int, int, int, int]) -> int:
+    return (bounds[2] - bounds[0]) * (bounds[3] - bounds[1])
+
+
+def _resolve_tap_bounds(
+    node: ET.Element,
+    parent_map: dict[ET.Element, ET.Element],
+    screen_area: int,
+) -> tuple[int, int, int, int] | None:
+    own = _parse_bounds(node.get("bounds", ""))
+    if node.get("clickable") == "true" and own is not None:
+        return own
+    if node.get("clickable") == "false":
+        own_area = _bounds_area(own) if own is not None else 0
+        ancestor = parent_map.get(node)
+        for _ in range(3):
+            if ancestor is None or ancestor.tag != "node":
+                break
+            if ancestor.get("clickable") == "true":
+                parent_bounds = _parse_bounds(ancestor.get("bounds", ""))
+                if parent_bounds is not None:
+                    parent_area = _bounds_area(parent_bounds)
+                    within_screen = screen_area <= 0 or parent_area < screen_area * 0.25
+                    within_own = own_area <= 0 or parent_area <= own_area * 12
+                    if within_screen and within_own:
+                        return parent_bounds
+            ancestor = parent_map.get(ancestor)
+    return own
+
 
 class PopupBypasser:
-    """自动检测并穿透开录前常见全屏或居中系统干扰弹窗。"""
+    """自动检测并穿透白名单干扰弹窗，仅执行非登录安全关闭点击。"""
 
-    # 白名单关键字与对应关闭按钮文案
-    WHITELIST_PATTERNS = [
-        # (弹窗内容关键字正则, 关闭按钮文案正则)
-        (r"青少年模式|未成年人模式", r"不再提醒|我知道了|暂不开启|取消"),
-        (r"更新|发现新版本", r"以后再说|暂不更新|取消"),
-        (r"服务协议|隐私政策", r"同意并继续|同意|我知道了"),
-        (r"通讯录|朋友推荐", r"拒绝|暂不|取消"),
-        (r"向您发送通知", r"不允许"),
-    ]
+    # 开录前完整白名单（8 类：原 5 类 + 系统权限框 + 游客引导卡 + 登录页安全退出）
+    WHITELIST_PATTERNS: tuple[tuple[str, str], ...] = (
+        _YOUTH_RULE,
+        _UPDATE_RULE,
+        _PRIVACY_RULE,
+        _FRIENDS_RULE,
+        _NOTIFICATION_RULE,
+        _SYSTEM_PERMISSION_RULE,
+        *LOGIN_DISMISS_PATTERNS,
+    )
 
     def __init__(self, adb_client: AdbDeviceClient):
         self.adb = adb_client
@@ -86,32 +154,79 @@ class PopupBypasser:
             except Exception:
                 pass
 
-    def detect_and_dismiss_popups(self) -> bool:
+    def detect_and_dismiss_popups(
+        self,
+        patterns: Iterable[tuple[str, str]] | None = None,
+    ) -> bool:
         """检测并尝试穿透当前屏幕上的白名单干扰弹窗。
 
-        若发现并成功点击穿透返回 True，无弹窗或无法穿透返回 False。
+        仅在页面文本命中白名单弹窗语境、且存在精确匹配安全关闭词的文本或
+        content-desc 节点时执行点击；无弹窗或无法安全穿透返回 False。
         """
         ui_xml = self.get_ui_dump()
         if not ui_xml:
             return False
 
-        for popup_re, btn_re in self.WHITELIST_PATTERNS:
-            if re.search(popup_re, ui_xml):
-                logger.info(f"检测到已知白名单弹窗: pattern='{popup_re}'")
-                # 寻找对应的确认/关闭按钮 bounds
-                # 匹配格式: <node ... text="..." ... bounds="[x1,y1][x2,y2]"
-                node_matches = re.finditer(
-                    r'<node[^>]*?text="([^"]*)"[^>]*?bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"',
-                    ui_xml
+        try:
+            root = ET.fromstring(ui_xml)
+        except ET.ParseError:
+            return False
+
+        nodes = list(root.iter("node"))
+        if not nodes:
+            return False
+
+        parent_map = {child: parent for parent in root.iter() for child in parent}
+        screen_area = 0
+        for child in root:
+            if child.tag == "node":
+                top_bounds = _parse_bounds(child.get("bounds", ""))
+                if top_bounds is not None:
+                    screen_area = max(screen_area, _bounds_area(top_bounds))
+
+        context_parts: list[str] = []
+        for node in nodes:
+            for attr in ("text", "content-desc"):
+                val = (node.get(attr) or "").strip()
+                if val:
+                    context_parts.append(val)
+        page_text = "\n".join(context_parts)
+        if not page_text:
+            return False
+
+        active_patterns = tuple(self.WHITELIST_PATTERNS if patterns is None else patterns)
+        for popup_re, btn_re in active_patterns:
+            if not re.search(popup_re, page_text):
+                continue
+            logger.info("检测到已知白名单弹窗: pattern='%s'", popup_re)
+            for node in nodes:
+                labels = [
+                    (node.get("text") or "").strip(),
+                    (node.get("content-desc") or "").strip(),
+                ]
+                matched_label = next((lbl for lbl in labels if lbl and re.fullmatch(btn_re, lbl)), "")
+                if not matched_label:
+                    continue
+                bounds = _resolve_tap_bounds(node, parent_map, screen_area)
+                if bounds is None:
+                    continue
+                cx = (bounds[0] + bounds[2]) // 2
+                cy = (bounds[1] + bounds[3]) // 2
+                logger.info(
+                    "命中白名单关闭按钮: label='%s', 坐标=(%d, %d)，执行穿透点击...",
+                    matched_label, cx, cy,
                 )
-                for m in node_matches:
-                    text, x1, y1, x2, y2 = m.group(1), int(m.group(2)), int(m.group(3)), int(m.group(4)), int(m.group(5))
-                    # 按钮文案整段匹配：首次启动协议框的“不同意”排在“同意”之前，子串匹配会点错。
-                    if re.fullmatch(btn_re, text.strip()):
-                        cx = (x1 + x2) // 2
-                        cy = (y1 + y2) // 2
-                        logger.info(f"命中白名单关闭按钮: text='{text}', 坐标=({cx}, {cy})，执行穿透点击...")
-                        self.adb.run_adb("shell", "input", "tap", str(cx), str(cy), timeout=self._budget(3.0))
-                        return True
+                try:
+                    tap_res = self.adb.run_adb(
+                        "shell", "input", "tap", str(cx), str(cy),
+                        timeout=self._budget(3.0),
+                    )
+                except Exception as exc:
+                    logger.debug("白名单弹窗点击失败或预算耗尽: %s", exc)
+                    return False
+                if getattr(tap_res, "exit_code", 0) != 0:
+                    logger.debug("白名单弹窗点击返回非零退出码: %s", getattr(tap_res, "exit_code", None))
+                    return False
+                return True
 
         return False

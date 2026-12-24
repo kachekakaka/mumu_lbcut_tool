@@ -304,3 +304,170 @@ def test_locate_target_force_reset_first_uses_reset_route_on_attempt_one():
                        timeout_sec=60, force_reset_first=True)
     assert r2.success and routes == ['reset']
 
+
+def test_dismiss_login_prompt_rechecks_focus_and_stops_on_live_or_home():
+    """登录页按 BACK 回到直播页立刻停手；已不在登录页或已退回首页时绝不盲按 BACK。"""
+    import time
+    nav = WorkerNavigator.__new__(WorkerNavigator)
+    nav._operation_deadline = None
+    nav._navigation_sleep = lambda *a: True
+    nav._invalidate_focus_cache = lambda: None
+    commands = []
+    nav._adb = lambda *args, **kw: commands.append(args) or ''
+
+    states = iter([
+        {'activity': 'com.ss.android.ugc.aweme.DYLoginActivity', 'overlay': None, 'ui_available': True},
+        {'activity': 'com.ss.android.ugc.aweme.live.LivePlayActivity', 'overlay': None, 'ui_available': True},
+    ])
+    nav.inspect_live_surface = lambda **kw: next(states)
+    assert nav.dismiss_login_prompt(time.monotonic() + 10, lambda: False) is True
+    assert commands == [('shell', 'input', 'keyevent', '4')]
+
+    commands.clear()
+    nav.inspect_live_surface = lambda **kw: {
+        'activity': 'com.ss.android.ugc.aweme.live.LivePlayActivity', 'overlay': None, 'ui_available': True
+    }
+    assert nav.dismiss_login_prompt(time.monotonic() + 10, lambda: False) is True
+    assert commands == []
+
+    commands.clear()
+    nav.inspect_live_surface = lambda **kw: {
+        'activity': 'com.ss.android.ugc.aweme.main.MainActivity', 'overlay': None, 'ui_available': True
+    }
+    assert nav.dismiss_login_prompt(time.monotonic() + 10, lambda: False) is False
+    assert commands == []
+
+
+def test_dismiss_login_prompt_falls_back_to_whitelist_tap_after_two_backs():
+    """不响应 BACK 的全屏登录页在连按 2 次 BACK 无效后，补试 1 次白名单点击“跳过”回到直播页。"""
+    import time
+    from types import SimpleNamespace
+
+    login_xml = (
+        '<hierarchy><node bounds="[0,0][1080,1920]">'
+        '<node text="登录后体验完整功能" bounds="[180,300][900,400]" />'
+        '<node text="跳过" bounds="[40,100][160,180]" clickable="true" />'
+        '</node></hierarchy>'
+    )
+    state = {'dismissed': False}
+    adb_cmds = []
+    taps = []
+
+    def run_adb(*args, **kwargs):
+        if args[:3] == ('shell', 'input', 'tap'):
+            taps.append(args[3:])
+            state['dismissed'] = True
+        out = login_xml if args[:2] == ('shell', 'cat') else ''
+        return SimpleNamespace(exit_code=0, stdout=out, stderr='')
+
+    nav = WorkerNavigator.__new__(WorkerNavigator)
+    nav._operation_deadline = None
+    nav.adb_client = SimpleNamespace(run_adb=run_adb)
+    nav._navigation_sleep = lambda *a: True
+    nav._invalidate_focus_cache = lambda: None
+    nav._adb = lambda *args, **kw: adb_cmds.append(args) or ''
+    nav.inspect_live_surface = lambda **kw: (
+        {'activity': 'com.ss.android.ugc.aweme.live.LivePlayActivity', 'overlay': None, 'ui_available': True}
+        if state['dismissed']
+        else {'activity': 'com.ss.android.ugc.aweme.DYLoginActivity', 'overlay': None, 'ui_available': True}
+    )
+
+    assert nav.dismiss_login_prompt(time.monotonic() + 15, lambda: False) is True
+    assert adb_cmds == [('shell', 'input', 'keyevent', '4')] * 2
+    assert taps == [('100', '140')]
+
+
+def test_wait_live_page_login_falls_back_to_whitelist_after_two_backs():
+    """进房等待期遇不响应 BACK 的登录页时，2 次 BACK 后改用白名单点纯图标关闭。"""
+    import time
+    from types import SimpleNamespace
+
+    login_xml = (
+        '<hierarchy><node bounds="[0,0][1080,1920]">'
+        '<node text="一键登录" bounds="[180,900][900,1040]" clickable="true" />'
+        '<node content-desc="关闭" bounds="[920,100][1000,180]" clickable="true" />'
+        '</node></hierarchy>'
+    )
+    state = {'cleared': False}
+    backs = []
+    taps = []
+
+    def run_adb(*args, **kwargs):
+        if args[:3] == ('shell', 'input', 'tap'):
+            taps.append(args[3:])
+            state['cleared'] = True
+        out = login_xml if args[:2] == ('shell', 'cat') else ''
+        return SimpleNamespace(exit_code=0, stdout=out, stderr='')
+
+    nav = WorkerNavigator.__new__(WorkerNavigator)
+    nav._operation_deadline = None
+    nav.adb_client = SimpleNamespace(run_adb=run_adb)
+    nav._invalidate_focus_cache = lambda: None
+    nav._navigation_sleep = lambda *a: True
+    nav._adb = lambda *args, **kw: backs.append(args) or ''
+    nav.get_current_focus_activity = lambda: (
+        'com.ss.android.ugc.aweme.live.LivePlayActivity'
+        if state['cleared']
+        else 'com.ss.android.ugc.aweme.DYLoginActivity'
+    )
+
+    assert nav.wait_live_page(time.monotonic() + 15, lambda: False) is True
+    assert backs == [('shell', 'input', 'keyevent', '4')] * 2
+    assert taps == [('960', '140')]
+
+
+def test_dismiss_embedded_popup_only_taps_whitelisted_card_and_never_sends_back():
+    """录中内嵌弹窗探测仅在直播页命中白名单时安全点击，未命中或离场零点击、绝不按 BACK。"""
+    import time
+    from types import SimpleNamespace
+
+    friends_xml = (
+        '<hierarchy><node bounds="[0,0][1080,1920]">'
+        '<node text="发现抖音朋友" bounds="[200,700][880,780]" />'
+        '<node text="拒绝" bounds="[180,1300][480,1440]" clickable="true" />'
+        '<node text="继续" bounds="[600,1300][900,1440]" clickable="true" />'
+        '</node></hierarchy>'
+    )
+    taps = []
+    backs = []
+    current_xml = [friends_xml]
+
+    def run_adb(*args, **kwargs):
+        if args[:3] == ('shell', 'input', 'tap'):
+            taps.append(args[3:])
+        out = current_xml[0] if args[:2] == ('shell', 'cat') else ''
+        return SimpleNamespace(exit_code=0, stdout=out, stderr='')
+
+    nav = WorkerNavigator.__new__(WorkerNavigator)
+    nav._operation_deadline = None
+    nav.adb_client = SimpleNamespace(run_adb=run_adb)
+    nav._invalidate_focus_cache = lambda: None
+    nav._adb = lambda *args, **kw: backs.append(args) or ''
+    nav.inspect_live_surface = lambda **kw: {
+        'activity': 'com.ss.android.ugc.aweme.live.LivePlayActivity', 'overlay': None, 'ui_available': True
+    }
+
+    assert nav.dismiss_embedded_popup(time.monotonic() + 8, lambda: False) is True
+    assert taps == [('330', '1370')]
+    assert backs == []
+
+    # 非白名单白底歌单页：零点击、零 BACK
+    taps.clear()
+    current_xml[0] = (
+        '<hierarchy><node bounds="[0,0][1080,1920]">'
+        '<node text="今日歌单：晴天" bounds="[200,600][880,1200]" />'
+        '<node content-desc="关闭" bounds="[920,100][1000,180]" clickable="true" />'
+        '</node></hierarchy>'
+    )
+    assert nav.dismiss_embedded_popup(time.monotonic() + 8, lambda: False) is False
+    assert taps == [] and backs == []
+
+    # 不在直播页时直接跳过，不导出控件树
+    dump_called = []
+    nav.adb_client = SimpleNamespace(run_adb=lambda *a, **kw: dump_called.append(a) or SimpleNamespace(exit_code=0, stdout='', stderr=''))
+    nav.inspect_live_surface = lambda **kw: {
+        'activity': 'com.ss.android.ugc.aweme.main.MainActivity', 'overlay': None, 'ui_available': True
+    }
+    assert nav.dismiss_embedded_popup(time.monotonic() + 8, lambda: False) is False
+    assert dump_called == []
+

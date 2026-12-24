@@ -364,3 +364,50 @@ def test_cancel_confirmed_freeze_if_frames_resumed():
     pipe.monitor.new_frames = True
     session.now = 16.1
     assert not session.handle_media_action(actions.pop()) and not session.recover.called
+
+
+def test_embedded_white_card_static_accumulates_even_when_outer_video_moves():
+    """背后直播画面与弹幕持续变动时，居中静态白底卡片仍准确累加静止时长且零截屏、零动作。"""
+    import numpy as np
+    from src.worker.stream_monitor import FRAME_H, FRAME_W
+
+    dog, pipe, nav, actions = build_dog()
+    for tick in range(36):
+        frame = np.full((FRAME_H, FRAME_W), 40 if tick % 2 == 0 else 160, dtype=np.uint8)
+        frame[int(FRAME_H * 0.28):int(FRAME_H * 0.72), int(FRAME_W * 0.15):int(FRAME_W * 0.85)] = 245
+        pipe.monitor.frame = frame
+        pipe.get_current_file_size_mb.return_value = 10 + tick
+        dog.check_once(float(tick))
+
+    snap = dog.snapshot()
+    assert snap.embedded_card_static_sec >= 30.0
+    assert actions == []
+    nav._capture_frame_array.assert_not_called()
+
+    # 卡片消失后立即归零
+    pipe.monitor.set_value(90)
+    pipe.get_current_file_size_mb.return_value = 50
+    dog.check_once(36.0)
+    assert dog.snapshot().embedded_card_static_sec == 0.0
+
+
+def test_embedded_white_card_ignores_dark_static_and_resets_on_freeze():
+    """普通暗色静止画面与视频冻结均不计入居中白底卡片时长。"""
+    dog, pipe, nav, actions = build_dog()
+    pipe.monitor.set_value(80)
+    for tick in range(40):
+        pipe.get_current_file_size_mb.return_value = 10 + tick
+        dog.check_once(float(tick))
+    assert dog.snapshot().embedded_card_static_sec == 0.0
+
+    pipe.monitor.set_value(245)
+    for tick in range(40, 46):
+        pipe.get_current_file_size_mb.return_value = 10 + tick
+        dog.check_once(float(tick))
+    assert dog.snapshot().embedded_card_static_sec >= 4.0
+
+    pipe.monitor.new_frames = False
+    pipe.monitor.frozen_since = 45.5
+    pipe.get_current_file_size_mb.return_value = 60
+    dog.check_once(46.0)
+    assert dog.snapshot().embedded_card_static_sec == 0.0
