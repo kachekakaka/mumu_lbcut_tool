@@ -302,8 +302,8 @@ class WorkerNavigator:
         if remaining < 1.0:
             return False
         bypasser = PopupBypasser(self.adb_client)
-        bypasser.dump_timeout_sec = min(dump_timeout_sec, max(1.0, remaining - 1.0))
-        bypasser.deadline = min(deadline, time.monotonic() + max(dump_timeout_sec + 1.0, 4.0))
+        bypasser.dump_timeout_sec = min(dump_timeout_sec, max(1.0, remaining - 1.5))
+        bypasser.deadline = min(deadline, time.monotonic() + max(dump_timeout_sec + 2.5, 6.0))
         if bypasser.detect_and_dismiss_popups(patterns=patterns):
             self._invalidate_focus_cache()
             return True
@@ -919,7 +919,7 @@ class WorkerNavigator:
                 return False
             popup_tried = True
             if not self._dismiss_whitelisted_popup(
-                min(deadline, time.monotonic() + 5.0),
+                min(deadline, time.monotonic() + 6.5),
                 patterns=LOGIN_DISMISS_PATTERNS,
                 dump_timeout_sec=4.0,
             ):
@@ -941,7 +941,7 @@ class WorkerNavigator:
         if stop_requested() or time.monotonic() >= deadline:
             return False
         return self._dismiss_whitelisted_popup(
-            min(deadline, time.monotonic() + 5.0),
+            min(deadline, time.monotonic() + 6.5),
             patterns=EMBEDDED_POPUP_PATTERNS,
             dump_timeout_sec=4.0,
         )

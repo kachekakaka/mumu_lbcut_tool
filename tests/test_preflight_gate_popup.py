@@ -229,3 +229,36 @@ def test_popup_bypass_returns_false_on_budget_exhausted_or_tap_failure():
     mock_adb2 = MagicMock()
     mock_adb2.run_adb.side_effect = TimeoutError("uiautomator timeout")
     assert PopupBypasser(adb_client=mock_adb2).detect_and_dismiss_popups(patterns=EMBEDDED_POPUP_PATTERNS) is False
+
+
+def test_popup_bypass_matches_android15_douyin_login_accessibility_close_button():
+    """真机 Android 15 抖音 DYLoginActivity 顶部关闭图标带无障碍后缀“关闭，按钮”时准确点击，不误点其他按钮。"""
+    from src.worker.popup_bypasser import PopupBypasser, LOGIN_DISMISS_PATTERNS
+
+    real_login_xml = """
+    <hierarchy rotation="0"><node bounds="[0,0][900,1600]">
+        <node text="" content-desc="关闭，按钮" clickable="true" bounds="[12,48][100,136]" />
+        <node text="帮助" content-desc="帮助, 按钮" clickable="true" bounds="[808,48][868,136]" />
+        <node text="登录发现更多精彩" content-desc="" clickable="false" bounds="[48,200][820,259]" />
+        <node text="密码登录" content-desc="密码登录，按钮" clickable="true" bounds="[48,474][186,513]" />
+        <node text="验证并登录" content-desc="" clickable="true" bounds="[48,561][852,661]" />
+    </node></hierarchy>
+    """
+    mock_adb = MagicMock()
+    mock_adb.run_adb.return_value = MagicMock(exit_code=0, stdout=real_login_xml, stderr="")
+    assert PopupBypasser(adb_client=mock_adb).detect_and_dismiss_popups(patterns=LOGIN_DISMISS_PATTERNS) is True
+    taps = [c.args for c in mock_adb.run_adb.call_args_list if c.args[:3] == ("shell", "input", "tap")]
+    assert taps == [("shell", "input", "tap", "56", "92")]
+
+    # 仅有复合否定词“不再关闭，按钮”时即使去掉“，按钮”仍不得命中 fullmatch
+    mock_adb.reset_mock()
+    non_match_xml = """
+    <hierarchy rotation="0"><node bounds="[0,0][900,1600]">
+        <node text="登录发现更多精彩" content-desc="" bounds="[48,200][820,259]" />
+        <node text="" content-desc="不再关闭，按钮" clickable="true" bounds="[12,48][100,136]" />
+        <node text="" content-desc="按钮" clickable="true" bounds="[200,48][280,136]" />
+    </node></hierarchy>
+    """
+    mock_adb.run_adb.return_value = MagicMock(exit_code=0, stdout=non_match_xml, stderr="")
+    assert PopupBypasser(adb_client=mock_adb).detect_and_dismiss_popups(patterns=LOGIN_DISMISS_PATTERNS) is False
+    assert not any(c.args[:3] == ("shell", "input", "tap") for c in mock_adb.run_adb.call_args_list)

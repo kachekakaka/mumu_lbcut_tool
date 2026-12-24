@@ -12,6 +12,7 @@ from src.mvp.ui_dump import ui_dump_args
 logger = logging.getLogger("PopupBypasser")
 
 _BOUNDS_RE = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
+_A11Y_ROLE_SUFFIX_RE = re.compile(r"(?:[\s,，]+按钮|按钮)$")
 
 _YOUTH_RULE = (r"青少年模式|未成年人模式", r"不再提醒|我知道了|暂不开启|取消")
 _UPDATE_RULE = (r"更新|发现新版本", r"以后再说|暂不更新|取消")
@@ -26,8 +27,8 @@ _SYSTEM_PERMISSION_RULE = (
 
 # 登录引导页与半屏引导卡的非登录安全退出白名单（严禁匹配继续／登录／同意）
 LOGIN_DISMISS_PATTERNS: tuple[tuple[str, str], ...] = (
-    (r"登录后体验完整功能|登录后.*(?:推荐|精彩|互动)", r"跳过|关闭|暂不登录|以后再说|暂不"),
-    (r"一键登录|手机号登录|密码登录|扫码登录", r"跳过|关闭|暂不登录|以后再说|暂不"),
+    (r"登录后体验完整功能|登录后.*(?:推荐|精彩|互动)|登录发现更多精彩", r"跳过|关闭|暂不登录|以后再说|暂不"),
+    (r"一键登录|手机号登录|密码登录|扫码登录|验证并登录|其他方式登录", r"跳过|关闭|暂不登录|以后再说|暂不"),
 )
 
 # 录中内嵌静态白底弹窗安全子集（不含协议规则，版本更新仅认“发现新版本”防误伤歌单文字）
@@ -200,10 +201,12 @@ class PopupBypasser:
                 continue
             logger.info("检测到已知白名单弹窗: pattern='%s'", popup_re)
             for node in nodes:
-                labels = [
-                    (node.get("text") or "").strip(),
-                    (node.get("content-desc") or "").strip(),
-                ]
+                raw_text = (node.get("text") or "").strip()
+                raw_desc = (node.get("content-desc") or "").strip()
+                # Android 无障碍常为图标节点附加“，按钮”/", 按钮"/"按钮"尾缀（如抖音登录页“关闭，按钮”），
+                # 仅对 content-desc 剥离角色尾缀后仍按整词 fullmatch 核验，防止误点复合文案。
+                norm_desc = _A11Y_ROLE_SUFFIX_RE.sub("", raw_desc).strip() if raw_desc else ""
+                labels = [raw_text, raw_desc, norm_desc]
                 matched_label = next((lbl for lbl in labels if lbl and re.fullmatch(btn_re, lbl)), "")
                 if not matched_label:
                     continue
