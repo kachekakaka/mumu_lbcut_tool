@@ -15,6 +15,15 @@ from uuid import uuid4
 from .archive_writer import PK_EVENTS_FILE
 from .message_log import parse_line
 from .pk_parser import is_anonymous_uid
+from .rank_history import (
+    compact_rank_entry,
+    decode_rank_ops,
+    decode_rank_record,
+    delta_needs_prev_for_visitors,
+    hydrate_rank_entry,
+    is_delta_record,
+    op_touches_visitor_fields,
+)
 from .visitors import MILESTONES, VISITORS, account, as_profile, book_path, connect, observe
 
 WRITE_BATCH = threading.Lock()
@@ -41,7 +50,36 @@ _LATEST_TO_HISTORY = {
     LATEST[2]: SOURCES[3],
 }
 _LINE_SOURCES = frozenset(("messages.jsonl", "like_visitors.jsonl", PK_EVENTS_FILE))
+_RANK_SOURCE_BY_FILE = {
+    "rank_thousand_history.jsonl": "thousand",
+    "rank_thousand_latest.json": "thousand",
+    "rank_34_history.jsonl": "audience34",
+    "rank_34_latest.json": "audience34",
+    "rank_30_history.jsonl": "audience30",
+    "rank_30_latest.json": "audience30",
+}
 MAX_ALLOWED_INVALID_ROWS = 5
+
+
+def _replay_rank_prev_compact(stream, kf_offset: int, target_offset: int, *, source: str) -> list[dict]:
+    """从最近关键帧重放到 target_offset 之前，还原紧邻上一版紧凑榜单条目。"""
+    saved_pos = stream.tell()
+    try:
+        stream.seek(kf_offset)
+        prev_compact: list[dict] | None = None
+        while stream.tell() < target_offset:
+            raw_line = stream.readline(min(target_offset - stream.tell(), 8 * 1024 * 1024 + 1))
+            if not raw_line or not raw_line.endswith(b"\n"):
+                raise ValueError("榜单增量重放前驱行不完整")
+            rec = json.loads(raw_line)
+            if not isinstance(rec, dict):
+                raise ValueError("榜单增量重放前驱内容无效")
+            prev_compact, _ = decode_rank_record(rec, prev_compact, source=source)
+        if prev_compact is None:
+            raise ValueError("榜单增量缺少前驱基准")
+        return prev_compact
+    finally:
+        stream.seek(saved_pos)
 MAX_ALLOWED_INVALID_RATIO = 0.001
 
 
@@ -195,6 +233,7 @@ def _advance(db, root, state, anchor, room, final, current):
     state.setdefault("visitor_count", 0)
     additions = bytearray()
     seen_batch = set()
+    rank_prev_compact: dict[str, list[dict]] = {}
     for name in (*SOURCES, *LATEST):
         actual = current[name]
         old = files.get(name, [0, 0, 0])
@@ -320,9 +359,48 @@ def _advance(db, root, state, anchor, room, final, current):
                     if not isinstance(rank, dict):
                         raise ValueError("榜单内容无效")
                     at = rank.get("last_checked_at" if latest else "observed_at")
-                    entries = rank.get("entries")
-                    if type(at) not in (int, float) or not isinstance(entries, list) or len(entries) > 2000:
-                        raise ValueError("榜单行数超限")
+                    rank_source = _RANK_SOURCE_BY_FILE.get(name, "audience34")
+                    if is_delta_record(rank):
+                        ops = rank.get("ops")
+                        if type(at) not in (int, float) or not isinstance(ops, list) or len(ops) > 2000:
+                            raise ValueError("榜单增量行数超限")
+                        if delta_needs_prev_for_visitors(ops):
+                            prev_compact = rank_prev_compact.get(name)
+                            if prev_compact is None:
+                                kf_offset = (state.get("rank_kf") or {}).get(name)
+                                if type(kf_offset) is not int or kf_offset < 0 or kf_offset >= start:
+                                    raise ValueError("榜单增量缺少关键帧偏移")
+                                prev_compact = _replay_rank_prev_compact(stream, kf_offset, start, source=rank_source)
+                            curr_compact = decode_rank_ops(ops, prev_compact)
+                            rank_prev_compact[name] = curr_compact
+                            entries = [
+                                hydrate_rank_entry(curr_compact[i], source=rank_source)
+                                for i, op in enumerate(ops)
+                                if op_touches_visitor_fields(op)
+                            ]
+                        else:
+                            # 仅 rank/分值微调的增量行：只观察新增人员字典，彻底跳过 95%+ 重复老面孔。
+                            rank_prev_compact.pop(name, None)
+                            entries = [
+                                hydrate_rank_entry(op, source=rank_source)
+                                for op in ops
+                                if isinstance(op, dict)
+                            ]
+                    else:
+                        raw_entries = rank.get("entries")
+                        if type(at) not in (int, float) or not isinstance(raw_entries, list) or len(raw_entries) > 2000:
+                            raise ValueError("榜单行数超限")
+                        if not latest:
+                            state.setdefault("rank_kf", {})[name] = start
+                            rank_prev_compact[name] = [
+                                compact_rank_entry(e) for e in raw_entries if isinstance(e, dict)
+                            ]
+                        entries = [
+                            hydrate_rank_entry(e, source=rank_source)
+                            if isinstance(e, dict)
+                            else e
+                            for e in raw_entries
+                        ]
                     cursor = state.get("rank", {})
                     index = cursor.get("index", 0) if cursor.get("source") == [name, start, actual[0]] else 0
                     used = 0

@@ -24,6 +24,7 @@ from src.companion.credentials import (
     sanitize_cookie,
     verify_cookie_live,
 )
+from src.companion.protocol import DefaultCompanionTransport
 from src.orchestrator.desktop import reveal_in_file_manager
 from src.orchestrator.storage import ControlError
 from src.origin_stream import ledger as origin
@@ -77,6 +78,7 @@ class CompanionSettingsPayload(_StrictDTO):
 
 class VisitorIndexRebuildPayload(_StrictDTO):
     year: int | None = Field(default=None, strict=True, ge=2000, le=2100)
+    target_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class PkRanklistFetchPayload(_StrictDTO):
@@ -213,7 +215,15 @@ def install_companion_api(app, config, manager):
             # external_yaml 保留用户指定的目录或 YAML 路径（便于目录自动跟踪最新凭据）；import_yaml 记录实际导入的文件。
             source_path = str(await asyncio.to_thread(Path(raw_path).resolve)) if body.mode == "external_yaml" else str(resolved_yaml)
 
-        account = await verify_cookie_live(cookie, manager.transport)
+        # T139：核验新 Cookie 使用独立短生命周期无 CookieJar 连接池，既不复用旧账号 keep-alive，也不在核验失败时打断当前有效登录连接池。
+        if isinstance(manager.auth_transport, DefaultCompanionTransport):
+            verify_transport = DefaultCompanionTransport()
+            try:
+                account = await verify_cookie_live(cookie, verify_transport)
+            finally:
+                await verify_transport.aclose()
+        else:
+            account = await verify_cookie_live(cookie, manager.auth_transport)
         saved = await asyncio.to_thread(
             manager.credentials.save_verified,
             expected_version=version,
@@ -242,7 +252,7 @@ def install_companion_api(app, config, manager):
                 manager.gate.mark_credential_invalid(detail, persist=False, version=loaded.version)
             raise CredentialError("credential_invalid", detail, status=422)
         try:
-            account = await verify_cookie_live(loaded.cookie, manager.transport)
+            account = await verify_cookie_live(loaded.cookie, manager.auth_transport)
         except CredentialError as exc:
             if exc.code == "credential_invalid":
                 await asyncio.to_thread(manager.credentials.mark_invalid, str(exc), expected_version=loaded.version)
@@ -265,7 +275,13 @@ def install_companion_api(app, config, manager):
         store = getattr(runtime, "store", None) if runtime is not None else None
         if store is None:
             raise ControlError("service_unavailable", "控制台尚未就绪", 503)
-        return await asyncio.to_thread(rebuild_visitor_index, store, config.data_dir, year=body.year)
+        return await asyncio.to_thread(
+            rebuild_visitor_index,
+            store,
+            config.data_dir,
+            year=body.year,
+            target_id=body.target_id,
+        )
 
     @router.post("/rooms/{target_id}/{room_id}/pk/ranklist")
     async def fetch_room_pk_ranklist(

@@ -911,9 +911,9 @@ def test_pk_host_vs_external_visitors_same_year_index_and_baidu_bundle(tmp_path)
                 pk_events_path=sess_a / PK_EVENTS_FILE,
             )
 
-        db_path = year_db_path(data_dir, beijing_year(1766400000.0))
+        db_path = year_db_path(data_dir, beijing_year(1766400000.0), tid_a)
         with closing(connect_year(db_path, readonly=True)) as db:
-            sess_items, sess_total = list_session_visitors(db, tid_a, "77001")
+            sess_items, sess_total = list_session_visitors(db, "77001")
             assert sess_total == 1
             assert [it["uid"] for it in sess_items] == ["90001"]
             assert sess_items[0]["fans_club_level"] == 10

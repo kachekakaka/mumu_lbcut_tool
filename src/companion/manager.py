@@ -1468,7 +1468,8 @@ class _SessionRunner:
                             self.spec.room_id, guest_uid, "", "", sig, guest_cookie
                         )
 
-                    async with self.manager.transport.ws_connect(ws_req, timeout=15.0) as ws:
+                    ws_transport = self.manager.auth_transport if mode == "auth" else self.manager.guest_transport
+                    async with ws_transport.ws_connect(ws_req, timeout=15.0) as ws:
                         if cred_version is not None:
                             self.manager.gate.check_version(cred_version)
                         if gap_started is not None:
@@ -1746,6 +1747,7 @@ class CompanionManager:
         runtime: Any,
         *,
         transport: CompanionTransport | None = None,
+        guest_transport: CompanionTransport | None = None,
         sign_ws: Callable[[str, str], str] = websocket_signature,
         ttwid_provider: Callable[[], Any] | None = None,
         clock: Callable[[], float] = time.time,
@@ -1756,7 +1758,16 @@ class CompanionManager:
         pk_manual_cooldown_sec: float = 5.0,
     ):
         self.runtime = runtime
-        self.transport: CompanionTransport = transport or DefaultCompanionTransport()
+        # T139：生产默认分别为登录与游客通道创建物理隔离的传输池；单注入测试替身时保持兼容。
+        if transport is None and guest_transport is None:
+            self.auth_transport: CompanionTransport = DefaultCompanionTransport()
+            self.guest_transport: CompanionTransport = DefaultCompanionTransport()
+        elif transport is not None and guest_transport is None:
+            self.auth_transport = transport
+            self.guest_transport = transport
+        else:
+            self.auth_transport = transport or DefaultCompanionTransport()
+            self.guest_transport = guest_transport or DefaultCompanionTransport()
         self.sign_ws = sign_ws
         self.clock = clock
         self.monotonic = monotonic
@@ -1774,18 +1785,19 @@ class CompanionManager:
         self.rate_limiter = SharedRateLimiter(monotonic=monotonic)
         self.gate = AccountGate(
             self.credentials,
-            self.transport,
+            self.auth_transport,
             rate_limiter=self.rate_limiter,
             min_interval_provider=lambda: self.current_config().http_min_interval_sec,
             monotonic=monotonic,
         )
         self.guest_gate = GuestGate(
-            self.transport,
+            self.guest_transport,
             rate_limiter=self.rate_limiter,
             ttwid_provider=ttwid_provider,
             min_interval_sec=0.5,
             monotonic=monotonic,
         )
+        self._pool_reset_tasks: set[asyncio.Task[Any]] = set()
         self.config_changed = asyncio.Event()
         self._runners: dict[tuple[str, str], _SessionRunner] = {}
         self._retired = set()
@@ -1836,8 +1848,37 @@ class CompanionManager:
             event.set()
         self._set_wake_threadsafe()
 
+    def _schedule_auth_pool_reset(self) -> None:
+        """热切换或清除凭据时在事件循环上异步关闭并重建登录通道 HTTP 连接池（T139）。"""
+        reset_pool = getattr(self.auth_transport, "reset_http_pool", None)
+        if not callable(reset_pool):
+            return
+
+        def _spawn() -> None:
+            task = asyncio.create_task(reset_pool())
+            self._pool_reset_tasks.add(task)
+            task.add_done_callback(self._pool_reset_tasks.discard)
+
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            try:
+                current = asyncio.get_running_loop()
+            except RuntimeError:
+                current = None
+            if current is loop:
+                _spawn()
+            else:
+                loop.call_soon_threadsafe(_spawn)
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        _spawn()
+
     def notify_credential_updated(self) -> None:
         self.gate.notify_credential_updated()
+        self._schedule_auth_pool_reset()
         self._set_wake_threadsafe()
 
     async def fetch_pk_ranklist(
@@ -2402,9 +2443,17 @@ class CompanionManager:
                     logger.warning("伴随停机收尾失败：%s", format_exc_code(result))
         self._retired.clear()
         self._runners.clear()
-        aclose = getattr(self.transport, "aclose", None)
-        if callable(aclose):
-            try:
-                await aclose()
-            except Exception:
-                logger.warning("关闭伴随 HTTP 客户端失败")
+        if self._pool_reset_tasks:
+            await asyncio.gather(*list(self._pool_reset_tasks), return_exceptions=True)
+            self._pool_reset_tasks.clear()
+        seen_tx: set[int] = set()
+        for tx in (self.auth_transport, self.guest_transport):
+            if id(tx) in seen_tx:
+                continue
+            seen_tx.add(id(tx))
+            aclose = getattr(tx, "aclose", None)
+            if callable(aclose):
+                try:
+                    await aclose()
+                except Exception:
+                    logger.warning("关闭伴随 HTTP 客户端失败")

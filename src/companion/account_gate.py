@@ -248,6 +248,13 @@ class AccountGate:
             self.check_version(version)
             if response.status in (401, 403):
                 self.bind_loop(asyncio.get_running_loop())
+                # T139：遇 401/403 立即释放登录通道底层连接池，切断失效账号长连接复用。
+                reset_pool = getattr(self.transport, "reset_http_pool", None)
+                if callable(reset_pool):
+                    try:
+                        await reset_pool()
+                    except Exception:
+                        pass
                 await asyncio.to_thread(
                     self.mark_credential_invalid,
                     f"抖音接口拒绝访问（HTTP {response.status}），请在本机更新网页采集凭据",

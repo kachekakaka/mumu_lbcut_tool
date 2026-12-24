@@ -83,9 +83,9 @@ def test_unchanged_rank_skips_latest_fsync_and_flushes_on_finalize_and_restart(t
     monkeypatch.setattr(os, "fsync", counted_fsync)
     try:
         entries = [{"rank": "1", "uid": "1001", "nickname": "大哥A", "score": "5000"}]
-        # 第 1 次必须落盘 latest.json + history.jsonl
+        # 第 1 次必须落盘 latest.json + history.jsonl；T137 播期 latest.json 免 fsync 仅封口刷盘
         assert writer.record_rank(ParsedRank("thousand", 1010.0, format_bj_iso(1010.0), "live", entries)) is True
-        assert fsync_calls == 1
+        assert fsync_calls == 0
         assert (comp_dir / THOUSAND_LATEST_FILE).is_file()
         assert (comp_dir / THOUSAND_HISTORY_FILE).is_file()
 
@@ -93,7 +93,7 @@ def test_unchanged_rank_skips_latest_fsync_and_flushes_on_finalize_and_restart(t
         for i in range(1, 11):
             ts = 1010.0 + i * 15
             assert writer.record_rank(ParsedRank("thousand", ts, format_bj_iso(ts), "live", entries)) is False
-        assert fsync_calls == 1
+        assert fsync_calls == 0
         assert writer.thousand_checks == 11
         assert writer.thousand_updated_at == 1160.0
 

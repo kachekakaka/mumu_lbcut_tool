@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 import gzip
 import hashlib
+import http.cookiejar
 import inspect
 import json
 from pathlib import Path
@@ -430,10 +431,24 @@ def build_heartbeat_frame(seq_id: int) -> bytes:
     return ping.SerializeToString()
 
 
-class DefaultCompanionTransport:
-    """生产默认异步传输实现：复用共享 httpx.AsyncClient 连接池，WebSocket 使用 websockets。"""
+class _DisabledCookieJar(http.cookiejar.CookieJar):
+    """彻底禁用自动 Cookie 持久化的空 CookieJar（T139）：阻断 Set-Cookie 写入与隐式携带。"""
 
-    def __init__(self) -> None:
+    def extract_cookies(self, response: Any, request: Any) -> None:
+        return None
+
+    def set_cookie(self, cookie: Any) -> None:
+        return None
+
+    def add_cookie_header(self, request: Any) -> None:
+        return None
+
+
+class DefaultCompanionTransport:
+    """生产默认异步传输实现：复用独立无 CookieJar 的 httpx.AsyncClient 连接池，WebSocket 使用 websockets。"""
+
+    def __init__(self, *, http_transport: Any = None) -> None:
+        self._http_transport = http_transport
         self._client: Any = None
         self._client_loop: asyncio.AbstractEventLoop | None = None
 
@@ -452,20 +467,38 @@ class DefaultCompanionTransport:
                 await old.aclose()
             except Exception:
                 pass
-        context = await shared_context()
+        kwargs: dict[str, Any] = {
+            "follow_redirects": False,
+            "trust_env": False,
+            "cookies": _DisabledCookieJar(),
+        }
+        if self._http_transport is not None:
+            kwargs["transport"] = self._http_transport
+        else:
+            kwargs["verify"] = await shared_context()
         # 并发冷启动等待证书初始化后再次检查，避免重复创建并遗漏旧连接池。
         if self._client is not None and not self._client.is_closed and self._client_loop is loop:
             return self._client
-        self._client = httpx.AsyncClient(follow_redirects=False, trust_env=False, verify=context)
+        self._client = httpx.AsyncClient(**kwargs)
         self._client_loop = loop
         return self._client
 
-    async def aclose(self) -> None:
+    async def reset_http_pool(self) -> None:
+        """关闭并摘除当前 HTTP 连接池，下次请求按需建立全新的底层 TCP/TLS 连接（T139）。"""
         client = self._client
+        client_loop = self._client_loop
         self._client = None
         self._client_loop = None
         if client is not None and not client.is_closed:
-            await client.aclose()
+            try:
+                current_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                current_loop = None
+            if client_loop is None or client_loop is current_loop:
+                await client.aclose()
+
+    async def aclose(self) -> None:
+        await self.reset_http_pool()
 
     async def http_get(self, request: PreparedRequest, *, timeout: float = 10.0) -> HttpResponse:
         client = await self._get_client()

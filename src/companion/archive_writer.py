@@ -15,6 +15,12 @@ from typing import Any, Callable
 
 from .parser import ParsedRank, _clean_id, format_bj_iso, rank_entries_changed
 from .message_log import count_messages, separate_partial_line
+from .rank_history import (
+    KEYFRAME_INTERVAL,
+    encode_rank_delta,
+    encode_rank_keyframe,
+    encode_thousand_snapshot,
+)
 from .raw_archive import RawArchiveWriter
 
 COMPANION_SUBDIR = "伴随数据"
@@ -213,6 +219,10 @@ class CompanionArchiveWriter:
         self._latest_written: dict[str, bool] = {"thousand": False, "audience34": False, "audience30": False}
         self._last_changed_at: dict[str, float] = {}
         self._dirty_latest: dict[str, dict[str, Any]] = {}
+        self._unsynced_latest: set[str] = set()
+        self._last_latest: dict[str, dict[str, Any]] = {}
+        self._rank_since_keyframe: dict[str, int] = {"audience34": 0, "audience30": 0}
+        self._force_rank_keyframe: dict[str, bool] = {"audience34": True, "audience30": True}
         self._has_written_data: bool = False
 
         self.extra_meta = {}
@@ -690,14 +700,20 @@ class CompanionArchiveWriter:
             return len(records)
 
     def flush_ranks(self, *, current=lambda: True) -> None:
-        """封口前将仅停留在内存中的无变化榜单检查时间补刷到 latest.json。"""
+        """封口前将未落盘或播期免 fsync 的最新榜单原子刷盘（T137）。"""
         with self.serial:
-            if not current() or self._dir is None or not self._dirty_latest:
+            if not current() or self._dir is None:
                 return
-            for source in list(self._dirty_latest):
+            pending_sources = list(dict.fromkeys([*self._dirty_latest.keys(), *self._unsynced_latest]))
+            if not pending_sources:
+                return
+            for source in pending_sources:
                 if not current():
                     return
-                latest = self._dirty_latest[source]
+                latest = self._dirty_latest.get(source) or self._last_latest.get(source)
+                if latest is None:
+                    self._unsynced_latest.discard(source)
+                    continue
                 latest_file = self._dir / _RANK_LATEST_FILES[source]
                 replaced = [False]
                 _atomic_write_json(
@@ -705,9 +721,11 @@ class CompanionArchiveWriter:
                     latest,
                     current=current,
                     before_replace=lambda: replaced.__setitem__(0, True),
+                    sync=True,
                 )
                 if replaced[0]:
                     self._dirty_latest.pop(source, None)
+                    self._unsynced_latest.discard(source)
 
     def _get_rank_state(self, source: str):
         if source == "thousand":
@@ -781,10 +799,36 @@ class CompanionArchiveWriter:
             def commit():
                 # 慢同步结束且来源仍然有效时才提交历史和序号。
                 if changed:
-                    snapshot = dict(common, observed_at=rank.observed_at, observed_at_bj=rank.observed_at_bj)
+                    hist_meta = {
+                        "capture_phase": rank.capture_phase,
+                        "change_seq": common["change_seq"],
+                        "observed_at": rank.observed_at,
+                        "observed_at_bj": rank.observed_at_bj,
+                    }
+                    if is_thousand:
+                        hist_meta["groups"] = rank.groups or []
+                        snapshot = encode_thousand_snapshot(hist_meta, rank.entries)
+                    else:
+                        hist_meta["platform_total"] = rank.platform_total
+                        hist_meta["has_more"] = rank.has_more
+                        need_kf = (
+                            self._force_rank_keyframe.get(rank.source, True)
+                            or prev is None
+                            or (self._rank_since_keyframe.get(rank.source, 0) + 1) >= KEYFRAME_INTERVAL
+                        )
+                        if need_kf:
+                            snapshot = encode_rank_keyframe(hist_meta, rank.entries)
+                        else:
+                            snapshot = encode_rank_delta(hist_meta, prev, rank.entries)
                     with history_file.open("a", encoding="utf-8") as stream:
                         stream.write(json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")) + "\n")
                         stream.flush()
+                    if not is_thousand:
+                        if snapshot.get("kind") == "keyframe":
+                            self._force_rank_keyframe[rank.source] = False
+                            self._rank_since_keyframe[rank.source] = 0
+                        else:
+                            self._rank_since_keyframe[rank.source] = self._rank_since_keyframe.get(rank.source, 0) + 1
                     if raw_body and self._raw_enabled():
                         self._raw.write_rank(
                             self._dir,
@@ -803,11 +847,14 @@ class CompanionArchiveWriter:
                 )
                 self._latest_written[rank.source] = True
                 self._last_changed_at[rank.source] = latest["last_changed_at"]
+                self._last_latest[rank.source] = latest
                 self._dirty_latest.pop(rank.source, None)
+                self._unsynced_latest.add(rank.source)
                 self.revision += 1
                 self._has_written_data = True
 
-            _atomic_write_json(latest_file, latest, current=current, before_replace=commit)
+            # T137：播期 *_latest.json 原子替换免 fsync（仅在封口 flush_ranks 时同步落盘）。
+            _atomic_write_json(latest_file, latest, current=current, before_replace=commit, sync=False)
             return changed and current()
 
     def record_gap(self, started_at: float, ended_at: float | None, reason: str, recovered=None) -> None:
@@ -836,6 +883,8 @@ class CompanionArchiveWriter:
             self._close_like_stream_locked()
             self._close_pk_stream_locked()
             self._raw.reset_for_new_run()
+            self._force_rank_keyframe["audience34"] = True
+            self._force_rank_keyframe["audience30"] = True
             self.owner = owner
             self.session_key = session_key
             self.ended_at = None

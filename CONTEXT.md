@@ -247,7 +247,7 @@ _Avoid_: 周期轮询 PK 接口, 9 人局循环连查 9 次登录接口, 把高�
 _Avoid_: 主动纯游客模式, 凭据失效全停伴随, 游客通道静默借用登录凭据
 
 **Rank Change Snapshot (榜单变更快照)**:
-定期拉取千钻排行（`paygrade_seats`）、34 榜单（`audience` `rank_type=34`）或 30 在线榜（`audience` `rank_type=30`，纯游客且不取分值）时，34／30 榜单次快照先按无冲突 `webcast_uid` 整合去重（保留高分／前排行原 `rank` 与分值，互补有效 `uid`/`sec_uid`、有效真名与等级，不重排 `rank`；原始未改 HTTP JSON 另存于 `伴随数据/raw/`），仅在**整合去重后的上榜人员名单集合**相比上次成功结果发生变化时（包括 1 进 1 出换人，忽略名次、分值文案和在线状态波动）追加保存历史记录及对应原始 HTTP 响应，与「最新榜单」分别维护；读层复用同一规则做同场跨快照回填并保留历史现场名与双显真名，拉取失败保留上次成功结果，快照不代表完整在线名单或精确消费金额。[第 4 批伴随演进决定](docs/adr/0032-companion-raw-archive-annual-visitor-index-and-direct-baidu-delivery.md) / [伴随按项开关与游客登录分流决定](docs/adr/0033-companion-selective-collection-and-guest-auth-routing.md) / [榜单整合与匿名马甲隔离决定](docs/adr/0035-rank-webcast-uid-consolidation-and-mystery-alias-isolation.md)
+定期拉取千钻排行（`paygrade_seats`）、34 榜单（`audience` `rank_type=34`）或 30 在线榜（`audience` `rank_type=30`，纯游客且不取分值）时，34／30 榜单次快照先按无冲突 `webcast_uid` 整合去重（保留高分／前排行原 `rank` 与分值，互补有效 `uid`/`sec_uid`、有效真名与等级，不重排 `rank`；原始未改 HTTP JSON 另存于 `伴随数据/raw/`），仅在**整合去重后的上榜人员名单集合**相比上次成功结果发生变化时（包括 1 进 1 出换人，忽略名次、分值文案和在线状态波动）追加保存历史记录及对应原始 HTTP 响应，与「最新榜单」分别维护（30／34 榜历史采用去空字段的周期关键帧＋增量补丁纯文本 JSONL，千钻榜历史去空保持完整快照；播期最新榜免 `fsync` 仅封口刷盘）；读层复用同一规则做同场跨快照回填并保留历史现场名与双显真名，拉取失败保留上次成功结果，快照不代表完整在线名单或精确消费金额。[第 4 批伴随演进决定](docs/adr/0032-companion-raw-archive-annual-visitor-index-and-direct-baidu-delivery.md) / [伴随按项开关与游客登录分流决定](docs/adr/0033-companion-selective-collection-and-guest-auth-routing.md) / [榜单整合与匿名马甲隔离决定](docs/adr/0035-rank-webcast-uid-consolidation-and-mystery-alias-isolation.md) / [伴随瘦身与隔离决定](docs/adr/0038-companion-delta-rank-history-per-streamer-visitor-index-and-transport-isolation.md)
 _Avoid_: 无脑定时覆盖, 按分值或名次微调刷屏, 落盘保留同场号未整合双行, 改写平台原始名次序号, 全量在线名单, 礼物消息累加代替榜单
 
 **Companion Raw Archive (伴随原始报文归档)**:
@@ -255,8 +255,8 @@ _Avoid_: 无脑定时覆盖, 按分值或名次微调刷屏, 落盘保留同场�
 _Avoid_: 保存本机 Cookie 或请求头, 覆盖或向已封口旧段追加, 写入失败阻断录制
 
 **Web Collector Credential (网页采集凭据)**:
-仅在录制机本机配置并保存于工作目录（不进 Git）的抖音网页登录 Cookie，支持本机粘贴、导入或只读引用同机 `douyin_live_lab` 凭据 YAML。仅在场次伴随采集启用需登录项（礼物／千钻里程碑或千钻排行）时使用；34 榜、30 在线榜（不取分值）与纯游客直连 WS 均不携带登录凭据且绝不静默回退登录，仅在进程内与游客通道双向共享 `429`/`503` 冷却；原始流旁路录制不借用，和模拟器内抖音登录状态彼此独立。[伴随按项开关与游客登录分流决定](docs/adr/0033-companion-selective-collection-and-guest-auth-routing.md)
-_Avoid_: 模拟器登录态, 游客 ttwid, 主播账号, 原始流登录凭据, 34 榜或 30 榜默认使用登录凭据, 进 Git 配置
+仅在录制机本机配置并保存于工作目录（不进 Git）的抖音网页登录 Cookie，支持本机粘贴、导入或只读引用同机 `douyin_live_lab` 凭据 YAML。仅在场次伴随采集启用需登录项（礼物／千钻里程碑或千钻排行）时使用；34 榜、30 在线榜（不取分值）与纯游客直连 WS 均不携带登录凭据且绝不静默回退登录，与游客通道物理隔离 HTTP 连接池并彻底禁用自动 CookieJar（换凭据或 `401`/`403` 失效时重建登录连接池），仅在进程内与游客通道双向共享 `429`/`503` 冷却；原始流旁路录制不借用，和模拟器内抖音登录状态彼此独立。[伴随按项开关与游客登录分流决定](docs/adr/0033-companion-selective-collection-and-guest-auth-routing.md) / [伴随瘦身与隔离决定](docs/adr/0038-companion-delta-rank-history-per-streamer-visitor-index-and-transport-isolation.md)
+_Avoid_: 模拟器登录态, 游客 ttwid, 主播账号, 原始流登录凭据, 34 榜或 30 榜默认使用登录凭据, 登录与游客共用自动 CookieJar 连接池, 进 Git 配置
 
 **Session Merge Grace Window (合场静默等待期)**:
 确认自然下播且本场切片归档完成后，整场自动投稿暂缓交单的时间。到期可开始核对，能否合投仍取决于投稿清单是否已冻结，详见 [ADR 0025](docs/adr/0025-room-id-session-directory-and-merge-grace-window.md)。
@@ -271,8 +271,8 @@ _Avoid_: 等待期满, 开始核对, 上传平台已受理
 _Avoid_: 重型跨场营收统计库, 主播历史总榜, 平台精确营收报表, 单次任务视图
 
 **Annual Visitor Index (自然年观众索引库)**:
-按场次开始时间对应的自然年分卷维护在工作数据目录（`visitor_index/visitors_YYYY.sqlite3`）下的可重建轻量检索索引，在场次封口导出 `visitors.jsonl` 时一次性批量写入，保存按有效 `uid`/`sec_uid` 归并的人物花名册（最新昵称、曾用名、已知财富等级）、本监控主播场次打卡记录（`session_appearance`，含本房主播侧非匿名 PK 贡献者）及独立分表的外房 PK 出场记录（`pk_external_appearance`，记录对面主播侧非匿名 PK 贡献者、对面主播与分值／排位，与本房场次计数彻底分开，不混入单场游客列表且不把对面粉丝团混作本主播粉丝团）；跨场搜人默认仅检索来过本方监控主播的观众并支持一键切换包含纯外房 PK 观众，各场次目录内的 `visitors.jsonl` 与 `pk_events.jsonl` 仍为权威原档，既无有效 `uid` 也无有效 `sec_uid` 的纯神秘人及 `uid=111111` 匿名位绝不跨场合并。[第 4 批伴随演进决定](docs/adr/0032-companion-raw-archive-annual-visitor-index-and-direct-baidu-delivery.md) / [多人 PK 与外房观众索引决定](docs/adr/0037-multi-anchor-pk-companion-capture-and-external-visitor-index.md)
-_Avoid_: 跨场营收统计库, 取代 `visitors.jsonl` 的主存, 录像根目录内年库, 按单场号或 111111 跨场拼匿名人, 直播中高频抢写年库, 把外房 PK 观众混进本场游客统计
+按主播与场次开始时间对应的自然年分卷维护在工作数据目录（`visitor_index/<target_id>/visitors_YYYY.sqlite3`，`PRAGMA user_version = 2`）下的可重建轻量检索索引，在场次封口导出 `visitors.jsonl` 时一次性批量写入，保存按有效 `uid`/`sec_uid` 归并的人物花名册（最新昵称、`nick_lower` 覆盖索引、仅存真实历史改名的曾用名、已知财富等级）、本监控主播场次打卡记录（`session_appearance`，含本房主播侧非匿名 PK 贡献者；移出单场 `webcast_uid`，回看旧场次遇蒙面行时按需懒读本场 `visitors.jsonl`）及独立分表的外房 PK 出场记录（`pk_external_appearance`，记录对面主播侧非匿名 PK 贡献者、对面主播与分值／排位，与本房场次计数彻底分开，不混入单场游客列表且不把对面粉丝团混作本主播粉丝团）；跨场搜人默认仅检索来过本方监控主播的观众并支持一键切换包含纯外房 PK 观众（全局不限主播时合并现存主播年库，支持按单主播或按年重建），各场次目录内的 `visitors.jsonl` 与 `pk_events.jsonl` 仍为权威原档，既无有效 `uid` 也无有效 `sec_uid` 的纯神秘人及 `uid=111111` 匿名位绝不跨场合并。[第 4 批伴随演进决定](docs/adr/0032-companion-raw-archive-annual-visitor-index-and-direct-baidu-delivery.md) / [多人 PK 与外房观众索引决定](docs/adr/0037-multi-anchor-pk-companion-capture-and-external-visitor-index.md) / [伴随瘦身与隔离决定](docs/adr/0038-companion-delta-rank-history-per-streamer-visitor-index-and-transport-isolation.md)
+_Avoid_: 跨场营收统计库, 取代 `visitors.jsonl` 的主存, 录像根目录内年库, 把单场 `webcast_uid` 塞进年库或另建全量映射表, 按单场号或 111111 跨场拼匿名人, 直播中高频抢写年库, 把外房 PK 观众混进本场游客统计
 
 **Platform Anonymous Alias (平台匿名马甲)**:
 带有平台显式神秘人／匿名标记（`mystery_man = 2` 或 `is_anonymous = true`）、脱敏掩码（如 `***`）或任意前缀占位隐身形态（不限 `dou+数字`、`王者...` 等前缀，统一以占位账号 `id/sec_uid = 111111/0/-1` 或平台隐身头像 `webcast/private/` 物理信号判定；普通实名观众仅隐藏荣耀等级图标不误判为占位隐身）的现场昵称；仅作当条记录的现场展示名（`display_name`），严禁写入本场游客档案与自然年观众索引库的真实昵称（`nickname`）主槽位。携带有效 `uid`/`sec_uid` 时照常关联账号并在页面双显已知真名；占位隐身在业务与前台醒目标示上与神秘人同类，房间整体匿名导致的 `is_anonymous = true` 仅隔离不覆写真名、不在前台逐人高亮强调。[榜单整合与匿名马甲隔离决定](docs/adr/0035-rank-webcast-uid-consolidation-and-mystery-alias-isolation.md)

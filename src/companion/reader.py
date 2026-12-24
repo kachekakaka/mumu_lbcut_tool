@@ -39,10 +39,13 @@ from .archive_writer import (
 
 from .message_log import ALL_EVENT_TYPES, TYPE_CODE, count_messages, message_key, parse_line
 from .pk_projection import build_battles_from_records, compact_battle_brief, summarize_pk_for_room
+from .rank_history import decode_rank_record, hydrate_rank_entry, is_delta_record
 from .visitor_index import (
     connect_year,
     ensure_session_indexed,
+    iter_session_visitor_sort_rows,
     list_session_visitors,
+    list_session_visitors_by_ids,
     lookup_session_profile,
     lookup_session_profiles,
 )
@@ -60,6 +63,11 @@ from .parser import (
 
 LIVE_STATES = frozenset({"connecting", "collecting", "collecting_guest", "reconnecting", "rate_limited", "credential_invalid"})
 MAX_DENSE_BUCKETS = 2000
+_RANK_FILES = {
+    "thousand": (THOUSAND_HISTORY_FILE, THOUSAND_LATEST_FILE),
+    "audience34": (AUDIENCE34_HISTORY_FILE, AUDIENCE34_LATEST_FILE),
+    "audience30": (AUDIENCE30_HISTORY_FILE, AUDIENCE30_LATEST_FILE),
+}
 
 _COMPANION_ROOM_SELECT = """SELECT cs.*,
        t.nickname, t.raw AS target_raw, t.canonical AS target_canonical,
@@ -544,17 +552,17 @@ class _VisitorSource:
 
     def profiles_for_batch(self, raws: list[dict[str, Any]]) -> list[dict[str, Any] | None]:
         if self.annual:
-            return lookup_session_profiles(self.db, self.target_id, self.room_id, raws)
+            return lookup_session_profiles(self.db, self.room_id, raws)
         return profiles_for_batch(self.db, raws)
 
     def profile_for(self, raw: dict[str, Any]) -> dict[str, Any] | None:
         if self.annual:
-            return lookup_session_profile(self.db, self.target_id, self.room_id, raw)
+            return lookup_session_profile(self.db, self.room_id, raw)
         return profile_for(self.db, raw)
 
     def list_visitors(self, *, limit: int, offset: int, count_hint: int | None) -> tuple[list[dict[str, Any]], int]:
         if self.annual:
-            items, total = list_session_visitors(self.db, self.target_id, self.room_id, limit=limit, offset=offset)
+            items, total = list_session_visitors(self.db, self.room_id, limit=limit, offset=offset)
             return items, (count_hint if count_hint is not None else total)
         total = count_hint
         if total is None:
@@ -566,6 +574,52 @@ class _VisitorSource:
             item["user_key"] = None if item.get("conflict") else canonical_user_key(item)
             items.append(item)
         return items, int(total)
+
+    def list_visitors_by_ids(self, row_ids: list[int]) -> dict[int, dict[str, Any]]:
+        if not row_ids:
+            return {}
+        if self.annual:
+            return list_session_visitors_by_ids(self.db, self.room_id, row_ids)
+        out: dict[int, dict[str, Any]] = {}
+        for start in range(0, len(row_ids), 500):
+            chunk = row_ids[start : start + 500]
+            marks = ",".join("?" for _ in chunk)
+            for row in self.db.execute(f"SELECT * FROM visitor WHERE id IN ({marks})", chunk):
+                item = as_profile(row)
+                item["user_key"] = None if item.get("conflict") else canonical_user_key(item)
+                out[int(row["id"])] = item
+        return out
+
+    def iter_sort_rows(self, *, count_hint: int | None):
+        """流式返回排序所需最小标识元组 (row_id, uid, sec_uid, webcast_uid, display_name, nickname) 与总数。"""
+        if self.annual:
+            it, total = iter_session_visitor_sort_rows(self.db, self.room_id)
+
+            def _annual_gen():
+                for rid, uid, sec, disp, nick in it:
+                    yield rid, uid, sec, None, disp, nick
+
+            return _annual_gen(), (count_hint if count_hint is not None else total)
+
+        total = count_hint
+        if total is None:
+            total = self.db.execute("SELECT count(*) FROM visitor").fetchone()[0]
+
+        def _book_gen():
+            cur = self.db.execute(
+                "SELECT id, uid, sec_uid, webcast_uid, display_name, nickname, wconflict FROM visitor ORDER BY id"
+            )
+            while True:
+                batch = cur.fetchmany(2000)
+                if not batch:
+                    break
+                for r in batch:
+                    disp = r[4]
+                    nick = disp if r[5] == "" else r[5]
+                    wuid = None if r[6] else r[3]
+                    yield int(r[0]), r[1], r[2], wuid, disp, nick
+
+        return _book_gen(), int(total)
 
 
 class _ParsedRoomCache:
@@ -583,7 +637,13 @@ class _ParsedRoomCache:
         self.live = False
         self.ranks = {}
         self.rank_bytes = {}
+        self.latest_ranks: dict[str, tuple[tuple[int, int, int], dict[str, Any] | None]] = {}
+        self.latest_rank_bytes: dict[str, int] = {}
         self.profile_version = self.visitor_page = None
+        self.wuid_stamp = None
+        self.wuid_map: dict[str, dict[str, Any]] = {}
+        self.wuid_bytes = 0
+        self.pinned_parts: dict[str, int] = {}
         self.activity_stamp = None
         self.activity_by_key: dict[str, dict[str, Any]] = {}
         self.activity_privacy_by_key: dict[str, dict[str, Any]] = {}
@@ -620,6 +680,11 @@ class _ParsedRoomCache:
         self.search_dirty = set()
         self.hits = array("I")
         self.searched = self.key_bytes = self.other_bytes = self.page_bytes = 0
+        self.latest_ranks.clear()
+        self.latest_rank_bytes.clear()
+        self.wuid_stamp = None
+        self.wuid_map.clear()
+        self.wuid_bytes = 0
         self.activity_stamp = None
         self.activity_by_key.clear()
         self.activity_privacy_by_key.clear()
@@ -635,42 +700,139 @@ class _ParsedRoomCache:
     def has_partial_line_skipped(self):
         return self.trailing_partial_skipped or self.corrupt_lines_skipped > 0
 
+    @contextmanager
+    def pin_parts(self, *names: str):
+        for name in names:
+            self.pinned_parts[name] = self.pinned_parts.get(name, 0) + 1
+        try:
+            yield
+        finally:
+            for name in names:
+                cnt = self.pinned_parts.get(name, 0) - 1
+                if cnt > 0:
+                    self.pinned_parts[name] = cnt
+                else:
+                    self.pinned_parts.pop(name, None)
+
+    def _is_pinned(self, name: str) -> bool:
+        return self.pinned_parts.get(name, 0) > 0
+
     def size(self):
         return (sum(sys.getsizeof(o) for o in (self.offsets, self.types, self.times, self.sequences, self.hits,
                 self.seen_ids, self.member_user_keys, self.gift_sender_keys, self.combo_groups,
                 self.representatives, self.givers, self.search_dirty)) + self.key_bytes + self.other_bytes + self.page_bytes
                 + len(self.blocks) * 768 + sum(map(len, self.trend.values())) * 640
-                + sum(self.rank_bytes.values()) + sum(v[2] for v in self.enriched.values())
-                + self.profile_bytes + self.visitor_bytes + self.activity_bytes + self.sorted_visitors_bytes
+                + sum(self.rank_bytes.values()) + sum(self.latest_rank_bytes.values())
+                + sum(v[2] for v in self.enriched.values())
+                + self.profile_bytes + self.visitor_bytes + self.wuid_bytes
+                + self.activity_bytes + self.sorted_visitors_bytes
                 + self.pk_bytes + self.projecting + 8192
                 + sum(len(rows) * 384 for rows, _ in self.cached_trend.values()))
 
     def trim_idle(self):
         """调用方已持读层总锁且本场无在用请求。只释放可按页重建的展示数据。"""
-        self.page = self.visitor_page = self.top = None
-        self.activity_stamp = None
-        self.activity_by_key.clear()
-        self.activity_privacy_by_key.clear()
-        self.sorted_visitors_cache = None
-        self.activity_bytes = self.sorted_visitors_bytes = 0
-        self.pk_stamp = None
-        self.pk_records = []
-        self.pk_bytes = 0
-        self.page_bytes = self.visitor_bytes = self.profile_bytes = self.activity_bytes = self.sorted_visitors_bytes = 0
-        self.cached_trend.clear()
-        self.profiles.clear()
-        self.profile_sizes.clear()
-        self.enriched.clear()
-        for source, rank in self.ranks.items():
-            rank.selected = None
-            if released := rank.view_bytes.pop("selected", 0):
-                self.rank_bytes[source] -= released
+        self.trim_unpinned(1 << 60)
+        for rank in self.ranks.values():
+            rank.stopped_at = None
         self.reserved = self.size()
 
+    def trim_unpinned(self, target_release: int) -> int:
+        """在持总锁且由当前占有者调用时，按优先级释放本房当前未 pin 的可重建闲置子缓存，返回实际释放字节数。"""
+        if target_release <= 0:
+            return 0
+        before = self.size()
+
+        def _freed() -> int:
+            return max(0, before - self.size())
+
+        if not self._is_pinned("page") and (self.page is not None or self.page_bytes):
+            self.page = None
+            self.page_bytes = 0
+            if _freed() >= target_release:
+                return _freed()
+
+        if not self._is_pinned("visitor_page") and (self.visitor_page is not None or self.visitor_bytes):
+            self.visitor_page = None
+            self.visitor_bytes = 0
+            if _freed() >= target_release:
+                return _freed()
+
+        if not self._is_pinned("sorted_visitors") and (self.sorted_visitors_cache is not None or self.sorted_visitors_bytes):
+            self.sorted_visitors_cache = None
+            self.sorted_visitors_bytes = 0
+            if _freed() >= target_release:
+                return _freed()
+
+        if not self._is_pinned("enriched") and self.enriched:
+            self.enriched.clear()
+            if _freed() >= target_release:
+                return _freed()
+
+        if not self._is_pinned("rank_selected"):
+            for source, rank in self.ranks.items():
+                if rank.selected is not None or "selected" in rank.view_bytes:
+                    rank.selected = None
+                    if released := rank.view_bytes.pop("selected", 0):
+                        self.rank_bytes[source] = max(0, self.rank_bytes.get(source, 0) - released)
+            if _freed() >= target_release:
+                return _freed()
+
+        if not self._is_pinned("wuid_map") and (self.wuid_map or self.wuid_bytes):
+            self.wuid_stamp = None
+            self.wuid_map.clear()
+            self.wuid_bytes = 0
+            if _freed() >= target_release:
+                return _freed()
+
+        if not self._is_pinned("pk_records") and (self.pk_records or self.pk_bytes):
+            self.pk_stamp = None
+            self.pk_records = []
+            self.pk_bytes = 0
+            if _freed() >= target_release:
+                return _freed()
+
+        if not self._is_pinned("activity") and (self.activity_by_key or self.activity_bytes):
+            self.activity_stamp = None
+            self.activity_by_key.clear()
+            self.activity_privacy_by_key.clear()
+            self.activity_bytes = 0
+            if not self._is_pinned("sorted_visitors"):
+                self.sorted_visitors_cache = None
+                self.sorted_visitors_bytes = 0
+            if _freed() >= target_release:
+                return _freed()
+
+        if not self._is_pinned("cached_trend") and (self.cached_trend or self.top is not None):
+            self.cached_trend.clear()
+            self.top = None
+            if _freed() >= target_release:
+                return _freed()
+
+        if not self._is_pinned("profiles") and (self.profiles or self.profile_bytes):
+            self.profiles.clear()
+            self.profile_sizes.clear()
+            self.profile_bytes = 0
+            if _freed() >= target_release:
+                return _freed()
+
+        if not self._is_pinned("latest_ranks") and (self.latest_ranks or self.latest_rank_bytes):
+            self.latest_ranks.clear()
+            self.latest_rank_bytes.clear()
+            if _freed() >= target_release:
+                return _freed()
+
+        return _freed()
+
     def _charge(self, additional):
+        if additional <= 0:
+            return
         if self.reserve and additional > self.allowance:
-            self.allowance = max(65536, additional)
-            if not self.reserve(self, self.size() + self.allowance):
+            batch = max(65536, additional)
+            if self.reserve(self, self.size() + batch):
+                self.allowance = batch
+            elif batch > additional and self.reserve(self, self.size() + additional):
+                self.allowance = additional
+            else:
                 self.allowance = 0
                 raise _Full
         self.allowance -= additional
@@ -1065,18 +1227,17 @@ class _RankIndex:
     """历史只存行偏移、涉及的身份与差异摘要。末版和最近回看的版本各留一份。"""
     def __init__(self, directory, source):
         self.source = source
-        rank_files = {
-            "thousand": (THOUSAND_HISTORY_FILE, THOUSAND_LATEST_FILE),
-            "audience34": (AUDIENCE34_HISTORY_FILE, AUDIENCE34_LATEST_FILE),
-            "audience30": (AUDIENCE30_HISTORY_FILE, AUDIENCE30_LATEST_FILE),
-        }
-        hist_name, latest_name = rank_files[source]
+        hist_name, latest_name = _RANK_FILES[source]
         self.history = directory / hist_name
         self.latest = directory / latest_name
         self.side = directory / MILESTONES
         self.hstamp = self.lstamp = self.sstamp = None
         self.offset = self.side_offset = 0
         self.offsets, self.identities, self.affected = {}, {}, {}
+        self.keyframes: dict[int, int] = {}
+        self.is_delta: set[int] = set()
+        self._tail_compact: list[dict[str, Any]] | None = None
+        self._tail_kf_seq: int | None = None
         self.timeline, self.latest_data = [], {}
         self.last = self.selected = None
         self.milestones, self.supplements = [], []
@@ -1089,9 +1250,7 @@ class _RankIndex:
         self.side_bytes = self.side_lines = 0
         self.side_blocked = None
 
-    def _read(self, seq, *, stream=None, raw_cache=None):
-        if raw_cache is not None and seq in raw_cache:
-            return raw_cache[seq]
+    def _read_raw_line(self, seq, *, stream=None):
         offset = self.offsets[seq]
         if offset is None:
             data = self.latest_data
@@ -1103,6 +1262,53 @@ class _RankIndex:
         with self.history.open("rb") as fh:
             fh.seek(offset)
             return json.loads(fh.readline(8 * 1024 * 1024))
+
+    def _read(self, seq, *, stream=None, raw_cache=None):
+        if raw_cache is not None and seq in raw_cache:
+            return raw_cache[seq]
+        offset = self.offsets[seq]
+        if offset is None:
+            data = self.latest_data
+            hydrated = [
+                hydrate_rank_entry(e, source=self.source)
+                for e in (data.get("entries") or ())
+                if isinstance(e, dict)
+            ]
+            out = dict(
+                data,
+                entries=hydrated,
+                observed_at=data.get("last_changed_at", data.get("last_checked_at")),
+                observed_at_bj=data.get("last_checked_at_bj"),
+            )
+            if raw_cache is not None:
+                raw_cache[seq] = out
+            return out
+        if seq not in self.is_delta:
+            raw = self._read_raw_line(seq, stream=stream)
+            _, hydrated = decode_rank_record(raw, None, source=self.source)
+            out = {**raw, "entries": hydrated}
+            if raw_cache is not None:
+                raw_cache[seq] = out
+            return out
+        kf_seq = self.keyframes.get(seq)
+        if kf_seq is None:
+            raise ValueError("榜单增量缺少关键帧索引")
+        chain = [s for s in sorted(self.offsets) if kf_seq <= s <= seq and self.offsets.get(s) is not None]
+        with ExitStack() as stack:
+            fh = stream
+            if fh is None:
+                fh = stack.enter_context(self.history.open("rb"))
+            prev_compact = None
+            last_out = None
+            for step_seq in chain:
+                raw = self._read_raw_line(step_seq, stream=fh)
+                prev_compact, hydrated = decode_rank_record(raw, prev_compact, source=self.source)
+                last_out = {**raw, "entries": hydrated}
+                if raw_cache is not None:
+                    raw_cache[step_seq] = last_out
+            if last_out is None:
+                raise ValueError("榜单增量重放结果为空")
+            return last_out
 
     def _include(self, data, offset, cache):
         rows = data["entries"]
@@ -1141,7 +1347,11 @@ class _RankIndex:
     def _view(self, cache, name, rows):
         size = sum(2200 + sum(map(sys.getsizeof, row.values())) for row in rows if isinstance(row, dict))
         delta = size - self.view_bytes.get(name, 0)
-        self._reserve(cache, delta)
+        if name == "selected":
+            with cache.pin_parts("rank_selected"):
+                self._reserve(cache, delta)
+        else:
+            self._reserve(cache, delta)
         self.view_bytes[name] = size
 
     def _build(self, seq, previous, *, stream=None, raw_cache=None, prev_entries=None):
@@ -1179,27 +1389,47 @@ class _RankIndex:
             self._view(cache, "latest", latest.get("entries", []))
             self.latest_data = latest
         raw_cache: dict[int, dict[str, Any]] = {}
-        # T93：单次打开 history.jsonl 完成增量扫描与全部脏版本滚动差分，避免 200 版开关文件 401 次。
+        # T93 / T137：单次打开 history.jsonl 完成关键帧＋增量解码、增量扫描与脏版本滚动差分。
         with ExitStack() as stack:
             stream = None
             if hs[1] > self.offset and self.history.is_file():
                 stream = stack.enter_context(self.history.open("rb"))
                 stream.seek(self.offset)
+                rolling_compact = self._tail_compact
+                rolling_kf_seq = self._tail_kf_seq
                 while stream.tell() < hs[1]:
-                    line = stream.readline(min(hs[1] - stream.tell(), 2 * 1024 * 1024 + 1))
+                    line_offset = stream.tell()
+                    line = stream.readline(min(hs[1] - line_offset, 2 * 1024 * 1024 + 1))
                     if len(line) > 2 * 1024 * 1024:
                         raise _Full
                     if not line.endswith(b"\n"):
                         break
                     try:
                         data = json.loads(line)
-                        if isinstance(data, dict) and isinstance(data.get("entries"), list):
+                        if isinstance(data, dict) and (isinstance(data.get("entries"), list) or is_delta_record(data)):
+                            raw_len = len(data["ops"]) if is_delta_record(data) else len(data["entries"])
+                            if raw_len > 2000:
+                                raise _Full
                             seq = int(data.get("change_seq") or len(self.offsets) + 1)
-                            self._include(data, self.offset, cache)
-                            raw_cache[seq] = data
+                            compact_rows, hydrated_rows = decode_rank_record(data, rolling_compact, source=self.source)
+                            hydrated_data = {**data, "entries": hydrated_rows}
+                            self._include(hydrated_data, line_offset, cache)
+                            if is_delta_record(data):
+                                if rolling_kf_seq is None:
+                                    raise ValueError("榜单增量缺少前置关键帧")
+                                self.is_delta.add(seq)
+                                self.keyframes[seq] = rolling_kf_seq
+                            else:
+                                self.is_delta.discard(seq)
+                                rolling_kf_seq = seq
+                                self.keyframes[seq] = seq
+                            rolling_compact = compact_rows
+                            raw_cache[seq] = hydrated_data
                     except (ValueError, TypeError):
                         pass
                     self.offset = stream.tell()
+                    self._tail_compact = rolling_compact
+                    self._tail_kf_seq = rolling_kf_seq
             latest_seq = int(self.latest_data.get("change_seq") or 1)
             if isinstance(self.latest_data.get("entries"), list) and latest_seq > max(self.offsets, default=0):
                 self._include(self.latest_data, None, cache)
@@ -1371,7 +1601,7 @@ class _RankIndex:
             if not snap or seq != snap["change_seq"]:
                 if not self.selected or self.selected["change_seq"] != seq:
                     previous = max((s for s in self.offsets if s < seq), default=None)
-                    selected = self._build(seq, previous)[0]
+                    selected = self._build(seq, previous, raw_cache={})[0]
                     self._view(cache, "selected", selected["entries"])
                     self.selected = selected
                 snap = self.selected
@@ -1421,8 +1651,8 @@ class CompanionRoomReader:
         self._light_readers = threading.BoundedSemaphore(4)
         self._heavy_readers = threading.BoundedSemaphore(1)
         self._request = threading.local()
-        # 另给列表与完整行计数缓存留 1 MiB，SQLite 写端 2 MiB、只读读端合计约 4 MiB（4 轻 + 1 重并发）。
-        self.budget = 43 * 1024 * 1024
+        # T136：总读预算放宽至 256 MiB（保持 300 秒空闲释放、本房未 pin 子缓存自回收与单请求触顶不锁死整场）。
+        self.budget = 256 * 1024 * 1024
 
     def _require_store(self):
         store = getattr(self.runtime, "store", None)
@@ -1699,7 +1929,15 @@ class CompanionRoomReader:
                 if key in self._cache and not other.busy and other.live and now - other.last_use >= 60.0:
                     self._drop(key)
                     total -= other.reserved
+            # T136：若仍超预算，回收本房当前请求未 pin 的可重建闲置子缓存。
             if total > self.budget:
+                freed = owner.trim_unpinned(total - self.budget)
+                if freed > 0:
+                    needed = max(0, needed - freed)
+                    total -= freed
+            if total > self.budget:
+                # 极端触顶仅令当前重请求降级，绝不将超限 needed 写入 owner.reserved 污染账本。
+                owner.reserved = min(owner.reserved, owner.size())
                 return False
             owner.reserved = needed
             return True
@@ -1798,8 +2036,134 @@ class CompanionRoomReader:
             entry.enriched.clear()
             entry.visitor_page = None
             entry.sorted_visitors_cache = None
-            entry.profile_bytes = entry.visitor_bytes = entry.sorted_visitors_bytes = 0
+            entry.wuid_stamp = None
+            entry.wuid_map.clear()
+            entry.profile_bytes = entry.visitor_bytes = entry.sorted_visitors_bytes = entry.wuid_bytes = 0
             entry.profile_version = version
+
+    def _ensure_wuid_map(
+        self,
+        entry: _ParsedRoomCache,
+        directory: Path | None,
+        meta: dict[str, Any] | None,
+        *,
+        needed: set[str] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """T138/T136：已封口历史场次仅在实际遇到缺失 uid/sec_uid 的蒙面/匿名 wuid 时懒读 visitors.jsonl 构建内存映射。
+
+        预算充裕时全量缓存供后续翻页 O(1) 复用；预算极紧放不下全量映射时自动降级为仅返回本次 needed 集合，
+        避免因单条蒙面行将整页消息或轻查询拖垮为 503。
+        """
+        if not directory or not meta or not meta.get("visitors_sealed"):
+            return {}
+        source = directory / VISITORS
+        actual = _stamp(source)
+        if actual == (0, 0, 0):
+            return {}
+        expected_stamp = meta.get("visitor_stamp")
+        if expected_stamp is not None and list(actual) != expected_stamp:
+            return {}
+        try:
+            if source.resolve() != source:
+                return {}
+        except OSError:
+            return {}
+        if entry.wuid_stamp == actual:
+            return entry.wuid_map
+
+        def _merge_wuid_entry(target: dict[str, dict[str, Any]], wuid: str, item: dict[str, Any]) -> None:
+            if item.get("wconflict"):
+                target[wuid] = {"wconflict": True}
+                return
+            uid = account(item.get("uid"), True)
+            sec_uid = account(item.get("sec_uid"))
+            prev = target.get(wuid)
+            if prev is not None:
+                if prev.get("wconflict"):
+                    return
+                if (uid and prev.get("uid") and uid != prev["uid"]) or (
+                    sec_uid and prev.get("sec_uid") and sec_uid != prev["sec_uid"]
+                ):
+                    target[wuid] = {"wconflict": True}
+                    return
+            disp = item.get("display_name", item.get("nickname"))
+            nick = item.get("nickname")
+            target[wuid] = {
+                "uid": uid,
+                "sec_uid": sec_uid,
+                "webcast_uid": wuid,
+                "display_name": disp,
+                "nickname": nick,
+                "mystery_man": item.get("mystery_man"),
+                "fans_club_level": _positive(item.get("fans_club_level")),
+                "pay_grade_level": _positive(item.get("pay_grade_level")),
+                "hidden": item.get("hidden"),
+                "rank_hidden": item.get("rank_hidden"),
+                "is_anonymous": item.get("is_anonymous"),
+                "placeholder_privacy": item.get("placeholder_privacy"),
+                "conflict": bool(item.get("conflict")),
+                "wconflict": False,
+            }
+
+        wmap: dict[str, dict[str, Any]] | None = {}
+        partial: dict[str, dict[str, Any]] = {}
+        proj_added = 0
+        with entry.pin_parts("wuid_map"):
+            try:
+                with source.open("rb") as fh:
+                    for raw_line in fh:
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        try:
+                            item = json.loads(line)
+                        except ValueError:
+                            continue
+                        if not isinstance(item, dict):
+                            continue
+                        wuid = account(item.get("webcast_uid"))
+                        if not wuid:
+                            continue
+                        if needed is not None and wuid in needed:
+                            _merge_wuid_entry(partial, wuid, item)
+                        if wmap is not None:
+                            _merge_wuid_entry(wmap, wuid, item)
+                            if len(wmap) % 512 == 0:
+                                est_now = len(wmap) * 512
+                                delta = est_now - (entry.wuid_bytes + proj_added)
+                                if delta > 0:
+                                    try:
+                                        entry._charge(delta)
+                                        entry.projecting += delta
+                                        proj_added += delta
+                                    except _Full:
+                                        wmap = None
+                                        if proj_added:
+                                            entry.projecting = max(0, entry.projecting - proj_added)
+                                            proj_added = 0
+                                        if not needed:
+                                            return {}
+                if wmap is not None:
+                    est_final = len(wmap) * 512
+                    delta = est_final - (entry.wuid_bytes + proj_added)
+                    if delta > 0:
+                        try:
+                            entry._charge(delta)
+                            entry.projecting += delta
+                            proj_added += delta
+                        except _Full:
+                            wmap = None
+                if wmap is not None:
+                    entry.wuid_map = wmap
+                    entry.wuid_bytes = len(wmap) * 512
+                    entry.wuid_stamp = actual
+                    return wmap
+                return partial
+            except OSError:
+                return {}
+            finally:
+                if proj_added:
+                    entry.projecting = max(0, entry.projecting - proj_added)
 
     @contextmanager
     def _lookup(self, entry, meta):
@@ -1817,7 +2181,8 @@ class CompanionRoomReader:
                 batch_cache[key] = user
                 if key not in entry.profiles and len(entry.profiles) < 256:
                     size = 768 + sum(map(sys.getsizeof, key)) + sum(map(sys.getsizeof, (user or {}).values()))
-                    entry._charge(size)
+                    with entry.pin_parts("profiles"):
+                        entry._charge(size)
                     entry.profile_bytes += size
                     entry.profile_sizes[key] = size
                     entry.profiles[key] = user
@@ -1841,7 +2206,20 @@ class CompanionRoomReader:
                 if not src:
                     return
                 batch = src.profiles_for_batch(missing_raws)
-                for key, user in zip(missing_keys, batch):
+                wmap: dict[str, dict[str, Any]] | None = None
+                needed_wuids: set[str] | None = None
+                for key, raw, user in zip(missing_keys, missing_raws, batch):
+                    if user is None and src.annual:
+                        wuid = account(raw.get("webcast_uid"))
+                        if wuid:
+                            if wmap is None:
+                                needed_wuids = {
+                                    w
+                                    for r, u in zip(missing_raws, batch)
+                                    if u is None and (w := account(r.get("webcast_uid")))
+                                }
+                                wmap = self._ensure_wuid_map(entry, entry.directory, meta, needed=needed_wuids)
+                            user = wmap.get(wuid)
                     remember(key, user)
 
             def find(raw):
@@ -1854,6 +2232,11 @@ class CompanionRoomReader:
                 if not src:
                     return None
                 user = src.profile_for(raw)
+                if user is None and src.annual:
+                    wuid = account(raw.get("webcast_uid"))
+                    if wuid:
+                        wmap = self._ensure_wuid_map(entry, entry.directory, meta, needed={wuid})
+                        user = wmap.get(wuid)
                 remember(key, user)
                 return user
 
@@ -1871,31 +2254,93 @@ class CompanionRoomReader:
     def _enrich(self, entry, meta, items, view=None):
         if not items or not meta or not meta.get("visitor_generation"):
             return items
-        with self._lookup(entry, meta) as find:
-            if view:
-                cached = entry.enriched.get(view)
-                if cached and cached[0] is items:
-                    return cached[1]
-                entry.enriched.pop(view, None)
-            find.prefetch(items)
-            output = []
-            try:
-                for raw in items:
-                    user = find(raw)
-                    item = public_user(raw, user)
-                    item["user_key"] = self._safe_key(item.get("user_key"), raw, user)
-                    if view:
-                        # 原行、账号与现场名共享，只另存本次投影的字典及补齐值。
-                        growth = sys.getsizeof(item) + 16 + sum(sys.getsizeof(v) for k, v in item.items()
-                                                                if raw.get(k) is not v)
-                        entry._charge(growth)
-                        entry.projecting += growth
-                    output.append(item)
+        with entry.pin_parts("profiles", "wuid_map"):
+            with self._lookup(entry, meta) as find:
                 if view:
-                    entry.enriched[view] = items, output, entry.projecting
-                return output
-            finally:
-                entry.projecting = 0
+                    cached = entry.enriched.get(view)
+                    if cached and cached[0] is items:
+                        return cached[1]
+                    entry.enriched.pop(view, None)
+                find.prefetch(items)
+                output = []
+                proj_added = 0
+                try:
+                    for raw in items:
+                        user = find(raw)
+                        item = public_user(raw, user)
+                        item["user_key"] = self._safe_key(item.get("user_key"), raw, user)
+                        if view:
+                            # 原行、账号与现场名共享，只另存本次投影的字典及补齐值。
+                            growth = sys.getsizeof(item) + 16 + sum(sys.getsizeof(v) for k, v in item.items()
+                                                                    if raw.get(k) is not v)
+                            entry._charge(growth)
+                            entry.projecting += growth
+                            proj_added += growth
+                        output.append(item)
+                    if view:
+                        entry.enriched[view] = items, output, proj_added
+                    return output
+                finally:
+                    if proj_added:
+                        entry.projecting = max(0, entry.projecting - proj_added)
+
+    def _read_rank_latest_only(
+        self,
+        entry: _ParsedRoomCache,
+        directory: Path,
+        source: str,
+        meta: dict[str, Any] | None,
+    ) -> tuple[Any, dict[str, Any] | None]:
+        """T136：冷开时仅读取轻量 *_latest.json 获取末版条目与人数；若该榜已在内存解析则复用 _RankIndex 保持跨快照冲突口径一致。"""
+        if source in entry.ranks:
+            idx, snap = self._rank(entry, source, meta)
+            return ("hist", idx.hstamp, idx.lstamp, idx.sstamp), snap
+        hist_name, latest_name = _RANK_FILES[source]
+        latest_path = directory / latest_name
+        lstamp = _stamp(latest_path)
+        if lstamp == (0, 0, 0):
+            entry.latest_ranks.pop(source, None)
+            entry.latest_rank_bytes.pop(source, None)
+            # 仅当 latest.json 缺失而 history.jsonl 存在时（如最小合成档案）回退全量读。
+            if (directory / hist_name).is_file():
+                idx, snap = self._rank(entry, source, meta)
+                return ("hist", idx.hstamp, idx.lstamp, idx.sstamp), snap
+            return ("none",), None
+
+        cached = entry.latest_ranks.get(source)
+        if cached and cached[0] == lstamp:
+            return ("latest", lstamp), cached[1]
+        if lstamp[1] > 2 * 1024 * 1024:
+            raise _Full
+        latest_data = _read_json_safe(latest_path)
+        if not isinstance(latest_data, dict):
+            return ("latest", lstamp), None
+        raw_entries = latest_data.get("entries")
+        if not isinstance(raw_entries, list):
+            raw_entries = []
+        if len(raw_entries) > 2000:
+            raise _Full
+        hydrated = [
+            hydrate_rank_entry(row, source=source)
+            for row in raw_entries
+            if isinstance(row, dict)
+        ]
+        entries = _rank_entries(hydrated, {}, source)
+        snap = {
+            "change_seq": int(latest_data.get("change_seq") or 1),
+            "observed_at": latest_data.get("last_changed_at", latest_data.get("last_checked_at")),
+            "observed_at_bj": latest_data.get("last_checked_at_bj"),
+            "capture_phase": latest_data.get("capture_phase") or "live",
+            "entries": entries,
+        }
+        est = 256 + sum(1024 + sum(map(sys.getsizeof, r.values())) for r in entries)
+        old_bytes = entry.latest_rank_bytes.get(source, 0)
+        with entry.pin_parts("latest_ranks"):
+            if est > old_bytes:
+                entry._charge(est - old_bytes)
+        entry.latest_ranks[source] = (lstamp, snap)
+        entry.latest_rank_bytes[source] = est
+        return ("latest", lstamp), snap
 
     def _rank(self, entry, source, meta, seq=None):
         if source not in entry.ranks:
@@ -1954,263 +2399,306 @@ class CompanionRoomReader:
         like_stamp = _stamp(like_path)
         snaps: dict[str, Any] = {}
         rank_stamps = []
-        for source in ("thousand", "audience34", "audience30"):
-            idx, snap = self._rank(entry, source, meta)
-            rank_stamps.append((idx.hstamp, idx.lstamp, idx.sstamp))
-            snaps[source] = snap
-        stamp = (
-            entry.messages_inode,
-            entry.messages_size,
-            entry.messages_mtime_ns,
-            like_stamp,
-            tuple(rank_stamps),
-        )
-        if entry.activity_stamp == stamp:
-            return entry.activity_by_key, entry.activity_privacy_by_key, snaps
+        with entry.pin_parts("latest_ranks"):
+            for source in ("thousand", "audience34", "audience30"):
+                rstamp, snap = self._read_rank_latest_only(entry, directory, source, meta)
+                rank_stamps.append(rstamp)
+                snaps[source] = snap
+            stamp = (
+                entry.messages_inode,
+                entry.messages_size,
+                entry.messages_mtime_ns,
+                like_stamp,
+                tuple(rank_stamps),
+            )
+            if entry.activity_stamp == stamp:
+                return entry.activity_by_key, entry.activity_privacy_by_key, snaps
 
-        conflicted_wkeys = {
-            f"wuid:{w}"
-            for idx in entry.ranks.values()
-            for w, rec in idx.identities.items()
-            if rec.conflict
-        }
-        index: dict[str, dict[str, Any]] = {}
-        privacy_by_key: dict[str, dict[str, Any]] = {}
-        slot_keys: dict[int, set[str]] = {}
-        slot_count = 0
-        charged_bytes = entry.activity_bytes
+            conflicted_wkeys = {
+                f"wuid:{w}"
+                for idx in entry.ranks.values()
+                for w, rec in idx.identities.items()
+                if rec.conflict
+            }
+            index: dict[str, dict[str, Any]] = {}
+            privacy_by_key: dict[str, dict[str, Any]] = {}
+            slot_keys: dict[int, set[str]] = {}
+            slot_count = 0
+            proj_added = 0
 
-        def _charge_progress(force: bool = False) -> None:
-            nonlocal charged_bytes
-            est = slot_count * 512 + len(index) * 96 + len(privacy_by_key) * 160
-            if force or est - charged_bytes >= 65536:
-                delta = est - charged_bytes
-                if delta > 0:
+            def _charge_progress(force: bool = False) -> int:
+                nonlocal proj_added
+                est = slot_count * 512 + len(index) * 96 + len(privacy_by_key) * 160
+                delta = est - (entry.activity_bytes + proj_added)
+                if (force and delta > 0) or delta >= 65536:
                     entry._charge(delta)
-                    charged_bytes = est
+                    entry.projecting += delta
+                    proj_added += delta
+                return est
 
-        def _record_privacy(keys: list[str], obj: Any) -> None:
-            if not isinstance(obj, dict) or not keys:
-                return
-            is_pp = obj.get("placeholder_privacy") is True
-            is_rh = obj.get("rank_hidden") is True
-            is_anon = obj.get("is_anonymous") is True
-            is_mm = obj.get("mystery_man") == 2 and not isinstance(obj.get("mystery_man"), bool)
-            if not (is_pp or is_rh or is_anon or is_mm):
-                return
-            for k in keys:
-                if k in conflicted_wkeys and any(not other.startswith("wuid:") for other in keys):
-                    continue
-                flags = privacy_by_key.get(k)
-                if flags is None:
-                    flags = {}
-                    privacy_by_key[k] = flags
-                if is_pp:
-                    flags["placeholder_privacy"] = True
-                if is_rh:
-                    flags["rank_hidden"] = True
-                    flags.pop("is_anonymous", None)
-                elif is_anon and not flags.get("rank_hidden"):
-                    flags["is_anonymous"] = True
-                if is_mm:
-                    flags["mystery_man"] = 2
-
-        def _slots_conflict(a_id: int, b_id: int) -> bool:
-            ak = slot_keys.get(a_id, set())
-            bk = slot_keys.get(b_id, set())
-            for prefix in ("uid:", "sec:"):
-                au = {x for x in ak if x.startswith(prefix)}
-                bu = {x for x in bk if x.startswith(prefix)}
-                if au and bu and au != bu:
-                    return True
-            return False
-
-        def _get_slot(raw_keys: list[str]) -> dict[str, Any] | None:
-            nonlocal slot_count
-            if not raw_keys:
-                return None
-            # 已知冲突的 webcast_uid 在有强键时不参与关联，防止跨人串算活跃度。
-            strong = [k for k in raw_keys if not k.startswith("wuid:")]
-            keys = [k for k in raw_keys if not (k in conflicted_wkeys and strong)]
-            if not keys:
-                return None
-            slot = None
-            for k in keys:
-                if k in index:
-                    slot = index[k]
-                    break
-            if slot is None:
-                slot = {
-                    "gift_diamonds": 0,
-                    "gift_count": 0,
-                    "thousand_rank": None,
-                    "thousand_milestone": False,
-                    "audience34_rank": None,
-                    "chat_count": 0,
-                    "last_interaction_at": None,
-                    "last_rank_at": None,
-                }
-                slot_keys[id(slot)] = set()
-                slot_count += 1
-                if slot_count % 512 == 0:
-                    _charge_progress()
-            sid = id(slot)
-            for k in keys:
-                existing = index.get(k)
-                if existing is not None and existing is not slot:
-                    eid = id(existing)
-                    if _slots_conflict(sid, eid):
+            def _record_privacy(keys: list[str], obj: Any) -> None:
+                if not isinstance(obj, dict) or not keys:
+                    return
+                is_pp = obj.get("placeholder_privacy") is True
+                is_rh = obj.get("rank_hidden") is True
+                is_anon = obj.get("is_anonymous") is True
+                is_mm = obj.get("mystery_man") == 2 and not isinstance(obj.get("mystery_man"), bool)
+                if not (is_pp or is_rh or is_anon or is_mm):
+                    return
+                for k in keys:
+                    if k in conflicted_wkeys and any(not other.startswith("wuid:") for other in keys):
                         continue
-                    slot["gift_diamonds"] = max(slot["gift_diamonds"], existing["gift_diamonds"])
-                    slot["gift_count"] = max(slot["gift_count"], existing["gift_count"])
-                    slot["thousand_milestone"] = bool(slot["thousand_milestone"] or existing["thousand_milestone"])
-                    if existing["thousand_rank"] is not None:
-                        slot["thousand_rank"] = (
-                            existing["thousand_rank"]
-                            if slot["thousand_rank"] is None
-                            else min(slot["thousand_rank"], existing["thousand_rank"])
-                        )
-                    if existing["audience34_rank"] is not None:
-                        slot["audience34_rank"] = (
-                            existing["audience34_rank"]
-                            if slot["audience34_rank"] is None
-                            else min(slot["audience34_rank"], existing["audience34_rank"])
-                        )
-                    slot["chat_count"] += existing["chat_count"]
-                    if existing["last_interaction_at"] is not None:
-                        slot["last_interaction_at"] = max(
-                            slot["last_interaction_at"] or 0.0, existing["last_interaction_at"]
-                        )
-                    if existing["last_rank_at"] is not None:
-                        slot["last_rank_at"] = max(slot["last_rank_at"] or 0.0, existing["last_rank_at"])
-                    moved = slot_keys.pop(eid, set())
-                    for alias in moved:
-                        index[alias] = slot
-                    slot_keys[sid].update(moved)
-                    slot_count = max(1, slot_count - 1)
-                else:
-                    index[k] = slot
-                    slot_keys[sid].add(k)
-            return slot
+                    flags = privacy_by_key.get(k)
+                    if flags is None:
+                        flags = {}
+                        privacy_by_key[k] = flags
+                    if is_pp:
+                        flags["placeholder_privacy"] = True
+                    if is_rh:
+                        flags["rank_hidden"] = True
+                        flags.pop("is_anonymous", None)
+                    elif is_anon and not flags.get("rank_hidden"):
+                        flags["is_anonymous"] = True
+                    if is_mm:
+                        flags["mystery_man"] = 2
 
-        # 1. 复用已折叠连击的送礼统计（givers）
-        for gkey, ginfo in entry.givers.items():
-            slot = _get_slot([gkey])
-            if slot is not None:
-                slot["gift_diamonds"] = max(slot["gift_diamonds"], int(ginfo.get("estimated_diamonds") or 0))
-                slot["gift_count"] = max(slot["gift_count"], int(ginfo.get("gift_count") or 0))
+            def _slots_conflict(a_id: int, b_id: int) -> bool:
+                ak = slot_keys.get(a_id, set())
+                bk = slot_keys.get(b_id, set())
+                for prefix in ("uid:", "sec:"):
+                    au = {x for x in ak if x.startswith(prefix)}
+                    bu = {x for x in bk if x.startswith(prefix)}
+                    if au and bu and au != bu:
+                        return True
+                return False
 
-        # 2. 单遍扫描消息流更新发言数、千钻达标与真实互动时间
-        if entry.messages_path and entry.offsets and entry.messages_path.is_file():
-            try:
-                with entry.messages_path.open("rb") as stream:
-                    for i in range(len(entry.offsets)):
-                        rec = entry._record(stream, i)
-                        etype = rec.get("event_type")
-                        sender = rec.get("sender")
-                        keys = self._identity_keys(sender)
-                        if not keys:
-                            continue
-                        _record_privacy(keys, sender)
-                        slot = _get_slot(keys)
-                        if slot is None:
-                            continue
-                        raw_ts = rec.get("received_at")
-                        ts = float(raw_ts) if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) and math.isfinite(raw_ts) else 0.0
-                        if ts > 0 and (slot["last_interaction_at"] is None or ts > slot["last_interaction_at"]):
-                            slot["last_interaction_at"] = ts
-                        if etype in ("chat", "emoji_chat", "fansclub", "social"):
-                            slot["chat_count"] += 1
-                        elif etype == "thousand_milestone":
-                            slot["thousand_milestone"] = True
-            except OSError:
-                entry._reset(directory, None)
-                raise _Full from None
-
-        # 3. 轻量扫描点赞游客文件（like_visitors.jsonl 格式：{schema_version, observed_at, user}）
-        if like_path.is_file() and like_stamp[1] > 0:
-            try:
-                with like_path.open("rb") as stream:
-                    while True:
-                        raw_line = stream.readline(MAX_LINE + 1)
-                        if not raw_line or len(raw_line) > MAX_LINE or not raw_line.endswith(b"\n"):
-                            break
-                        try:
-                            row = json.loads(raw_line)
-                        except ValueError:
-                            continue
-                        if not isinstance(row, dict):
-                            continue
-                        user_obj = row.get("user") if isinstance(row.get("user"), dict) else row
-                        keys = self._identity_keys(user_obj)
-                        _record_privacy(keys, user_obj)
-                        slot = _get_slot(keys)
-                        raw_ts = row.get("observed_at")
-                        if raw_ts is None:
-                            raw_ts = row.get("received_at")
-                        ts = float(raw_ts) if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) and math.isfinite(raw_ts) else 0.0
-                        if slot is not None and ts > 0 and (
-                            slot["last_interaction_at"] is None or ts > slot["last_interaction_at"]
-                        ):
-                            slot["last_interaction_at"] = ts
-            except OSError:
-                pass
-
-        # 4. 合并千钻榜、34榜与 30榜（30榜无权重，仅记录入榜时间兜底与醒目标）
-        for source in ("thousand", "audience34", "audience30"):
-            snap = snaps.get(source)
-            if not isinstance(snap, dict):
-                continue
-            obs = snap.get("observed_at")
-            obs_ts = float(obs) if isinstance(obs, (int, float)) and not isinstance(obs, bool) and math.isfinite(obs) and obs > 0 else None
-            for pos, row in enumerate(snap.get("entries") or (), start=1):
-                if not isinstance(row, dict):
-                    continue
-                keys = self._identity_keys(row)
-                _record_privacy(keys, row)
-                slot = _get_slot(keys)
+            def _get_slot(raw_keys: list[str]) -> dict[str, Any] | None:
+                nonlocal slot_count
+                if not raw_keys:
+                    return None
+                # 已知冲突的 webcast_uid 在有强键时不参与关联，防止跨人串算活跃度。
+                strong = [k for k in raw_keys if not k.startswith("wuid:")]
+                keys = [k for k in raw_keys if not (k in conflicted_wkeys and strong)]
+                if not keys:
+                    return None
+                slot = None
+                for k in keys:
+                    if k in index:
+                        slot = index[k]
+                        break
                 if slot is None:
-                    continue
-                rank_num = _parse_rank_num(row.get("rank")) or pos
-                if source == "thousand":
-                    slot["thousand_rank"] = (
-                        rank_num if slot["thousand_rank"] is None else min(slot["thousand_rank"], rank_num)
-                    )
-                elif source == "audience34":
-                    slot["audience34_rank"] = (
-                        rank_num if slot["audience34_rank"] is None else min(slot["audience34_rank"], rank_num)
-                    )
-                if obs_ts is not None and (slot["last_rank_at"] is None or obs_ts > slot["last_rank_at"]):
-                    slot["last_rank_at"] = obs_ts
+                    slot = {
+                        "gift_diamonds": 0,
+                        "gift_count": 0,
+                        "thousand_rank": None,
+                        "thousand_milestone": False,
+                        "audience34_rank": None,
+                        "chat_count": 0,
+                        "last_interaction_at": None,
+                        "last_rank_at": None,
+                    }
+                    slot_keys[id(slot)] = set()
+                    slot_count += 1
+                    if slot_count % 512 == 0:
+                        _charge_progress()
+                sid = id(slot)
+                for k in keys:
+                    existing = index.get(k)
+                    if existing is not None and existing is not slot:
+                        eid = id(existing)
+                        if _slots_conflict(sid, eid):
+                            continue
+                        slot["gift_diamonds"] = max(slot["gift_diamonds"], existing["gift_diamonds"])
+                        slot["gift_count"] = max(slot["gift_count"], existing["gift_count"])
+                        slot["thousand_milestone"] = bool(slot["thousand_milestone"] or existing["thousand_milestone"])
+                        if existing["thousand_rank"] is not None:
+                            slot["thousand_rank"] = (
+                                existing["thousand_rank"]
+                                if slot["thousand_rank"] is None
+                                else min(slot["thousand_rank"], existing["thousand_rank"])
+                            )
+                        if existing["audience34_rank"] is not None:
+                            slot["audience34_rank"] = (
+                                existing["audience34_rank"]
+                                if slot["audience34_rank"] is None
+                                else min(slot["audience34_rank"], existing["audience34_rank"])
+                            )
+                        slot["chat_count"] += existing["chat_count"]
+                        if existing["last_interaction_at"] is not None:
+                            slot["last_interaction_at"] = max(
+                                slot["last_interaction_at"] or 0.0, existing["last_interaction_at"]
+                            )
+                        if existing["last_rank_at"] is not None:
+                            slot["last_rank_at"] = max(slot["last_rank_at"] or 0.0, existing["last_rank_at"])
+                        moved = slot_keys.pop(eid, set())
+                        for alias in moved:
+                            index[alias] = slot
+                        slot_keys[sid].update(moved)
+                        slot_count = max(1, slot_count - 1)
+                    else:
+                        index[k] = slot
+                        slot_keys[sid].add(k)
+                return slot
 
-        # 5. 计算 is_active 与 last_active_at
-        seen_slots: set[int] = set()
-        for slot in index.values():
-            sid = id(slot)
-            if sid in seen_slots:
-                continue
-            seen_slots.add(sid)
-            slot["last_active_at"] = (
-                slot["last_interaction_at"] if slot["last_interaction_at"] is not None else slot["last_rank_at"]
-            )
-            slot["is_active"] = bool(
-                slot["gift_diamonds"] > 0
-                or slot["gift_count"] > 0
-                or slot["thousand_rank"] is not None
-                or slot["thousand_milestone"]
-                or slot["audience34_rank"] is not None
-                or slot["chat_count"] > 0
-            )
+            with entry.pin_parts("activity", "wuid_map"):
+                try:
+                    # 1. 复用已折叠连击的送礼统计（givers）
+                    for gkey, ginfo in entry.givers.items():
+                        slot = _get_slot([gkey])
+                        if slot is not None:
+                            slot["gift_diamonds"] = max(slot["gift_diamonds"], int(ginfo.get("estimated_diamonds") or 0))
+                            slot["gift_count"] = max(slot["gift_count"], int(ginfo.get("gift_count") or 0))
 
-        slot_count = len(seen_slots)
-        _charge_progress(force=True)
-        entry.activity_bytes = charged_bytes
-        entry.activity_by_key = index
-        entry.activity_privacy_by_key = privacy_by_key
-        entry.activity_stamp = stamp
-        entry.sorted_visitors_cache = None
-        entry.sorted_visitors_bytes = 0
-        return index, privacy_by_key, snaps
+                    # 2. 单遍扫描消息流更新发言数、千钻达标与真实互动时间
+                    if entry.messages_path and entry.offsets and entry.messages_path.is_file():
+                        try:
+                            with entry.messages_path.open("rb") as stream:
+                                for i in range(len(entry.offsets)):
+                                    rec = entry._record(stream, i)
+                                    etype = rec.get("event_type")
+                                    sender = rec.get("sender")
+                                    keys = self._identity_keys(sender)
+                                    if not keys:
+                                        continue
+                                    _record_privacy(keys, sender)
+                                    slot = _get_slot(keys)
+                                    if slot is None:
+                                        continue
+                                    raw_ts = rec.get("received_at")
+                                    ts = float(raw_ts) if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) and math.isfinite(raw_ts) else 0.0
+                                    if ts > 0 and (slot["last_interaction_at"] is None or ts > slot["last_interaction_at"]):
+                                        slot["last_interaction_at"] = ts
+                                    if etype in ("chat", "emoji_chat", "fansclub", "social"):
+                                        slot["chat_count"] += 1
+                                    elif etype == "thousand_milestone":
+                                        slot["thousand_milestone"] = True
+                        except OSError:
+                            entry._reset(directory, None)
+                            raise _Full from None
+
+                    # 3. 轻量扫描点赞游客文件（like_visitors.jsonl 格式：{schema_version, observed_at, user}）
+                    if like_path.is_file() and like_stamp[1] > 0:
+                        try:
+                            with like_path.open("rb") as stream:
+                                while True:
+                                    raw_line = stream.readline(MAX_LINE + 1)
+                                    if not raw_line or len(raw_line) > MAX_LINE or not raw_line.endswith(b"\n"):
+                                        break
+                                    try:
+                                        row = json.loads(raw_line)
+                                    except ValueError:
+                                        continue
+                                    if not isinstance(row, dict):
+                                        continue
+                                    user_obj = row.get("user") if isinstance(row.get("user"), dict) else row
+                                    keys = self._identity_keys(user_obj)
+                                    _record_privacy(keys, user_obj)
+                                    slot = _get_slot(keys)
+                                    raw_ts = row.get("observed_at")
+                                    if raw_ts is None:
+                                        raw_ts = row.get("received_at")
+                                    ts = float(raw_ts) if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) and math.isfinite(raw_ts) else 0.0
+                                    if slot is not None and ts > 0 and (
+                                        slot["last_interaction_at"] is None or ts > slot["last_interaction_at"]
+                                    ):
+                                        slot["last_interaction_at"] = ts
+                        except OSError:
+                            pass
+
+                    # 4. 合并千钻榜、34榜与 30榜（30榜无权重，仅记录入榜时间兜底与醒目标）
+                    for source in ("thousand", "audience34", "audience30"):
+                        snap = snaps.get(source)
+                        if not isinstance(snap, dict):
+                            continue
+                        obs = snap.get("observed_at")
+                        obs_ts = float(obs) if isinstance(obs, (int, float)) and not isinstance(obs, bool) and math.isfinite(obs) and obs > 0 else None
+                        for pos, row in enumerate(snap.get("entries") or (), start=1):
+                            if not isinstance(row, dict):
+                                continue
+                            keys = self._identity_keys(row)
+                            _record_privacy(keys, row)
+                            slot = _get_slot(keys)
+                            if slot is None:
+                                continue
+                            rank_num = _parse_rank_num(row.get("rank")) or pos
+                            if source == "thousand":
+                                slot["thousand_rank"] = (
+                                    rank_num if slot["thousand_rank"] is None else min(slot["thousand_rank"], rank_num)
+                                )
+                            elif source == "audience34":
+                                slot["audience34_rank"] = (
+                                    rank_num if slot["audience34_rank"] is None else min(slot["audience34_rank"], rank_num)
+                                )
+                            if obs_ts is not None and (slot["last_rank_at"] is None or obs_ts > slot["last_rank_at"]):
+                                slot["last_rank_at"] = obs_ts
+
+                    # 4.5 T138：已封口历史场次若存在纯 wuid: 活跃槽（缺 uid/sec_uid 的蒙面或匿名房），按需懒读 visitors.jsonl 桥接到强键。
+                    if meta and meta.get("visitors_sealed"):
+                        pure_wuids: set[str] = set()
+                        for ks in slot_keys.values():
+                            if not any(k.startswith(("uid:", "sec:")) for k in ks):
+                                for k in ks:
+                                    if k.startswith("wuid:") and k not in conflicted_wkeys:
+                                        pure_wuids.add(k[5:])
+                        if pure_wuids:
+                            wmap = self._ensure_wuid_map(entry, directory, meta, needed=pure_wuids)
+                            for wuid in pure_wuids:
+                                prof = wmap.get(wuid)
+                                if not prof or prof.get("conflict") or prof.get("wconflict"):
+                                    continue
+                                bridge_strong: list[str] = []
+                                if prof.get("uid"):
+                                    bridge_strong.append(f"uid:{prof['uid']}")
+                                if prof.get("sec_uid"):
+                                    bridge_strong.append(f"sec:{prof['sec_uid']}")
+                                if not bridge_strong:
+                                    continue
+                                wkey = f"wuid:{wuid}"
+                                _get_slot([wkey, *bridge_strong])
+                                if wflags := privacy_by_key.get(wkey):
+                                    for sk in bridge_strong:
+                                        dst = privacy_by_key.setdefault(sk, {})
+                                        for fk, fv in wflags.items():
+                                            if fv:
+                                                if fk == "rank_hidden":
+                                                    dst["rank_hidden"] = True
+                                                    dst.pop("is_anonymous", None)
+                                                elif fk == "is_anonymous" and dst.get("rank_hidden"):
+                                                    continue
+                                                else:
+                                                    dst[fk] = fv
+
+                    # 5. 计算 is_active 与 last_active_at
+                    seen_slots: set[int] = set()
+                    for slot in index.values():
+                        sid = id(slot)
+                        if sid in seen_slots:
+                            continue
+                        seen_slots.add(sid)
+                        slot["last_active_at"] = (
+                            slot["last_interaction_at"] if slot["last_interaction_at"] is not None else slot["last_rank_at"]
+                        )
+                        slot["is_active"] = bool(
+                            slot["gift_diamonds"] > 0
+                            or slot["gift_count"] > 0
+                            or slot["thousand_rank"] is not None
+                            or slot["thousand_milestone"]
+                            or slot["audience34_rank"] is not None
+                            or slot["chat_count"] > 0
+                        )
+
+                    slot_count = len(seen_slots)
+                    est_final = _charge_progress(force=True)
+                    entry.activity_bytes = est_final
+                    entry.activity_by_key = index
+                    entry.activity_privacy_by_key = privacy_by_key
+                    entry.activity_stamp = stamp
+                    entry.sorted_visitors_cache = None
+                    entry.sorted_visitors_bytes = 0
+                    return index, privacy_by_key, snaps
+                finally:
+                    if proj_added:
+                        entry.projecting = max(0, entry.projecting - proj_added)
 
     def _apply_privacy_flags(
         self,
@@ -2241,8 +2729,11 @@ class CompanionRoomReader:
         return self._empty_activity()
 
     @staticmethod
-    def _visitor_sort_key(item: dict[str, Any], orig_idx: int, sort_mode: str):
-        act = item.get("activity") or {}
+    def _visitor_sort_key(act: dict[str, Any] | None, orig_idx: int, sort_mode: str):
+        if not act:
+            if sort_mode == "recent":
+                return (1, 0.0, orig_idx)
+            return (4, 1, 0, 0, 0.0, 0.0, orig_idx)
         last_inter = act.get("last_interaction_at")
         last_rank = act.get("last_rank_at")
         if sort_mode == "recent":
@@ -2266,6 +2757,34 @@ class CompanionRoomReader:
         if cc > 0:
             return (3, 0, -cc, 0, -float(last_inter or 0.0), -float(last_rank or 0.0), orig_idx)
         return (4, 0 if last_inter is not None else 1, 0, 0, -float(last_inter or last_rank or 0.0), 0.0, orig_idx)
+
+    @staticmethod
+    def _lookup_activity_fast(
+        uid: str | None,
+        sec_uid: str | None,
+        wuid: str | None,
+        disp: str | None,
+        nick: str | None,
+        index: dict[str, dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        has_strong = False
+        if uid and (clean_u := _clean_id(uid)):
+            has_strong = True
+            if (act := index.get(f"uid:{clean_u}")) is not None:
+                return act
+        if sec_uid and (clean_s := _clean_id(sec_uid)):
+            has_strong = True
+            if (act := index.get(f"sec:{clean_s}")) is not None:
+                return act
+        if wuid and (clean_w := _clean_id(wuid)):
+            has_strong = True
+            if (act := index.get(f"wuid:{clean_w}")) is not None:
+                return act
+        if not has_strong:
+            name = str(nick or disp or "").strip()
+            if name:
+                return index.get(f"nick:{name}")
+        return None
 
     @_read_batch
     def get_visitors(self, target_id, room_id, *, limit=50, offset=0, sort="default", active_only=False):
@@ -2309,81 +2828,96 @@ class CompanionRoomReader:
                         sealed=bool(meta.get("visitors_sealed")),
                         pending=bool(meta.get("visitor_pending") or meta.get("visitor_incomplete")),
                     )
-                    entry._charge(max(0, size - entry.visitor_bytes))
+                    with entry.pin_parts("visitor_page"):
+                        if size > entry.visitor_bytes:
+                            entry._charge(size - entry.visitor_bytes)
                     entry.visitor_bytes = size
                     entry.visitor_page = (*cache_key, result)
                     return result
 
             activity_index, privacy_by_key, _ = self._ensure_activity_index(entry, directory, meta)
-            cache_key = (offset, limit, sort, bool(active_only), (entry.profile_version, entry.activity_stamp))
-            if entry.visitor_page and entry.visitor_page[:5] == cache_key:
-                return entry.visitor_page[5]
-            with self._profiles(entry, meta) as src:
-                if src is None:
-                    return result
-                sorted_key = (entry.profile_version, entry.activity_stamp, sort, bool(active_only))
-                if entry.sorted_visitors_cache and entry.sorted_visitors_cache[:4] == sorted_key:
-                    all_rows, total_all, room_total, active_total = entry.sorted_visitors_cache[4:]
-                else:
-                    paired = []
-                    active_total = 0
-                    room_total = 0
-                    batch_offset = 0
-                    batch_size = 5000
-                    charged = entry.sorted_visitors_bytes
-                    while True:
-                        raw_batch, raw_total = src.list_visitors(
-                            limit=batch_size,
-                            offset=batch_offset,
-                            count_hint=meta.get("visitor_count"),
-                        )
-                        room_total = raw_total
-                        if not raw_batch:
-                            break
-                        for item in raw_batch:
-                            idx_i = batch_offset
-                            batch_offset += 1
-                            act = self._activity_for_visitor(item, activity_index)
-                            if act.get("is_active"):
-                                active_total += 1
-                            if active_only and not act.get("is_active"):
-                                continue
-                            enriched = self._apply_privacy_flags(item, privacy_by_key)
-                            enriched["activity"] = act
-                            paired.append((idx_i, enriched))
-                            est_now = len(paired) * 2048
-                            if est_now - charged >= 131072:
-                                entry._charge(est_now - charged)
-                                charged = est_now
-                        if batch_offset >= raw_total or len(raw_batch) < batch_size:
-                            break
-                    paired.sort(key=lambda pair: self._visitor_sort_key(pair[1], pair[0], sort))
-                    all_rows = [pair[1] for pair in paired]
-                    total_all = len(all_rows)
-                    est_final = len(all_rows) * 2048
-                    if est_final > charged:
-                        entry._charge(est_final - charged)
-                        charged = est_final
-                    entry.sorted_visitors_bytes = est_final
-                    entry.sorted_visitors_cache = (*sorted_key, all_rows, total_all, room_total, active_total)
+            with entry.pin_parts("activity"):
+                cache_key = (offset, limit, sort, bool(active_only), (entry.profile_version, entry.activity_stamp))
+                if entry.visitor_page and entry.visitor_page[:5] == cache_key:
+                    return entry.visitor_page[5]
+                with self._profiles(entry, meta) as src:
+                    if src is None:
+                        return result
+                    sorted_key = (entry.profile_version, entry.activity_stamp, sort, bool(active_only))
+                    if entry.sorted_visitors_cache and entry.sorted_visitors_cache[:4] == sorted_key:
+                        sorted_ids, total_all, room_total, active_total = entry.sorted_visitors_cache[4:]
+                    else:
+                        sortable: list[tuple[Any, int]] = []
+                        active_total = 0
+                        proj_added = 0
+                        row_iter, room_total = src.iter_sort_rows(count_hint=meta.get("visitor_count"))
+                        with entry.pin_parts("sorted_visitors"):
+                            try:
+                                orig_idx = 0
+                                for rid, uid, sec_uid, wuid, disp, nick in row_iter:
+                                    act = self._lookup_activity_fast(uid, sec_uid, wuid, disp, nick, activity_index)
+                                    is_act = bool(act and act.get("is_active"))
+                                    if is_act:
+                                        active_total += 1
+                                    if not (active_only and not is_act):
+                                        sortable.append((self._visitor_sort_key(act, orig_idx, sort), rid))
+                                        if len(sortable) % 2048 == 0:
+                                            est_tmp = len(sortable) * 160
+                                            delta = est_tmp - (entry.sorted_visitors_bytes + proj_added)
+                                            if delta > 0:
+                                                entry._charge(delta)
+                                                entry.projecting += delta
+                                                proj_added += delta
+                                    orig_idx += 1
+                                if orig_idx > room_total:
+                                    room_total = orig_idx
+                                sortable.sort(key=lambda pair: pair[0])
+                                max_rid = max((rid for _, rid in sortable), default=0)
+                                typecode = "I" if max_rid <= 0xFFFFFFFF else "Q"
+                                sorted_ids = array(typecode, (rid for _, rid in sortable))
+                                total_all = len(sorted_ids)
+                                del sortable
+                                est_final = sys.getsizeof(sorted_ids) + 256
+                                need_extra = est_final - (entry.sorted_visitors_bytes + proj_added)
+                                if need_extra > 0:
+                                    entry._charge(need_extra)
+                                    entry.projecting += need_extra
+                                    proj_added += need_extra
+                                entry.sorted_visitors_bytes = est_final
+                                entry.sorted_visitors_cache = (*sorted_key, sorted_ids, total_all, room_total, active_total)
+                            finally:
+                                if proj_added:
+                                    entry.projecting = max(0, entry.projecting - proj_added)
 
-                page_items = all_rows[offset : offset + limit]
-                size = sum(768 + sum(map(sys.getsizeof, r.values())) for r in page_items)
-                if size > 2 * 1024 * 1024:
-                    raise _Full
-                result.update(
-                    items=page_items,
-                    total=total_all,
-                    room_total=room_total,
-                    active_total=active_total,
-                    available=True,
-                    sealed=bool(meta.get("visitors_sealed")),
-                    pending=bool(meta.get("visitor_pending") or meta.get("visitor_incomplete")),
-                )
-                entry._charge(max(0, size - entry.visitor_bytes))
-                entry.visitor_bytes = size
-                entry.visitor_page = (*cache_key, result)
-                return result
+                    with entry.pin_parts("sorted_visitors"):
+                        page_ids = list(sorted_ids[offset : offset + limit])
+                        by_id = src.list_visitors_by_ids(page_ids)
+                        page_items: list[dict[str, Any]] = []
+                        for rid in page_ids:
+                            raw_item = by_id.get(rid)
+                            if raw_item is None:
+                                continue
+                            enriched = self._apply_privacy_flags(raw_item, privacy_by_key)
+                            enriched["activity"] = self._activity_for_visitor(raw_item, activity_index)
+                            page_items.append(enriched)
+                        size = sum(768 + sum(map(sys.getsizeof, r.values())) for r in page_items)
+                        if size > 2 * 1024 * 1024:
+                            raise _Full
+                        result.update(
+                            items=page_items,
+                            total=total_all,
+                            room_total=room_total,
+                            active_total=active_total,
+                            available=True,
+                            sealed=bool(meta.get("visitors_sealed")),
+                            pending=bool(meta.get("visitor_pending") or meta.get("visitor_incomplete")),
+                        )
+                        with entry.pin_parts("visitor_page"):
+                            if size > entry.visitor_bytes:
+                                entry._charge(size - entry.visitor_bytes)
+                        entry.visitor_bytes = size
+                        entry.visitor_page = (*cache_key, result)
+                        return result
 
     @_read_batch
     def get_visitor_card(self, target_id: str, room_id: str, *, user_key: str) -> dict[str, Any]:
@@ -2852,38 +3386,47 @@ class CompanionRoomReader:
         if entry.pk_stamp == file_stamp:
             return entry.pk_records
         records: list[dict[str, Any]] = []
-        charged = entry.pk_bytes
+        proj_added = 0
         bytes_read = 0
-        if st.st_size > 0:
+        with entry.pin_parts("pk_records"):
             try:
-                with path.open("rb") as stream:
-                    while True:
-                        raw_line = stream.readline(MAX_LINE + 1)
-                        if not raw_line:
-                            break
-                        if len(raw_line) > MAX_LINE or not raw_line.endswith(b"\n"):
-                            break
-                        bytes_read += len(raw_line)
-                        try:
-                            obj = json.loads(raw_line)
-                        except ValueError:
-                            continue
-                        if isinstance(obj, dict) and isinstance(obj.get("pk"), dict):
-                            records.append(obj)
-                            est_now = max(bytes_read * 2, len(records) * 512)
-                            if est_now - charged >= 65536:
-                                entry._charge(est_now - charged)
-                                charged = est_now
-            except OSError:
-                return entry.pk_records
-        est = max(st.st_size * 2, len(records) * 512)
-        if est > charged:
-            entry._charge(est - charged)
-            charged = est
-        entry.pk_bytes = charged
-        entry.pk_records = records
-        entry.pk_stamp = file_stamp
-        return records
+                if st.st_size > 0:
+                    try:
+                        with path.open("rb") as stream:
+                            while True:
+                                raw_line = stream.readline(MAX_LINE + 1)
+                                if not raw_line:
+                                    break
+                                if len(raw_line) > MAX_LINE or not raw_line.endswith(b"\n"):
+                                    break
+                                bytes_read += len(raw_line)
+                                try:
+                                    obj = json.loads(raw_line)
+                                except ValueError:
+                                    continue
+                                if isinstance(obj, dict) and isinstance(obj.get("pk"), dict):
+                                    records.append(obj)
+                                    est_now = max(bytes_read * 2, len(records) * 512)
+                                    delta = est_now - (entry.pk_bytes + proj_added)
+                                    if delta >= 65536:
+                                        entry._charge(delta)
+                                        entry.projecting += delta
+                                        proj_added += delta
+                    except OSError:
+                        return entry.pk_records
+                est = max(st.st_size * 2, len(records) * 512)
+                delta = est - (entry.pk_bytes + proj_added)
+                if delta > 0:
+                    entry._charge(delta)
+                    entry.projecting += delta
+                    proj_added += delta
+                entry.pk_bytes = est
+                entry.pk_records = records
+                entry.pk_stamp = file_stamp
+                return records
+            finally:
+                if proj_added:
+                    entry.projecting = max(0, entry.projecting - proj_added)
 
     @_read_batch
     def get_pk(self, target_id: str, room_id: str, *, battle_id: str | None = None) -> dict[str, Any]:
@@ -2964,10 +3507,11 @@ class CompanionRoomReader:
                 thousand, latest = self._rank(parsed, "thousand", meta)
                 t_entries = (latest or {}).get("entries", [])
                 supplements = len(thousand.supplements)
-                _, audience = self._rank(parsed, "audience34", meta)
-                audience_count = len((audience or {}).get("entries", []))
-                _, audience30 = self._rank(parsed, "audience30", meta)
-                audience30_count = len((audience30 or {}).get("entries", []))
+                if ident.directory:
+                    _, audience = self._read_rank_latest_only(parsed, ident.directory, "audience34", meta)
+                    audience_count = len((audience or {}).get("entries", []))
+                    _, audience30 = self._read_rank_latest_only(parsed, ident.directory, "audience30", meta)
+                    audience30_count = len((audience30 or {}).get("entries", []))
 
         gaps_raw = meta.get("gaps") if (meta and isinstance(meta.get("gaps"), list)) else []
         gaps: list[dict[str, Any]] = []
@@ -3002,8 +3546,8 @@ class CompanionRoomReader:
                 total_msgs = parsed.collected_count if parsed.messages_path else ident.message_count
                 effective_msgs = len(parsed.offsets) if parsed.messages_path and not parsed.incomplete else None
                 buckets = parsed.build_buckets(bucket_sec)
-                top_gifters = self._enrich(parsed, meta, parsed.build_top_gifters())
                 highlights = parsed.cached_trend[bucket_sec][1] if buckets else []
+                top_gifters = self._enrich(parsed, meta, parsed.build_top_gifters())
                 first_msg_ts = parsed.first_msg_ts
                 last_msg_ts = parsed.last_msg_ts
                 partial_skipped = parsed.has_partial_line_skipped

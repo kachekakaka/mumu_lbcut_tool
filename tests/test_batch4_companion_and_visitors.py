@@ -471,8 +471,9 @@ def test_annual_visitor_index_search_appearances_zero_read_sqlite_and_rebuild(tm
             ],
         )
 
-        assert year_db_path(data_dir, 2025).is_file()
-        assert year_db_path(data_dir, 2026).is_file()
+        assert year_db_path(data_dir, 2025, tid_a).is_file()
+        assert year_db_path(data_dir, 2026, tid_a).is_file()
+        assert year_db_path(data_dir, 2026, tid_b).is_file()
 
         app = FastAPI()
         config = SimpleNamespace(data_dir=data_dir, output_dir=out_dir)
@@ -530,11 +531,11 @@ def test_annual_visitor_index_search_appearances_zero_read_sqlite_and_rebuild(tm
         assert not list(data_dir.rglob("*.read.sqlite3"))
 
         # 4. 年库文件被删后：单场访问惰性自愈，依然零 .read.sqlite3
-        remove_book(year_db_path(data_dir, 2026))
-        assert not year_db_path(data_dir, 2026).exists()
+        remove_book(year_db_path(data_dir, 2026, tid_a))
+        assert not year_db_path(data_dir, 2026, tid_a).exists()
         r_heal = client.get(f"/api/companion/rooms/{tid_a}/r2026a/visitors")
         assert r_heal.status_code == 200 and r_heal.json()["total"] == 3
-        assert year_db_path(data_dir, 2026).is_file()
+        assert year_db_path(data_dir, 2026, tid_a).is_file()
         assert not list(data_dir.rglob("*.read.sqlite3"))
 
         # 5. 本机重建年库接口：非本机拒绝 403，本机可重建指定年份
@@ -544,7 +545,8 @@ def test_annual_visitor_index_search_appearances_zero_read_sqlite_and_rebuild(tm
             headers={"host": "192.168.1.9:8000", "origin": "http://192.168.1.9:8000"},
         )
         assert r_remote.status_code == 403
-        remove_book(year_db_path(data_dir, 2026))
+        remove_book(year_db_path(data_dir, 2026, tid_a))
+        remove_book(year_db_path(data_dir, 2026, tid_b))
         r_local = local_client.post(
             "/api/local/companion/visitor-index/rebuild",
             json={"year": 2026},
