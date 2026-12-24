@@ -538,6 +538,33 @@ class OriginVolumeResponse(StrictModel):
     error: ReasonResponse | None
     published_at: float | None
     cleanup_warning: bool
+    can_retry: bool = False
+    can_cleanup: bool = False
+
+
+class OriginFailedSegmentResponse(StrictModel):
+    run_seq: int
+    part_seq: int
+    protocol: str
+    file_name: str
+    size_bytes: int
+    state: str
+    error: ReasonResponse | None
+    can_retry: bool
+    can_cleanup: bool
+
+
+class OriginVolumeActionRequest(StrictModel):
+    target_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    session_key: str = Field(min_length=1, max_length=200)
+    volume_index: int = Field(ge=1)
+
+
+class OriginSegmentActionRequest(StrictModel):
+    target_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    session_key: str = Field(min_length=1, max_length=200)
+    run_seq: int = Field(ge=1)
+    part_seq: int = Field(ge=1)
 
 
 class OriginVolumeGroupResponse(StrictModel):
@@ -564,6 +591,7 @@ class TaskOriginDetail(TaskOriginSummary):
     actual_tier: int | None
     disk_stopped: bool
     volumes: list[OriginVolumeResponse]
+    failed_segments: list[OriginFailedSegmentResponse] = []
 
 
 class TaskCompanionDetail(TaskCompanionSummary):
@@ -842,6 +870,72 @@ def install_api(app: FastAPI, runtime):
             logger.warning("拉起宿主机文件管理器失败: %s", exc, exc_info=True)
             raise ControlError("desktop_open_failed", "无法启动录制机文件管理器，请查看服务日志", 500) from exc
         return OpenOriginFolderResponse(status="succeeded", folder_path=str(folder), revealed=True)
+
+    def _busy_baidu_ids():
+        deliveries = getattr(runtime, "baidu_deliveries", None)
+        return set(getattr(deliveries, "busy", ()) or ())
+
+    @router.post("/origin-stream/volumes/retry")
+    def retry_origin_volume(body: OriginVolumeActionRequest, request: Request):
+        from src.origin_stream.volumes import retry_failed_volume
+
+        parameters(request, Empty)
+        if runtime.store is None:
+            raise ControlError("service_unavailable", "服务尚未就绪", 503)
+        return retry_failed_volume(
+            runtime.store,
+            (body.target_id, body.session_key),
+            body.volume_index,
+            busy_delivery_ids=_busy_baidu_ids(),
+        )
+
+    @router.post("/local/origin-stream/volumes/cleanup-sources")
+    def cleanup_origin_volume_sources(body: OriginVolumeActionRequest, request: Request):
+        from src.origin_stream.volumes import cleanup_failed_volume_sources
+
+        parameters(request, Empty)
+        if not is_local_console_request(request):
+            raise ControlError("local_only", "请在录制机打开 http://127.0.0.1:8000", 403)
+        if runtime.store is None:
+            raise ControlError("service_unavailable", "服务尚未就绪", 503)
+        return cleanup_failed_volume_sources(
+            runtime.store,
+            (body.target_id, body.session_key),
+            body.volume_index,
+            busy_delivery_ids=_busy_baidu_ids(),
+        )
+
+    @router.post("/origin-stream/segments/retry")
+    def retry_origin_segment(body: OriginSegmentActionRequest, request: Request):
+        from src.origin_stream.volumes import retry_failed_segment
+
+        parameters(request, Empty)
+        if runtime.store is None:
+            raise ControlError("service_unavailable", "服务尚未就绪", 503)
+        return retry_failed_segment(
+            runtime.store,
+            (body.target_id, body.session_key),
+            body.run_seq,
+            body.part_seq,
+            busy_delivery_ids=_busy_baidu_ids(),
+        )
+
+    @router.post("/local/origin-stream/segments/cleanup")
+    def cleanup_origin_segment(body: OriginSegmentActionRequest, request: Request):
+        from src.origin_stream.volumes import cleanup_failed_segment
+
+        parameters(request, Empty)
+        if not is_local_console_request(request):
+            raise ControlError("local_only", "请在录制机打开 http://127.0.0.1:8000", 403)
+        if runtime.store is None:
+            raise ControlError("service_unavailable", "服务尚未就绪", 503)
+        return cleanup_failed_segment(
+            runtime.store,
+            (body.target_id, body.session_key),
+            body.run_seq,
+            body.part_seq,
+            busy_delivery_ids=_busy_baidu_ids(),
+        )
 
     @router.get("/jobs/{key}", response_model=JobDetailResponse)
     def job(key: str, request: Request):

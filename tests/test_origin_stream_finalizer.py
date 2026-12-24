@@ -745,3 +745,160 @@ time.sleep(30)
             child.run_process(tmp_path, command=[sys.executable, "-B", "-c", hang_script], idle=0.6, hard=5)
     assert "short stderr before hang" in hang_exc.value.detail
     assert "short stderr before hang" in caplog.text
+
+
+def _patch_flv_tag_ts(tag: bytearray, dts_ms: int, cts_ms: int | None = None) -> None:
+    """修改 FLV tag 的 32 位时间戳（低 24 位 + 扩展高 8 位）及可选视频 CTS 偏移。"""
+    ts = max(0, int(dts_ms))
+    tag[4] = (ts >> 16) & 0xFF
+    tag[5] = (ts >> 8) & 0xFF
+    tag[6] = ts & 0xFF
+    tag[7] = (ts >> 24) & 0xFF
+    if cts_ms is not None and tag[0] == 9 and tag[12] == 1:
+        cts = int(cts_ms) & 0xFFFFFF
+        tag[13] = (cts >> 16) & 0xFF
+        tag[14] = (cts >> 8) & 0xFF
+        tag[15] = cts & 0xFF
+
+
+def _read_flv_tag_ts(tag: bytes) -> int:
+    return (tag[7] << 24) | (tag[4] << 16) | (tag[5] << 8) | tag[6]
+
+
+@pytest.mark.parametrize("audio_first", [True, False])
+def test_sync_clock_reset_with_identical_silent_aac_survives_dedupe(tmp_path, media_tools, monkeypatch, audio_first):
+    """T142：音视频同步时钟复位处恰好遇上相同静音 AAC 帧时，不误判时钟复位不一致且无损成片严格可解。"""
+    from src.origin_stream.flv_segmenter import FlvSegmenter
+
+    monkeypatch.setenv("MUMU_ORIGIN_LOCK_DIR", str(tmp_path))
+    silent_src = tmp_path / f"silent_{audio_first}.flv"
+    # 使用全静音 AAC + 20fps 视频，使新纪元起始的静音 AAC 帧载荷与旧纪元完全相同。
+    subprocess.run(
+        [
+            media_tools.ffmpeg, "-nostdin", "-v", "error",
+            "-f", "lavfi", "-i", "testsrc2=s=160x96:r=20:d=4",
+            "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", "4",
+            "-c:v", "libx264", "-g", "20", "-bf", "0", "-c:a", "aac",
+            silent_src,
+        ],
+        check=True, capture_output=True, timeout=30,
+    )
+    parser = FlvSegmenter()
+    tags = [bytearray(t) for t in parser._tags(silent_src.read_bytes())]
+    # 找到约 2.0s 处的视频关键帧及附近音频帧，之后所有音视频包时钟回退约 550ms（与真机 r0002_p0006.flv 同型）。
+    cut_v = next(
+        i for i, t in enumerate(tags)
+        if t[0] == 9 and t[12] == 1 and (t[11] >> 4) == 1 and _read_flv_tag_ts(t) >= 2000
+    )
+    # 收集切点之前约 600ms 内的静音音频载荷与精确时间戳，使新纪元覆盖整个回退重叠区的静音 AAC 帧全部与旧纪元逐字节相同
+    # （完全复现真机 r0002_p0006.flv：26 个重叠静音 AAC 包全被去重吞掉、下个新包已追平旧尾时间戳，导致 audio.resets=[]）。
+    prior_audio = [
+        (_read_flv_tag_ts(t), bytes(t[11:-4]))
+        for t in tags[:cut_v]
+        if t[0] == 8 and len(t) > 16 and t[12] == 1 and _read_flv_tag_ts(t) >= 1450
+    ]
+    assert len(prior_audio) >= 22
+    last_prior_audio_ts = prior_audio[-1][0]
+    cut_idx = cut_v - 1 if (audio_first and cut_v > 0 and tags[cut_v - 1][0] == 8) else cut_v
+    video_shift_ms = 567
+    audio_shift_ms = 534
+    audio_idx = 0
+    for j in range(cut_idx, len(tags)):
+        t = tags[j]
+        if t[0] == 9 and t[12] == 1:
+            _patch_flv_tag_ts(t, _read_flv_tag_ts(t) - video_shift_ms)
+        elif t[0] == 8 and len(t) > 16 and t[12] == 1:
+            shifted = _read_flv_tag_ts(t) - audio_shift_ms
+            if shifted <= last_prior_audio_ts and audio_idx < len(prior_audio):
+                ref_ts, ref_payload = prior_audio[audio_idx]
+                size = len(ref_payload)
+                rebuilt = bytearray(11 + size + 4)
+                rebuilt[0] = 8
+                rebuilt[1:4] = size.to_bytes(3, "big")
+                rebuilt[11:11 + size] = ref_payload
+                rebuilt[-4:] = (11 + size).to_bytes(4, "big")
+                _patch_flv_tag_ts(rebuilt, ref_ts)
+                tags[j] = rebuilt
+                audio_idx += 1
+            else:
+                _patch_flv_tag_ts(t, max(shifted, last_prior_audio_ts + 23))
+    assert audio_idx >= 20
+
+    reset_flv = tmp_path / f"reset_{audio_first}.flv"
+    reset_flv.write_bytes(parser.header + b"".join(tags))
+    work = tmp_path / f"work_{audio_first}"
+    result = child.run_process(manifest_for(work, [reset_flv]))
+    assert result["kept_counts"]["video"] == 80
+    assert result["kept_counts"]["audio"] > 100
+    assert timeline.decode(media_tools, work / "candidate.mp4", strict=True, audio=True) == 0
+    assert "av" not in sys.modules
+
+
+def test_video_duplicate_pts_local_repair_and_corruption_cap(tmp_path, media_tools, monkeypatch):
+    """T142：合法局部视频重复 PTS 可在安全窗口内无损修复并通过严格解码，大面积坏 PTS 仍拒收。"""
+    from src.origin_stream.flv_segmenter import FlvSegmenter
+
+    monkeypatch.setenv("MUMU_ORIGIN_LOCK_DIR", str(tmp_path))
+    src = tmp_path / "bframe_base.flv"
+    subprocess.run(
+        [
+            media_tools.ffmpeg, "-nostdin", "-v", "error",
+            "-f", "lavfi", "-i", "testsrc2=s=160x96:r=10:d=3",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=3:sample_rate=44100",
+            "-c:v", "libx264", "-g", "10", "-bf", "0", "-c:a", "aac",
+            src,
+        ],
+        check=True, capture_output=True, timeout=30,
+    )
+    parser = FlvSegmenter()
+    base_tags = [bytearray(t) for t in parser._tags(src.read_bytes())]
+    v_indices = [i for i, t in enumerate(base_tags) if t[0] == 9 and t[12] == 1]
+    assert len(v_indices) >= 20
+
+    # 1. 局部单点重复 PTS：把第 10 帧 CTS 设为 +100ms，使其 PTS 与第 11 帧（CTS=0）碰撞而 DTS 仍严格递增。
+    repaired_tags = [bytearray(t) for t in base_tags]
+    i10, i11 = v_indices[10], v_indices[11]
+    dt = _read_flv_tag_ts(repaired_tags[i11]) - _read_flv_tag_ts(repaired_tags[i10])
+    assert dt > 0
+    _patch_flv_tag_ts(repaired_tags[i10], _read_flv_tag_ts(repaired_tags[i10]), cts_ms=dt)
+    dup_flv = tmp_path / "dup_pts_local.flv"
+    dup_flv.write_bytes(parser.header + b"".join(repaired_tags))
+    work = tmp_path / "work_dup_pts"
+    result = child.run_process(manifest_for(work, [dup_flv]))
+    assert result["kept_counts"]["video"] == 30
+    assert result["parts"][0]["pts_repairs"]
+    assert timeline.decode(media_tools, work / "candidate.mp4", strict=True, audio=True) == 0
+
+    # 2. 失控连续大面积 PTS 碰撞（15 帧全都指向同一个未来 PTS）必须仍被拦截拒收。
+    corrupt_tags = [bytearray(t) for t in base_tags]
+    target_pts_ms = _read_flv_tag_ts(corrupt_tags[v_indices[20]])
+    for idx in v_indices[5:20]:
+        dts_ms = _read_flv_tag_ts(corrupt_tags[idx])
+        _patch_flv_tag_ts(corrupt_tags[idx], dts_ms, cts_ms=target_pts_ms - dts_ms)
+    corrupt_flv = tmp_path / "dup_pts_corrupt.flv"
+    corrupt_flv.write_bytes(parser.header + b"".join(corrupt_tags))
+    with pytest.raises(child.ProcessFailure, match="media_invalid"):
+        child.run_process(manifest_for(tmp_path / "work_dup_corrupt", [corrupt_flv]))
+
+
+def test_audio_minor_dts_jitter_repaired_like_video(tmp_path, media, monkeypatch, media_tools):
+    """T142：音频小幅局部 DTS 抖动（<= 45000）按视频同口径无损插值修复并严格可解。"""
+    from src.origin_stream.flv_segmenter import FlvSegmenter
+
+    monkeypatch.setenv("MUMU_ORIGIN_LOCK_DIR", str(tmp_path))
+    parser = FlvSegmenter()
+    tags = [bytearray(t) for t in parser._tags((media / "base.flv").read_bytes())]
+    a_indices = [i for i, t in enumerate(tags) if t[0] == 8 and len(t) > 16 and t[12] == 1]
+    assert len(a_indices) >= 30
+    # 将第 15 个音频包时间戳回退 40ms（超过单帧 23.2ms 使 dts[15] < dts[14]，仍在 <= 45000 容忍范围内）。
+    i15 = a_indices[15]
+    orig_ts = _read_flv_tag_ts(tags[i15])
+    _patch_flv_tag_ts(tags[i15], orig_ts - 40)
+    jitter_flv = tmp_path / "audio_jitter.flv"
+    jitter_flv.write_bytes(parser.header + b"".join(tags))
+    work = tmp_path / "work_audio_jitter"
+    result = child.run_process(manifest_for(work, [jitter_flv]))
+    assert result["kept_counts"]["audio"] == 131
+    assert result["parts"][0]["dts_repairs"]
+    assert timeline.decode(media_tools, work / "candidate.mp4", strict=True, audio=True) == 0
+

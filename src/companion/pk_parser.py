@@ -848,10 +848,11 @@ def decode_ranklist_armies_json(
 
 
 def pk_dedupe_signature(pk: dict[str, Any]) -> tuple[Any, ...] | None:
-    """对高频无变化 scores 与 contributors 帧生成去重指纹；里程碑与 HTTP 快照返回 None（永不跳过）。"""
+    """对高频无变化 scores 与 contributors 帧生成排序无关的去重指纹；里程碑与 HTTP 快照返回 None（永不跳过）。"""
     kind = pk.get("kind")
     if kind == "scores":
-        scores = pk.get("scores") or []
+        scores = [s for s in (pk.get("scores") or []) if isinstance(s, dict)]
+        scores.sort(key=lambda s: (str(s.get("anchor_id") or ""), int(s.get("team_id") or 0)))
         return (
             "scores",
             tuple(
@@ -864,11 +865,11 @@ def pk_dedupe_signature(pk: dict[str, Any]) -> tuple[Any, ...] | None:
                     s.get("team_score"),
                 )
                 for s in scores
-                if isinstance(s, dict)
             ),
         )
     if kind == "contributors":
-        groups = pk.get("contributors") or []
+        groups = [g for g in (pk.get("contributors") or []) if isinstance(g, dict)]
+        groups.sort(key=lambda g: str(g.get("anchor_id") or ""))
         return (
             "contributors",
             tuple(
@@ -881,7 +882,6 @@ def pk_dedupe_signature(pk: dict[str, Any]) -> tuple[Any, ...] | None:
                     ),
                 )
                 for g in groups
-                if isinstance(g, dict)
             ),
         )
     return None

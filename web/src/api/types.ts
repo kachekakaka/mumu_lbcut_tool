@@ -416,6 +416,20 @@ export interface OriginVolume {
   error: Reason | null
   published_at: number | null
   cleanup_warning: boolean
+  can_retry?: boolean
+  can_cleanup?: boolean
+}
+
+export interface OriginFailedSegment {
+  run_seq: number
+  part_seq: number
+  protocol: string
+  file_name: string
+  size_bytes: number
+  state: string
+  error: Reason | null
+  can_retry: boolean
+  can_cleanup: boolean
 }
 
 export interface OriginVolumeGroup {
@@ -442,6 +456,7 @@ export interface TaskOriginDetail extends TaskOriginSummary {
   actual_tier: number | null
   disk_stopped: boolean
   volumes: OriginVolume[]
+  failed_segments?: OriginFailedSegment[]
 }
 
 export interface TaskCompanionDetail extends TaskCompanionSummary {

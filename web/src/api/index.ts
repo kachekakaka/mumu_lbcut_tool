@@ -36,6 +36,34 @@ export const api = {
       body: { target_id: targetId, session_key: sessionKey },
       timeoutMs: 10000,
     }).then((r) => r.data),
+  retryOriginVolume: (targetId: string, sessionKey: string, volumeIndex: number) =>
+    request<{ retried: boolean; volume_index: number }>('POST', '/api/origin-stream/volumes/retry', {
+      body: { target_id: targetId, session_key: sessionKey, volume_index: volumeIndex },
+      timeoutMs: 15000,
+    }).then((r) => r.data),
+  cleanupOriginVolumeSources: (targetId: string, sessionKey: string, volumeIndex: number) =>
+    request<{ cleaned: boolean; already_cleaned: boolean; removed_files: number; volume_index: number }>(
+      'POST',
+      '/api/local/origin-stream/volumes/cleanup-sources',
+      {
+        body: { target_id: targetId, session_key: sessionKey, volume_index: volumeIndex },
+        timeoutMs: 15000,
+      },
+    ).then((r) => r.data),
+  retryOriginSegment: (targetId: string, sessionKey: string, runSeq: number, partSeq: number) =>
+    request<{ retried: boolean; run_seq: number; part_seq: number }>('POST', '/api/origin-stream/segments/retry', {
+      body: { target_id: targetId, session_key: sessionKey, run_seq: runSeq, part_seq: partSeq },
+      timeoutMs: 15000,
+    }).then((r) => r.data),
+  cleanupOriginSegment: (targetId: string, sessionKey: string, runSeq: number, partSeq: number) =>
+    request<{ cleaned: boolean; already_cleaned: boolean; removed_files: number; run_seq: number; part_seq: number }>(
+      'POST',
+      '/api/local/origin-stream/segments/cleanup',
+      {
+        body: { target_id: targetId, session_key: sessionKey, run_seq: runSeq, part_seq: partSeq },
+        timeoutMs: 15000,
+      },
+    ).then((r) => r.data),
   diagnostics: (jobId: string) => get<DiagnosticState>(`/api/jobs/${id(jobId)}/diagnostics`),
   setDiagnostics: (jobId: string, state: DiagnosticState, enabled: boolean) =>
     request<DiagnosticState>('PUT', `/api/jobs/${id(jobId)}/diagnostics`, {

@@ -30,6 +30,7 @@ const error = ref('')
 const posting = ref(false)
 const openingOrigin = ref(false)
 const openingCompanion = ref(false)
+const originActionKey = ref<string | null>(null)
 let busy = false
 let loadGen = 0
 
@@ -110,6 +111,88 @@ async function openOriginFolder() {
     ElMessage.error(err?.message || '打开原始流目录失败')
   } finally {
     setTimeout(() => { openingOrigin.value = false }, 1200)
+  }
+}
+
+async function retryOriginVolume(volumeIndex: number, fileName: string) {
+  const d = detail.value
+  if (!d || !canControl.value || originActionKey.value) return
+  const key = `vol:retry:${volumeIndex}`
+  originActionKey.value = key
+  try {
+    await api.retryOriginVolume(d.target_id, d.session_key, volumeIndex)
+    ElMessage.success(`已重新提交原始流分卷 ${fileName} 合卷任务`)
+    await load()
+  } catch (err: any) {
+    ElMessage.error(err?.message || '重试合卷失败')
+  } finally {
+    originActionKey.value = null
+  }
+}
+
+async function cleanupOriginVolume(volumeIndex: number, fileName: string) {
+  const d = detail.value
+  if (!d || !onLocalConsole() || !canControl.value || originActionKey.value) return
+  try {
+    await ElMessageBox.confirm(
+      `确认永久删除失败分卷 ${fileName} 对应的本地原始源段？删除后不可恢复且无法再重试合卷，不影响已发布的正式卷与百度网盘备份。`,
+      '清理失败源段',
+      { type: 'warning', confirmButtonText: '确认删除', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  const key = `vol:clean:${volumeIndex}`
+  originActionKey.value = key
+  try {
+    const res = await api.cleanupOriginVolumeSources(d.target_id, d.session_key, volumeIndex)
+    ElMessage.success(res.already_cleaned ? '该分卷失败源段此前已清理' : `已清理失败源段（删除 ${res.removed_files} 个文件）`)
+    await load()
+  } catch (err: any) {
+    ElMessage.error(err?.message || '清理失败源段失败')
+  } finally {
+    originActionKey.value = null
+  }
+}
+
+async function retryOriginSegment(runSeq: number, partSeq: number, fileName: string) {
+  const d = detail.value
+  if (!d || !canControl.value || originActionKey.value) return
+  const key = `seg:retry:${runSeq}:${partSeq}`
+  originActionKey.value = key
+  try {
+    await api.retryOriginSegment(d.target_id, d.session_key, runSeq, partSeq)
+    ElMessage.success(`已重新提交失败源段 ${fileName} 探测与合卷`)
+    await load()
+  } catch (err: any) {
+    ElMessage.error(err?.message || '重试失败源段失败')
+  } finally {
+    originActionKey.value = null
+  }
+}
+
+async function cleanupOriginSegment(runSeq: number, partSeq: number, fileName: string) {
+  const d = detail.value
+  if (!d || !onLocalConsole() || !canControl.value || originActionKey.value) return
+  try {
+    await ElMessageBox.confirm(
+      `确认永久删除未分卷失败源段 ${fileName}？删除后不可恢复且无法再重试合卷，不影响已发布的正式卷与百度网盘备份。`,
+      '清理失败源段',
+      { type: 'warning', confirmButtonText: '确认删除', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  const key = `seg:clean:${runSeq}:${partSeq}`
+  originActionKey.value = key
+  try {
+    const res = await api.cleanupOriginSegment(d.target_id, d.session_key, runSeq, partSeq)
+    ElMessage.success(res.already_cleaned ? '该失败源段此前已清理' : `已清理失败源段 ${fileName}`)
+    await load()
+  } catch (err: any) {
+    ElMessage.error(err?.message || '清理失败源段失败')
+  } finally {
+    originActionKey.value = null
   }
 }
 
@@ -306,7 +389,99 @@ watch(actionTick, () => {
               <span v-if="!row.error && !row.io_attempts && !row.retry_at">—</span>
             </template>
           </el-table-column>
+          <el-table-column label="操作" width="150">
+            <template #default="{ row }">
+              <div v-if="row.can_retry || (onLocalConsole() && row.can_cleanup)" class="action-group">
+                <el-button
+                  v-if="row.can_retry"
+                  link
+                  type="primary"
+                  size="small"
+                  :disabled="!canControl || Boolean(originActionKey)"
+                  :loading="originActionKey === `vol:retry:${row.volume_index}`"
+                  @click="retryOriginVolume(row.volume_index, row.file_name)"
+                >
+                  重试合卷
+                </el-button>
+                <el-button
+                  v-if="onLocalConsole() && row.can_cleanup"
+                  link
+                  type="danger"
+                  size="small"
+                  :disabled="!canControl || Boolean(originActionKey)"
+                  :loading="originActionKey === `vol:clean:${row.volume_index}`"
+                  @click="cleanupOriginVolume(row.volume_index, row.file_name)"
+                >
+                  清理源段
+                </el-button>
+              </div>
+              <span v-else-if="row.state === 'failed' && row.sources_cleaned" class="muted">已人工清理</span>
+              <span v-else class="muted">—</span>
+            </template>
+          </el-table-column>
         </el-table>
+
+        <template v-if="detail.origin_detail.failed_segments && detail.origin_detail.failed_segments.length > 0">
+          <div class="section-head">
+            <h5>未分卷失败源段（永不自动删除，可手动重试或在本机清理）</h5>
+          </div>
+          <el-table
+            :data="detail.origin_detail.failed_segments"
+            :row-key="(r: any) => `${r.run_seq}:${r.part_seq}`"
+            size="small"
+            border
+            class="gap-bottom"
+          >
+            <el-table-column label="源段文件" min-width="140">
+              <template #default="{ row }">{{ row.file_name }}</template>
+            </el-table-column>
+            <el-table-column label="大小" width="100">
+              <template #default="{ row }">{{ fmtSizeBytes(row.size_bytes) }}</template>
+            </el-table-column>
+            <el-table-column label="状态" width="105">
+              <template #default="{ row }">
+                <el-tag :type="row.state === 'manual_cleaned' ? 'info' : 'danger'" size="small">
+                  {{ row.state === 'manual_cleaned' ? '已人工清理' : '探测失败' }}
+                </el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column label="异常说明" min-width="180">
+              <template #default="{ row }">
+                <span v-if="row.error" class="warn-text">{{ reasonLabel(row.error) }}</span>
+                <span v-else>—</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="操作" width="150">
+              <template #default="{ row }">
+                <div v-if="row.can_retry || (onLocalConsole() && row.can_cleanup)" class="action-group">
+                  <el-button
+                    v-if="row.can_retry"
+                    link
+                    type="primary"
+                    size="small"
+                    :disabled="!canControl || Boolean(originActionKey)"
+                    :loading="originActionKey === `seg:retry:${row.run_seq}:${row.part_seq}`"
+                    @click="retryOriginSegment(row.run_seq, row.part_seq, row.file_name)"
+                  >
+                    重试合卷
+                  </el-button>
+                  <el-button
+                    v-if="onLocalConsole() && row.can_cleanup"
+                    link
+                    type="danger"
+                    size="small"
+                    :disabled="!canControl || Boolean(originActionKey)"
+                    :loading="originActionKey === `seg:clean:${row.run_seq}:${row.part_seq}`"
+                    @click="cleanupOriginSegment(row.run_seq, row.part_seq, row.file_name)"
+                  >
+                    清理源段
+                  </el-button>
+                </div>
+                <span v-else class="muted">已人工清理</span>
+              </template>
+            </el-table-column>
+          </el-table>
+        </template>
       </template>
 
       <!-- 区块 3：伴随采集 -->

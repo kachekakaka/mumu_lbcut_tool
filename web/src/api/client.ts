@@ -50,10 +50,14 @@ export async function request<T>(method: string, path: string, options: RequestO
     return mock.mockRequest<T>(method, path, options)
   }
   const controller = new AbortController()
+  let timedOut = false
   const abort = () => controller.abort()
   if (options.signal?.aborted) abort()
   else options.signal?.addEventListener('abort', abort, { once: true })
-  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 10000)
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, options.timeoutMs ?? 15000)
   let response: globalThis.Response
   let text: string
   try {
@@ -68,6 +72,9 @@ export async function request<T>(method: string, path: string, options: RequestO
     })
     text = await response.text()
   } catch {
+    if (timedOut) {
+      throw new ApiError(0, 'request_timeout', '请求响应较慢已超时，请稍后重试')
+    }
     throw new ApiError(0, 'network_error', '无法连接服务')
   } finally {
     clearTimeout(timer)

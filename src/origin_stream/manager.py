@@ -222,14 +222,16 @@ class OriginStreamManager:
                 baidu_ledger.schedule(db, key, None, new_archive=True)
 
     def _pending_finalize(self):
+        now = time.time()
         return self.store.rows("""WITH pending AS (
             SELECT target_id,session_key FROM origin_stream_sessions WHERE state='finalizing'
             UNION SELECT target_id,session_key FROM origin_stream_segments WHERE state='ready'
             UNION SELECT target_id,session_key FROM origin_stream_volumes
-                WHERE state='published' AND sources_cleaned=0 AND retry_at<=?)
+                WHERE (state='published' AND sources_cleaned=0 AND retry_at<=?)
+                   OR (state IN ('preparing','deferred_space','retry_io') AND coalesce(retry_at,0)<=?))
             SELECT target_id,session_key,epoch,state,writer_epoch,directory FROM pending
             JOIN origin_stream_sessions USING(target_id,session_key) ORDER BY updated_at""",
-            (time.time(),))
+            (now, now))
 
     async def _wait_event_or_stop(self, stop: asyncio.Event, wake_event: asyncio.Event, timeout: float):
         wait_stop = asyncio.create_task(stop.wait())

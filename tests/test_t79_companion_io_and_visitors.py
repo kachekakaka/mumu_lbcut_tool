@@ -129,7 +129,9 @@ def test_visitor_db_uses_wal_and_256mib_cap(tmp_path):
     try:
         assert db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
         assert db.execute("PRAGMA max_page_count").fetchone()[0] == 65536
-        assert db.execute("PRAGMA synchronous").fetchone()[0] == 1  # NORMAL
+        assert db.execute("PRAGMA synchronous").fetchone()[0] == 0  # OFF（T144：播期临时工作库，丢弃可全量重算）
+        assert db.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == 4000
+        assert db.execute("PRAGMA cache_size").fetchone()[0] == -8192
         # WAL 模式下写事务进行中，只读连接可并发读取不阻塞
         db.execute("BEGIN IMMEDIATE")
         db.execute("INSERT OR REPLACE INTO progress VALUES(1, '{}')")

@@ -27,6 +27,15 @@ describe('接口客户端', () => {
     const e4 = await request('GET', '/api/jobs').catch((e) => e)
     expect(e4.code).toBe('invalid_parameters')
     expect(isDisconnect(e4)).toBe(false)
+
+    // 超时应抛出 request_timeout，而非误报 network_error 触发全页断连
+    vi.stubGlobal('fetch', vi.fn((_url: string, init?: RequestInit) => new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))
+    })))
+    const e5 = await request('GET', '/api/companion/rooms/t1/r1/summary', { timeoutMs: 25 }).catch((e) => e)
+    expect(e5).toBeInstanceOf(ApiError)
+    expect(e5.code).toBe('request_timeout')
+    expect(isDisconnect(e5)).toBe(false)
   })
 
   it('写请求带请求编号头', async () => {

@@ -498,14 +498,15 @@ export interface VisitorAppearancesResponse {
 }
 
 const enc = (value: string) => encodeURIComponent(value)
-const get = <T>(path: string, query?: Query, signal?: AbortSignal) => request<T>('GET', path, { query, signal, timeoutMs: 15000 }).then((r) => r.data)
+const get = <T>(path: string, query?: Query, signal?: AbortSignal, timeoutMs = 15000) =>
+  request<T>('GET', path, { query, signal, timeoutMs }).then((r) => r.data)
 
 export const roomsApi = {
   list: (query?: Query) => get<Page<RoomListItem>>('/api/companion/rooms', query),
   summary: (targetId: string, roomId: string, bucketSec: 60 | 300 = 60) =>
-    get<RoomSummaryResponse>(`/api/companion/rooms/${enc(targetId)}/${enc(roomId)}/summary`, { bucket_sec: bucketSec }),
+    get<RoomSummaryResponse>(`/api/companion/rooms/${enc(targetId)}/${enc(roomId)}/summary`, { bucket_sec: bucketSec }, undefined, 30000),
   messages: (targetId: string, roomId: string, query?: Query) =>
-    get<RoomMessagesResponse>(`/api/companion/rooms/${enc(targetId)}/${enc(roomId)}/messages`, query),
+    get<RoomMessagesResponse>(`/api/companion/rooms/${enc(targetId)}/${enc(roomId)}/messages`, query, undefined, 20000),
   visitors: (
     targetId: string,
     roomId: string,
@@ -522,22 +523,28 @@ export const roomsApi = {
         active_only: opts?.active_only ? true : undefined,
       },
       signal,
+      30000,
     ),
   visitorCard: (targetId: string, roomId: string, userKey: string, signal?: AbortSignal) =>
     get<VisitorCardResponse>(
       `/api/companion/rooms/${enc(targetId)}/${enc(roomId)}/visitor-card`,
       { user_key: userKey },
       signal,
+      20000,
     ),
   ranks: (targetId: string, roomId: string, source: RankSource, changeSeq?: number) =>
     get<RoomRanksResponse>(
       `/api/companion/rooms/${enc(targetId)}/${enc(roomId)}/ranks/${source}`,
       changeSeq !== undefined ? { change_seq: changeSeq } : undefined,
+      undefined,
+      20000,
     ),
   pk: (targetId: string, roomId: string, battleId?: string) =>
     get<RoomPkResponse>(
       `/api/companion/rooms/${enc(targetId)}/${enc(roomId)}/pk`,
       battleId ? { battle_id: battleId } : undefined,
+      undefined,
+      30000,
     ),
   fetchPkRanklist: (
     targetId: string,
@@ -552,7 +559,7 @@ export const roomsApi = {
   openFolder: (targetId: string, roomId: string) =>
     localCompanionRequest<OpenFolderResponse>('POST', `/rooms/${enc(targetId)}/${enc(roomId)}/open-folder`),
   searchVisitors: (query: { q: string; target_id?: string; year?: number; scope?: VisitorScope; limit?: number; offset?: number }) =>
-    get<CrossSessionVisitorsResponse>('/api/companion/visitors/search', query),
+    get<CrossSessionVisitorsResponse>('/api/companion/visitors/search', query, undefined, 30000),
   visitorAppearances: (query: {
     uid?: string
     sec_uid?: string
@@ -562,5 +569,5 @@ export const roomsApi = {
     scope?: VisitorScope
     limit?: number
     offset?: number
-  }) => get<VisitorAppearancesResponse>('/api/companion/visitors/appearances', query),
+  }) => get<VisitorAppearancesResponse>('/api/companion/visitors/appearances', query, undefined, 30000),
 }

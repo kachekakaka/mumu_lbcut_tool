@@ -38,7 +38,7 @@ from .archive_writer import (
 )
 
 from .message_log import ALL_EVENT_TYPES, TYPE_CODE, count_messages, message_key, parse_line
-from .pk_projection import build_battles_from_records, compact_battle_brief, summarize_pk_for_room
+from .pk_projection import IncrementalPkProjector
 from .rank_history import decode_rank_record, hydrate_rank_entry, is_delta_record
 from .visitor_index import (
     connect_year,
@@ -606,18 +606,19 @@ class _VisitorSource:
             total = self.db.execute("SELECT count(*) FROM visitor").fetchone()[0]
 
         def _book_gen():
-            cur = self.db.execute(
-                "SELECT id, uid, sec_uid, webcast_uid, display_name, nickname, wconflict FROM visitor ORDER BY id"
+            cur = self.db.cursor()
+            cur.row_factory = None
+            cur.execute(
+                "SELECT id, uid, sec_uid, CASE WHEN wconflict=0 THEN webcast_uid END, "
+                "CASE WHEN uid IS NULL AND sec_uid IS NULL THEN COALESCE(NULLIF(nickname,''), display_name) END "
+                "FROM visitor ORDER BY id"
             )
             while True:
-                batch = cur.fetchmany(2000)
+                batch = cur.fetchmany(8192)
                 if not batch:
                     break
                 for r in batch:
-                    disp = r[4]
-                    nick = disp if r[5] == "" else r[5]
-                    wuid = None if r[6] else r[3]
-                    yield int(r[0]), r[1], r[2], wuid, disp, nick
+                    yield r[0], r[1], r[2], r[3], r[4], r[4]
 
         return _book_gen(), int(total)
 
@@ -647,6 +648,17 @@ class _ParsedRoomCache:
         self.activity_stamp = None
         self.activity_by_key: dict[str, dict[str, Any]] = {}
         self.activity_privacy_by_key: dict[str, dict[str, Any]] = {}
+        self.activity_slot_keys: dict[int, set[str]] = {}
+        self.activity_slot_count = 0
+        self.activity_msg_inode = 0
+        self.activity_msg_processed = 0
+        self.activity_like_inode = 0
+        self.activity_like_offset = 0
+        self.activity_conflicted_wkeys: set[str] = set()
+        self.activity_rank_stamps: tuple[Any, ...] = ()
+        self.activity_ranked_slots: list[dict[str, Any]] = []
+        self.activity_givers_applied: dict[str, tuple[int, int]] = {}
+        self.activity_wuid_bridged: set[str] = set()
         self.activity_bytes = 0
         self.sorted_visitors_cache = None
         self.sorted_visitors_bytes = 0
@@ -656,7 +668,9 @@ class _ParsedRoomCache:
         self.enriched = {}
         self.profile_bytes = self.visitor_bytes = self.projecting = 0
         self.pk_stamp = None
-        self.pk_records: list[dict[str, Any]] = []
+        self.pk_inode = 0
+        self.pk_offset = 0
+        self.pk_projector: IncrementalPkProjector | None = None
         self.pk_bytes = 0
         self._reset(directory, None)
 
@@ -688,11 +702,24 @@ class _ParsedRoomCache:
         self.activity_stamp = None
         self.activity_by_key.clear()
         self.activity_privacy_by_key.clear()
+        self.activity_slot_keys.clear()
+        self.activity_slot_count = 0
+        self.activity_msg_inode = 0
+        self.activity_msg_processed = 0
+        self.activity_like_inode = 0
+        self.activity_like_offset = 0
+        self.activity_conflicted_wkeys.clear()
+        self.activity_rank_stamps = ()
+        self.activity_ranked_slots.clear()
+        self.activity_givers_applied.clear()
+        self.activity_wuid_bridged.clear()
         self.activity_bytes = 0
         self.sorted_visitors_cache = None
         self.sorted_visitors_bytes = 0
         self.pk_stamp = None
-        self.pk_records = []
+        self.pk_inode = 0
+        self.pk_offset = 0
+        self.pk_projector = None
         self.pk_bytes = 0
         self.allowance = 0
 
@@ -784,9 +811,11 @@ class _ParsedRoomCache:
             if _freed() >= target_release:
                 return _freed()
 
-        if not self._is_pinned("pk_records") and (self.pk_records or self.pk_bytes):
+        if not self._is_pinned("pk_records") and (self.pk_projector is not None or self.pk_bytes):
             self.pk_stamp = None
-            self.pk_records = []
+            self.pk_inode = 0
+            self.pk_offset = 0
+            self.pk_projector = None
             self.pk_bytes = 0
             if _freed() >= target_release:
                 return _freed()
@@ -795,6 +824,17 @@ class _ParsedRoomCache:
             self.activity_stamp = None
             self.activity_by_key.clear()
             self.activity_privacy_by_key.clear()
+            self.activity_slot_keys.clear()
+            self.activity_slot_count = 0
+            self.activity_msg_inode = 0
+            self.activity_msg_processed = 0
+            self.activity_like_inode = 0
+            self.activity_like_offset = 0
+            self.activity_conflicted_wkeys.clear()
+            self.activity_rank_stamps = ()
+            self.activity_ranked_slots.clear()
+            self.activity_givers_applied.clear()
+            self.activity_wuid_bridged.clear()
             self.activity_bytes = 0
             if not self._is_pinned("sorted_visitors"):
                 self.sorted_visitors_cache = None
@@ -2420,11 +2460,42 @@ class CompanionRoomReader:
                 for w, rec in idx.identities.items()
                 if rec.conflict
             }
-            index: dict[str, dict[str, Any]] = {}
-            privacy_by_key: dict[str, dict[str, Any]] = {}
-            slot_keys: dict[int, set[str]] = {}
-            slot_count = 0
+            need_full_reset = (
+                entry.activity_stamp is None
+                or entry.messages_inode != entry.activity_msg_inode
+                or len(entry.offsets) < entry.activity_msg_processed
+                or (like_stamp[0] != entry.activity_like_inode and entry.activity_like_offset > 0)
+                or like_stamp[1] < entry.activity_like_offset
+                or conflicted_wkeys != entry.activity_conflicted_wkeys
+            )
+            if need_full_reset:
+                index: dict[str, dict[str, Any]] = {}
+                privacy_by_key: dict[str, dict[str, Any]] = {}
+                slot_keys: dict[int, set[str]] = {}
+                slot_count = 0
+                ranked_slots: list[dict[str, Any]] = []
+                givers_applied: dict[str, tuple[int, int]] = {}
+                wuid_bridged: set[str] = set()
+                msg_start = 0
+                like_start = 0
+                ranks_dirty = True
+            else:
+                index = entry.activity_by_key
+                privacy_by_key = entry.activity_privacy_by_key
+                slot_keys = entry.activity_slot_keys
+                slot_count = entry.activity_slot_count
+                ranked_slots = entry.activity_ranked_slots
+                givers_applied = entry.activity_givers_applied
+                wuid_bridged = entry.activity_wuid_bridged
+                msg_start = entry.activity_msg_processed
+                like_start = entry.activity_like_offset
+                ranks_dirty = tuple(rank_stamps) != entry.activity_rank_stamps
+
+            touched_slots: dict[int, dict[str, Any]] = {}
             proj_added = 0
+
+            def _touch(slot: dict[str, Any]) -> None:
+                touched_slots[id(slot)] = slot
 
             def _charge_progress(force: bool = False) -> int:
                 nonlocal proj_added
@@ -2496,6 +2567,8 @@ class CompanionRoomReader:
                         "chat_count": 0,
                         "last_interaction_at": None,
                         "last_rank_at": None,
+                        "last_active_at": None,
+                        "is_active": False,
                     }
                     slot_keys[id(slot)] = set()
                     slot_count += 1
@@ -2534,27 +2607,47 @@ class CompanionRoomReader:
                         for alias in moved:
                             index[alias] = slot
                         slot_keys[sid].update(moved)
+                        for r_idx, r_slot in enumerate(ranked_slots):
+                            if r_slot is existing:
+                                ranked_slots[r_idx] = slot
                         slot_count = max(1, slot_count - 1)
                     else:
                         index[k] = slot
                         slot_keys[sid].add(k)
+                _touch(slot)
                 return slot
 
             with entry.pin_parts("activity", "wuid_map"):
                 try:
-                    # 1. 复用已折叠连击的送礼统计（givers）
+                    # 1. 增量同步已折叠连击的送礼统计（givers）
                     for gkey, ginfo in entry.givers.items():
+                        pair = (int(ginfo.get("estimated_diamonds") or 0), int(ginfo.get("gift_count") or 0))
+                        if givers_applied.get(gkey) == pair:
+                            continue
                         slot = _get_slot([gkey])
                         if slot is not None:
-                            slot["gift_diamonds"] = max(slot["gift_diamonds"], int(ginfo.get("estimated_diamonds") or 0))
-                            slot["gift_count"] = max(slot["gift_count"], int(ginfo.get("gift_count") or 0))
+                            slot["gift_diamonds"] = max(slot["gift_diamonds"], pair[0])
+                            slot["gift_count"] = max(slot["gift_count"], pair[1])
+                        givers_applied[gkey] = pair
 
-                    # 2. 单遍扫描消息流更新发言数、千钻达标与真实互动时间
-                    if entry.messages_path and entry.offsets and entry.messages_path.is_file():
+                    # 2. T141：仅增量扫描新增尾部的消息行，顺序读取避免逐行重复 seek
+                    total_offsets = len(entry.offsets)
+                    if entry.messages_path and msg_start < total_offsets and entry.messages_path.is_file():
                         try:
+                            offsets = entry.offsets
                             with entry.messages_path.open("rb") as stream:
-                                for i in range(len(entry.offsets)):
-                                    rec = entry._record(stream, i)
+                                cur_pos = offsets[msg_start]
+                                stream.seek(cur_pos)
+                                for i in range(msg_start, total_offsets):
+                                    target_off = offsets[i]
+                                    if cur_pos != target_off:
+                                        stream.seek(target_off)
+                                        cur_pos = target_off
+                                    raw_line = stream.readline(MAX_LINE + 1)
+                                    cur_pos += len(raw_line)
+                                    rec = parse_line(raw_line)
+                                    if not rec:
+                                        raise OSError("读取时消息档案已变化")
                                     etype = rec.get("event_type")
                                     sender = rec.get("sender")
                                     keys = self._identity_keys(sender)
@@ -2576,14 +2669,22 @@ class CompanionRoomReader:
                             entry._reset(directory, None)
                             raise _Full from None
 
-                    # 3. 轻量扫描点赞游客文件（like_visitors.jsonl 格式：{schema_version, observed_at, user}）
-                    if like_path.is_file() and like_stamp[1] > 0:
+                    # 3. 增量追尾扫描点赞游客文件（like_visitors.jsonl）
+                    new_like_offset = like_start
+                    if like_path.is_file() and like_stamp[1] > like_start:
                         try:
                             with like_path.open("rb") as stream:
+                                if like_start > 0:
+                                    stream.seek(like_start)
                                 while True:
+                                    pos_before = stream.tell()
                                     raw_line = stream.readline(MAX_LINE + 1)
-                                    if not raw_line or len(raw_line) > MAX_LINE or not raw_line.endswith(b"\n"):
+                                    if not raw_line:
                                         break
+                                    if len(raw_line) > MAX_LINE or not raw_line.endswith(b"\n"):
+                                        stream.seek(pos_before)
+                                        break
+                                    new_like_offset = stream.tell()
                                     try:
                                         row = json.loads(raw_line)
                                     except ValueError:
@@ -2605,44 +2706,56 @@ class CompanionRoomReader:
                         except OSError:
                             pass
 
-                    # 4. 合并千钻榜、34榜与 30榜（30榜无权重，仅记录入榜时间兜底与醒目标）
-                    for source in ("thousand", "audience34", "audience30"):
-                        snap = snaps.get(source)
-                        if not isinstance(snap, dict):
-                            continue
-                        obs = snap.get("observed_at")
-                        obs_ts = float(obs) if isinstance(obs, (int, float)) and not isinstance(obs, bool) and math.isfinite(obs) and obs > 0 else None
-                        for pos, row in enumerate(snap.get("entries") or (), start=1):
-                            if not isinstance(row, dict):
+                    # 4. 仅在三榜最新榜变化时局部刷新上榜名次（O(上榜人数 <= 200)，绝不触发全量重扫）
+                    if ranks_dirty:
+                        for old_slot in ranked_slots:
+                            old_slot["thousand_rank"] = None
+                            old_slot["audience34_rank"] = None
+                            old_slot["last_rank_at"] = None
+                            _touch(old_slot)
+                        ranked_slots = []
+                        ranked_seen: set[int] = set()
+                        for source in ("thousand", "audience34", "audience30"):
+                            snap = snaps.get(source)
+                            if not isinstance(snap, dict):
                                 continue
-                            keys = self._identity_keys(row)
-                            _record_privacy(keys, row)
-                            slot = _get_slot(keys)
-                            if slot is None:
-                                continue
-                            rank_num = _parse_rank_num(row.get("rank")) or pos
-                            if source == "thousand":
-                                slot["thousand_rank"] = (
-                                    rank_num if slot["thousand_rank"] is None else min(slot["thousand_rank"], rank_num)
-                                )
-                            elif source == "audience34":
-                                slot["audience34_rank"] = (
-                                    rank_num if slot["audience34_rank"] is None else min(slot["audience34_rank"], rank_num)
-                                )
-                            if obs_ts is not None and (slot["last_rank_at"] is None or obs_ts > slot["last_rank_at"]):
-                                slot["last_rank_at"] = obs_ts
+                            obs = snap.get("observed_at")
+                            obs_ts = float(obs) if isinstance(obs, (int, float)) and not isinstance(obs, bool) and math.isfinite(obs) and obs > 0 else None
+                            for pos, row in enumerate(snap.get("entries") or (), start=1):
+                                if not isinstance(row, dict):
+                                    continue
+                                keys = self._identity_keys(row)
+                                _record_privacy(keys, row)
+                                slot = _get_slot(keys)
+                                if slot is None:
+                                    continue
+                                if id(slot) not in ranked_seen:
+                                    ranked_seen.add(id(slot))
+                                    ranked_slots.append(slot)
+                                rank_num = _parse_rank_num(row.get("rank")) or pos
+                                if source == "thousand":
+                                    slot["thousand_rank"] = (
+                                        rank_num if slot["thousand_rank"] is None else min(slot["thousand_rank"], rank_num)
+                                    )
+                                elif source == "audience34":
+                                    slot["audience34_rank"] = (
+                                        rank_num if slot["audience34_rank"] is None else min(slot["audience34_rank"], rank_num)
+                                    )
+                                if obs_ts is not None and (slot["last_rank_at"] is None or obs_ts > slot["last_rank_at"]):
+                                    slot["last_rank_at"] = obs_ts
 
-                    # 4.5 T138：已封口历史场次若存在纯 wuid: 活跃槽（缺 uid/sec_uid 的蒙面或匿名房），按需懒读 visitors.jsonl 桥接到强键。
+                    # 4.5 T138：已封口历史场次若存在未桥接纯 wuid: 活跃槽，按需懒读 visitors.jsonl 桥接到强键。
                     if meta and meta.get("visitors_sealed"):
                         pure_wuids: set[str] = set()
                         for ks in slot_keys.values():
                             if not any(k.startswith(("uid:", "sec:")) for k in ks):
                                 for k in ks:
-                                    if k.startswith("wuid:") and k not in conflicted_wkeys:
+                                    if k.startswith("wuid:") and k not in conflicted_wkeys and k[5:] not in wuid_bridged:
                                         pure_wuids.add(k[5:])
                         if pure_wuids:
                             wmap = self._ensure_wuid_map(entry, directory, meta, needed=pure_wuids)
                             for wuid in pure_wuids:
+                                wuid_bridged.add(wuid)
                                 prof = wmap.get(wuid)
                                 if not prof or prof.get("conflict") or prof.get("wconflict"):
                                     continue
@@ -2668,34 +2781,84 @@ class CompanionRoomReader:
                                                 else:
                                                     dst[fk] = fv
 
-                    # 5. 计算 is_active 与 last_active_at
-                    seen_slots: set[int] = set()
-                    for slot in index.values():
-                        sid = id(slot)
-                        if sid in seen_slots:
-                            continue
-                        seen_slots.add(sid)
-                        slot["last_active_at"] = (
-                            slot["last_interaction_at"] if slot["last_interaction_at"] is not None else slot["last_rank_at"]
-                        )
+                    # 5. 仅对本次新增或变更的槽位刷新 is_active、last_active_at 及预计算排序键（避免排序循环重复 9 次取值）
+                    for slot in touched_slots.values():
+                        last_inter = slot["last_interaction_at"]
+                        last_rank = slot["last_rank_at"]
+                        slot["last_active_at"] = last_inter if last_inter is not None else last_rank
+                        gd = slot["gift_diamonds"]
+                        gc = slot["gift_count"]
+                        tr = slot["thousand_rank"]
+                        tm = slot["thousand_milestone"]
+                        r34 = slot["audience34_rank"]
+                        cc = slot["chat_count"]
                         slot["is_active"] = bool(
-                            slot["gift_diamonds"] > 0
-                            or slot["gift_count"] > 0
-                            or slot["thousand_rank"] is not None
-                            or slot["thousand_milestone"]
-                            or slot["audience34_rank"] is not None
-                            or slot["chat_count"] > 0
+                            gd > 0 or gc > 0 or tr is not None or tm or r34 is not None or cc > 0
                         )
+                        if last_inter is not None:
+                            slot["_recent_key"] = (0, -last_inter)
+                        elif last_rank:
+                            slot["_recent_key"] = (1, -last_rank)
+                        else:
+                            slot["_recent_key"] = None
+                        neg_inter = -last_inter if last_inter is not None else 0.0
+                        neg_rank = -last_rank if last_rank is not None else 0.0
+                        if gd > 0 or gc > 0:
+                            slot["_weight_key"] = (0, 0, -gd, -gc, neg_inter, neg_rank)
+                        elif tr is not None:
+                            slot["_weight_key"] = (1, 0, tr, 0, neg_inter, neg_rank)
+                        elif tm:
+                            slot["_weight_key"] = (1, 1, 0, 0, neg_inter, neg_rank)
+                        elif r34 is not None:
+                            slot["_weight_key"] = (2, 0, r34, 0, neg_inter, neg_rank)
+                        elif cc > 0:
+                            slot["_weight_key"] = (3, 0, -cc, 0, neg_inter, neg_rank)
+                        elif last_inter is not None:
+                            slot["_weight_key"] = (4, 0, 0, 0, -last_inter, 0.0)
+                        elif last_rank:
+                            slot["_weight_key"] = (4, 1, 0, 0, -last_rank, 0.0)
+                        else:
+                            slot["_weight_key"] = None
 
-                    slot_count = len(seen_slots)
                     est_final = _charge_progress(force=True)
                     entry.activity_bytes = est_final
                     entry.activity_by_key = index
                     entry.activity_privacy_by_key = privacy_by_key
+                    entry.activity_slot_keys = slot_keys
+                    entry.activity_slot_count = slot_count
+                    entry.activity_msg_inode = entry.messages_inode
+                    entry.activity_msg_processed = total_offsets
+                    entry.activity_like_inode = like_stamp[0]
+                    entry.activity_like_offset = new_like_offset
+                    entry.activity_conflicted_wkeys = conflicted_wkeys
+                    entry.activity_rank_stamps = tuple(rank_stamps)
+                    entry.activity_ranked_slots = ranked_slots
+                    entry.activity_givers_applied = givers_applied
+                    entry.activity_wuid_bridged = wuid_bridged
                     entry.activity_stamp = stamp
                     entry.sorted_visitors_cache = None
                     entry.sorted_visitors_bytes = 0
                     return index, privacy_by_key, snaps
+                except _Full:
+                    # 防止半途触发预算上限后遗留已原地累加但未推进游标/未算排序键的脏活跃度状态。
+                    entry.activity_stamp = None
+                    entry.activity_by_key.clear()
+                    entry.activity_privacy_by_key.clear()
+                    entry.activity_slot_keys.clear()
+                    entry.activity_slot_count = 0
+                    entry.activity_msg_inode = 0
+                    entry.activity_msg_processed = 0
+                    entry.activity_like_inode = 0
+                    entry.activity_like_offset = 0
+                    entry.activity_conflicted_wkeys.clear()
+                    entry.activity_rank_stamps = ()
+                    entry.activity_ranked_slots.clear()
+                    entry.activity_givers_applied.clear()
+                    entry.activity_wuid_bridged.clear()
+                    entry.activity_bytes = 0
+                    entry.sorted_visitors_cache = None
+                    entry.sorted_visitors_bytes = 0
+                    raise
                 finally:
                     if proj_added:
                         entry.projecting = max(0, entry.projecting - proj_added)
@@ -2725,66 +2888,8 @@ class CompanionRoomReader:
     def _activity_for_visitor(self, item: dict[str, Any], index: dict[str, dict[str, Any]]) -> dict[str, Any]:
         for k in self._identity_keys(item):
             if k in index:
-                return dict(index[k])
+                return {fk: fv for fk, fv in index[k].items() if not fk.startswith("_")}
         return self._empty_activity()
-
-    @staticmethod
-    def _visitor_sort_key(act: dict[str, Any] | None, orig_idx: int, sort_mode: str):
-        if not act:
-            if sort_mode == "recent":
-                return (1, 0.0, orig_idx)
-            return (4, 1, 0, 0, 0.0, 0.0, orig_idx)
-        last_inter = act.get("last_interaction_at")
-        last_rank = act.get("last_rank_at")
-        if sort_mode == "recent":
-            if last_inter is not None:
-                return (0, -float(last_inter), orig_idx)
-            return (1, -float(last_rank or 0.0), orig_idx)
-        # weight：送礼（按钻数）→ 千钻榜（含达标补录）→ 34榜（30榜无权重）→ 发言（按条数）→ 纯围观
-        gd = int(act.get("gift_diamonds") or 0)
-        gc = int(act.get("gift_count") or 0)
-        if gd > 0 or gc > 0:
-            return (0, 0, -gd, -gc, -float(last_inter or 0.0), -float(last_rank or 0.0), orig_idx)
-        tr = act.get("thousand_rank")
-        if tr is not None:
-            return (1, 0, int(tr), 0, -float(last_inter or 0.0), -float(last_rank or 0.0), orig_idx)
-        if act.get("thousand_milestone"):
-            return (1, 1, 0, 0, -float(last_inter or 0.0), -float(last_rank or 0.0), orig_idx)
-        r34 = act.get("audience34_rank")
-        if r34 is not None:
-            return (2, 0, int(r34), 0, -float(last_inter or 0.0), -float(last_rank or 0.0), orig_idx)
-        cc = int(act.get("chat_count") or 0)
-        if cc > 0:
-            return (3, 0, -cc, 0, -float(last_inter or 0.0), -float(last_rank or 0.0), orig_idx)
-        return (4, 0 if last_inter is not None else 1, 0, 0, -float(last_inter or last_rank or 0.0), 0.0, orig_idx)
-
-    @staticmethod
-    def _lookup_activity_fast(
-        uid: str | None,
-        sec_uid: str | None,
-        wuid: str | None,
-        disp: str | None,
-        nick: str | None,
-        index: dict[str, dict[str, Any]],
-    ) -> dict[str, Any] | None:
-        has_strong = False
-        if uid and (clean_u := _clean_id(uid)):
-            has_strong = True
-            if (act := index.get(f"uid:{clean_u}")) is not None:
-                return act
-        if sec_uid and (clean_s := _clean_id(sec_uid)):
-            has_strong = True
-            if (act := index.get(f"sec:{clean_s}")) is not None:
-                return act
-        if wuid and (clean_w := _clean_id(wuid)):
-            has_strong = True
-            if (act := index.get(f"wuid:{clean_w}")) is not None:
-                return act
-        if not has_strong:
-            name = str(nick or disp or "").strip()
-            if name:
-                return index.get(f"nick:{name}")
-        return None
 
     @_read_batch
     def get_visitors(self, target_id, room_id, *, limit=50, offset=0, sort="default", active_only=False):
@@ -2847,36 +2952,62 @@ class CompanionRoomReader:
                     if entry.sorted_visitors_cache and entry.sorted_visitors_cache[:4] == sorted_key:
                         sorted_ids, total_all, room_total, active_total = entry.sorted_visitors_cache[4:]
                     else:
-                        sortable: list[tuple[Any, int]] = []
+                        sortable: list[tuple[Any, int, int]] = []
+                        tail_rids: list[int] = []
                         active_total = 0
                         proj_added = 0
                         row_iter, room_total = src.iter_sort_rows(count_hint=meta.get("visitor_count"))
+                        idx_get = activity_index.get
+                        key_field = "_recent_key" if sort == "recent" else "_weight_key"
+                        want_active_only = bool(active_only)
+                        max_rid = 0
                         with entry.pin_parts("sorted_visitors"):
                             try:
                                 orig_idx = 0
                                 for rid, uid, sec_uid, wuid, disp, nick in row_iter:
-                                    act = self._lookup_activity_fast(uid, sec_uid, wuid, disp, nick, activity_index)
-                                    is_act = bool(act and act.get("is_active"))
-                                    if is_act:
-                                        active_total += 1
-                                    if not (active_only and not is_act):
-                                        sortable.append((self._visitor_sort_key(act, orig_idx, sort), rid))
-                                        if len(sortable) % 2048 == 0:
-                                            est_tmp = len(sortable) * 160
-                                            delta = est_tmp - (entry.sorted_visitors_bytes + proj_added)
-                                            if delta > 0:
-                                                entry._charge(delta)
-                                                entry.projecting += delta
-                                                proj_added += delta
+                                    act = idx_get("uid:" + uid) if uid else None
+                                    if act is None and sec_uid:
+                                        act = idx_get("sec:" + sec_uid)
+                                    if act is None and wuid:
+                                        act = idx_get("wuid:" + wuid)
+                                    if act is None and not uid and not sec_uid and not wuid:
+                                        name = (nick or disp or "").strip()
+                                        if name:
+                                            act = idx_get("nick:" + name)
+                                    if act is None:
+                                        if not want_active_only:
+                                            tail_rids.append(rid)
+                                            if rid > max_rid:
+                                                max_rid = rid
+                                    else:
+                                        is_act = act["is_active"]
+                                        if is_act:
+                                            active_total += 1
+                                        if not (want_active_only and not is_act):
+                                            if rid > max_rid:
+                                                max_rid = rid
+                                            skey = act[key_field]
+                                            if skey is not None:
+                                                sortable.append((skey, orig_idx, rid))
+                                            else:
+                                                tail_rids.append(rid)
                                     orig_idx += 1
+                                    if (orig_idx & 4095) == 0:
+                                        est_tmp = len(sortable) * 160 + len(tail_rids) * 8
+                                        delta = est_tmp - (entry.sorted_visitors_bytes + proj_added)
+                                        if delta > 0:
+                                            entry._charge(delta)
+                                            entry.projecting += delta
+                                            proj_added += delta
                                 if orig_idx > room_total:
                                     room_total = orig_idx
-                                sortable.sort(key=lambda pair: pair[0])
-                                max_rid = max((rid for _, rid in sortable), default=0)
+                                sortable.sort()
                                 typecode = "I" if max_rid <= 0xFFFFFFFF else "Q"
-                                sorted_ids = array(typecode, (rid for _, rid in sortable))
+                                sorted_ids = array(typecode, (item[2] for item in sortable))
+                                if tail_rids:
+                                    sorted_ids.extend(tail_rids)
                                 total_all = len(sorted_ids)
-                                del sortable
+                                del sortable, tail_rids
                                 est_final = sys.getsizeof(sorted_ids) + 256
                                 need_extra = est_final - (entry.sorted_visitors_bytes + proj_added)
                                 if need_extra > 0:
@@ -2966,49 +3097,41 @@ class CompanionRoomReader:
                                 break
                 except OSError:
                     pass
-            # 仍未命中时检索本场 PK 事件（支持点击外房 PK 贡献者直接弹出轻量信息卡，不带外房粉丝牌）
+            # 仍未命中时检索本场增量 PK 投影器（支持点击外房 PK 贡献者直接弹出轻量信息卡，不带外房粉丝牌）
             if profile is None:
                 host_uid = str((meta or {}).get("anchor_uid") or "").strip()
-                pk_records = self._load_pk_records(entry, directory)
-                for rec in reversed(pk_records):
-                    pk = rec.get("pk") if isinstance(rec, dict) else None
-                    if not isinstance(pk, dict):
-                        continue
-                    for grp in pk.get("contributors") or ():
-                        if not isinstance(grp, dict):
-                            continue
-                        is_external = bool(host_uid and str(grp.get("anchor_id") or "").strip() != host_uid)
-                        for u in grp.get("users") or ():
-                            if not isinstance(u, dict) or u.get("is_anonymous"):
-                                continue
-                            if ukey in self._identity_keys(u):
-                                raw_disp = u.get("nickname")
-                                safe_nick = valid_name({
-                                    "display_name": raw_disp,
-                                    "nickname": raw_disp,
-                                    "uid": u.get("uid"),
-                                    "sec_uid": u.get("sec_uid"),
-                                    "hidden": u.get("hidden"),
-                                    "mystery_man": u.get("mystery_man"),
-                                    "is_anonymous": u.get("is_anonymous"),
-                                })
-                                profile = {
-                                    "uid": u.get("uid"),
-                                    "sec_uid": u.get("sec_uid"),
-                                    "webcast_uid": u.get("webcast_uid"),
-                                    "display_name": raw_disp,
-                                    "nickname": safe_nick,
-                                    "hidden": u.get("hidden"),
-                                    "mystery_man": u.get("mystery_man"),
-                                    "is_anonymous": u.get("is_anonymous"),
-                                    "pay_grade_level": u.get("pay_grade_level"),
-                                    "fans_club_level": None if is_external else u.get("fans_club_level"),
-                                }
-                                break
-                        if profile is not None:
-                            break
-                    if profile is not None:
-                        break
+                projector = self._sync_pk_projector(entry, directory)
+                found = (
+                    projector.find_contributor(
+                        ukey, host_anchor_id=host_uid, identity_keys_fn=self._identity_keys
+                    )
+                    if projector is not None
+                    else None
+                )
+                if found is not None:
+                    u, is_external = found
+                    raw_disp = u.get("nickname")
+                    safe_nick = valid_name({
+                        "display_name": raw_disp,
+                        "nickname": raw_disp,
+                        "uid": u.get("uid"),
+                        "sec_uid": u.get("sec_uid"),
+                        "hidden": u.get("hidden"),
+                        "mystery_man": u.get("mystery_man"),
+                        "is_anonymous": u.get("is_anonymous"),
+                    })
+                    profile = {
+                        "uid": u.get("uid"),
+                        "sec_uid": u.get("sec_uid"),
+                        "webcast_uid": u.get("webcast_uid"),
+                        "display_name": raw_disp,
+                        "nickname": safe_nick,
+                        "hidden": u.get("hidden"),
+                        "mystery_man": u.get("mystery_man"),
+                        "is_anonymous": u.get("is_anonymous"),
+                        "pay_grade_level": u.get("pay_grade_level"),
+                        "fans_club_level": None if is_external else u.get("fans_club_level"),
+                    }
             if profile is None:
                 profile = {
                     "uid": probe.get("uid"),
@@ -3021,7 +3144,7 @@ class CompanionRoomReader:
             user_out = self._apply_privacy_flags(user_out, privacy_by_key, extra_key=ukey)
             activity = self._activity_for_visitor(user_out, activity_index)
             if not activity["is_active"] and ukey in activity_index:
-                activity = dict(activity_index[ukey])
+                activity = {fk: fv for fk, fv in activity_index[ukey].items() if not fk.startswith("_")}
             resolved_key = canonical_user_key(user_out) or ukey
             return {
                 "user": user_out,
@@ -3372,58 +3495,75 @@ class CompanionRoomReader:
             ).fetchone()
             return str(row["anchor_uid"]) if (row and row["anchor_uid"]) else None
 
-    def _load_pk_records(self, entry: _ParsedRoomCache, directory: Path) -> list[dict[str, Any]]:
-        """按文件戳缓存单场 pk_events.jsonl 记录（受读层总预算约束，空载 trim_idle 时释放）。"""
+    def _sync_pk_projector(self, entry: _ParsedRoomCache, directory: Path) -> IncrementalPkProjector | None:
+        """T140：按文件偏移增量追尾 pk_events.jsonl 喂入紧凑战局投影器，零双份全量列表常驻。"""
         path = directory / PK_EVENTS_FILE
         try:
             st = path.stat()
         except OSError:
             entry.pk_stamp = None
-            entry.pk_records = []
+            entry.pk_inode = 0
+            entry.pk_offset = 0
+            entry.pk_projector = None
             entry.pk_bytes = 0
-            return []
+            return None
         file_stamp = (st.st_ino, st.st_size, st.st_mtime_ns)
-        if entry.pk_stamp == file_stamp:
-            return entry.pk_records
-        records: list[dict[str, Any]] = []
+        if entry.pk_stamp == file_stamp and entry.pk_projector is not None:
+            return entry.pk_projector
+        reset = (
+            entry.pk_projector is None
+            or entry.pk_inode != st.st_ino
+            or st.st_size < entry.pk_offset
+        )
+        projector = IncrementalPkProjector() if reset else entry.pk_projector
+        start_offset = 0 if reset else entry.pk_offset
         proj_added = 0
-        bytes_read = 0
         with entry.pin_parts("pk_records"):
             try:
-                if st.st_size > 0:
+                new_offset = start_offset
+                if st.st_size > start_offset:
                     try:
                         with path.open("rb") as stream:
+                            if start_offset > 0:
+                                stream.seek(start_offset)
+                            fed = 0
                             while True:
+                                pos_before = stream.tell()
                                 raw_line = stream.readline(MAX_LINE + 1)
                                 if not raw_line:
                                     break
                                 if len(raw_line) > MAX_LINE or not raw_line.endswith(b"\n"):
+                                    stream.seek(pos_before)
                                     break
-                                bytes_read += len(raw_line)
+                                new_offset = stream.tell()
                                 try:
                                     obj = json.loads(raw_line)
                                 except ValueError:
                                     continue
                                 if isinstance(obj, dict) and isinstance(obj.get("pk"), dict):
-                                    records.append(obj)
-                                    est_now = max(bytes_read * 2, len(records) * 512)
-                                    delta = est_now - (entry.pk_bytes + proj_added)
-                                    if delta >= 65536:
-                                        entry._charge(delta)
-                                        entry.projecting += delta
-                                        proj_added += delta
+                                    projector.feed(obj)
+                                    fed += 1
+                                    if fed % 256 == 0:
+                                        est_now = projector.estimated_bytes()
+                                        delta = est_now - (entry.pk_bytes + proj_added)
+                                        if delta >= 65536:
+                                            entry._charge(delta)
+                                            entry.projecting += delta
+                                            proj_added += delta
                     except OSError:
-                        return entry.pk_records
-                est = max(st.st_size * 2, len(records) * 512)
+                        return entry.pk_projector
+                est = projector.estimated_bytes()
                 delta = est - (entry.pk_bytes + proj_added)
                 if delta > 0:
                     entry._charge(delta)
                     entry.projecting += delta
                     proj_added += delta
                 entry.pk_bytes = est
-                entry.pk_records = records
+                entry.pk_projector = projector
+                entry.pk_inode = st.st_ino
+                entry.pk_offset = new_offset
                 entry.pk_stamp = file_stamp
-                return records
+                return projector
             finally:
                 if proj_added:
                     entry.projecting = max(0, entry.projecting - proj_added)
@@ -3447,21 +3587,26 @@ class CompanionRoomReader:
                 "generated_at": now,
             }
         with parsed.lock:
-            pk_records = self._load_pk_records(parsed, ident.directory)
-            battles = build_battles_from_records(
-                pk_records,
+            projector = self._sync_pk_projector(parsed, ident.directory)
+            if projector is None or projector.battle_count() == 0:
+                if battle_id:
+                    raise ControlError("pk_battle_not_found", "找不到指定的 PK 战局", 404)
+                return {
+                    "battle_count": 0,
+                    "battles": [],
+                    "selected_battle": None,
+                    "host_anchor_id": host_anchor_id,
+                    "can_manual_fetch": bool(ident.is_live),
+                    "generated_at": now,
+                }
+            briefs, selected = projector.list_briefs_and_selected(
                 host_anchor_id=host_anchor_id,
+                battle_id=battle_id,
                 segments=segments,
                 origin_volumes=origin_volumes,
             )
-            briefs = [compact_battle_brief(b, index=i + 1) for i, b in enumerate(battles)]
-            selected: dict[str, Any] | None = None
-            if battle_id:
-                selected = next((b for b in battles if b["battle_id"] == battle_id), None)
-                if selected is None:
-                    raise ControlError("pk_battle_not_found", "找不到指定的 PK 战局", 404)
-            elif battles:
-                selected = battles[-1]
+            if battle_id and selected is None:
+                raise ControlError("pk_battle_not_found", "找不到指定的 PK 战局", 404)
             if selected is not None and host_anchor_id and meta.get("visitor_generation"):
                 host_key = str(host_anchor_id)
                 host_grp = (selected.get("contributors_by_anchor") or {}).get(host_key)
@@ -3487,7 +3632,7 @@ class CompanionRoomReader:
                                 },
                             }
             return {
-                "battle_count": len(battles),
+                "battle_count": len(briefs),
                 "battles": briefs,
                 "selected_battle": selected,
                 "host_anchor_id": host_anchor_id,
@@ -3552,12 +3697,12 @@ class CompanionRoomReader:
                 last_msg_ts = parsed.last_msg_ts
                 partial_skipped = parsed.has_partial_line_skipped
                 try:
-                    pk_records = self._load_pk_records(parsed, ident.directory) if ident.directory else []
-                    pk_battles = build_battles_from_records(
-                        pk_records,
-                        host_anchor_id=(meta or {}).get("anchor_uid"),
-                    ) if pk_records else []
-                    pk_summary = summarize_pk_for_room(pk_battles, is_live=ident.is_live)
+                    projector = self._sync_pk_projector(parsed, ident.directory) if ident.directory else None
+                    pk_summary = (
+                        projector.summarize(host_anchor_id=(meta or {}).get("anchor_uid"), is_live=ident.is_live)
+                        if projector is not None
+                        else {"battle_count": 0, "active_battle": None}
+                    )
                 except _Full:
                     pk_summary = {"battle_count": 0, "active_battle": None}
         else:

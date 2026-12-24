@@ -19,7 +19,14 @@ from src.worker.events import (BaseWorkerEvent, SegmentStartedEvent, SegmentFini
 from src.worker.segment_verifier import finalize_segment, media_file_identity
 from src.worker.state_machine import WorkerState, ActionType, PipelineAction
 from src.worker.watchdog import StallWatchdog
-from src.worker.runtime_identity import RuntimeIdentity, OBSERVATION_BUDGET, SAMPLE_INTERVAL, MAX_AGE
+from src.worker.runtime_identity import (
+    ADB_PROBE_TRANSIENT_REASONS,
+    MAX_AGE,
+    OBSERVATION_BUDGET,
+    RuntimeIdentity,
+    SAMPLE_INTERVAL,
+    TRANSIENT_RETRY_INTERVAL,
+)
 from src.worker import diagnostics
 from src.worker.identity_verifier import IdentityStatus
 from src.worker.events import RoomIdentityCheckEvent
@@ -42,7 +49,8 @@ TAIL_STALL_REASONS = frozenset({'video_frozen', 'file_progress_stalled', 'player
 STARTUP_SURFACE_TIMEOUT_SEC = 5.0
 STARTUP_SURFACE_RETRY_PHASES = frozenset({'before_capture', 'before_recording', 'after_recovery_observation'})
 RESUME_FORCE_STOP_FAILURES = 2
-ADB_PROBE_TRANSIENT_REASONS = frozenset({'identity_probe_timeout', 'identity_probe_failed'})
+HEALTHY_VIDEO_FROZEN_TOLERANCE_SEC = 10.0
+HEALTHY_FILE_STALL_TOLERANCE_SEC = 10.0
 
 
 def recording_page(observation):
@@ -369,17 +377,31 @@ class ContinuousSession:
             anomaly_detected_at=time.time() if action=='suspect' else None))
 
     def accept_identity(self, observation, media):
-        result=self.identity.accept(observation)
+        healthy = bool(self.epoch_accepted and not self.epoch_ended and self._stream_is_healthy())
+        result = self.identity.accept(observation, healthy_stream=healthy)
         if result == 'discarded':
             self.emit_identity_observation(observation, result, False)
             return
-        if result=='suspect':self.mark_identity_risk(self.identity.status==IdentityStatus.MISMATCH)
-        if result in ('confirmed','recovered'):
-            self.identity_checkpoint=(self.epoch,media) if media is not None and self.identity_media_highwater is not None else None
-            if result=='recovered' and self.epoch_accepted and not self.epoch_ended and self.epoch in self.identity_risks:
+        if result == 'probe_timeout_exempt':
+            if not self._health_probe_warned:
+                self._health_probe_warned = True
+                log.warning("视频流健康且仍在直播页，ADB 身份探针瞬时超时仅告警不贴待核对不掐录: reason=%s",
+                            observation.reason or self.identity.reason)
+            self.identity_context()
+            if diagnostics.current:
+                diagnostics.current.identity(result, (observation.finished - observation.started) * 1000,
+                                             self.identity.checked_at)
+            self.emit_identity_observation(observation, result)
+            return
+        if result == 'suspect':
+            self.mark_identity_risk(self.identity.status == IdentityStatus.MISMATCH)
+        if result in ('confirmed', 'recovered'):
+            self._health_probe_warned = False
+            self.identity_checkpoint = (self.epoch, media) if media is not None and self.identity_media_highwater is not None else None
+            if result == 'recovered' and self.epoch_accepted and not self.epoch_ended and self.epoch in self.identity_risks:
                 # 分装进度可能落后于现场；把采集启动以来的实际经过时间也计入上界。
-                self.identity_risks[self.epoch][-1].upper=max(
-                    self.identity_media_position(), self.clock()-self.epoch_start_mono)
+                self.identity_risks[self.epoch][-1].upper = max(
+                    self.identity_media_position(), self.clock() - self.epoch_start_mono)
         self.identity_context()
         if diagnostics.current:
             diagnostics.current.identity(result, (observation.finished - observation.started) * 1000,
@@ -433,7 +455,10 @@ class ContinuousSession:
         if not pipe or not getattr(pipe, 'is_recording', lambda: False)():
             return False
         snap = self.watchdog_snapshot()
-        if snap is not None and (snap.video_frozen_sec > 0 or snap.file_stall_sec > 0):
+        if snap is not None and (
+            snap.video_frozen_sec >= HEALTHY_VIDEO_FROZEN_TOLERANCE_SEC
+            or snap.file_stall_sec >= HEALTHY_FILE_STALL_TOLERANCE_SEC
+        ):
             return False
         if self.video_stall_suspected_since is not None:
             return False
@@ -441,6 +466,9 @@ class ContinuousSession:
 
     def poll_identity(self, stopping=False):
         c=self.c
+        stream_healthy_or_stopping = self._stream_is_healthy() or (
+            stopping and self._health_probe_warned and self.identity.transient_issue_only
+        )
         if self.identity_future and self.identity_future.done():
             request=self.identity_request
             try:observation=self.identity_future.result()
@@ -450,37 +478,60 @@ class ContinuousSession:
                 log.info("身份采样 任务=%s 代次=%s 请求=%s 线程排队毫秒=%.1f 结果年龄毫秒=%.1f",
                          c.config.job_id,request[1],request[0],max(0,observation.started-request[3])*1000,
                          max(0,self.clock()-observation.started)*1000)
-            in_exempt = self._health_probe_warned and self._stream_is_healthy() and self.identity.conflict_since is None
+            in_exempt = (
+                (self._health_probe_warned or self.identity.transient_issue_only)
+                and stream_healthy_or_stopping
+                and self.identity.conflict_since is None
+            )
             if (observation and request[0]==self.identity_token and request[1]==self.epoch
                     and (in_exempt or observation.finished <= self.identity.deadline())
                     and self.clock()-observation.started < MAX_AGE and not c.stop_requested):
                 self.accept_identity(observation,request[2])
-                if self.identity.status == IdentityStatus.VERIFIED:
+                if self.identity.status == IdentityStatus.VERIFIED and not self.identity.transient_issue_only:
                     self._health_probe_warned = False
                 elif in_exempt and self.identity.matches == 0:
                     self.identity.next_at = max(self.identity.next_at, self.clock() + 5.0)
             elif observation:
+                transient_exempt_eligible = (
+                    request[0] == self.identity_token
+                    and request[1] == self.epoch
+                    and observation.reason in ADB_PROBE_TRANSIENT_REASONS
+                    and self.identity.conflict_since is None
+                    and stream_healthy_or_stopping
+                )
                 if (request[0]==self.identity_token and request[1]==self.epoch
                         and observation.reason in ADB_PROBE_TRANSIENT_REASONS
                         and self.identity.conflict_since is None):
-                    self.identity.suspect(self.clock(), observation.reason)
-                if in_exempt:
-                    self.identity.next_at = max(self.identity.next_at, self.clock() + 5.0)
+                    if in_exempt or transient_exempt_eligible:
+                        self.identity.transient_issue_only = True
+                        if self.identity.transient_since is None:
+                            self.identity.transient_since = self.clock()
+                        self.identity.reason = observation.reason
+                        if not self._health_probe_warned:
+                            self._health_probe_warned = True
+                            log.warning("视频流健康且仍在直播页，ADB 身份探针超时仅告警不转失证: reason=%s",
+                                        observation.reason)
+                    else:
+                        self.identity.suspect(self.clock(), observation.reason)
+                if in_exempt or transient_exempt_eligible:
+                    self.identity.next_at = max(self.identity.next_at, self.clock() + TRANSIENT_RETRY_INTERVAL)
                 self.emit_identity_observation(observation,'discarded',False,request)
         reason=self.identity.recovery_reason(self.clock())
         last_cause = self.identity.reason
-        if reason:
+        exempt = (
+            reason == 'runtime_identity_unavailable'
+            and stream_healthy_or_stopping
+            and self.identity.conflict_since is None
+            and (self.identity.transient_issue_only or last_cause in ADB_PROBE_TRANSIENT_REASONS)
+        )
+        if reason and not exempt:
             if reason!='runtime_identity_mismatch':
                 self.identity.suspect(self.clock(), last_cause if last_cause in ADB_PROBE_TRANSIENT_REASONS else reason)
             self.mark_identity_risk(reason=='runtime_identity_mismatch')
         self.identity_context()
         if stopping or c.stop_requested:return False
-        exempt = False
         if reason:
-            if (reason == 'runtime_identity_unavailable' and self._stream_is_healthy()
-                    and self.identity.conflict_since is None
-                    and last_cause in ADB_PROBE_TRANSIENT_REASONS):
-                exempt = True
+            if exempt:
                 if not self._health_probe_warned:
                     self._health_probe_warned = True
                     log.warning("视频流健康且仍在直播页，ADB 身份探针异常仅告警不掐录: reason=%s detail=%s",
@@ -1445,11 +1496,11 @@ class ContinuousSession:
         if c._watchdog:
             c._watchdog.stop()
         # 遮挡或登录提示关闭不停止采集；持续保留原始媒体，风险区间通过质量标记说明。
-        identity_remaining = max(0.0, self.identity.deadline() - self.clock())
-        recovery_deadline = time.monotonic() + min(30.0, identity_remaining)
+        now_clock = self.clock()
+        recovery_deadline = min(now_clock + 30.0, self.identity.deadline())
         def interrupted():
             return c.stop_requested or self.clock() >= self.identity.deadline()
-        ok = dismiss_fn(min(recovery_deadline, time.monotonic() + 18.0), interrupted)
+        ok = dismiss_fn(min(recovery_deadline, now_clock + 18.0), interrupted)
         if ok and not c.stop_requested:
             # 上一步已确认遮挡或登录页消失，画面检查不再重复遮挡检查。
             ok = c._navigator.wait_live_picture(recovery_deadline, interrupted, check_overlay=False)

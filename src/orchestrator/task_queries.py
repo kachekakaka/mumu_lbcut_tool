@@ -52,6 +52,7 @@ def _is_volume_permanent_cleanup_warning(vol: dict) -> bool:
 
 def _volume_object(vol: dict) -> dict:
     cleanup_warning = _is_volume_cleanup_warning(vol)
+    actionable_failed = vol["state"] == "failed" and not bool(vol["sources_cleaned"])
     return dict(
         volume_index=int(vol["volume_index"]),
         state=vol["state"],
@@ -70,6 +71,26 @@ def _volume_object(vol: dict) -> dict:
         error=_compose_error(vol["error_code"], vol["error_detail"], "origin_volume_failed"),
         published_at=vol["published_at"],
         cleanup_warning=cleanup_warning,
+        can_retry=actionable_failed,
+        can_cleanup=actionable_failed,
+    )
+
+
+def _failed_segment_object(seg: dict) -> dict:
+    raw_name = FilePath(seg["raw_path"]).name if seg.get("raw_path") else f"r{int(seg['run_seq']):04d}_p{int(seg['part_seq']):04d}.{seg.get('protocol') or 'flv'}"
+    detail = seg.get("error_detail") or ""
+    code = detail.split(":", 1)[0].strip() if detail else "origin_segment_failed"
+    actionable = seg["state"] == "failed"
+    return dict(
+        run_seq=int(seg["run_seq"]),
+        part_seq=int(seg["part_seq"]),
+        protocol=seg["protocol"],
+        file_name=raw_name,
+        size_bytes=int(seg["size_bytes"] or 0),
+        state=seg["state"],
+        error=_compose_error(code, detail, "origin_segment_failed"),
+        can_retry=actionable,
+        can_cleanup=actionable,
     )
 
 
@@ -472,6 +493,21 @@ def _hydrate_tasks(db, keys: list[tuple[str, str]], *, include_detail: bool = Fa
             companion=comp_summary,
         )
         if include_detail:
+            failed_segs = (
+                [
+                    _failed_segment_object(dict(r))
+                    for r in db.execute(
+                        """SELECT run_seq,part_seq,protocol,raw_path,size_bytes,state,error_detail
+                           FROM origin_stream_segments
+                           WHERE target_id=? AND session_key=? AND volume_index IS NULL
+                             AND state IN ('failed','manual_cleaned')
+                           ORDER BY run_seq ASC, part_seq ASC""",
+                        key,
+                    )
+                ]
+                if orig and origin_summary
+                else []
+            )
             item["simulator_jobs"] = sess_jobs
             item["origin_detail"] = (
                 dict(
@@ -481,6 +517,7 @@ def _hydrate_tasks(db, keys: list[tuple[str, str]], *, include_detail: bool = Fa
                     actual_tier=orig["actual_tier"],
                     disk_stopped=bool(orig["disk_stopped"]),
                     volumes=[_volume_object(v) for v in vols],
+                    failed_segments=failed_segs,
                 )
                 if orig and origin_summary
                 else None

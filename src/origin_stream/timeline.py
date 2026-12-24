@@ -102,7 +102,7 @@ class Recent:
         return False
 
 
-def repair_dts(dts, pts, start, end):
+def repair_dts(dts, pts, start, end, *, sync_pts=False):
     """只在同一时钟区间内、右侧连续稳定且有左右锚点时插值。"""
     edits = []
     for i in range(start + 1, end):
@@ -122,17 +122,71 @@ def repair_dts(dts, pts, start, end):
             following = dts[right]
             plan = {}
             for j in range(right - 1, left, -1):
-                plan[j] = following = min(following - 1, pts[j], dts[left] + span * (j - left) // (right - left))
+                interp = dts[left] + span * (j - left) // (right - left)
+                if sync_pts:
+                    plan[j] = following = min(following - 1, interp)
+                else:
+                    plan[j] = following = min(following - 1, pts[j], interp)
             if following <= dts[left] or any(abs(v - dts[j]) > 45000 or j in edits for j, v in plan.items()):
                 continue
             for j, value in plan.items():
-                if dts[j] != value:
+                if dts[j] != value or (sync_pts and pts[j] != value):
                     dts[j] = value
+                    if sync_pts:
+                        pts[j] = value
                     edits.append(j)
             break
         else:
             raise MediaInvalid("局部解码时钟无法可靠修复")
     return edits
+
+
+MAX_VIDEO_PTS_REPAIR_SHIFT = 45000
+MAX_CONSECUTIVE_PTS_REPAIRS = 6
+
+
+def repair_video_pts(dts, pts, start, end):
+    """在安全窗口内修复局部视频重复显示时间冲突；连续大面积坏 PTS 仍拒收。"""
+    repaired = []
+    recent = deque(maxlen=32)
+    consecutive = 0
+    max_epoch_repairs = max(8, (end - start) // 20)
+    for i in range(start, end):
+        p = pts[i]
+        if p not in recent:
+            consecutive = 0
+            recent.append(p)
+            continue
+        check(
+            consecutive < MAX_CONSECUTIVE_PTS_REPAIRS and len(repaired) < max_epoch_repairs,
+            "未批准的显示时间冲突",
+        )
+        used = set(recent)
+        for j in range(i + 1, min(end, i + 32)):
+            used.add(pts[j])
+        min_cand = max(dts[i], p + 1)
+        limit = p + MAX_VIDEO_PTS_REPAIR_SHIFT
+        chosen = None
+        higher = [x for x in used if x > p]
+        if higher:
+            next_higher = min(higher)
+            if next_higher - p >= 2:
+                mid = p + (next_higher - p) // 2
+                if min_cand <= mid <= limit and mid not in used:
+                    chosen = mid
+        if chosen is None:
+            cand = min_cand
+            while cand <= limit:
+                if cand not in used:
+                    chosen = cand
+                    break
+                cand += 1
+        check(chosen is not None and dts[i] <= chosen <= limit, "未批准的显示时间冲突")
+        pts[i] = chosen
+        repaired.append(i)
+        consecutive += 1
+        recent.append(chosen)
+    return repaired
 
 
 @dataclass
@@ -143,6 +197,8 @@ class Track:
     kept: array = field(default_factory=lambda: array("Q"))
     dropped: list = field(default_factory=list)
     resets: list = field(default_factory=list)
+    raw_resets: list = field(default_factory=list)
+    pts_repairs: list = field(default_factory=list)
     count: int = 0
 
 
@@ -159,6 +215,7 @@ def analyze(av, source, has_audio, pulse):
     track_kinds = ("video", "audio") if has_audio else ("video",)
     tracks = {kind: Track() for kind in track_kinds}
     caches = {kind: Recent() for kind in tracks}
+    raw_last_dts: dict[str, int] = {}
     max_pos = -1
     with av.open(str(source)) as container:
         for p in _media(container, pulse):
@@ -172,14 +229,36 @@ def analyze(av, source, has_audio, pulse):
             dts, pts = round(p.dts * scale), round(p.pts * scale)
             index = track.count
             track.count += 1
-            if caches[kind].duplicate((dts, pts), bytes(p)):
+            payload = bytes(p)
+            prev_raw = raw_last_dts.get(kind)
+            raw_last_dts[kind] = dts
+            raw_jump = (prev_raw - dts) if (prev_raw is not None and dts < prev_raw) else 0
+            if raw_jump > 0:
+                # 原始复位锚点必须在同字节去重前留存，防止新纪元遇上相同静音 AAC 包被吞掉。
+                track.raw_resets.append((len(track.dts), p.pos, dts, raw_jump))
+                if (
+                    kind == "audio"
+                    and raw_jump > 45000
+                    and "video" in tracks
+                    and any(
+                        pos is not None and p.pos is not None
+                        and abs(pos - p.pos) < 2 * MIB and abs(stamp - dts) < 90000
+                        for _, pos, stamp, _ in tracks["video"].resets[-4:]
+                    )
+                ):
+                    caches["audio"] = Recent()
+            if caches[kind].duplicate((dts, pts), payload):
                 track.dropped.append(index)
                 continue
             if track.dts and dts < track.dts[-1]:
-                track.resets.append((len(track.dts), p.pos, dts, track.dts[-1] - dts))
-                if track.dts[-1] - dts > 45000:
+                jump = track.dts[-1] - dts
+                track.resets.append((len(track.dts), p.pos, dts, jump))
+                if jump > 45000:
                     caches[kind] = Recent()
-                    caches[kind].duplicate((dts, pts), bytes(p))
+                    caches[kind].duplicate((dts, pts), payload)
+                    if kind == "video" and "audio" in caches:
+                        # 视频已确认进入新时钟纪元，同步清空音频旧纪元去重窗，确保新纪元静音 AAC 不被旧纪元误吞。
+                        caches["audio"] = Recent()
             track.kept.append(index)
             track.dts.append(dts)
             track.pts.append(pts)
@@ -193,7 +272,10 @@ def analyze(av, source, has_audio, pulse):
     starts = {k: [0] for k in tracks}
     for vi, pos, dts, jump in tracks["video"].resets:
         if "audio" in tracks:
-            match = next((i for i, offset, stamp, _ in tracks["audio"].resets
+            audio_candidates = tracks["audio"].resets + [
+                r for r in tracks["audio"].raw_resets if r[0] < len(tracks["audio"].dts)
+            ]
+            match = next((i for i, offset, stamp, _ in audio_candidates
                           if i > starts["audio"][-1] and pos is not None and offset is not None
                           and abs(offset - pos) < 2 * MIB and abs(stamp - dts) < 90000), None)
             if match is None:
@@ -213,8 +295,10 @@ def analyze(av, source, has_audio, pulse):
         delta = end_time - begin
         for kind, track in tracks.items():
             lo, hi = starts[kind][epoch:epoch + 2]
+            edits.extend(track.pts[j] + delta for j in repair_dts(track.dts, track.pts, lo, hi, sync_pts=(kind == "audio")))
             if kind == "video":
-                edits.extend(track.pts[j] + delta for j in repair_dts(track.dts, track.pts, lo, hi))
+                pts_fixed = repair_video_pts(track.dts, track.pts, lo, hi)
+                track.pts_repairs.extend(track.pts[j] + delta for j in pts_fixed)
             recent = deque(maxlen=32)
             for i in range(lo, hi):
                 d, p = track.dts[i] + delta, track.pts[i] + delta
@@ -547,10 +631,12 @@ def finalize(av, tools, paths, work, pulse):
                 shift = tracks["video"].pts[0] * TB - first_packet.pts * first_packet.time_base
             frames = reference_repair.compare_frames(av, path, buf, shift)
             patched_windows.append((max(0.0, offset / 90000), max(2.0, duration / 90000 + 1.0)))
+        pts_repairs = list(tracks["video"].pts_repairs)
         items.append((path, tracks, patch, offset))
         records.append(dict(kept_counts=kept, dropped={k: t.dropped for k, t in tracks.items()},
-                            dts_repairs=edits, reference_frames=frames))
+                            dts_repairs=edits, pts_repairs=pts_repairs, reference_frames=frames))
         repair_seeks.extend((offset + t) / 90000 for t in edits)
+        repair_seeks.extend((offset + t) / 90000 for t in pts_repairs)
         # 尾部两轨可能错开。回退到两轨仍有包的位置，解码窗口覆盖较长一轨的尾端。
         last_common = min(max(t.pts) for t in tracks.values())
         base_seeks.append(max(0.0, (offset + min(duration - 90000, last_common - 9000)) / 90000))

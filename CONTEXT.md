@@ -147,8 +147,8 @@ _Avoid_: 切片代际 ID, 切片序号, 任务批次
 _Avoid_: 房间号匹配, 页面校验
 
 **身份失证**:
-录制中曾确认过目标，随后暂时读不到足以确认当前主播和场次的信息。恢复核实后仍保留当时的观察记录。
-_Avoid_: 已确认录错房, 主播已下播, 账号失效
+录制中曾确认过目标，随后暂时读不到足以确认当前主播和场次的信息。恢复核实后仍保留当时的观察记录；若采集音视频流保持健康且仅因 ADB 瞬时超时未取到页面信息，只记诊断告警与退避重试，不直接掐断录制，也不以此永久标记并把正常录完的合格切片推入 `Review Clip (待核对原片)`。[健康流 ADB 超时豁免决定](docs/adr/0039-origin-lossless-repair-adb-health-exemption-and-hot-room-companion-scalability.md)
+_Avoid_: 已确认录错房, 主播已下播, 账号失效, 健康流下因单次 ADB 超时掐录或误转待核对
 
 **身份冲突**:
 有效的画面身份检查读到了与目标不符的主播 UID 或场次号。单次明确读到其他主播就有冲突，是否稳定录错房还要分别判断。
@@ -239,8 +239,8 @@ _Avoid_: 外部运维面板, 前端直连数据库
 _Avoid_: 录制主链路, 单次任务绑定, 把点赞写入公屏消息流, 重型复盘系统, 跨场人物画像库
 
 **PK Battle Capture (PK 战局伴随采集)**:
-伴随采集的独立按项开关能力（归游客可用项，默认开），支持 2～9+ 位主播个人混战与双阵营团战及平台原文玩法识别（巅峰赛／比拼／投票／团战／PK）：公屏 `messages.jsonl` 仅记每局开打／结束进惩罚／惩罚结束里程碑，完整比分跳变与助力榜独立落盘 `pk_events.jsonl`；平时零 HTTP 轮询，仅中途进房用纯游客通道单次补查 `/webcast/linkmic/list/`、PK 结束在持有有效登录凭据时自动留存本房 `/webcast/linkmic/battle/ranklist_armies/` 终局百人榜（遇临时失败短间隔补试 1 次、顺带吸收 `anchor_users_map`）并支持在播期录制机本机手动按需查榜，无凭据或补试仍败平滑降级留 WS 前 20 名且不告警、不阻断录制或网盘交付。[多人 PK 与外房观众索引决定](docs/adr/0037-multi-anchor-pk-companion-capture-and-external-visitor-index.md)
-_Avoid_: 周期轮询 PK 接口, 9 人局循环连查 9 次登录接口, 把高频比分与百人榜写入公屏消息流, 局域网触发本机登录查榜, 游客直连 WS 替代登录录播, 因终榜失败阻断或告警网盘备份
+伴随采集的独立按项开关能力（归游客可用项，默认开），支持 2～9+ 位主播个人混战与双阵营团战及平台原文玩法识别（巅峰赛／比拼／投票／团战／PK）：公屏 `messages.jsonl` 仅记每局开打／结束进惩罚／惩罚结束里程碑，经去重、防倒退与 1～2 秒节流后的比分轨迹（里程碑／大额跳变／贡献者变动不节流）与助力榜独立落盘 `pk_events.jsonl`；平时零 HTTP 轮询，仅中途进房用纯游客通道单次补查 `/webcast/linkmic/list/`、PK 结束在持有有效登录凭据时自动留存本房 `/webcast/linkmic/battle/ranklist_armies/` 终局百人榜（遇临时失败短间隔补试 1 次、顺带吸收 `anchor_users_map`）并支持在播期录制机本机手动按需查榜，无凭据或补试仍败平滑降级留 WS 前 20 名且不告警、不阻断录制或网盘交付。[多人 PK 与外房观众索引决定](docs/adr/0037-multi-anchor-pk-companion-capture-and-external-visitor-index.md) / [大热房伴随瘦身决定](docs/adr/0039-origin-lossless-repair-adb-health-exemption-and-hot-room-companion-scalability.md)
+_Avoid_: 周期轮询 PK 接口, 9 人局循环连查 9 次登录接口, 把高频比分与百人榜写入公屏消息流, 局域网触发本机登录查榜, 游客直连 WS 替代登录录播, 因终榜失败阻断或告警网盘备份, 无节流写入未排序重复或倒退比分帧
 
 **Guest Fallback Capture (纯游客降级采集 / `collecting_guest`)**:
 本场伴随配置启用了需登录项（礼物／千钻里程碑或千钻排行），但本机缺少有效网页采集凭据或凭据失效时自动切入的保底采集状态：暂停需登录项并改用纯游客通道续采其余互动、点赞游客、34 榜与 30 在线榜，保留凭据告警与 `credential_degraded` 缺口，凭据恢复后自动回升；与主动关闭全部需登录项后正常处于 `collecting`（「纯游客模式」、零凭据告警）相区分。[伴随按项开关与游客登录分流决定](docs/adr/0033-companion-selective-collection-and-guest-auth-routing.md)
@@ -289,5 +289,5 @@ _Avoid_: 等同真神秘人或占位隐身, 整行丢弃或一刀切屏蔽真实
 _Avoid_: 模拟器录制管线, 伴随采集, 单次录制任务, 强绑实例录播, 借用登录凭据拉流
 
 **Origin Stream Volume (原始流分卷成片)**:
-由原始流旁路录制经无损修复、严格按时间顺序仅合并相邻且编码参数兼容的原始段（单卷约 3 GiB 上限，绝不跨段打乱时序）并校验通过后发布到场次 `原始流/` 的标准 MP4，与场次根目录下的模拟器 `Segment (切片视频)` 彼此独立，可按主播设置或人工选择参与 B 站多 P／单卷投稿及百度网盘备份。[无模拟器与原始流投稿决定](docs/adr/0034-bypass-only-mode-and-origin-stream-bilibili-submission.md)
-_Avoid_: 模拟器切片视频, 临时 FLV 碎片, 跨段跳合拼接包, 整场单文件合并包
+由原始流旁路录制经无损修复、严格按时间顺序仅合并相邻且编码参数兼容的原始段（单卷约 3 GiB 上限，绝不跨段打乱时序）并校验通过后发布到场次 `原始流/` 的标准 MP4，与场次根目录下的模拟器 `Segment (切片视频)` 彼此独立，可按主播设置或人工选择参与 B 站多 P／单卷投稿及百度网盘备份；收尾或探测失败的原始 `.flv` 源段永不自动删除，可在任务详情页手动触发「重试合卷」（成功发布不自动改写已冻结或已发投稿／网盘单）或在本机确认后执行「清理源段」（记为人工已清理且不阻断百度备份）。[无模拟器与原始流投稿决定](docs/adr/0034-bypass-only-mode-and-origin-stream-bilibili-submission.md) / [原始流无损修复与人工处置决定](docs/adr/0039-origin-lossless-repair-adb-health-exemption-and-hot-room-companion-scalability.md)
+_Avoid_: 模拟器切片视频, 临时 FLV 碎片, 跨段跳合拼接包, 整场单文件合并包, 后台自动删除失败源段

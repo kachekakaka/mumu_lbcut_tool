@@ -72,7 +72,9 @@ def selection(db, row, session, key):
         waiting("等待原始流完成收尾", min((t for t in pending if t), default=None))
     require(stream["state"] == "finished", "原始流尚无可信终态")
     warnings, causes, assigned = [], set(), {}
-    missed, previous = 0, 0
+    missed = 0
+    cur_vol: int | None = None
+    closed_vols: set[int] = set()
     for p in parts:
         label = f"原始流源段 {p['run_seq']}/{p['part_seq']}"
         require(0 < p["epoch"] <= stream["epoch"] and p["protocol"] in ("flv", "hls")
@@ -93,28 +95,34 @@ def selection(db, row, session, key):
         require(p["has_media"] and saved and saved[:2] == json.loads(p["file_owner"] or "null")
                 and saved[2] == p["size_bytes"] > 0, "原始流源段无法确认身份")
         if n is not None:
-            require(previous <= n <= len(volumes) and n > 0 and not p["error_detail"], "原始流跨坏段或卷号异常")
-            previous = n
+            if cur_vol is not None and cur_vol != n:
+                closed_vols.add(cur_vol)
+            require(0 < n <= len(volumes) and n not in closed_vols and not p["error_detail"], "原始流跨坏段或卷号异常")
+            cur_vol = n
             assigned.setdefault(n, []).append(p)
             continue
         detail = p["error_detail"] or ""
         code = _detail_head(detail)
         probe_cause = _probe_exhausted_cause(detail)
-        require(p["state"] == "failed" and (code in ("media_invalid", "timeout_killed", "missing_entry_on_crash",
-                "truncated_on_crash") or (probe_cause in ("io_error", "timeout_killed")
+        require(p["state"] in ("failed", "manual_cleaned") and (code in ("media_invalid", "timeout_killed",
+                "missing_entry_on_crash", "truncated_on_crash") or (probe_cause in ("io_error", "timeout_killed")
                 and p["probe_attempts"] == len(IO_DELAYS))),
                 "原始流未分卷段失败原因或重试凭据异常")
         causes.add("crash_truncated_segment" if code == "truncated_on_crash" else code)
-        warnings.append(f"{label} 未备份，{LOCAL[code]}（{detail}）")
-        previous = max(assigned, default=0) + 1
+        cleaned_note = "，失败源段已人工清理" if p["state"] == "manual_cleaned" else ""
+        warnings.append(f"{label} 未备份，{LOCAL[code]}{cleaned_note}（{detail}）")
+        if cur_vol is not None:
+            closed_vols.add(cur_vol)
+            cur_vol = None
     for n, v in enumerate(volumes, 1):
         group = assigned.get(n, [])
         name = f"{n:03d}.mp4"
+        expected_part_state = "manual_cleaned" if (v["state"] == "failed" and v["sources_cleaned"]) else v["state"]
         require(stream["directory"] and v["volume_index"] == n and v["file_name"] == name
                 and v["file_path"] == str(Path(stream["directory"]) / "原始流" / name)
                 and all(v[k] == stream[k] for k in ("room_id", "anchor_uid", "recording_root"))
                 and 0 < len(group) == v["source_count"] <= 64 and v["retry_at"] is None
-                and all(p["state"] == v["state"] and p["epoch"] <= v["epoch"] <= stream["epoch"] for p in group)
+                and all(p["state"] == expected_part_state and p["epoch"] <= v["epoch"] <= stream["epoch"] for p in group)
                 and json.loads(v["source_manifest"]) == [{k: p[k] for k in FIELDS} for p in group],
                 "原始流分卷归属、编号或源段覆盖不符")
         if v["state"] == "published":
@@ -122,11 +130,12 @@ def selection(db, row, session, key):
             continue
         code = v["error_code"]
         require(v["state"] == "failed" and not v["file_identity"] and not v["published_at"]
-                and not v["sources_cleaned"] and (code in ("media_invalid", "timeout_killed")
+                and v["sources_cleaned"] in (0, 1) and (code in ("media_invalid", "timeout_killed")
                 or (code == "io_retry_exhausted" and v["io_attempts"] == len(IO_DELAYS)
                     and _detail_head(v["error_detail"]) == "io_error")), "原始流失败卷涉及身份、载荷或未确认异常")
         causes.add(code)
-        warnings.append(f"原始流缺 {n:03d}，{LOCAL[code]}（{code}）")
+        cleaned_suffix = "，失败源段已人工清理" if v["sources_cleaned"] else ""
+        warnings.append(f"原始流缺 {n:03d}，{LOCAL[code]}（{code}{cleaned_suffix}）")
     require(missed == stream["hls_missing_segments"], "HLS 漏片计数不符")
     if missed:
         warnings.append(f"HLS 漏 {missed} 片")

@@ -69,13 +69,16 @@ def connect(path, *, readonly=False, check_same_thread=True):
 
 def _configure(db, readonly):
     db.row_factory = sqlite3.Row
-    db.execute("PRAGMA cache_size=-1024" if readonly else "PRAGMA cache_size=-2048")
+    db.execute("PRAGMA cache_size=-2048" if readonly else "PRAGMA cache_size=-8192")
     db.execute("PRAGMA busy_timeout=1000" if readonly else "PRAGMA busy_timeout=5000")
     if not readonly:
         db.execute("PRAGMA page_size=4096")
         db.execute("PRAGMA max_page_count=65536")
         db.execute("PRAGMA journal_mode=WAL")
-        db.execute("PRAGMA synchronous=NORMAL")
+        # T144：直播期临时游客工作库定位为可重建缓冲（权威原档 visitors.jsonl 封口仍严格 fsync），
+        # 放宽同步与 WAL 自动检查点以消除机械盘高频慢提交毛刺。
+        db.execute("PRAGMA synchronous=OFF")
+        db.execute("PRAGMA wal_autocheckpoint=4000")
         db.executescript("""
         CREATE TABLE IF NOT EXISTS visitor(
          id INTEGER PRIMARY KEY, uid TEXT, sec_uid TEXT, webcast_uid TEXT,

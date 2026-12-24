@@ -3,6 +3,7 @@ from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
+import threading
 import time
 from uuid import uuid4
 
@@ -42,6 +43,7 @@ CREATE INDEX IF NOT EXISTS origin_due ON origin_stream_volumes(state,retry_at);
 CREATE INDEX IF NOT EXISTS origin_volumes_session_state ON origin_stream_volumes(target_id,session_key,state);
 """
 VOL = KEY + " AND volume_index=?"
+_MANUAL_RECOVERY_LOCK = threading.Lock()
 
 
 def _volume(store, pk):
@@ -358,3 +360,289 @@ def process_volume(store, pk, check_cancel, *, run=run_process):
                 # 清理临时目录遇 Windows 文件占用时保留真实失败码，以独立分号段记待清理告警。
                 cleanup_tag = f"{WORK_CLEANUP_PENDING_PREFIX}{format_exception_detail(cleanup_exc)}"
         _mark(store, pk, code, detail, cleanup_tag=cleanup_tag)
+
+
+def _ensure_baidu_not_busy(db, key, busy_delivery_ids=None):
+    from src.orchestrator.storage import ControlError
+    rows = db.execute(
+        "SELECT id, phase FROM baidu_deliveries WHERE target_id=? AND session_key=?",
+        key,
+    ).fetchall()
+    busy_ids = set(busy_delivery_ids or ())
+    for item in rows:
+        if item["phase"] in ("prepared", "sending") or item["id"] in busy_ids:
+            raise ControlError("baidu_delivery_busy", "本场百度网盘正在准备或发单中，请稍后再操作", 409)
+
+
+def _recompute_session_permanent_error(db, key):
+    """手动重试清理失败记录后，按剩余未恢复项重算场次永久异常，避免旧失败码残留。"""
+    session = db.execute(f"SELECT * FROM origin_stream_sessions WHERE {KEY}", key).fetchone()
+    if not session:
+        return
+    if session["permanent_error_code"] == "stopped_by_user":
+        return
+    failed_vol = db.execute(
+        f"SELECT error_code, error_detail FROM origin_stream_volumes WHERE {KEY} AND state='failed' ORDER BY volume_index LIMIT 1",
+        key,
+    ).fetchone()
+    if failed_vol:
+        code = failed_vol["error_code"] or "media_invalid"
+        db.execute(
+            f"UPDATE origin_stream_sessions SET permanent_error_code=?,permanent_error_detail=?,updated_at=? WHERE {KEY}",
+            (code, failed_vol["error_detail"] or code, time.time(), *key),
+        )
+        return
+    failed_seg = db.execute(
+        f"""SELECT error_detail FROM origin_stream_segments WHERE {KEY} AND volume_index IS NULL
+            AND state IN ('failed','manual_cleaned') ORDER BY run_seq,part_seq LIMIT 1""",
+        key,
+    ).fetchone()
+    if failed_seg:
+        detail = failed_seg["error_detail"] or "media_invalid"
+        code = detail.split(":", 1)[0].strip() or "media_invalid"
+        if code == "truncated_on_crash":
+            code = "crash_truncated_segment"
+        db.execute(
+            f"UPDATE origin_stream_sessions SET permanent_error_code=?,permanent_error_detail=?,updated_at=? WHERE {KEY}",
+            (code, detail, time.time(), *key),
+        )
+        return
+    if session["hls_missing_segments"]:
+        code = "hls_segments_missed"
+    elif session["disk_stopped"]:
+        code = "disk_space_stopped"
+    elif db.execute(
+        f"SELECT 1 FROM origin_stream_segments WHERE {KEY} AND forced_cut_no_entry=1 LIMIT 1",
+        key,
+    ).fetchone():
+        code = "forced_cut_no_entry"
+    else:
+        code = None
+    db.execute(
+        f"UPDATE origin_stream_sessions SET permanent_error_code=?,permanent_error_detail=?,updated_at=? WHERE {KEY}",
+        (code, code, time.time(), *key),
+    )
+
+
+def _prune_empty_stage_dir(path: Path, recording_root: str) -> None:
+    try:
+        stage_dir = path.parent
+        origin_base = Path(recording_root) / "_录制中" / "origin"
+        if stage_dir.parent == origin_base:
+            stage_dir.rmdir()
+    except OSError:
+        pass
+
+
+def retry_failed_volume(store, key, volume_index: int, *, busy_delivery_ids=None) -> dict:
+    """手动重试失败原始流分卷：核实源片完好后复位进既有单写者收尾管线，不动已发投稿/网盘单。"""
+    from src.orchestrator.storage import ControlError
+    from src.orchestrator import session_ledger
+
+    with _MANUAL_RECOVERY_LOCK:
+        pk = (*key, int(volume_index))
+        row = _volume(store, pk)
+        if not row:
+            raise ControlError("origin_volume_not_found", "原始流分卷记录不存在", 404)
+        if row["state"] != "failed":
+            raise ControlError("origin_volume_not_failed", "仅失败状态的原始流分卷支持重试合卷", 409)
+        if row["sources_cleaned"]:
+            raise ControlError("origin_sources_cleaned", "该失败分卷的原始源段已被人工清理，无法重试合卷", 409)
+        try:
+            if _target_info(row):
+                raise ControlError("origin_target_occupied", "目标正式成片位置已存在文件，请先核对", 409)
+            list(_sources(store, pk, row))
+        except FileNotFoundError as exc:
+            raise ControlError("origin_source_missing", "失败分卷对应的原始源段文件缺失，无法重试合卷", 409) from exc
+        except (BridgeError, ValueError, OSError) as exc:
+            raise ControlError("origin_source_invalid", f"原始源段核验失败：{exc}", 409) from exc
+
+        if row["work_owner"]:
+            try:
+                _cleanup_work(row)
+            except (BridgeError, OSError) as exc:
+                raise ControlError("origin_work_cleanup_failed", f"清理残留合卷工作目录失败：{exc}", 409) from exc
+
+        now = time.time()
+        with store.transaction() as db:
+            _ensure_baidu_not_busy(db, key, busy_delivery_ids)
+            cur = db.execute(f"SELECT state, sources_cleaned FROM origin_stream_volumes WHERE {VOL}", pk).fetchone()
+            if not cur or cur["state"] != "failed" or cur["sources_cleaned"]:
+                raise ControlError("origin_volume_changed", "原始流分卷状态已变化，请刷新后重试", 409)
+            db.execute(
+                f"""UPDATE origin_stream_volumes SET state='deferred_space',retry_at=?,io_attempts=0,
+                    error_code=NULL,error_detail=NULL,work_owner=NULL,candidate_identity=NULL,work_dir_used_bytes=0
+                    WHERE {VOL} AND state='failed'""",
+                (now, *pk),
+            )
+            db.execute(
+                f"UPDATE origin_stream_segments SET state='ready',error_detail=NULL WHERE {VOL} AND state='failed'",
+                pk,
+            )
+            db.execute(
+                f"UPDATE origin_stream_sessions SET state='finalizing',updated_at=? WHERE {KEY} AND state='finished'",
+                (now, *key),
+            )
+            _recompute_session_permanent_error(db, key)
+            session_ledger.invalidate_check(db, key)
+        store.notify_wake()
+        return {"retried": True, "volume_index": int(volume_index)}
+
+
+def cleanup_failed_volume_sources(store, key, volume_index: int, *, busy_delivery_ids=None) -> dict:
+    """录制机本机手动清理失败分卷滞留源段：在写事务内原子核验后物理删盘并标 manual_cleaned，与百度核验安全联动。"""
+    from src.orchestrator.storage import ControlError
+    from src.orchestrator import session_ledger
+
+    with _MANUAL_RECOVERY_LOCK:
+        pk = (*key, int(volume_index))
+        row = _volume(store, pk)
+        if not row:
+            raise ControlError("origin_volume_not_found", "原始流分卷记录不存在", 404)
+        if row["state"] != "failed":
+            raise ControlError("origin_volume_not_failed", "仅失败状态的原始流分卷允许手动清理源段", 409)
+        if row["sources_cleaned"]:
+            return {"cleaned": True, "already_cleaned": True, "removed_files": 0, "volume_index": int(volume_index)}
+
+        with store.read_snapshot() as db:
+            _ensure_baidu_not_busy(db, key, busy_delivery_ids)
+
+        if row["work_owner"]:
+            try:
+                _cleanup_work(row)
+            except (BridgeError, OSError) as exc:
+                raise ControlError("origin_work_cleanup_failed", f"清理残留合卷工作目录失败：{exc}", 409) from exc
+
+        cleaned_detail = _strip_cleanup_pending(row["error_detail"])
+        removed = 0
+        with store.transaction() as db:
+            _ensure_baidu_not_busy(db, key, busy_delivery_ids)
+            cur = db.execute(f"SELECT * FROM origin_stream_volumes WHERE {VOL}", pk).fetchone()
+            if not cur:
+                raise ControlError("origin_volume_not_found", "原始流分卷记录不存在", 404)
+            if cur["state"] != "failed":
+                raise ControlError("origin_volume_changed", "原始流分卷状态已变化，请刷新后重试", 409)
+            if cur["sources_cleaned"]:
+                return {"cleaned": True, "already_cleaned": True, "removed_files": 0, "volume_index": int(volume_index)}
+            session = db.execute(f"SELECT * FROM origin_stream_sessions WHERE {KEY}", key).fetchone()
+            targets: list[Path] = []
+            for part in json.loads(cur["source_manifest"]):
+                try:
+                    targets.append(verified_raw(session, part))
+                except FileNotFoundError:
+                    continue
+                except (BridgeError, ValueError, OSError) as exc:
+                    raise ControlError("origin_source_conflict", f"失败源段身份核验异常，已中止清理：{exc}", 409) from exc
+            for path in targets:
+                try:
+                    path.unlink()
+                    removed += 1
+                    _prune_empty_stage_dir(path, cur["recording_root"])
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    raise ControlError("origin_cleanup_io_failed", f"删除失败源段文件受阻：{exc}", 409) from exc
+            updated = db.execute(
+                f"""UPDATE origin_stream_volumes SET sources_cleaned=1,work_owner=NULL,work_dir_used_bytes=0,
+                    error_detail=? WHERE {VOL} AND state='failed' AND sources_cleaned=0""",
+                (cleaned_detail, *pk),
+            ).rowcount
+            if updated != 1:
+                raise ControlError("origin_volume_changed", "原始流分卷状态已变化，请刷新后重试", 409)
+            db.execute(
+                f"UPDATE origin_stream_segments SET state='manual_cleaned' WHERE {VOL} AND state='failed'",
+                pk,
+            )
+            session_ledger.invalidate_check(db, key)
+        return {"cleaned": True, "already_cleaned": False, "removed_files": removed, "volume_index": int(volume_index)}
+
+
+def retry_failed_segment(store, key, run_seq: int, part_seq: int, *, busy_delivery_ids=None) -> dict:
+    """手动重试未分卷探测失败的原始流源段。"""
+    from src.orchestrator.storage import ControlError
+    from src.orchestrator import session_ledger
+
+    with _MANUAL_RECOVERY_LOCK:
+        part_pk = (*key, int(run_seq), int(part_seq))
+        session = store.row(f"SELECT * FROM origin_stream_sessions WHERE {KEY}", key)
+        seg = store.row(f"SELECT * FROM origin_stream_segments WHERE {PART}", part_pk)
+        if not session or not seg:
+            raise ControlError("origin_segment_not_found", "原始流源段记录不存在", 404)
+        if seg["volume_index"] is not None:
+            raise ControlError("origin_segment_has_volume", "该源段已归属分卷，请对对应分卷执行重试合卷", 409)
+        if seg["state"] != "failed":
+            raise ControlError("origin_segment_not_failed", "仅探测失败的原始流源段支持手动重试", 409)
+        try:
+            verified_raw(session, seg)
+        except FileNotFoundError as exc:
+            raise ControlError("origin_source_missing", "原始源段文件缺失，无法重试", 409) from exc
+        except (BridgeError, ValueError, OSError) as exc:
+            raise ControlError("origin_source_invalid", f"原始源段核验失败：{exc}", 409) from exc
+
+        now = time.time()
+        with store.transaction() as db:
+            _ensure_baidu_not_busy(db, key, busy_delivery_ids)
+            cur = db.execute(f"SELECT state, volume_index FROM origin_stream_segments WHERE {PART}", part_pk).fetchone()
+            if not cur or cur["state"] != "failed" or cur["volume_index"] is not None:
+                raise ControlError("origin_segment_changed", "源段状态已变化，请刷新后重试", 409)
+            db.execute(
+                f"""UPDATE origin_stream_segments SET state='ready',signature=NULL,probe_attempts=0,
+                    probe_retry_at=NULL,error_detail=NULL WHERE {PART} AND state='failed' AND volume_index IS NULL""",
+                part_pk,
+            )
+            db.execute(
+                f"UPDATE origin_stream_sessions SET state='finalizing',updated_at=? WHERE {KEY} AND state='finished'",
+                (now, *key),
+            )
+            _recompute_session_permanent_error(db, key)
+            session_ledger.invalidate_check(db, key)
+        store.notify_wake()
+        return {"retried": True, "run_seq": int(run_seq), "part_seq": int(part_seq)}
+
+
+def cleanup_failed_segment(store, key, run_seq: int, part_seq: int, *, busy_delivery_ids=None) -> dict:
+    """录制机本机手动清理未分卷探测失败的原始流源段：在写事务内原子核验并删盘，防止并发误删重试中源段。"""
+    from src.orchestrator.storage import ControlError
+    from src.orchestrator import session_ledger
+
+    with _MANUAL_RECOVERY_LOCK:
+        part_pk = (*key, int(run_seq), int(part_seq))
+        removed = 0
+        with store.transaction() as db:
+            _ensure_baidu_not_busy(db, key, busy_delivery_ids)
+            session = db.execute(f"SELECT * FROM origin_stream_sessions WHERE {KEY}", key).fetchone()
+            seg = db.execute(f"SELECT * FROM origin_stream_segments WHERE {PART}", part_pk).fetchone()
+            if not session or not seg:
+                raise ControlError("origin_segment_not_found", "原始流源段记录不存在", 404)
+            if seg["volume_index"] is not None:
+                raise ControlError("origin_segment_has_volume", "该源段已归属分卷，请对对应分卷执行清理源段", 409)
+            if seg["state"] == "manual_cleaned":
+                return {"cleaned": True, "already_cleaned": True, "removed_files": 0, "run_seq": int(run_seq), "part_seq": int(part_seq)}
+            if seg["state"] != "failed":
+                raise ControlError("origin_segment_not_failed", "仅失败状态的未分卷源段允许手动清理", 409)
+            target_path: Path | None = None
+            try:
+                target_path = verified_raw(session, seg)
+            except FileNotFoundError:
+                target_path = None
+            except (BridgeError, ValueError, OSError) as exc:
+                raise ControlError("origin_source_conflict", f"源段身份核验异常，已中止清理：{exc}", 409) from exc
+            if target_path is not None:
+                try:
+                    target_path.unlink()
+                    removed = 1
+                    _prune_empty_stage_dir(target_path, session["recording_root"])
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    raise ControlError("origin_cleanup_io_failed", f"删除失败源段文件受阻：{exc}", 409) from exc
+            updated = db.execute(
+                f"""UPDATE origin_stream_segments SET state='manual_cleaned',probe_retry_at=NULL
+                    WHERE {PART} AND state='failed' AND volume_index IS NULL""",
+                part_pk,
+            ).rowcount
+            if updated != 1:
+                raise ControlError("origin_segment_changed", "源段状态已变化，请刷新后重试", 409)
+            session_ledger.invalidate_check(db, key)
+        return {"cleaned": True, "already_cleaned": False, "removed_files": removed, "run_seq": int(run_seq), "part_seq": int(part_seq)}
+

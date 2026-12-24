@@ -10,6 +10,8 @@ OBSERVATION_BUDGET = 5.0
 SAMPLE_INTERVAL = 1.0
 CONFLICT_GRACE = 5.0
 MAX_AGE = 75.0
+ADB_PROBE_TRANSIENT_REASONS = frozenset({'identity_probe_timeout', 'identity_probe_failed'})
+TRANSIENT_RETRY_INTERVAL = 5.0
 
 
 @dataclass(frozen=True)
@@ -41,12 +43,16 @@ class RuntimeIdentity:
         self.pending_reason = ''
         self.sample_status = IdentityStatus.UNCONFIRMED
         self.last_sample_end = None
+        self.transient_issue_only = False
+        self.transient_since = None
 
     def adopt(self, landing):
         self.status = landing.status
         self.matches = self.conflicts = 0
         self.round_started = None
         self.next_at = 0.0
+        self.transient_issue_only = False
+        self.transient_since = None
         if landing.success and landing.status == IdentityStatus.VERIFIED:
             self.confirmed_mono, self.confirmed_at = landing.confirmed_mono, landing.confirmed_at
             self.source = landing.evidence.source if landing.evidence else 'unavailable'
@@ -58,6 +64,8 @@ class RuntimeIdentity:
         return None if self.confirmed_mono is None else max(0.0, now-self.confirmed_mono)
 
     def stale(self, now):
+        if self.transient_issue_only and self.status == IdentityStatus.VERIFIED and self.conflict_since is None:
+            return False
         age = self.age(now)
         return age is None or age >= MAX_AGE
 
@@ -69,8 +77,17 @@ class RuntimeIdentity:
         return self.confirmed_mono+MAX_AGE if self.confirmed_mono is not None else inf
 
     def suspect(self, now, reason):
+        prior_transient = self.transient_since if self.transient_issue_only else None
+        self.transient_issue_only = False
+        self.transient_since = None
         if self.issue_since is None:
-            self.issue_since = now
+            if prior_transient is not None:
+                if self.confirmed_mono is not None and now >= self.confirmed_mono + MAX_AGE:
+                    self.issue_since = self.confirmed_mono
+                else:
+                    self.issue_since = min(prior_transient, now)
+            else:
+                self.issue_since = now
         self.status = IdentityStatus.UNCONFIRMED
         self.reason = 'identity_conflict_unresolved' if self.conflict_since is not None else reason
 
@@ -88,8 +105,8 @@ class RuntimeIdentity:
         self.round_started = None
         self.next_at = 0.0
 
-    def accept(self, observation):
-        """返回 confirmed / recovered / suspect；恢复只清当前身份，不清媒体风险。"""
+    def accept(self, observation, *, healthy_stream=False):
+        """返回 confirmed / recovered / probe_timeout_exempt / suspect / sample / discarded。"""
         o = observation
         if self.last_sample_end is not None and o.started < self.last_sample_end:
             return 'discarded'
@@ -106,15 +123,20 @@ class RuntimeIdentity:
             self.matches += 1
             self.conflicts = 0
             self.conflict_key = None
-            # 稳态已确认且无失证／冲突时，单次复合探针命中即可刷新确认；首次入房、失证恢复或冲突后仍需连续 2 次确认防抖。
-            required = 1 if (self.status == IdentityStatus.VERIFIED
-                             and self.issue_since is None and self.conflict_since is None) else 2
+            # 稳态已确认且无失证／冲突，或仅处于健康流纯 ADB 超时告警态时，单次清晰命中即可刷新确认。
+            required = 1 if (
+                self.status == IdentityStatus.VERIFIED
+                and self.issue_since is None
+                and self.conflict_since is None
+            ) else 2
             if self.matches >= required:
-                had_issue = self.issue_since is not None
+                had_issue = self.issue_since is not None or self.transient_issue_only
                 self.status = IdentityStatus.VERIFIED
                 self.confirmed_mono, self.confirmed_at = o.started, o.wall_started
                 self.source, self.evidence_at = o.evidence.source, o.evidence.observed_at
                 self.issue_since = self.conflict_since = None
+                self.transient_issue_only = False
+                self.transient_since = None
                 self.reason = self.pending_reason = ''
                 self.next_at = max(o.finished, self.round_started+CHECK_INTERVAL)
                 self.round_started = None
@@ -123,6 +145,8 @@ class RuntimeIdentity:
             return 'sample'
         self.matches = 0
         if candidate == IdentityStatus.MISMATCH:
+            self.transient_issue_only = False
+            self.transient_since = None
             if self.conflict_since is None:
                 self.conflict_since = o.finished
             key = (o.evidence.room_id, o.evidence.anchor_uid)
@@ -137,6 +161,21 @@ class RuntimeIdentity:
                 self.reason = self.pending_reason = 'runtime_identity_mismatch'
         else:
             self.conflicts, self.conflict_key = 0, None
+            # 健康视频流下遇纯 ADB 瞬时超时（且本代已确认、无冲突）：保 verified 状态不永久打待核对，退避复查。
+            if (
+                healthy_stream
+                and o.reason in ADB_PROBE_TRANSIENT_REASONS
+                and self.status == IdentityStatus.VERIFIED
+                and self.confirmed_mono is not None
+                and self.conflict_since is None
+                and self.issue_since is None
+            ):
+                self.transient_issue_only = True
+                if self.transient_since is None:
+                    self.transient_since = o.finished
+                self.reason = o.reason
+                self.next_at = o.finished + TRANSIENT_RETRY_INTERVAL
+                return 'probe_timeout_exempt'
             self.suspect(o.finished, o.reason or 'room_evidence_unavailable')
             if self.allow_unconfirmed and self.conflict_since is None and o.finished-self.issue_since >= MAX_AGE:
                 self.next_at = o.finished+CHECK_INTERVAL

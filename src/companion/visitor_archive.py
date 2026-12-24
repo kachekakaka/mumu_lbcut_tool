@@ -29,8 +29,8 @@ from .visitors import MILESTONES, VISITORS, account, as_profile, book_path, conn
 WRITE_BATCH = threading.Lock()
 logger = logging.getLogger(__name__)
 LOCK_DELAYS = (5, 15, 60)
-BATCH_BYTES = 512 * 1024
-BATCH_ROWS = 512
+BATCH_BYTES = 2 * 1024 * 1024
+BATCH_ROWS = 2048
 SOURCES = (
     "messages.jsonl",
     "rank_thousand_history.jsonl",
@@ -232,8 +232,40 @@ def _advance(db, root, state, anchor, room, final, current):
     state["side"] = side
     state.setdefault("visitor_count", 0)
     additions = bytearray()
-    seen_batch = set()
+    pending_obs: list[tuple[dict, float]] = []
+    last_obs_by_key: dict[tuple, tuple[int, tuple]] = {}
     rank_prev_compact: dict[str, list[dict]] = {}
+
+    _OBS_SIG_KEYS = (
+        "uid", "sec_uid", "webcast_uid", "nickname", "display_name",
+        "hidden", "mystery_man", "id_placeholder", "rank_hidden",
+        "is_anonymous", "placeholder_privacy", "fans_club_level", "pay_grade_level",
+    )
+
+    def _queue_obs(user_obj: dict, obs_at: float) -> None:
+        sig = tuple(
+            v if isinstance(v, (str, int, float, bool, type(None))) else repr(v)
+            for v in (user_obj.get(k) for k in _OBS_SIG_KEYS)
+        )
+        pkey = (sig[0], sig[1], sig[2])
+        if pkey == (None, None, None):
+            pkey = sig
+        prev = last_obs_by_key.get(pkey)
+        if prev is not None and prev[1] == sig and obs_at >= pending_obs[prev[0]][1]:
+            pending_obs[prev[0]] = (user_obj, obs_at)
+            return
+        idx = len(pending_obs)
+        pending_obs.append((user_obj, obs_at))
+        last_obs_by_key[pkey] = (idx, sig)
+
+    def _flush_obs() -> None:
+        if not pending_obs:
+            return
+        for obs_user, obs_at in pending_obs:
+            state["visitor_count"] += observe(db, obs_user, obs_at, anchor)
+        pending_obs.clear()
+        last_obs_by_key.clear()
+
     for name in (*SOURCES, *LATEST):
         actual = current[name]
         old = files.get(name, [0, 0, 0])
@@ -286,11 +318,7 @@ def _advance(db, root, state, anchor, room, final, current):
                         if record["event_type"] == "thousand_milestone":
                             additions.extend(_milestone(record, user))
                             state["milestone_count"] = state.get("milestone_count", 0) + 1
-                        # 同一帧时间相同的重复观察只查一次。达标原行仍全部保留。
-                        observation = (record["received_at"], *user.items())
-                        if observation not in seen_batch:
-                            seen_batch.add(observation)
-                            state["visitor_count"] += observe(db, user, record["received_at"], anchor)
+                        _queue_obs(user, record["received_at"])
                 elif name == "like_visitors.jsonl":
                     try:
                         record = json.loads(line)
@@ -302,11 +330,19 @@ def _advance(db, root, state, anchor, room, final, current):
                         state["invalid_rows"] = state.get("invalid_rows", 0) + 1
                         continue
                     state["valid_rows"] = state.get("valid_rows", 0) + 1
-                    observation = (at, *user.items())
-                    if observation not in seen_batch:
-                        seen_batch.add(observation)
-                        state["visitor_count"] += observe(db, user, at, anchor)
+                    _queue_obs(user, at)
                 elif name == PK_EVENTS_FILE:
+                    # T144：高频纯 scores 行不含任何贡献者名单，轻量字节预检直接跳过避免无谓 json.loads()。
+                    if (
+                        line.startswith(b"{")
+                        and line.endswith(b"}\n")
+                        and b'"pk":' in line
+                        and b'"received_at":' in line
+                        and (b'"kind":"scores"' in line or b'"kind": "scores"' in line)
+                        and (b'"contributors":[]' in line or b'"contributors": []' in line)
+                    ):
+                        state["valid_rows"] = state.get("valid_rows", 0) + 1
+                        continue
                     try:
                         record = json.loads(line)
                     except (ValueError, UnicodeError):
@@ -350,10 +386,7 @@ def _advance(db, root, state, anchor, room, final, current):
                                 "mystery_man": raw_user.get("mystery_man"),
                                 "is_anonymous": raw_user.get("is_anonymous"),
                             }
-                            observation = (at, *obs_user.items())
-                            if observation not in seen_batch:
-                                seen_batch.add(observation)
-                                state["visitor_count"] += observe(db, obs_user, at, anchor)
+                            _queue_obs(obs_user, at)
                 else:
                     rank = json.loads(line)
                     if not isinstance(rank, dict):
@@ -413,13 +446,14 @@ def _advance(db, root, state, anchor, room, final, current):
                         used += size
                         if not isinstance(entry, dict):
                             raise ValueError("榜单条目无效")
-                        state["visitor_count"] += observe(db, entry, at, anchor)
+                        _queue_obs(entry, at)
                         index += 1
                     if index < len(entries):
                         state["rank"] = dict(source=[name, start, actual[0]], index=index)
                         stream.seek(start)
                     else:
                         state.pop("rank", None)
+            _flush_obs()
             files[name] = [actual[0], stream.tell(), actual[2]]
         if additions:
             with extra.open("ab") as output:

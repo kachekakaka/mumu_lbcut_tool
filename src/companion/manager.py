@@ -223,6 +223,11 @@ class _SessionRunner:
         self._pk_manual_recent: OrderedDict[tuple[str, str], float] = OrderedDict()
         self._pk_manual_inflight: set[tuple[str, str]] = set()
         self._pk_tasks: set[asyncio.Task[Any]] = set()
+        # T140：高频 scores 防乱序倒退与 1.5s 轻节流（里程碑／大额跳变／名次翻转／贡献者变更直通）
+        self._pk_max_scores: OrderedDict[str, dict[str, int]] = OrderedDict()
+        self._pk_last_written_scores: OrderedDict[str, tuple[float, dict[str, int], tuple[tuple[str, int | None], ...]]] = OrderedDict()
+        self._pk_pending_scores: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self.pk_scores_min_interval_sec: float = 1.5
         self._sync_meta_channel(self._items())
         if resumed_gap is not None:
             now = manager.clock()
@@ -887,6 +892,106 @@ class _SessionRunner:
         if pk.get("kind") == "punish_end" and bid and bid == self._pk_active_battle_id:
             self._pk_active_battle_id = None
 
+    @staticmethod
+    def _pk_extract_score_state(pk: dict[str, Any]) -> tuple[dict[str, int], tuple[tuple[str, int | None], ...]]:
+        nums: dict[str, int] = {}
+        ranks: list[tuple[str, int | None]] = []
+        for s in pk.get("scores") or ():
+            if not isinstance(s, dict):
+                continue
+            aid = s.get("anchor_id")
+            if not aid:
+                continue
+            aid_str = str(aid)
+            raw_val = s.get("value")
+            if isinstance(raw_val, int) and not isinstance(raw_val, bool):
+                nums[aid_str] = raw_val
+            elif isinstance(raw_val, str) and raw_val.strip().isdigit():
+                nums[aid_str] = int(raw_val.strip())
+            br = s.get("battle_rank")
+            ranks.append((aid_str, br if isinstance(br, int) and not isinstance(br, bool) else None))
+        ranks.sort(key=lambda item: item[0])
+        score_order = tuple(a for a, _ in sorted(nums.items(), key=lambda kv: (-kv[1], kv[0])))
+        return nums, (tuple(ranks), score_order)
+
+    def _pk_drain_pending_locked(self, bid: str | None = None, *, exclude: str | None = None) -> list[dict[str, Any]]:
+        if not self._pk_pending_scores:
+            return []
+        if bid is not None:
+            rec = self._pk_pending_scores.pop(bid, None)
+            return [rec] if rec is not None else []
+        if exclude is not None:
+            out: list[dict[str, Any]] = []
+            for k in list(self._pk_pending_scores):
+                if k != exclude:
+                    rec = self._pk_pending_scores.pop(k, None)
+                    if rec is not None:
+                        out.append(rec)
+            return out
+        out = list(self._pk_pending_scores.values())
+        self._pk_pending_scores.clear()
+        return out
+
+    def _pk_filter_scores_locked(
+        self, bid: str, pk: dict[str, Any], now: float, record: dict[str, Any]
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """对纯 scores 帧做防乱序倒退与轻节流；返回 (should_skip, flushed_record_or_current)。"""
+        max_scores = self._pk_max_scores
+        last_written_map = self._pk_last_written_scores
+        pending_map = self._pk_pending_scores
+        cur_nums, cur_ranks = self._pk_extract_score_state(pk)
+        if cur_nums:
+            prev_max = max_scores.get(bid)
+            if prev_max is not None:
+                any_lower = any(cur_nums[a] < prev_max[a] for a in cur_nums if a in prev_max)
+                any_higher = any(cur_nums[a] > prev_max.get(a, -1) for a in cur_nums)
+                if any_lower and not any_higher:
+                    # 乱序过期回退包：直接丢弃，不更新高水位也不污染轨迹。
+                    return True, None
+                for a, v in cur_nums.items():
+                    if v > prev_max.get(a, -1):
+                        prev_max[a] = v
+                max_scores.move_to_end(bid)
+            else:
+                max_scores[bid] = dict(cur_nums)
+                while len(max_scores) > PK_TRACK_LIMIT:
+                    max_scores.popitem(last=False)
+
+        min_interval = float(self.pk_scores_min_interval_sec)
+        last = last_written_map.get(bid)
+        bypass = last is None
+        if last is not None:
+            last_at, last_nums, last_ranks = last
+            if (now - last_at) >= min_interval:
+                bypass = True
+            elif cur_ranks != last_ranks:
+                bypass = True
+            elif any((v - last_nums.get(a, 0)) >= 1000 for a, v in cur_nums.items()):
+                bypass = True
+            elif not cur_nums:
+                bypass = True
+
+        if not bypass:
+            pending_map[bid] = record
+            pending_map.move_to_end(bid)
+            while len(pending_map) > PK_TRACK_LIMIT:
+                pending_map.popitem(last=False)
+            return True, None
+
+        pending_map.pop(bid, None)
+        last_written_map[bid] = (now, dict(cur_nums), cur_ranks)
+        last_written_map.move_to_end(bid)
+        while len(last_written_map) > PK_TRACK_LIMIT:
+            last_written_map.popitem(last=False)
+        return False, record
+
+    def _pk_flush_pending(self) -> int:
+        with self._pk_lock:
+            flushed = self._pk_drain_pending_locked()
+        if flushed:
+            return self.writer.append_pk_events(flushed)
+        return 0
+
     def _pk_lookup_anchor_meta(self, battle_id: str, anchor_id: str) -> tuple[str | None, str | None]:
         with self._pk_lock:
             anchor = (self._pk_anchors.get(battle_id) or {}).get(anchor_id) or {}
@@ -1232,16 +1337,34 @@ class _SessionRunner:
                                     pk_for_milestone = {**pk, "anchors": list(self._pk_anchors[bid].values())}
                             if not duplicate:
                                 msg_id = str(getattr(raw, "msg_id", "") or "")
-                                pk_batch.append(
-                                    {
-                                        "schema_version": 1,
-                                        "received_at": now,
-                                        "received_at_bj": format_bj_iso(now),
-                                        "method": method,
-                                        "message_id": msg_id or None,
-                                        "pk": pk,
-                                    }
-                                )
+                                wrapped = {
+                                    "schema_version": 1,
+                                    "received_at": now,
+                                    "received_at_bj": format_bj_iso(now),
+                                    "method": method,
+                                    "message_id": msg_id or None,
+                                    "pk": pk,
+                                }
+                                battle_bucket = str(bid or cid or "_")
+                                kind = pk.get("kind")
+                                if kind == "scores":
+                                    with self._pk_lock:
+                                        skip_score, out_rec = self._pk_filter_scores_locked(battle_bucket, pk, now, wrapped)
+                                    if not skip_score and out_rec is not None:
+                                        pk_batch.append(out_rec)
+                                else:
+                                    with self._pk_lock:
+                                        if kind == "start":
+                                            # 战局切换：先冲刷此前其他战局挂起的最新比分，再重置新局节流水位。
+                                            flushed_prev = self._pk_drain_pending_locked(exclude=battle_bucket)
+                                            self._pk_max_scores.pop(battle_bucket, None)
+                                            self._pk_last_written_scores.pop(battle_bucket, None)
+                                            self._pk_pending_scores.pop(battle_bucket, None)
+                                        else:
+                                            flushed_prev = self._pk_drain_pending_locked(battle_bucket)
+                                    if flushed_prev:
+                                        pk_batch.extend(flushed_prev)
+                                    pk_batch.append(wrapped)
                                 if pk.get("milestone"):
                                     milestone = build_pk_milestone_message(
                                         pk_for_milestone,
@@ -1695,6 +1818,7 @@ class _SessionRunner:
                 started = self._degraded_gap_started
                 self._degraded_gap_started = None
                 await _disk(self.writer.record_gap, started, self.manager.clock(), "credential_degraded", False)
+            await _disk(self._pk_flush_pending)
             self.state = "closing"
             try:
                 await _disk(self._persist_summary)

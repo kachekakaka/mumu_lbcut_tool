@@ -212,6 +212,8 @@ export const ERROR_CODE: Record<string, string> = {
   invalid_request_id: '请求编号无效',
   invalid_json: '请求格式错误',
   not_found: '接口或资源不存在',
+  request_timeout: '请求响应较慢已超时，请稍后重试',
+  baidu_delivery_busy: '本场百度网盘正在准备或发单中，请稍后再操作',
   network_error: '无法连接服务',
   internal_error: '服务内部错误',
   log_read_failed: '日志读取失败',

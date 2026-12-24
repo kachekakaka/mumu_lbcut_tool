@@ -203,17 +203,19 @@ class WorkerNavigator:
         return np.asarray(image, dtype=np.float32)[43:187, 8:152]
 
     def _capture_frame_array(self):
-        """通过 ADB 直接从内存截帧解码为 RGB 图像矩阵，并记录耗时。"""
-        started = time.monotonic()
+        """通过 ADB 直接从内存截帧解码为 RGB 图像矩阵，并记录耗时；连环超时触发短熔断防恢复期拖死。"""
+        now_mono = time.monotonic()
+        cooldown_until = getattr(self, "_screencap_cooldown_until", 0.0)
+        if cooldown_until > now_mono:
+            return None
+        started = now_mono
         status = "error"
         try:
             import io
             import numpy as np
             from PIL import Image
             cmd = [str(self.adb_exe), "-s", self.serial, "exec-out", "screencap", "-p"]
-            # Allow for slower emulator frame readback under host GPU throttling.
-            # A short visual-probe delay must not become a capture failure.
-            budget = 8.0
+            budget = 6.0
             if self._operation_deadline is not None:
                 budget = min(budget, self._operation_deadline - time.monotonic())
                 if budget < 1.0:
@@ -222,7 +224,18 @@ class WorkerNavigator:
             if res.returncode == 0 and len(res.stdout) > 0:
                 img = Image.open(io.BytesIO(res.stdout)).convert("RGB")
                 status = "ok"
+                self._screencap_timeout_streak = 0
+                self._screencap_cooldown_until = 0.0
                 return np.array(img)
+        except (TimeoutError, subprocess.TimeoutExpired) as e:
+            status = "timeout"
+            streak = getattr(self, "_screencap_timeout_streak", 0) + 1
+            self._screencap_timeout_streak = streak
+            if streak >= 2:
+                self._screencap_cooldown_until = time.monotonic() + 20.0
+                logger.warning("screencap 连续 %d 次超时，启动 20s 短熔断避免恢复期卡死: %s", streak, e)
+            else:
+                logger.warning(f"内存截帧解码异常: {e}")
         except Exception as e:
             logger.warning(f"内存截帧解码异常: {e}")
         finally:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from typing import Any, Callable
 
 from .pk_parser import is_anonymous_uid
@@ -142,398 +143,6 @@ def _locate_ts(
     return fn(ts_sec, segments or [], origin_volumes)
 
 
-def _group_records_by_battle(records: list[dict[str, Any]]) -> list[tuple[str, list[dict[str, Any]]]]:
-    """按 battle_id 分组；对不含 battle_id 的帧（如 LinkMicArmiesMethod）归属到同期活跃战局。"""
-    ordered = sorted(
-        (r for r in records if isinstance(r, dict) and isinstance(r.get("pk"), dict)),
-        key=lambda r: (
-            float(r.get("received_at") or 0.0),
-            int((r.get("pk") or {}).get("source_time_ms") or 0),
-        ),
-    )
-    groups: dict[str, list[dict[str, Any]]] = {}
-    order_ids: list[str] = []
-    by_channel: dict[str, str] = {}
-    active_battle_id: str | None = None
-    active_last_ts = 0.0
-
-    for rec in ordered:
-        pk = rec["pk"]
-        recv = float(rec.get("received_at") or 0.0)
-        bid = pk.get("battle_id")
-        cid = pk.get("channel_id")
-        bid_str = str(bid).strip() if bid is not None and str(bid).strip() else None
-        cid_str = str(cid).strip() if cid is not None and str(cid).strip() else None
-
-        if bid_str:
-            resolved = bid_str
-            if cid_str:
-                by_channel[cid_str] = resolved
-            # 若此前有同 channel_id 的临时组（无 battle_id 时建立），并入正式 battle_id。
-            temp_key = f"ch:{cid_str}" if cid_str else None
-            if temp_key and temp_key in groups and temp_key != resolved:
-                prev_rows = groups.pop(temp_key)
-                order_ids = [x for x in order_ids if x != temp_key]
-                groups.setdefault(resolved, [])
-                if resolved not in order_ids:
-                    order_ids.append(resolved)
-                groups[resolved] = prev_rows + groups[resolved]
-        elif cid_str and cid_str in by_channel:
-            resolved = by_channel[cid_str]
-        elif active_battle_id and (recv - active_last_ts) <= 900.0:
-            resolved = active_battle_id
-        elif cid_str:
-            resolved = f"ch:{cid_str}"
-        else:
-            continue
-
-        if resolved not in groups:
-            groups[resolved] = []
-            order_ids.append(resolved)
-        groups[resolved].append(rec)
-
-        if pk.get("kind") != "punish_end":
-            active_battle_id = resolved
-            active_last_ts = max(active_last_ts, recv)
-        elif active_battle_id == resolved:
-            active_last_ts = max(active_last_ts, recv)
-
-    return [(bid, groups[bid]) for bid in order_ids]
-
-
-def build_battle_snapshot(
-    records: list[dict[str, Any]],
-    *,
-    battle_id: str,
-    host_anchor_id: str | None = None,
-    segments: list[dict[str, Any]] | None = None,
-    origin_volumes: list[dict[str, Any]] | None = None,
-    locate_fn: Callable[..., tuple[dict[str, Any] | None, str | None]] | None = None,
-) -> dict[str, Any] | None:
-    """将单局观察序列聚合为前后端共用的结构化战局快照。"""
-    if not records:
-        return None
-
-    resolved_battle_id = battle_id
-    channel_id: str | None = None
-    mode_label: str | None = None
-    mode_priority = 0
-    is_team_mode = False
-    duration_seconds: int | None = None
-    punish_duration_seconds: int | None = None
-    start_time_ms: int | None = None
-    end_time_ms: int | None = None
-    punish_start_ms: int | None = None
-    season_hint: str | None = None
-    pk_value_unit_type: str | None = None
-    anchor_relative_score: str | None = None
-    contributer_total_uv: int | None = None
-    phase = "unknown"
-    state = "unknown"
-    host_str = str(host_anchor_id).strip() if host_anchor_id else None
-    ranklist_status_by_anchor: dict[str, tuple[str, str | None]] = {}
-    full_ranklist_status = "not_fetched"
-    full_ranklist_reason: str | None = None
-    first_received_at: float | None = None
-    last_received_at = 0.0
-
-    anchors_map: dict[str, dict[str, Any]] = {}
-    contributors_best: dict[str, tuple[int, int, dict[str, Any]]] = {}
-    score_changes: list[dict[str, Any]] = []
-    prev_score_vals: dict[str, int | None] = {}
-    prev_army_scores: dict[tuple[str, str], int] = {}
-    pending_helpers: list[dict[str, Any]] = []
-
-    for rec in records:
-        data = rec.get("pk")
-        if not isinstance(data, dict):
-            continue
-        recv_sec = float(rec.get("received_at") or 0.0)
-        if recv_sec > 0:
-            first_received_at = recv_sec if first_received_at is None else min(first_received_at, recv_sec)
-            last_received_at = max(last_received_at, recv_sec)
-        ts_ms = int(data.get("source_time_ms") or round(recv_sec * 1000))
-
-        if data.get("kind") == "ranklist_status":
-            target_aid = str(data.get("target_anchor_id") or host_str or "").strip()
-            new_st = str(data.get("status") or "unavailable")
-            new_reason = data.get("reason")
-            if target_aid:
-                cur_st = ranklist_status_by_anchor.get(target_aid)
-                if cur_st is None or cur_st[0] != "available":
-                    ranklist_status_by_anchor[target_aid] = (new_st, new_reason)
-            if (not host_str or not target_aid or target_aid == host_str) and full_ranklist_status != "available":
-                full_ranklist_status = new_st
-                full_ranklist_reason = new_reason
-            continue
-
-        if data.get("battle_id"):
-            resolved_battle_id = str(data["battle_id"])
-        if data.get("channel_id"):
-            channel_id = str(data["channel_id"])
-        if data.get("mode_label"):
-            cand_label = str(data["mode_label"])
-            cand_prio = (
-                3
-                if data.get("kind") == "start" and cand_label != "PK"
-                else (
-                    2
-                    if data.get("kind") in ("finish", "http_snapshot") and cand_label != "PK"
-                    else (1 if cand_label != "PK" else 0)
-                )
-            )
-            if mode_label is None or cand_prio > mode_priority:
-                mode_label = cand_label
-                mode_priority = cand_prio
-        if data.get("is_team_mode"):
-            is_team_mode = True
-        if isinstance(data.get("duration_seconds"), int) and data["duration_seconds"] > 0:
-            duration_seconds = data["duration_seconds"]
-        if isinstance(data.get("punish_duration_seconds"), int) and data["punish_duration_seconds"] > 0:
-            punish_duration_seconds = data["punish_duration_seconds"]
-        if data.get("season_hint"):
-            season_hint = str(data["season_hint"])
-        if data.get("pk_value_unit_type"):
-            pk_value_unit_type = str(data["pk_value_unit_type"])
-        if data.get("anchor_relative_score"):
-            anchor_relative_score = str(data["anchor_relative_score"])
-        if isinstance(data.get("contributer_total_uv"), int):
-            contributer_total_uv = data["contributer_total_uv"]
-
-        since = data.get("start_time_ms") or (ts_ms if data.get("kind") == "start" else None)
-        if isinstance(since, int) and since > 0:
-            start_time_ms = min(start_time_ms or since, since)
-
-        ended = _is_ended_observation(data)
-        phase = _phase_from_observation(data, phase)
-        if ended:
-            state = "ended"
-            if ts_ms:
-                end_time_ms = max(end_time_ms or ts_ms, ts_ms)
-            if phase == "punish" and ts_ms and punish_start_ms is None:
-                punish_start_ms = ts_ms
-        elif state != "ended" and data.get("kind") in ("start", "scores", "http_snapshot"):
-            state = "running"
-
-        for a in data.get("anchors") or ():
-            if isinstance(a, dict):
-                _merge_anchor(anchors_map, a.get("anchor_id"), a)
-                tid = a.get("team_id")
-                if isinstance(tid, int) and tid > 0:
-                    is_team_mode = True
-
-        scores_list = data.get("scores") or []
-        if scores_list and (state != "ended" or ended):
-            step_deltas: list[dict[str, Any]] = []
-            any_changed = False
-            for sc in scores_list:
-                if not isinstance(sc, dict):
-                    continue
-                aid = sc.get("anchor_id")
-                tid = sc.get("team_id")
-                _merge_anchor(
-                    anchors_map,
-                    aid,
-                    {
-                        "value": sc.get("value"),
-                        "display": sc.get("display"),
-                        "quality": sc.get("quality"),
-                        "battle_rank": sc.get("battle_rank"),
-                        "team_id": tid if isinstance(tid, int) and tid > 0 else None,
-                        "team_score": sc.get("team_score"),
-                        "relative_text": sc.get("relative_text"),
-                    },
-                )
-                if isinstance(tid, int) and tid > 0:
-                    is_team_mode = True
-                if aid:
-                    aid_str = str(aid)
-                    cur_num = _int_value(sc.get("value"))
-                    has_prev = aid_str in prev_score_vals
-                    prev_num = prev_score_vals.get(aid_str)
-                    if has_prev and cur_num is not None and prev_num is not None:
-                        delta: int | None = cur_num - prev_num
-                        if cur_num != prev_num:
-                            any_changed = True
-                    else:
-                        delta = None
-                    prev_score_vals[aid_str] = cur_num
-                    step_deltas.append(
-                        {
-                            "anchor_id": aid_str,
-                            "nickname": anchors_map.get(aid_str, {}).get("nickname"),
-                            "value": sc.get("value"),
-                            "display": sc.get("display"),
-                            "delta": delta,
-                            "battle_rank": sc.get("battle_rank"),
-                        }
-                    )
-            if any_changed and step_deltas:
-                seg_ref, pos_reason = _locate_ts(recv_sec or (ts_ms / 1000.0), segments, origin_volumes, locate_fn)
-                score_changes.append(
-                    {
-                        "timestamp_ms": ts_ms,
-                        "received_at": recv_sec or (ts_ms / 1000.0),
-                        "kind": data.get("kind"),
-                        "scores": step_deltas,
-                        "recent_helpers": pending_helpers[:6],
-                        "segment_ref": seg_ref,
-                        "position_unavailable_reason": pos_reason,
-                    }
-                )
-                pending_helpers = []
-
-        if data.get("kind") == "ranklist_snapshot":
-            target_aid = str(data.get("target_anchor_id") or "").strip()
-            if target_aid:
-                ranklist_status_by_anchor[target_aid] = ("available", None)
-            if not host_str or not target_aid or target_aid == host_str:
-                full_ranklist_status = "available"
-                full_ranklist_reason = None
-
-        new_helpers: list[dict[str, Any]] = []
-        for group in data.get("contributors") or ():
-            if not isinstance(group, dict):
-                continue
-            aid = group.get("anchor_id")
-            if aid:
-                _merge_anchor(anchors_map, str(aid), {})
-            scope = _infer_scope(data, group)
-            users_raw = group.get("users") if isinstance(group.get("users"), list) else []
-            prio = contributor_scope_priority(scope, len(users_raw))
-
-            if aid and scope in ("ws_top20", "full_top100"):
-                for u in users_raw[:10]:
-                    if not isinstance(u, dict) or _is_anon_user(u):
-                        continue
-                    uid_key = str(u.get("uid") or "").strip()
-                    cur_u = _int_value(u.get("value"))
-                    if not uid_key or cur_u is None:
-                        continue
-                    prev_u = prev_army_scores.get((str(aid), uid_key), 0)
-                    if cur_u > prev_u:
-                        new_helpers.append(
-                            {
-                                "anchor_id": str(aid),
-                                "uid": uid_key,
-                                "sec_uid": u.get("sec_uid"),
-                                "nickname": u.get("nickname"),
-                                "value": u.get("value"),
-                                "delta": cur_u - prev_u,
-                                "is_anonymous": False,
-                                "user_key": _user_key_for_contributor(u),
-                            }
-                        )
-                    prev_army_scores[(str(aid), uid_key)] = max(prev_u, cur_u)
-
-            key = str(aid) if aid else "__unknown__"
-            existing = contributors_best.get(key)
-            if not users_raw and existing is not None and existing[2].get("users"):
-                continue
-            if existing is None or prio > existing[0] or (prio == existing[0] and ts_ms >= existing[1]):
-                users_copy = []
-                for u in users_raw:
-                    if not isinstance(u, dict):
-                        continue
-                    copy_u = dict(u)
-                    anon = _is_anon_user(copy_u)
-                    copy_u["is_anonymous"] = anon
-                    copy_u["user_key"] = None if anon else _user_key_for_contributor(copy_u)
-                    users_copy.append(copy_u)
-                contributors_best[key] = (
-                    prio,
-                    ts_ms,
-                    {
-                        "anchor_id": str(aid) if aid else None,
-                        "source_scope": scope,
-                        "total_uv": (
-                            group.get("total_uv")
-                            if isinstance(group.get("total_uv"), int)
-                            else (contributer_total_uv if scope == "full_top100" else None)
-                        ),
-                        "relative_score": group.get("relative_score")
-                        or (anchor_relative_score if scope == "full_top100" else None),
-                        "observed_at_ms": ts_ms,
-                        "users_total": len(users_copy),
-                        "users": users_copy,
-                    },
-                )
-
-        if new_helpers:
-            if score_changes and 0 <= (ts_ms - score_changes[-1]["timestamp_ms"]) <= 5000:
-                existing_helpers = score_changes[-1]["recent_helpers"]
-                if len(existing_helpers) < 6:
-                    existing_helpers.extend(new_helpers[: 6 - len(existing_helpers)])
-            else:
-                pending_helpers.extend(new_helpers)
-                if len(pending_helpers) > 12:
-                    pending_helpers = pending_helpers[-12:]
-
-    anchors = list(anchors_map.values())
-    for item in anchors:
-        item["is_host"] = bool(host_anchor_id and item["anchor_id"] == str(host_anchor_id))
-    anchors.sort(
-        key=lambda a: (
-            a["team_id"] if is_team_mode and isinstance(a.get("team_id"), int) else 0,
-            a["battle_rank"] if isinstance(a.get("battle_rank"), int) and a["battle_rank"] > 0 else 999,
-            -(_int_value(a.get("value")) if _int_value(a.get("value")) is not None else -1),
-            0 if a.get("is_host") else 1,
-            a["anchor_id"],
-        )
-    )
-
-    nick_by_anchor = {a["anchor_id"]: a["nickname"] for a in anchors}
-    for change in score_changes:
-        for sc in change["scores"]:
-            if not sc.get("nickname") and sc["anchor_id"] in nick_by_anchor:
-                sc["nickname"] = nick_by_anchor[sc["anchor_id"]]
-    if len(score_changes) > MAX_SCORE_CHANGES:
-        score_changes = score_changes[-MAX_SCORE_CHANGES:]
-
-    contributors_by_anchor: dict[str, dict[str, Any]] = {}
-    for key, (_, _, grp) in contributors_best.items():
-        st_pair = ranklist_status_by_anchor.get(key)
-        st_val = st_pair[0] if st_pair else ("available" if grp.get("source_scope") == "full_top100" else "not_fetched")
-        st_reason = st_pair[1] if st_pair else None
-        contributors_by_anchor[key] = {
-            **grp,
-            "full_ranklist_status": st_val,
-            "full_ranklist_reason": st_reason,
-        }
-    start_sec = (start_time_ms / 1000.0) if start_time_ms else first_received_at
-    end_sec = (end_time_ms / 1000.0) if end_time_ms else (last_received_at if state == "ended" else None)
-    start_seg_ref, _ = _locate_ts(start_sec, segments, origin_volumes, locate_fn)
-    end_seg_ref, _ = _locate_ts(end_sec, segments, origin_volumes, locate_fn)
-
-    return {
-        "battle_id": resolved_battle_id,
-        "channel_id": channel_id,
-        "mode_label": mode_label or ("团战" if is_team_mode else "PK"),
-        "is_team_mode": is_team_mode,
-        "phase": phase,
-        "state": state,
-        "start_time_ms": start_time_ms,
-        "end_time_ms": end_time_ms,
-        "punish_start_ms": punish_start_ms,
-        "duration_seconds": duration_seconds,
-        "punish_duration_seconds": punish_duration_seconds,
-        "season_hint": season_hint,
-        "pk_value_unit_type": pk_value_unit_type,
-        "anchor_relative_score": anchor_relative_score,
-        "contributer_total_uv": contributer_total_uv,
-        "anchor_count": len(anchors),
-        "anchors": anchors,
-        "contributors_by_anchor": contributors_by_anchor,
-        "score_changes": score_changes,
-        "full_ranklist_status": full_ranklist_status,
-        "full_ranklist_reason": full_ranklist_reason,
-        "first_received_at": first_received_at,
-        "last_received_at": last_received_at,
-        "start_segment_ref": start_seg_ref,
-        "end_segment_ref": end_seg_ref,
-    }
-
-
 def build_battles_from_records(
     records: list[dict[str, Any]],
     *,
@@ -542,12 +151,20 @@ def build_battles_from_records(
     origin_volumes: list[dict[str, Any]] | None = None,
     locate_fn: Callable[..., tuple[dict[str, Any] | None, str | None]] | None = None,
 ) -> list[dict[str, Any]]:
-    """按战局时间顺序列出单场所有 PK 战局快照。"""
+    """按战局时间顺序列出单场所有 PK 战局快照（统一委托 IncrementalPkProjector 保持单一逻辑来源）。"""
+    ordered = sorted(
+        (r for r in records if isinstance(r, dict) and isinstance(r.get("pk"), dict)),
+        key=lambda r: (
+            float(r.get("received_at") or 0.0),
+            int((r.get("pk") or {}).get("source_time_ms") or 0),
+        ),
+    )
+    projector = IncrementalPkProjector()
+    for rec in ordered:
+        projector.feed(rec)
     battles: list[dict[str, Any]] = []
-    for bid, rows in _group_records_by_battle(records):
-        snap = build_battle_snapshot(
-            rows,
-            battle_id=bid,
+    for bid in projector.order_ids:
+        snap = projector.battles[bid].to_snapshot(
             host_anchor_id=host_anchor_id,
             segments=segments,
             origin_volumes=origin_volumes,
@@ -662,3 +279,542 @@ def extract_external_pk_appearances(
                     }
                 )
     return out
+
+
+class _IncrementalBattleState:
+    """单局 PK 战局增量累加器：仅保紧凑战局态与最近 MAX_SCORE_CHANGES 条跳分，不常驻万级原始行。"""
+
+    def __init__(self, battle_id: str) -> None:
+        self.battle_id = battle_id
+        self.channel_id: str | None = None
+        self.mode_label: str | None = None
+        self.mode_priority = 0
+        self.is_team_mode = False
+        self.duration_seconds: int | None = None
+        self.punish_duration_seconds: int | None = None
+        self.start_time_ms: int | None = None
+        self.end_time_ms: int | None = None
+        self.punish_start_ms: int | None = None
+        self.season_hint: str | None = None
+        self.pk_value_unit_type: str | None = None
+        self.anchor_relative_score: str | None = None
+        self.contributer_total_uv: int | None = None
+        self.phase = "unknown"
+        self.state = "unknown"
+        self.ranklist_status_by_anchor: dict[str, tuple[str, str | None]] = {}
+        self.default_ranklist_status: tuple[str, str | None] | None = None
+        self.first_received_at: float | None = None
+        self.last_received_at = 0.0
+        self.anchors_map: dict[str, dict[str, Any]] = {}
+        self.contributors_best: dict[str, tuple[int, int, dict[str, Any]]] = {}
+        self.score_changes: deque[dict[str, Any]] = deque(maxlen=MAX_SCORE_CHANGES)
+        self.prev_score_vals: dict[str, int | None] = {}
+        self.prev_army_scores: dict[tuple[str, str], int] = {}
+        self.pending_helpers: list[dict[str, Any]] = []
+
+    def apply(self, rec: dict[str, Any]) -> None:
+        data = rec.get("pk")
+        if not isinstance(data, dict):
+            return
+        recv_sec = float(rec.get("received_at") or 0.0)
+        if recv_sec > 0:
+            self.first_received_at = recv_sec if self.first_received_at is None else min(self.first_received_at, recv_sec)
+            self.last_received_at = max(self.last_received_at, recv_sec)
+        ts_ms = int(data.get("source_time_ms") or round(recv_sec * 1000))
+
+        if data.get("kind") == "ranklist_status":
+            target_aid = str(data.get("target_anchor_id") or "").strip()
+            new_st = str(data.get("status") or "unavailable")
+            new_reason = data.get("reason")
+            if target_aid:
+                cur_st = self.ranklist_status_by_anchor.get(target_aid)
+                if cur_st is None or cur_st[0] != "available":
+                    self.ranklist_status_by_anchor[target_aid] = (new_st, new_reason)
+            elif self.default_ranklist_status is None or self.default_ranklist_status[0] != "available":
+                self.default_ranklist_status = (new_st, new_reason)
+            return
+
+        if data.get("battle_id"):
+            self.battle_id = str(data["battle_id"])
+        if data.get("channel_id"):
+            self.channel_id = str(data["channel_id"])
+        if data.get("mode_label"):
+            cand_label = str(data["mode_label"])
+            cand_prio = (
+                3
+                if data.get("kind") == "start" and cand_label != "PK"
+                else (
+                    2
+                    if data.get("kind") in ("finish", "http_snapshot") and cand_label != "PK"
+                    else (1 if cand_label != "PK" else 0)
+                )
+            )
+            if self.mode_label is None or cand_prio > self.mode_priority:
+                self.mode_label = cand_label
+                self.mode_priority = cand_prio
+        if data.get("is_team_mode"):
+            self.is_team_mode = True
+        if isinstance(data.get("duration_seconds"), int) and data["duration_seconds"] > 0:
+            self.duration_seconds = data["duration_seconds"]
+        if isinstance(data.get("punish_duration_seconds"), int) and data["punish_duration_seconds"] > 0:
+            self.punish_duration_seconds = data["punish_duration_seconds"]
+        if data.get("season_hint"):
+            self.season_hint = str(data["season_hint"])
+        if data.get("pk_value_unit_type"):
+            self.pk_value_unit_type = str(data["pk_value_unit_type"])
+        if data.get("anchor_relative_score"):
+            self.anchor_relative_score = str(data["anchor_relative_score"])
+        if isinstance(data.get("contributer_total_uv"), int):
+            self.contributer_total_uv = data["contributer_total_uv"]
+
+        since = data.get("start_time_ms") or (ts_ms if data.get("kind") == "start" else None)
+        if isinstance(since, int) and since > 0:
+            self.start_time_ms = min(self.start_time_ms or since, since)
+
+        ended = _is_ended_observation(data)
+        self.phase = _phase_from_observation(data, self.phase)
+        if ended:
+            self.state = "ended"
+            if ts_ms:
+                self.end_time_ms = max(self.end_time_ms or ts_ms, ts_ms)
+            if self.phase == "punish" and ts_ms and self.punish_start_ms is None:
+                self.punish_start_ms = ts_ms
+        elif self.state != "ended" and data.get("kind") in ("start", "scores", "http_snapshot"):
+            self.state = "running"
+
+        for a in data.get("anchors") or ():
+            if isinstance(a, dict):
+                _merge_anchor(self.anchors_map, a.get("anchor_id"), a)
+                tid = a.get("team_id")
+                if isinstance(tid, int) and tid > 0:
+                    self.is_team_mode = True
+
+        scores_list = data.get("scores") or []
+        if scores_list and (self.state != "ended" or ended):
+            step_deltas: list[dict[str, Any]] = []
+            any_changed = False
+            for sc in scores_list:
+                if not isinstance(sc, dict):
+                    continue
+                aid = sc.get("anchor_id")
+                tid = sc.get("team_id")
+                _merge_anchor(
+                    self.anchors_map,
+                    aid,
+                    {
+                        "value": sc.get("value"),
+                        "display": sc.get("display"),
+                        "quality": sc.get("quality"),
+                        "battle_rank": sc.get("battle_rank"),
+                        "team_id": tid if isinstance(tid, int) and tid > 0 else None,
+                        "team_score": sc.get("team_score"),
+                        "relative_text": sc.get("relative_text"),
+                    },
+                )
+                if isinstance(tid, int) and tid > 0:
+                    self.is_team_mode = True
+                if aid:
+                    aid_str = str(aid)
+                    cur_num = _int_value(sc.get("value"))
+                    has_prev = aid_str in self.prev_score_vals
+                    prev_num = self.prev_score_vals.get(aid_str)
+                    if has_prev and cur_num is not None and prev_num is not None:
+                        delta: int | None = cur_num - prev_num
+                        if cur_num != prev_num:
+                            any_changed = True
+                    else:
+                        delta = None
+                    self.prev_score_vals[aid_str] = cur_num
+                    step_deltas.append(
+                        {
+                            "anchor_id": aid_str,
+                            "nickname": self.anchors_map.get(aid_str, {}).get("nickname"),
+                            "value": sc.get("value"),
+                            "display": sc.get("display"),
+                            "delta": delta,
+                            "battle_rank": sc.get("battle_rank"),
+                        }
+                    )
+            if any_changed and step_deltas:
+                self.score_changes.append(
+                    {
+                        "timestamp_ms": ts_ms,
+                        "received_at": recv_sec or (ts_ms / 1000.0),
+                        "kind": data.get("kind"),
+                        "scores": step_deltas,
+                        "recent_helpers": self.pending_helpers[:6],
+                    }
+                )
+                self.pending_helpers = []
+
+        if data.get("kind") == "ranklist_snapshot":
+            target_aid = str(data.get("target_anchor_id") or "").strip()
+            if target_aid:
+                self.ranklist_status_by_anchor[target_aid] = ("available", None)
+            else:
+                self.default_ranklist_status = ("available", None)
+
+        new_helpers: list[dict[str, Any]] = []
+        for group in data.get("contributors") or ():
+            if not isinstance(group, dict):
+                continue
+            aid = group.get("anchor_id")
+            if aid:
+                _merge_anchor(self.anchors_map, str(aid), {})
+            scope = _infer_scope(data, group)
+            users_raw = group.get("users") if isinstance(group.get("users"), list) else []
+            prio = contributor_scope_priority(scope, len(users_raw))
+
+            if aid and scope in ("ws_top20", "full_top100"):
+                for u in users_raw[:10]:
+                    if not isinstance(u, dict) or _is_anon_user(u):
+                        continue
+                    uid_key = str(u.get("uid") or "").strip()
+                    cur_u = _int_value(u.get("value"))
+                    if not uid_key or cur_u is None:
+                        continue
+                    prev_u = self.prev_army_scores.get((str(aid), uid_key), 0)
+                    if cur_u > prev_u:
+                        new_helpers.append(
+                            {
+                                "anchor_id": str(aid),
+                                "uid": uid_key,
+                                "sec_uid": u.get("sec_uid"),
+                                "nickname": u.get("nickname"),
+                                "value": u.get("value"),
+                                "delta": cur_u - prev_u,
+                                "is_anonymous": False,
+                                "user_key": _user_key_for_contributor(u),
+                            }
+                        )
+                    self.prev_army_scores[(str(aid), uid_key)] = max(prev_u, cur_u)
+
+            key = str(aid) if aid else "__unknown__"
+            existing = self.contributors_best.get(key)
+            if not users_raw and existing is not None and existing[2].get("users"):
+                continue
+            if existing is None or prio > existing[0] or (prio == existing[0] and ts_ms >= existing[1]):
+                users_copy = []
+                for u in users_raw:
+                    if not isinstance(u, dict):
+                        continue
+                    copy_u = dict(u)
+                    anon = _is_anon_user(copy_u)
+                    copy_u["is_anonymous"] = anon
+                    copy_u["user_key"] = None if anon else _user_key_for_contributor(copy_u)
+                    users_copy.append(copy_u)
+                self.contributors_best[key] = (
+                    prio,
+                    ts_ms,
+                    {
+                        "anchor_id": str(aid) if aid else None,
+                        "source_scope": scope,
+                        "total_uv": (
+                            group.get("total_uv")
+                            if isinstance(group.get("total_uv"), int)
+                            else (self.contributer_total_uv if scope == "full_top100" else None)
+                        ),
+                        "relative_score": group.get("relative_score")
+                        or (self.anchor_relative_score if scope == "full_top100" else None),
+                        "observed_at_ms": ts_ms,
+                        "users_total": len(users_copy),
+                        "users": users_copy,
+                    },
+                )
+
+        if new_helpers:
+            if self.score_changes and 0 <= (ts_ms - self.score_changes[-1]["timestamp_ms"]) <= 5000:
+                existing_helpers = self.score_changes[-1]["recent_helpers"]
+                if len(existing_helpers) < 6:
+                    existing_helpers.extend(new_helpers[: 6 - len(existing_helpers)])
+            else:
+                self.pending_helpers.extend(new_helpers)
+                if len(self.pending_helpers) > 12:
+                    self.pending_helpers = self.pending_helpers[-12:]
+
+    def _sorted_anchors(self, host_anchor_id: str | None) -> list[dict[str, Any]]:
+        host_str = str(host_anchor_id).strip() if host_anchor_id else None
+        anchors = [dict(a, is_host=bool(host_str and a["anchor_id"] == host_str)) for a in self.anchors_map.values()]
+        anchors.sort(
+            key=lambda a: (
+                a["team_id"] if self.is_team_mode and isinstance(a.get("team_id"), int) else 0,
+                a["battle_rank"] if isinstance(a.get("battle_rank"), int) and a["battle_rank"] > 0 else 999,
+                -(_int_value(a.get("value")) if _int_value(a.get("value")) is not None else -1),
+                0 if a.get("is_host") else 1,
+                a["anchor_id"],
+            )
+        )
+        return anchors
+
+    def _host_ranklist_status(self, host_anchor_id: str | None) -> tuple[str, str | None]:
+        host_str = str(host_anchor_id).strip() if host_anchor_id else None
+        if host_str and host_str in self.ranklist_status_by_anchor:
+            return self.ranklist_status_by_anchor[host_str]
+        if self.default_ranklist_status is not None:
+            return self.default_ranklist_status
+        if host_str:
+            grp = self.contributors_best.get(host_str)
+            if grp and grp[2].get("source_scope") == "full_top100":
+                return "available", None
+        return "not_fetched", None
+
+    def to_brief(
+        self,
+        *,
+        index: int,
+        host_anchor_id: str | None = None,
+        segments: list[dict[str, Any]] | None = None,
+        origin_volumes: list[dict[str, Any]] | None = None,
+        locate_fn: Callable[..., tuple[dict[str, Any] | None, str | None]] | None = None,
+    ) -> dict[str, Any]:
+        anchors = self._sorted_anchors(host_anchor_id)
+        full_st, full_reason = self._host_ranklist_status(host_anchor_id)
+        start_sec = (self.start_time_ms / 1000.0) if self.start_time_ms else self.first_received_at
+        end_sec = (self.end_time_ms / 1000.0) if self.end_time_ms else (self.last_received_at if self.state == "ended" else None)
+        start_seg_ref, _ = _locate_ts(start_sec, segments, origin_volumes, locate_fn)
+        end_seg_ref, _ = _locate_ts(end_sec, segments, origin_volumes, locate_fn)
+        return {
+            "index": index,
+            "battle_id": self.battle_id,
+            "channel_id": self.channel_id,
+            "mode_label": self.mode_label or ("团战" if self.is_team_mode else "PK"),
+            "is_team_mode": self.is_team_mode,
+            "phase": self.phase,
+            "state": self.state,
+            "anchor_count": len(anchors),
+            "start_time_ms": self.start_time_ms,
+            "end_time_ms": self.end_time_ms,
+            "punish_start_ms": self.punish_start_ms,
+            "duration_seconds": self.duration_seconds,
+            "punish_duration_seconds": self.punish_duration_seconds,
+            "full_ranklist_status": full_st,
+            "full_ranklist_reason": full_reason,
+            "first_received_at": self.first_received_at,
+            "last_received_at": self.last_received_at,
+            "start_segment_ref": start_seg_ref,
+            "end_segment_ref": end_seg_ref,
+            "anchors": [
+                {
+                    "anchor_id": a["anchor_id"],
+                    "nickname": a["nickname"],
+                    "team_id": a["team_id"],
+                    "team_score": a.get("team_score"),
+                    "value": a["value"],
+                    "display": a["display"],
+                    "battle_rank": a["battle_rank"],
+                    "is_host": a["is_host"],
+                }
+                for a in anchors
+            ],
+        }
+
+    def to_snapshot(
+        self,
+        *,
+        host_anchor_id: str | None = None,
+        segments: list[dict[str, Any]] | None = None,
+        origin_volumes: list[dict[str, Any]] | None = None,
+        locate_fn: Callable[..., tuple[dict[str, Any] | None, str | None]] | None = None,
+    ) -> dict[str, Any]:
+        anchors = self._sorted_anchors(host_anchor_id)
+        nick_by_anchor = {a["anchor_id"]: a["nickname"] for a in anchors}
+        changes_out: list[dict[str, Any]] = []
+        for change in self.score_changes:
+            scores_copy = [
+                {**sc, "nickname": sc.get("nickname") or nick_by_anchor.get(sc["anchor_id"])}
+                for sc in change["scores"]
+            ]
+            seg_ref, pos_reason = _locate_ts(change["received_at"], segments, origin_volumes, locate_fn)
+            changes_out.append(
+                {
+                    "timestamp_ms": change["timestamp_ms"],
+                    "received_at": change["received_at"],
+                    "kind": change["kind"],
+                    "scores": scores_copy,
+                    "recent_helpers": list(change["recent_helpers"]),
+                    "segment_ref": seg_ref,
+                    "position_unavailable_reason": pos_reason,
+                }
+            )
+        contributors_by_anchor: dict[str, dict[str, Any]] = {}
+        for key, (_, _, grp) in self.contributors_best.items():
+            st_pair = self.ranklist_status_by_anchor.get(key)
+            st_val = st_pair[0] if st_pair else ("available" if grp.get("source_scope") == "full_top100" else "not_fetched")
+            st_reason = st_pair[1] if st_pair else None
+            contributors_by_anchor[key] = {
+                **grp,
+                "full_ranklist_status": st_val,
+                "full_ranklist_reason": st_reason,
+            }
+        full_st, full_reason = self._host_ranklist_status(host_anchor_id)
+        start_sec = (self.start_time_ms / 1000.0) if self.start_time_ms else self.first_received_at
+        end_sec = (self.end_time_ms / 1000.0) if self.end_time_ms else (self.last_received_at if self.state == "ended" else None)
+        start_seg_ref, _ = _locate_ts(start_sec, segments, origin_volumes, locate_fn)
+        end_seg_ref, _ = _locate_ts(end_sec, segments, origin_volumes, locate_fn)
+        return {
+            "battle_id": self.battle_id,
+            "channel_id": self.channel_id,
+            "mode_label": self.mode_label or ("团战" if self.is_team_mode else "PK"),
+            "is_team_mode": self.is_team_mode,
+            "phase": self.phase,
+            "state": self.state,
+            "start_time_ms": self.start_time_ms,
+            "end_time_ms": self.end_time_ms,
+            "punish_start_ms": self.punish_start_ms,
+            "duration_seconds": self.duration_seconds,
+            "punish_duration_seconds": self.punish_duration_seconds,
+            "season_hint": self.season_hint,
+            "pk_value_unit_type": self.pk_value_unit_type,
+            "anchor_relative_score": self.anchor_relative_score,
+            "contributer_total_uv": self.contributer_total_uv,
+            "anchor_count": len(anchors),
+            "anchors": anchors,
+            "contributors_by_anchor": contributors_by_anchor,
+            "score_changes": changes_out,
+            "full_ranklist_status": full_st,
+            "full_ranklist_reason": full_reason,
+            "first_received_at": self.first_received_at,
+            "last_received_at": self.last_received_at,
+            "start_segment_ref": start_seg_ref,
+            "end_segment_ref": end_seg_ref,
+        }
+
+    def estimated_bytes(self) -> int:
+        users = sum(len(grp[2].get("users") or ()) for grp in self.contributors_best.values())
+        return 4096 + len(self.anchors_map) * 512 + len(self.score_changes) * 512 + users * 384 + len(self.prev_army_scores) * 64
+
+
+class IncrementalPkProjector:
+    """T140：按 pk_events.jsonl 偏移增量喂入的战局投影器，零原始列表常驻，O(battles) 输出 summary。"""
+
+    def __init__(self) -> None:
+        self.battles: dict[str, _IncrementalBattleState] = {}
+        self.order_ids: list[str] = []
+        self.by_channel: dict[str, str] = {}
+        self.active_battle_id: str | None = None
+        self.active_last_ts = 0.0
+        self._temp_records: dict[str, list[dict[str, Any]]] = {}
+
+    def feed(self, rec: dict[str, Any]) -> None:
+        if not isinstance(rec, dict):
+            return
+        pk = rec.get("pk")
+        if not isinstance(pk, dict):
+            return
+        recv = float(rec.get("received_at") or 0.0)
+        bid = pk.get("battle_id")
+        cid = pk.get("channel_id")
+        bid_str = str(bid).strip() if bid is not None and str(bid).strip() else None
+        cid_str = str(cid).strip() if cid is not None and str(cid).strip() else None
+
+        if bid_str:
+            resolved = bid_str
+            if cid_str:
+                self.by_channel[cid_str] = resolved
+            temp_key = f"ch:{cid_str}" if cid_str else None
+            if temp_key and temp_key in self.battles and temp_key != resolved:
+                self.battles.pop(temp_key, None)
+                self.order_ids = [x for x in self.order_ids if x != temp_key]
+                prior = self._temp_records.pop(temp_key, [])
+                if resolved not in self.battles:
+                    self.battles[resolved] = _IncrementalBattleState(resolved)
+                    self.order_ids.append(resolved)
+                st = self.battles[resolved]
+                for old_rec in prior:
+                    st.apply(old_rec)
+        elif cid_str and cid_str in self.by_channel:
+            resolved = self.by_channel[cid_str]
+        elif self.active_battle_id and (recv - self.active_last_ts) <= 900.0:
+            resolved = self.active_battle_id
+        elif cid_str:
+            resolved = f"ch:{cid_str}"
+        else:
+            return
+
+        if resolved not in self.battles:
+            self.battles[resolved] = _IncrementalBattleState(resolved)
+            self.order_ids.append(resolved)
+        if resolved.startswith("ch:"):
+            buf = self._temp_records.setdefault(resolved, [])
+            if len(buf) < 128:
+                buf.append(rec)
+        self.battles[resolved].apply(rec)
+
+        if pk.get("kind") != "punish_end":
+            self.active_battle_id = resolved
+            self.active_last_ts = max(self.active_last_ts, recv)
+        elif self.active_battle_id == resolved:
+            self.active_last_ts = max(self.active_last_ts, recv)
+
+    def battle_count(self) -> int:
+        return len(self.order_ids)
+
+    def summarize(self, *, host_anchor_id: str | None, is_live: bool) -> dict[str, Any]:
+        if not self.order_ids:
+            return {"battle_count": 0, "active_battle": None}
+        active = None
+        if is_live:
+            for idx in range(len(self.order_ids) - 1, -1, -1):
+                st = self.battles[self.order_ids[idx]]
+                if st.phase in ("running", "punish"):
+                    active = st.to_brief(index=idx + 1, host_anchor_id=host_anchor_id)
+                    break
+        return {"battle_count": len(self.order_ids), "active_battle": active}
+
+    def list_briefs_and_selected(
+        self,
+        *,
+        host_anchor_id: str | None,
+        battle_id: str | None = None,
+        segments: list[dict[str, Any]] | None = None,
+        origin_volumes: list[dict[str, Any]] | None = None,
+        locate_fn: Callable[..., tuple[dict[str, Any] | None, str | None]] | None = None,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+        briefs = [
+            self.battles[bid].to_brief(
+                index=idx + 1,
+                host_anchor_id=host_anchor_id,
+                segments=segments,
+                origin_volumes=origin_volumes,
+                locate_fn=locate_fn,
+            )
+            for idx, bid in enumerate(self.order_ids)
+        ]
+        selected_state: _IncrementalBattleState | None = None
+        if battle_id:
+            selected_state = self.battles.get(battle_id)
+        elif self.order_ids:
+            selected_state = self.battles[self.order_ids[-1]]
+        selected = (
+            selected_state.to_snapshot(
+                host_anchor_id=host_anchor_id,
+                segments=segments,
+                origin_volumes=origin_volumes,
+                locate_fn=locate_fn,
+            )
+            if selected_state is not None
+            else None
+        )
+        return briefs, selected
+
+    def find_contributor(
+        self,
+        ukey: str,
+        *,
+        host_anchor_id: str | None,
+        identity_keys_fn: Callable[[Any], list[str]],
+    ) -> tuple[dict[str, Any], bool] | None:
+        host_uid = str(host_anchor_id or "").strip()
+        for bid in reversed(self.order_ids):
+            st = self.battles[bid]
+            for aid, (_, _, grp) in st.contributors_best.items():
+                is_external = bool(host_uid and str(aid or "").strip() != host_uid)
+                for u in grp.get("users") or ():
+                    if not isinstance(u, dict) or u.get("is_anonymous"):
+                        continue
+                    if ukey in identity_keys_fn(u):
+                        return u, is_external
+        return None
+
+    def estimated_bytes(self) -> int:
+        return 4096 + sum(st.estimated_bytes() for st in self.battles.values())

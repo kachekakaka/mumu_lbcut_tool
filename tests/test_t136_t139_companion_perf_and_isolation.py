@@ -791,7 +791,8 @@ def test_t136_large_room_weight_sort_compact_cache_self_evict_and_lazy_summary(t
     entry.profiles.clear()
     entry.profile_bytes = 0
     entry.reserved = entry.size()
-    tight_budget = entry.size() + 256 * 1024
+    # T141 排序瘦身后 12,500 人临时数组仅 ~100 KiB，将极限预算压至 +16 KiB 以触发真实 503 检验账本不污染。
+    tight_budget = entry.size() + 16 * 1024
     reader.budget = tight_budget
     with pytest.raises(ControlError) as exc_info:
         reader.get_visitors(tid, rid, limit=10, offset=0, sort="weight")

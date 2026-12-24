@@ -216,12 +216,13 @@ def test_persistent_loss_waits_from_first_missing_observation(monkeypatch,tmp_pa
     assert h.controller.run()==0
     events=h.events()
     assert_paired(events)
-    suspect=next(e for e in events if e['event']=='room_identity_check' and e['action']=='suspect')
-    recoveries=[e for e in events if e['event']=='stall_detected']
-    # 视频流健康时探针超时仅告警与标记风险，不再强行掐断健康录制重进房。
-    assert recoveries==[]
-    assert len(h.pipelines)==1
-    assert suspect['reason']=='identity_probe_timeout'
+    exempt = next(e for e in events if e['event'] == 'room_identity_check' and e['action'] == 'probe_timeout_exempt')
+    recoveries = [e for e in events if e['event'] == 'stall_detected']
+    # T143：视频流健康时纯 ADB 探针超时仅告警退避，不再强行掐断健康录制也不永久贴待核对。
+    assert recoveries == []
+    assert len(h.pipelines) == 1
+    assert exempt['reason'] == 'identity_probe_timeout'
+    assert not any(e['event'] == 'segment_quality_warning' and e['flag'] == 'identity_unconfirmed' for e in events)
 
 
 def test_healthy_stream_still_recovers_when_room_evidence_unavailable(monkeypatch,tmp_path,valid_media):
@@ -273,7 +274,7 @@ def test_two_timeouts_do_not_mark_healthy_gap_or_tail_with_lagging_mux(monkeypat
         if h.pipelines and h.pipelines[0].span()>=next_timeout[0]:
             failed_at.append(h.pipelines[0].span())
             next_timeout[0]=next(periods,float('inf'))
-            return IdentityObservation(None,'identity_probe_timeout',o.started,o.finished,o.wall_started)
+            return IdentityObservation(None,'room_evidence_unavailable',o.started,o.finished,o.wall_started)
         return o
     monkeypatch.setattr(h.navigator_type,'inspect_live_identity',sometimes_missing)
     monkeypatch.setattr(h.pipeline_type,'media_time',lambda self:max(0,self.span()-6))
