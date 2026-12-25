@@ -242,7 +242,7 @@ function simulatorSummary(t: Target): string {
     else if (t.bound_instance_status === 'disabled') bound = `${base} 未启用`
     else bound = base
   }
-  return `${pri} · ${capSummary} · ${bound}`
+  return `优先级:${pri} · ${capSummary} · ${bound}`
 }
 
 function syncSimCaptureDraft(t: Target) {
@@ -727,7 +727,7 @@ async function remove(t: Target) {
       width="min(460px, 95vw)"
     >
       <el-form v-if="simSettingsTarget" label-position="top">
-        <el-form-item label="调度优先级">
+        <el-form-item label="优先级">
           <select
             class="compact-select dialog-select"
             aria-label="优先级"

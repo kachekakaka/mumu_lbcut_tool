@@ -24,6 +24,11 @@ MOOV_SIZE_MIN_BYTES = 256 * 1024
 MOOV_SIZE_OVERHEAD_BYTES = 512 * 1024
 MOOV_SIZE_BYTES_PER_PACKET = 48
 MOOV_SIZE_MAX_BYTES = (1 << 31) - 1
+MAX_REPLAY_WINDOW_TICKS = 15 * 90000
+MAX_REPLAY_WINDOW_BYTES = 48 * MIB
+MAX_REPLAY_WINDOW_PACKETS = 4096
+REPLAY_REPLACE_TAIL_TOLERANCE_TICKS = 4500
+REPLAY_SECOND_REWIND_MIN_DROP_TICKS = 9000
 
 
 class MediaInvalid(ValueError):
@@ -92,13 +97,19 @@ class Recent:
         self.entries = OrderedDict()
         self.size = 0
 
-    def duplicate(self, key, data):
-        if self.entries.get(key) == data:
-            return True
+    def contains(self, key, data):
+        return self.entries.get(key) == data
+
+    def add(self, key, data):
         self.size += len(data) - len(self.entries.pop(key, b""))
         self.entries[key] = data
         while self.size > 32 * MIB or len(self.entries) > 2048:
             self.size -= len(self.entries.popitem(last=False)[1])
+
+    def duplicate(self, key, data):
+        if self.contains(key, data):
+            return True
+        self.add(key, data)
         return False
 
 
@@ -195,11 +206,103 @@ class Track:
     pts: array = field(default_factory=lambda: array("q"))
     durations: array = field(default_factory=lambda: array("q"))
     kept: array = field(default_factory=lambda: array("Q"))
+    keyframes: bytearray = field(default_factory=bytearray)
     dropped: list = field(default_factory=list)
     resets: list = field(default_factory=list)
     raw_resets: list = field(default_factory=list)
     pts_repairs: list = field(default_factory=list)
     count: int = 0
+
+
+class _BufferedPacket:
+    __slots__ = ("kind", "index", "dts", "pts", "duration", "pos", "is_keyframe", "dup_hit", "payload")
+
+    def __init__(self, kind, index, dts, pts, duration, pos, is_keyframe, dup_hit, payload):
+        self.kind = kind
+        self.index = index
+        self.dts = dts
+        self.pts = pts
+        self.duration = duration
+        self.pos = pos
+        self.is_keyframe = is_keyframe
+        self.dup_hit = dup_hit
+        self.payload = payload
+
+
+class _RewindWindow:
+    __slots__ = (
+        "hw", "packets", "by_kind", "ever_rewound", "first_rewind",
+        "max_dts", "passed_hw", "other_forward_count", "video_dup_hits", "total_bytes",
+    )
+
+    def __init__(self, track_kinds, hw):
+        self.hw = dict(hw)
+        self.packets: list[_BufferedPacket] = []
+        self.by_kind: dict[str, list[_BufferedPacket]] = {k: [] for k in track_kinds}
+        self.ever_rewound: dict[str, bool] = {k: False for k in track_kinds}
+        self.first_rewind: dict[str, _BufferedPacket | None] = {k: None for k in track_kinds}
+        self.max_dts: dict[str, int | None] = {k: None for k in track_kinds}
+        self.passed_hw: dict[str, bool] = {k: False for k in track_kinds}
+        self.other_forward_count = 0
+        self.video_dup_hits = 0
+        self.total_bytes = 0
+
+    def append(self, pkt: _BufferedPacket, *, rewound: bool = False):
+        self.packets.append(pkt)
+        self.by_kind[pkt.kind].append(pkt)
+        self.total_bytes += len(pkt.payload)
+        if pkt.kind == "video" and pkt.dup_hit:
+            self.video_dup_hits += 1
+        if rewound and not self.ever_rewound[pkt.kind]:
+            self.ever_rewound[pkt.kind] = True
+            self.first_rewind[pkt.kind] = pkt
+        cur_max = self.max_dts[pkt.kind]
+        if cur_max is None or pkt.dts > cur_max:
+            self.max_dts[pkt.kind] = pkt.dts
+        hw = self.hw[pkt.kind]
+        if hw is not None and self.ever_rewound[pkt.kind] and pkt.dts > hw:
+            self.passed_hw[pkt.kind] = True
+
+
+def _find_clean_cut(dts_arr, epoch0, target_dts):
+    """在当前时钟纪元内定位干净回退起点：cut 及之后均 >= target_dts，cut 之前严格 < target_dts。"""
+    cut = len(dts_arr)
+    while cut > epoch0 and dts_arr[cut - 1] >= target_dts:
+        cut -= 1
+    if cut > epoch0 and any(dts_arr[j] >= target_dts for j in range(max(epoch0, cut - 8), cut)):
+        return None
+    return cut
+
+
+def _dedupe_adjacent_packets(packets: list[_BufferedPacket]):
+    """剔除重播窗内自身紧邻逐字节重复包，返回 (保留包, 丢弃原始索引)。"""
+    cleaned: list[_BufferedPacket] = []
+    dropped: list[int] = []
+    for pkt in packets:
+        if (
+            cleaned
+            and cleaned[-1].dts == pkt.dts
+            and cleaned[-1].pts == pkt.pts
+            and cleaned[-1].payload == pkt.payload
+        ):
+            dropped.append(pkt.index)
+            continue
+        cleaned.append(pkt)
+    return cleaned, dropped
+
+
+def _truncate_track(track: Track, cut: int):
+    """将当前轨道 [cut:] 残尾弹出并归入 dropped，同步清理该区间内的局部复位记录。"""
+    if cut >= len(track.dts):
+        return
+    track.dropped.extend(int(idx) for idx in track.kept[cut:])
+    del track.kept[cut:]
+    del track.dts[cut:]
+    del track.pts[cut:]
+    del track.durations[cut:]
+    del track.keyframes[cut:]
+    track.resets = [r for r in track.resets if r[0] < cut]
+    track.raw_resets = [r for r in track.raw_resets if r[0] < cut]
 
 
 def _media(container, pulse):
@@ -211,13 +314,273 @@ def _media(container, pulse):
             yield packet
 
 
+def _open_demux(av, source):
+    """FLV 每个标签已自带显式 DTS/CTS；禁用 fillin 避免小幅成对倒退首包 DTS 被误抹为 None。"""
+    if Path(source).suffix.lower() == ".flv":
+        return av.open(str(source), container_options={"fflags": "+nofillin"})
+    return av.open(str(source))
+
+
 def analyze(av, source, has_audio, pulse):
     track_kinds = ("video", "audio") if has_audio else ("video",)
     tracks = {kind: Track() for kind in track_kinds}
     caches = {kind: Recent() for kind in tracks}
     raw_last_dts: dict[str, int] = {}
+    epoch_start_idx: dict[str, int] = {kind: 0 for kind in tracks}
+    epoch_max_dts: dict[str, int | None] = {kind: None for kind in tracks}
+    forced_epochs: list[dict[str, int]] = []
+    window: _RewindWindow | None = None
     max_pos = -1
-    with av.open(str(source)) as container:
+
+    def append_kept(kind: str, index: int, dts: int, pts: int, duration: int, is_keyframe: bool):
+        track = tracks[kind]
+        track.kept.append(index)
+        track.dts.append(dts)
+        track.pts.append(pts)
+        track.durations.append(duration)
+        track.keyframes.append(1 if is_keyframe else 0)
+        cur_max = epoch_max_dts[kind]
+        if cur_max is None or dts > cur_max:
+            epoch_max_dts[kind] = dts
+
+    def commit_normal(pkt: _BufferedPacket):
+        kind = pkt.kind
+        track = tracks[kind]
+        prev_raw = raw_last_dts.get(kind)
+        raw_last_dts[kind] = pkt.dts
+        raw_jump = (prev_raw - pkt.dts) if (prev_raw is not None and pkt.dts < prev_raw) else 0
+        if raw_jump > 0:
+            # 原始复位锚点必须在同字节去重前留存，防止新纪元遇上相同静音 AAC 包被吞掉。
+            track.raw_resets.append((len(track.dts), pkt.pos, pkt.dts, raw_jump))
+            if (
+                kind == "audio"
+                and raw_jump > 45000
+                and "video" in tracks
+                and any(
+                    pos is not None and pkt.pos is not None
+                    and abs(pos - pkt.pos) < 2 * MIB and abs(stamp - pkt.dts) < 90000
+                    for _, pos, stamp, _ in tracks["video"].resets[-4:]
+                )
+            ):
+                caches["audio"] = Recent()
+        if caches[kind].duplicate((pkt.dts, pkt.pts), pkt.payload):
+            track.dropped.append(pkt.index)
+            return
+        if track.dts and pkt.dts < track.dts[-1]:
+            jump = track.dts[-1] - pkt.dts
+            track.resets.append((len(track.dts), pkt.pos, pkt.dts, jump))
+            if jump > 45000:
+                caches[kind] = Recent()
+                caches[kind].add((pkt.dts, pkt.pts), pkt.payload)
+                if kind == "video" and "audio" in caches:
+                    # 视频已确认进入新时钟纪元，同步清空音频旧纪元去重窗，确保新纪元静音 AAC 不被旧纪元误吞。
+                    caches["audio"] = Recent()
+        append_kept(kind, pkt.index, pkt.dts, pkt.pts, pkt.duration, pkt.is_keyframe)
+
+    def try_prefer_replay(win: _RewindWindow) -> bool:
+        """分支 A 择优替换：仅当重播从关键帧起头、单调完整覆盖回原水位且有效包更完整时替换首遍残尾。"""
+        v_track = tracks["video"]
+        hw_v = epoch_max_dts["video"]
+        if hw_v is None or not win.by_kind["video"]:
+            return False
+        clean_v, dropped_v = _dedupe_adjacent_packets(win.by_kind["video"])
+        if not clean_v or not clean_v[0].is_keyframe:
+            return False
+        if not all(clean_v[i].dts > clean_v[i - 1].dts for i in range(1, len(clean_v))):
+            return False
+        if clean_v[-1].dts < hw_v - REPLAY_REPLACE_TAIL_TOLERANCE_TICKS:
+            return False
+        v_cut = _find_clean_cut(v_track.dts, epoch_start_idx["video"], clean_v[0].dts)
+        if v_cut is None or v_cut >= len(v_track.dts):
+            return False
+
+        clean_a: list[_BufferedPacket] = []
+        dropped_a: list[int] = []
+        a_cut = 0
+        old_a = 0
+        new_a = 0
+        if has_audio:
+            a_track = tracks["audio"]
+            hw_a = epoch_max_dts["audio"]
+            raw_a, adj_dropped_a = _dedupe_adjacent_packets(win.by_kind["audio"])
+            dropped_a.extend(adj_dropped_a)
+            if not raw_a:
+                return False
+            # 跳过窗口开头少量属于前次嵌套倒带交错残余的高时间戳音频包。
+            a_trim = 0
+            for idx in range(1, min(len(raw_a), 9)):
+                if raw_a[idx].dts < raw_a[idx - 1].dts and (hw_a is None or raw_a[idx - 1].dts <= hw_a):
+                    a_trim = idx
+            if a_trim:
+                dropped_a.extend(p.index for p in raw_a[:a_trim])
+                clean_a = raw_a[a_trim:]
+            else:
+                clean_a = raw_a
+            if not clean_a or not all(clean_a[i].dts > clean_a[i - 1].dts for i in range(1, len(clean_a))):
+                return False
+            if hw_a is not None and clean_a[-1].dts < hw_a - REPLAY_REPLACE_TAIL_TOLERANCE_TICKS:
+                return False
+            a_cut = _find_clean_cut(a_track.dts, epoch_start_idx["audio"], clean_a[0].dts)
+            if a_cut is None:
+                return False
+            old_a = len(a_track.dts) - a_cut
+            new_a = sum(1 for p in clean_a if hw_a is None or p.dts <= hw_a)
+
+        old_v = len(v_track.dts) - v_cut
+        new_v = sum(1 for p in clean_v if p.dts <= hw_v)
+        if new_v < old_v or (has_audio and new_a < old_a):
+            return False
+        if not (new_v > old_v or (has_audio and new_a > old_a)):
+            return False
+
+        # 确认择优替换安全且严格补全了首遍漏帧：弹出首遍残尾并写入完整重播段。
+        _truncate_track(v_track, v_cut)
+        v_track.dropped.extend(dropped_v)
+        epoch_max_dts["video"] = max(v_track.dts[epoch_start_idx["video"]:], default=None)
+        for p in clean_v:
+            caches["video"].add((p.dts, p.pts), p.payload)
+            raw_last_dts["video"] = p.dts
+            append_kept("video", p.index, p.dts, p.pts, p.duration, p.is_keyframe)
+
+        if has_audio:
+            a_track = tracks["audio"]
+            _truncate_track(a_track, a_cut)
+            a_track.dropped.extend(dropped_a)
+            epoch_max_dts["audio"] = max(a_track.dts[epoch_start_idx["audio"]:], default=None)
+            for p in clean_a:
+                caches["audio"].add((p.dts, p.pts), p.payload)
+                raw_last_dts["audio"] = p.dts
+                append_kept("audio", p.index, p.dts, p.pts, p.duration, p.is_keyframe)
+        return True
+
+    def is_paired_new_epoch(win: _RewindWindow) -> bool:
+        """无视频重复实锤时，判断是否为推流端时钟归零／成对新纪元复位（含 <= 0.5 秒成对复位）。"""
+        if has_audio:
+            if not (win.ever_rewound["video"] and win.ever_rewound["audio"]):
+                return False
+            v0, a0 = win.first_rewind["video"], win.first_rewind["audio"]
+            if v0 is None or a0 is None or v0.pos is None or a0.pos is None:
+                return False
+            return abs(v0.pos - a0.pos) < 2 * MIB and abs(v0.dts - a0.dts) < 90000
+        v0 = win.first_rewind["video"]
+        hw_v = win.hw["video"]
+        return v0 is not None and hw_v is not None and (hw_v - v0.dts) > 45000
+
+    def settle_window():
+        nonlocal window
+        if window is None:
+            return
+        win = window
+        window = None
+
+        # 分支 A：窗内检测到逐字节一致的视频原包实锤 -> 确认为同时间轴 CDN 缓存倒带重播。
+        if win.video_dup_hits > 0:
+            if try_prefer_replay(win):
+                return
+            # 不满足完整关键帧替换条件时，保首遍并剔除落后于当前已输出水位的重叠残包。
+            for pkt in win.packets:
+                cur_hw = epoch_max_dts[pkt.kind]
+                if cur_hw is not None and pkt.dts <= cur_hw:
+                    tracks[pkt.kind].dropped.append(pkt.index)
+                    caches[pkt.kind].add((pkt.dts, pkt.pts), pkt.payload)
+                    raw_last_dts[pkt.kind] = pkt.dts
+                else:
+                    commit_normal(pkt)
+            return
+
+        # 分支 B：无任何视频重复实锤的成对时钟回退（含 <= 0.5s）-> 清空去重缓存，顺延拼接为新时钟纪元。
+        if is_paired_new_epoch(win):
+            for k in track_kinds:
+                caches[k] = Recent()
+            new_start = {k: len(tracks[k].dts) for k in track_kinds}
+            forced_epochs.append(new_start)
+            for k in track_kinds:
+                epoch_start_idx[k] = new_start[k]
+                epoch_max_dts[k] = None
+            for pkt in win.packets:
+                kind = pkt.kind
+                track = tracks[kind]
+                raw_last_dts[kind] = pkt.dts
+                if caches[kind].duplicate((pkt.dts, pkt.pts), pkt.payload):
+                    track.dropped.append(pkt.index)
+                    continue
+                if len(track.dts) > epoch_start_idx[kind] and pkt.dts < track.dts[-1]:
+                    track.resets.append((len(track.dts), pkt.pos, pkt.dts, track.dts[-1] - pkt.dts))
+                append_kept(kind, pkt.index, pkt.dts, pkt.pts, pkt.duration, pkt.is_keyframe)
+            return
+
+        # 分支 C：非成对单轨微抖动或非法单轨逆跳 -> 原样回放，交由既有 repair_dts 或时钟复位校验裁决。
+        for pkt in win.packets:
+            commit_normal(pkt)
+
+    def feed_packet(pkt: _BufferedPacket):
+        nonlocal window
+        kind = pkt.kind
+        while True:
+            pkt.dup_hit = caches[kind].contains((pkt.dts, pkt.pts), pkt.payload)
+            if window is None:
+                hw = epoch_max_dts[kind]
+                if hw is not None and pkt.dts < hw and (hw - pkt.dts) <= MAX_REPLAY_WINDOW_TICKS:
+                    window = _RewindWindow(track_kinds, epoch_max_dts)
+                    window.append(pkt, rewound=True)
+                    return
+                commit_normal(pkt)
+                return
+
+            win = window
+            if not win.ever_rewound[kind]:
+                hw = win.hw[kind]
+                if hw is not None and pkt.dts < hw:
+                    if (hw - pkt.dts) <= MAX_REPLAY_WINDOW_TICKS:
+                        win.append(pkt, rewound=True)
+                        if win.total_bytes >= MAX_REPLAY_WINDOW_BYTES or len(win.packets) >= MAX_REPLAY_WINDOW_PACKETS:
+                            settle_window()
+                        return
+                    settle_window()
+                    continue
+                if hw is None:
+                    win.append(pkt, rewound=False)
+                    if win.total_bytes >= MAX_REPLAY_WINDOW_BYTES or len(win.packets) >= MAX_REPLAY_WINDOW_PACKETS:
+                        settle_window()
+                    return
+                # 尚未倒退的轨道继续收到 >= hw 的旧流交错尾包或单轨正常推进包，直接提交首遍并更新高水位。
+                commit_normal(pkt)
+                win.hw[kind] = epoch_max_dts[kind]
+                win.other_forward_count += 1
+                rewound_kinds = [k for k in track_kinds if win.ever_rewound[k]]
+                if rewound_kinds and all(win.passed_hw[k] for k in rewound_kinds) and win.other_forward_count >= 2:
+                    settle_window()
+                return
+
+            # 该轨已在倒退窗内：先检测同轨推进后的二次嵌套倒带。
+            cur_max = win.max_dts[kind]
+            first_pkt = win.first_rewind[kind]
+            if (
+                cur_max is not None
+                and first_pkt is not None
+                and pkt.dts < cur_max
+                and (cur_max - pkt.dts) > REPLAY_SECOND_REWIND_MIN_DROP_TICKS
+                and len(win.by_kind[kind]) >= 2
+                and cur_max > first_pkt.dts
+            ):
+                settle_window()
+                continue
+
+            hw = win.hw[kind]
+            if hw is not None and pkt.dts > hw:
+                rewound_kinds = [k for k in track_kinds if win.ever_rewound[k]]
+                all_rewound_passed = all(win.passed_hw[k] or k == kind for k in rewound_kinds)
+                all_non_empty_rewound = all(win.ever_rewound[k] or win.hw[k] is None for k in track_kinds)
+                if all_rewound_passed and (all_non_empty_rewound or not has_audio or win.other_forward_count >= 2):
+                    settle_window()
+                    continue
+
+            win.append(pkt, rewound=False)
+            if win.total_bytes >= MAX_REPLAY_WINDOW_BYTES or len(win.packets) >= MAX_REPLAY_WINDOW_PACKETS:
+                settle_window()
+            return
+
+    with _open_demux(av, source) as container:
         for p in _media(container, pulse):
             kind = p.stream.type
             if kind not in tracks:
@@ -230,39 +593,17 @@ def analyze(av, source, has_audio, pulse):
             index = track.count
             track.count += 1
             payload = bytes(p)
-            prev_raw = raw_last_dts.get(kind)
-            raw_last_dts[kind] = dts
-            raw_jump = (prev_raw - dts) if (prev_raw is not None and dts < prev_raw) else 0
-            if raw_jump > 0:
-                # 原始复位锚点必须在同字节去重前留存，防止新纪元遇上相同静音 AAC 包被吞掉。
-                track.raw_resets.append((len(track.dts), p.pos, dts, raw_jump))
-                if (
-                    kind == "audio"
-                    and raw_jump > 45000
-                    and "video" in tracks
-                    and any(
-                        pos is not None and p.pos is not None
-                        and abs(pos - p.pos) < 2 * MIB and abs(stamp - dts) < 90000
-                        for _, pos, stamp, _ in tracks["video"].resets[-4:]
-                    )
-                ):
-                    caches["audio"] = Recent()
-            if caches[kind].duplicate((dts, pts), payload):
-                track.dropped.append(index)
-                continue
-            if track.dts and dts < track.dts[-1]:
-                jump = track.dts[-1] - dts
-                track.resets.append((len(track.dts), p.pos, dts, jump))
-                if jump > 45000:
-                    caches[kind] = Recent()
-                    caches[kind].duplicate((dts, pts), payload)
-                    if kind == "video" and "audio" in caches:
-                        # 视频已确认进入新时钟纪元，同步清空音频旧纪元去重窗，确保新纪元静音 AAC 不被旧纪元误吞。
-                        caches["audio"] = Recent()
-            track.kept.append(index)
-            track.dts.append(dts)
-            track.pts.append(pts)
-            track.durations.append(round((p.duration or 0) * scale))
+            duration = round((p.duration or 0) * scale)
+            dup_hit = caches[kind].contains((dts, pts), payload)
+            pkt = _BufferedPacket(
+                kind, index, dts, pts, duration, p.pos,
+                bool(p.is_keyframe) if kind == "video" else False,
+                dup_hit, payload,
+            )
+            feed_packet(pkt)
+    settle_window()
+    for track in tracks.values():
+        track.dropped.sort()
     if max_pos >= 0 and Path(source).suffix.lower() in (".flv", ".ts"):
         # FLV/TS 无尾部大 moov：校验最大读取包偏移接近文件末尾，防止 PyAV 静默提前 EOF 截断。
         file_size = Path(source).stat().st_size
@@ -270,7 +611,24 @@ def analyze(av, source, has_audio, pulse):
         check(file_size - max_pos <= tail_margin, "源段解复用提前截断")
     check("video" in tracks and all(t.kept for t in tracks.values()), "缺少有效音视频包")
     starts = {k: [0] for k in tracks}
-    for vi, pos, dts, jump in tracks["video"].resets:
+    forced_by_video = {ep["video"]: ep for ep in forced_epochs if ep["video"] > 0}
+    reset_events = [("reset", vi, pos, dts, jump) for vi, pos, dts, jump in tracks["video"].resets]
+    for vi in forced_by_video:
+        reset_events.append(("forced", vi, None, None, 0))
+    reset_events.sort(key=lambda item: (item[1], 0 if item[0] == "forced" else 1))
+    seen_vi = {0}
+    for kind_tag, vi, pos, dts, jump in reset_events:
+        if vi in seen_vi or vi <= starts["video"][-1]:
+            continue
+        if kind_tag == "forced":
+            ep = forced_by_video[vi]
+            if "audio" in tracks:
+                ai = ep["audio"]
+                check(ai > starts["audio"][-1] and ai < len(tracks["audio"].dts), "音视频时钟复位不一致")
+                starts["audio"].append(ai)
+            starts["video"].append(vi)
+            seen_vi.add(vi)
+            continue
         if "audio" in tracks:
             audio_candidates = tracks["audio"].resets + [
                 r for r in tracks["audio"].raw_resets if r[0] < len(tracks["audio"].dts)
@@ -285,6 +643,7 @@ def analyze(av, source, has_audio, pulse):
         elif jump <= 45000:
             continue
         starts["video"].append(vi)
+        seen_vi.add(vi)
     epochs = len(starts["video"])
     check(epochs <= 1000, "时钟连续复位")
     for k, track in tracks.items():
@@ -359,7 +718,7 @@ def compare_video_units(original, actual, config, key):
 
 def _selected(av, source, tracks, replacement, pulse):
     positions, kept = Counter(), Counter()
-    with av.open(str(source)) as container:
+    with _open_demux(av, source) as container:
         for packet in _media(container, pulse):
             k = packet.stream.type
             i, j = positions[k], kept[k]

@@ -222,12 +222,12 @@ def test_t156_priority_queue_allocates_slots_without_preempting_and_12gib_hyster
             mgr.finalization = SimpleNamespace(defer=lambda *a, **kw: None)
             await mgr.sync()
             await asyncio.sleep(0.05)
-            # 特等（tids[4]）虽然 created_at 最晚，但必须优先抢到前 4 个槽位！
+            # 高优先级（tids[4]）虽然 created_at 最晚，但必须优先抢到前 4 个槽位！
             assert tids[4] in started_targets
             assert len(mgr.writers) == 4
             queued_tid = next(t for t in tids if t not in started_targets)
 
-            # 再新增 1 个特等主播 tids_extra：严禁抢占已在录的 4 路低优流
+            # 再新增 1 个高优先级主播 tids_extra：严禁抢占已在录的 4 路低优流
             t_vip2 = store.add_target("live-vip2", auto_record=True, now=300.0)
             with store.transaction() as db:
                 db.execute("UPDATE targets SET priority=0 WHERE id=?", (t_vip2,))
@@ -235,7 +235,7 @@ def test_t156_priority_queue_allocates_slots_without_preempting_and_12gib_hyster
             observe_room(
                 store,
                 t_vip2,
-                ResolvedRoom("live-vip2", RoomStatus.LIVE, "5099", anchor_uid="7099", nickname="特等二"),
+                ResolvedRoom("live-vip2", RoomStatus.LIVE, "5099", anchor_uid="7099", nickname="高优二"),
                 now=305.0,
             )
             await mgr.sync()

@@ -303,14 +303,15 @@ def gather_evidence(db, session, *, selection=False, posting=True, allow_manual_
         if not segments and job['status'] == 'cancelled' and (posting or db.execute(
                 f"SELECT 1 FROM jobs j WHERE id=? AND {baidu_ledger.EMPTY_CANCEL}", (job_id,)).fetchone()):
             continue
-        if job["stop_reason"] in ("preempted", "rebind_switch"):
+        if job["stop_reason"] in ("preempted", "rebind_switch", "scheduler_shutdown"):
             saw_preempt = True
             if not segments and job["exit_code"] == 0 and job["status"] in ("finished", "finished_with_warnings", "cancelled"):
                 continue
             if job["status"] not in ("finished", "finished_with_warnings") or job["exit_code"] != 0:
-                issues.append(f"任务 {job_id} 抢占或换机停录异常退出")
+                stop_label = "主控关闭停录" if job["stop_reason"] == "scheduler_shutdown" else "抢占或换机停录"
+                issues.append(f"任务 {job_id} {stop_label}异常退出")
         effective_jobs.append(job)
-        allowed_stop = job["stop_reason"] in ("anchor_offline", "preempted", "rebind_switch")
+        allowed_stop = job["stop_reason"] in ("anchor_offline", "preempted", "rebind_switch", "scheduler_shutdown")
         if not posting and (job["status"] not in ("finished", "finished_with_warnings") or not job["ended_at"]
                             or not allowed_stop or job["exit_code"] != 0 or not segments
                             or job["room_id"] != session["room_id"]
@@ -399,7 +400,7 @@ def gather_evidence(db, session, *, selection=False, posting=True, allow_manual_
     if not clips:
         issues.append('本场没有正式成片')
     elif unresumed_prior_round or (saw_preempt and (not effective_jobs or effective_jobs[-1]["stop_reason"] != "anchor_offline")):
-        issues.append("本场因抢占或换机中断后未续录至自然下播，请人工核对")
+        issues.append("本场因抢占、换机或主控关闭中断后未续录至自然下播，请人工核对")
     numbers = [c["session_index"] for c in clips]
     if any(n is not None for n in numbers) and (any(type(n) is not int or n < 1 for n in numbers)
             or numbers != list(range(numbers[0],numbers[0]+len(numbers)))):
@@ -597,7 +598,7 @@ def reopen(db, key, now, *, scan=30):
         return
     last_job = db.execute(f"""SELECT stop_reason FROM jobs j WHERE j.target_id=? AND j.session_key=?
         AND NOT {baidu_ledger.EMPTY_CANCEL} ORDER BY j.created_at DESC,j.rowid DESC LIMIT 1""", key).fetchone()
-    unresumed = bool(last_job and last_job["stop_reason"] in ("preempted", "rebind_switch"))
+    unresumed = bool(last_job and last_job["stop_reason"] in ("preempted", "rebind_switch", "scheduler_shutdown"))
     invalidate_check(db, key)
     baidu_ledger.reopened(db, key, now, scan)
     record_reopen(db, key, now, unresumed_preempt=unresumed)

@@ -354,6 +354,8 @@ def inspect(store, row, now):
             if not entry["usable"]:
                 reason = "排队时自然下播" if entry["queued"] else "该轮媒体未能交付"
                 warnings.append(f"第 {i} 轮无可用录像，{reason}")
+        if any(entry.get("saw_shutdown") for entry in info["rounds"]):
+            warnings.append("模拟器录制期间主控曾关闭或重启，已同场续录")
         videos = _videos(root, info["clips"], warnings)
         origin = baidu_origin.inspect(info["origin"], root)
         if info["origin"]:

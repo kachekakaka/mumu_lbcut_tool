@@ -1221,8 +1221,8 @@ class Scheduler:
             )
         )
 
-        # 对称偏好选机：特等／一等优先已登录机，二等平时优先未登录机；
-        # 二等本场命中登录强阻断后临时允许借用空闲／可开机已登录机，但绝不触发抢占。
+        # 对称偏好选机：高／中优先级优先已登录机，低优先级平时优先未登录机；
+        # 低优先级本场命中登录强阻断后临时允许借用空闲／可开机已登录机，但绝不触发抢占。
         pref_idle = [s for s in idle_pool if bool(s["douyin_logged_in"]) == want_logged]
         best_pref, aborted = self._first_available(pref_idle, lambda s: int(s["vmindex"]), job, now, unavailable)
         if aborted:
@@ -1415,7 +1415,7 @@ class Scheduler:
             return min(
                 candidates,
                 key=lambda r: (
-                    -int(r["priority"]),                                   # 优先抢最低优先级（二等先于一等）
+                    -int(r["priority"]),                                   # 优先抢最低优先级（低先于中）
                     0 if int(r["vmindex"]) in bound_vms else 1,            # 同级优先让临时借用别家绑定机者退位
                     0 if (high_pref and r["douyin_logged_in"]) else 1,     # 高等优先抢已登录机
                     -(r["started_at"] if r["started_at"] is not None else r["created_at"]),  # 最晚开录先让位

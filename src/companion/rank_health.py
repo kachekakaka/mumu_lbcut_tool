@@ -50,7 +50,8 @@ def snapshot(store, spec):
         AND t.trusted_status='ended' AND t.observed_status='ended'
         AND o.confirmed IS NOT NULL AND NOT EXISTS(SELECT 1 FROM isolated_test WHERE ended IS NOT NULL)
         AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.target_id=t.id AND j.session_key=t.session_key
-            AND j.stop_reason IS NOT NULL AND j.stop_reason<>'anchor_offline') AS natural
+            AND j.stop_reason IS NOT NULL
+            AND j.stop_reason NOT IN ('anchor_offline','preempted','rebind_switch','scheduler_shutdown','simulator_disabled')) AS natural
         FROM targets t JOIN companion_settings s ON s.target_id=t.id
         JOIN companion_observations o ON o.target_id=t.id AND o.session_key=t.session_key
         AND o.room_id=t.room_id AND o.anchor_uid=t.anchor_uid

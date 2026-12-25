@@ -57,9 +57,9 @@ export const EXIT_CODE: Record<string, string> = {
 }
 
 export const PRIORITY_LABELS: Record<string, string> = {
-  '0': '特等',
-  '1': '一等',
-  '2': '二等',
+  '0': '高',
+  '1': '中',
+  '2': '低',
 }
 
 export const CAPTURE_QUALITY_LABELS: Record<string, string> = {

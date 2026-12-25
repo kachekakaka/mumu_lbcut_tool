@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   exitCodeLabel, identityLabel, instanceReasonLabel, instanceStatusLabel,
-  instanceStatusType, jobStatusLabel, qualityFlagLabel, reasonLabel, trustedStatusLabel,
+  instanceStatusType, jobStatusLabel, priorityLabel, qualityFlagLabel, reasonLabel, trustedStatusLabel,
 } from '../src/labels'
 
 const r = (code: string, detail: string | null = null) => ({ code, detail })
@@ -42,5 +42,15 @@ describe('标签映射规则', () => {
     expect(identityLabel('UNCONFIRMED')).toBe(identityLabel('unconfirmed'))
     expect(identityLabel('something')).toBe('something')
     expect(identityLabel(null)).toBe('—')
+  })
+
+  it('T160 主播优先级映射为高/中/低，底层仍沿用 0/1/2', () => {
+    expect(priorityLabel(0)).toBe('高')
+    expect(priorityLabel(1)).toBe('中')
+    expect(priorityLabel(2)).toBe('低')
+    expect(priorityLabel('0')).toBe('高')
+    expect(priorityLabel('1')).toBe('中')
+    expect(priorityLabel('2')).toBe('低')
+    expect(priorityLabel(null)).toBe('—')
   })
 })

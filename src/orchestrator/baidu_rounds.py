@@ -25,7 +25,7 @@ def collect(db, key, session, clips, stream, *, include_companion=True):
     require(positive(session["ended_at"]) and (not boundaries or session["ended_at"] > boundaries[-1]),
             "最后一轮缺少自然下播依据")
     ends.append(session["ended_at"])
-    rounds = [dict(ended=end, job=None, epoch=None, start=None, queued=None, usable=False) for end in ends]
+    rounds = [dict(ended=end, job=None, epoch=None, start=None, queued=None, usable=False, saw_shutdown=False) for end in ends]
     jobs = {}
     job_by_id = {}
     cancelled = [[] for _ in ends]
@@ -39,7 +39,7 @@ def collect(db, key, session, clips, stream, *, include_companion=True):
             prev = rounds[i]["job"]
             handoff_ok = (
                 prev is not None
-                and prev["stop_reason"] in ("preempted", "rebind_switch")
+                and prev["stop_reason"] in ("preempted", "rebind_switch", "scheduler_shutdown")
                 and prev["exit_code"] == 0
                 and prev["status"] in ("finished", "finished_with_warnings")
                 and prev["ended_at"] <= job["created_at"]
@@ -47,13 +47,15 @@ def collect(db, key, session, clips, stream, *, include_companion=True):
             require((prev is None or handoff_ok) and positive(job["created_at"]) and positive(job["ended_at"])
                     and job["created_at"] <= ends[i] and (i == len(history) or job["ended_at"] <= boundaries[i]),
                     "复播任务冲突或跨轮")
+            if handoff_ok and prev["stop_reason"] == "scheduler_shutdown":
+                rounds[i]["saw_shutdown"] = True
             item = dict(job)
             rounds[i]["job"] = item
             jobs[job["id"]] = i
             job_by_id[job["id"]] = item
     for entry in rounds:
-        if entry["job"] is not None and entry["job"]["stop_reason"] in ("preempted", "rebind_switch"):
-            require(False, "本场因抢占或换机中断后未续录至自然下播，请人工核对")
+        if entry["job"] is not None and entry["job"]["stop_reason"] in ("preempted", "rebind_switch", "scheduler_shutdown"):
+            require(False, "本场因抢占、换机或主控关闭中断后未续录至自然下播，请人工核对")
     for clip in clips:
         i = jobs[clip["job_id"]]
         entry = rounds[i]

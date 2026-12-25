@@ -358,3 +358,139 @@ async def test_origin_stream_upgrade_on_tier_raise_and_clean_stop_on_session_clo
     final = c.store.row("SELECT actual_tier, reconnect_count FROM origin_stream_sessions WHERE target_id=? AND session_key=?", key)
     assert final["actual_tier"] == 4 and final["reconnect_count"] == 0
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["with_clip", "zero_clip_started", "empty_cancel_before_launch"])
+async def test_t159_scheduler_shutdown_resumed_to_natural_end_auto_delivers(case, valid_media, shape):
+    """T159：主控优雅关闭／重启（3 种形态）后同场续录至自然下播，B 站与百度网盘双端自动交付。"""
+    from types import SimpleNamespace
+    from src.orchestrator.segment_uploads import SegmentUploads
+    from src.orchestrator.session_deliveries import SessionDeliveries
+    from test_session_deliveries import BINDING
+    from upload_platform_fixture import Platform
+
+    c = case
+    c.store.recording_root = c.root
+    c.store.merge_grace_sec = lambda: 0
+    c.store.save_posting_settings(c.target, True, BINDING)
+    cloud.save_settings(c.store, c.target, 0, dict(BIND, include_origin_stream=False, include_companion=False))
+    assert observe_room(c.store, c.target, room(), STARTED)
+    key = c.target, c.store.row("SELECT session_key FROM targets WHERE id=?", (c.target,))["session_key"]
+
+    if shape == "with_clip":
+        _record_one_clean_clip(c, valid_media, stop_reason="scheduler_shutdown", stamp=STARTED + 1)
+        expected_clips = 2
+        expect_shutdown_note = True
+    elif shape == "zero_clip_started":
+        # 已启动进程但未出片即遇主控优雅关闭，退出码 0 正常结束。
+        with c.store.transaction() as db:
+            db.execute(
+                """INSERT INTO jobs(id,target_id,session_key,room_id,status,stop_reason,exit_code,
+                   pid,event_log_path,collection_complete,created_at,started_at,ended_at)
+                   VALUES('j-shutdown-zero',?,?,'1200','finished','scheduler_shutdown',0,
+                   4321,'worker.ndjson',1,?,?,?)""",
+                (c.target, key[1], STARTED + 1, STARTED + 2, STARTED + 15),
+            )
+        expected_clips = 1
+        expect_shutdown_note = True
+    else:
+        # 启动前即因主控停服取消的空任务（cancelled_before_launch -> EMPTY_CANCEL）。
+        with c.store.transaction() as db:
+            db.execute(
+                """INSERT INTO jobs(id,target_id,session_key,room_id,status,stop_reason,exit_code,
+                   error_reason,collection_complete,created_at,ended_at)
+                   VALUES('j-shutdown-empty',?,?,'1200','cancelled','scheduler_shutdown',0,
+                   'cancelled_before_launch',1,?,?)""",
+                (c.target, key[1], STARTED + 1, STARTED + 2),
+            )
+        expected_clips = 1
+        expect_shutdown_note = False
+
+    # 重启后同场续录 1 片并自然下播
+    _record_one_clean_clip(c, valid_media, stop_reason="anchor_offline", stamp=STARTED + 40, end_room=True)
+
+    session = c.store.row("SELECT * FROM recording_sessions WHERE target_id=? AND session_key=?", key)
+    assert session["status"] == "checking", session
+    with c.store.read_snapshot() as db:
+        clips, problem = session_ledger.gather_evidence(db, session, posting=True)
+        assert problem is None and len(clips) == expected_clips
+        b_clips, b_problem = session_ledger.gather_evidence(db, session, posting=False)
+        assert b_problem is None and len(b_clips) == expected_clips
+
+    # B 站自动投稿完整跑通至 delivered（第 1 步冻结并写清单 -> pending，第 2 步派发平台 -> delivered）
+    with c.store.transaction() as db:
+        db.execute("UPDATE recording_sessions SET title_step='done' WHERE target_id=? AND session_key=?", key)
+    bili_platform = Platform()
+    bili_runtime = SimpleNamespace(store=c.store, state="running", config=SimpleNamespace(data_dir=c.store.path.parent))
+    bili_uploads = SegmentUploads(bili_runtime, bili_platform.client, c.root)
+    bili_service = SessionDeliveries(
+        bili_runtime,
+        bili_uploads,
+        verify_media=lambda _p: SimpleNamespace(is_valid=True, reject_reason=None),
+    )
+    await bili_service.deliver(c.store.row("SELECT * FROM recording_sessions WHERE target_id=? AND session_key=?", key))
+    await bili_service.deliver(c.store.row("SELECT * FROM recording_sessions WHERE target_id=? AND session_key=?", key))
+    delivered_session = c.store.row("SELECT * FROM recording_sessions WHERE target_id=? AND session_key=?", key)
+    assert delivered_session["status"] == "delivered" and len(bili_platform.tasks) == 1
+
+    # 百度网盘自动直传完整跑通至 succeeded，且真实录制期重启续录附温和提示
+    c.now = (c.row()["due"] or STARTED + 70) + 1
+    await advance(c, "prepared")
+    await advance(c, "tracking")
+    c.now += 35
+    done_row = await advance(c, "succeeded")
+    if expect_shutdown_note:
+        assert "模拟器录制期间主控曾关闭或重启，已同场续录" in (done_row["backup_warning"] or "")
+    else:
+        assert done_row["backup_warning"] is None
+
+
+@pytest.mark.asyncio
+async def test_t159_scheduler_shutdown_without_resume_reopen_and_crash_go_to_review(case, valid_media):
+    """T159：主控关闭后未续录至自然下播、前轮停在主控关闭复播及异常退出时，双端均转整场待核对。"""
+    from src.orchestrator import baidu_evidence
+    from src.orchestrator.upload_platform import BridgeError
+    from test_session_deliveries import BINDING
+
+    c = case
+    c.store.recording_root = c.root
+    c.store.merge_grace_sec = lambda: 0
+    c.store.save_posting_settings(c.target, True, BINDING)
+    cloud.save_settings(c.store, c.target, 0, dict(BIND, include_origin_stream=False, include_companion=False))
+    assert observe_room(c.store, c.target, room(), STARTED)
+    key = c.target, c.store.row("SELECT session_key FROM targets WHERE id=?", (c.target,))["session_key"]
+
+    # 1) job1 因主控关闭退出后直到自然下播都未续录 -> B 站与百度网盘双端转 review
+    j1 = _record_one_clean_clip(c, valid_media, stop_reason="scheduler_shutdown", stamp=STARTED + 1)
+    for stamp in (STARTED + 50, STARTED + 60):
+        assert observe_room(c.store, c.target, replace(room(), status=RoomStatus.ENDED), stamp)
+
+    session = c.store.row("SELECT * FROM recording_sessions WHERE target_id=? AND session_key=?", key)
+    assert session["status"] == "review", session
+    assert "未续录至自然下播" in (session["problem"] or "")
+
+    c.now = (c.row()["due"] or STARTED + 60) + 1
+    await advance(c, "review")
+    assert "未续录至自然下播" in (c.row()["reason"] or "")
+
+    # 2) 短断复播：前轮停在 scheduler_shutdown，后轮自然下播 -> B 站与百度网盘仍拦截转 review
+    with c.store.transaction() as db:
+        db.execute("UPDATE baidu_deliveries SET phase='recording',reason=NULL WHERE target_id=? AND session_key=?", key)
+        session_ledger.reopen(db, key, STARTED + 80, scan=30)
+    assert observe_room(c.store, c.target, room(), STARTED + 81)
+    _record_one_clean_clip(c, valid_media, stop_reason="anchor_offline", stamp=STARTED + 85, end_room=True)
+    sess2 = c.store.row("SELECT * FROM recording_sessions WHERE target_id=? AND session_key=?", key)
+    with c.store.read_snapshot() as db:
+        _, prob_bili = session_ledger.gather_evidence(db, sess2, posting=True)
+    assert prob_bili and "未续录至自然下播" in prob_bili
+    with pytest.raises(BridgeError, match="未续录至自然下播"):
+        baidu_evidence.inspect(c.store, c.row(), STARTED + 130)
+
+    # 3) 主控关闭停录异常退出（exit_code != 0）-> 明确报主控关闭停录异常退出
+    with c.store.transaction() as db:
+        db.execute("DELETE FROM session_reopens WHERE target_id=? AND session_key=?", key)
+        db.execute("UPDATE jobs SET exit_code=1 WHERE id=?", (j1,))
+    with c.store.read_snapshot() as db:
+        _, prob_crash = session_ledger.gather_evidence(db, sess2, posting=True)
+    assert prob_crash and "主控关闭停录异常退出" in prob_crash
+

@@ -902,3 +902,233 @@ def test_audio_minor_dts_jitter_repaired_like_video(tmp_path, media, monkeypatch
     assert result["parts"][0]["dts_repairs"]
     assert timeline.decode(media_tools, work / "candidate.mp4", strict=True, audio=True) == 0
 
+
+def _ffprobe_packet_monotonicity(media_tools, path: Path) -> dict[str, dict[str, int]]:
+    data = json.loads(
+        subprocess.check_output(
+            [
+                media_tools.ffprobe, "-v", "error",
+                "-show_entries", "packet=codec_type,dts",
+                "-of", "json", str(path),
+            ],
+            timeout=30,
+        )
+    )
+    stats: dict[str, dict[str, int]] = {}
+    last: dict[str, int] = {}
+    for pkt in data["packets"]:
+        kind = pkt["codec_type"]
+        if kind not in ("video", "audio"):
+            continue
+        dts = int(pkt["dts"])
+        st = stats.setdefault(kind, {"count": 0, "lt_dts": 0, "eq_dts": 0})
+        st["count"] += 1
+        if kind in last:
+            if dts < last[kind]:
+                st["lt_dts"] += 1
+            elif dts == last[kind]:
+                st["eq_dts"] += 1
+        last[kind] = dts
+    return stats
+
+
+def _make_h264_aac_flv(
+    media_tools,
+    out: Path,
+    *,
+    video_src: str = "testsrc2=s=160x96:r=20:d=4",
+    audio_src: str = "sine=frequency=440:duration=4:sample_rate=44100",
+    duration: str | None = None,
+) -> Path:
+    args = [
+        media_tools.ffmpeg, "-nostdin", "-v", "error",
+        "-f", "lavfi", "-i", video_src,
+        "-f", "lavfi", "-i", audio_src,
+    ]
+    if duration is not None:
+        args += ["-t", duration]
+    args += ["-c:v", "libx264", "-g", "20", "-bf", "0", "-c:a", "aac", str(out)]
+    subprocess.run(args, check=True, capture_output=True, timeout=30)
+    return out
+
+
+def _split_flv_config_and_media(raw_bytes: bytes):
+    from src.origin_stream.flv_segmenter import FlvSegmenter
+
+    parser = FlvSegmenter()
+    tags = [bytes(t) for t in parser._tags(raw_bytes)]
+    config = []
+    media_tags = []
+    for tag in tags:
+        is_media = (tag[0] == 9 and len(tag) > 12 and tag[12] == 1) or (
+            tag[0] == 8 and len(tag) > 12 and tag[12] == 1
+        )
+        if is_media:
+            media_tags.append(tag)
+        else:
+            config.append(tag)
+    return parser.header, config, media_tags
+
+
+@pytest.mark.parametrize("mode", ["opening_missing_audio_2500ms", "mid_missing_audio_300ms"])
+def test_t161_outdoor_paired_rewind_prefers_more_complete_replay(
+    setup, media_tools, tmp_path, monkeypatch, mode
+):
+    """T161：同纪元 CDN 成对倒带重播（0.3s 与 2.5s）从 IDR 起头且补齐首遍缺音时，择优替换并严格可解。"""
+    store, session, key = setup
+    monkeypatch.setenv("MUMU_ORIGIN_LOCK_DIR", session["recording_root"])
+    base_flv = _make_h264_aac_flv(media_tools, tmp_path / f"base_{mode}.flv")
+    header, config, media_tags = _split_flv_config_and_media(base_flv.read_bytes())
+    orig_v = sum(1 for t in media_tags if t[0] == 9)
+    orig_a = sum(1 for t in media_tags if t[0] == 8)
+
+    if mode == "opening_missing_audio_2500ms":
+        # 首遍播至 2.5s 时开场缺失前 0.16s 音频；随后音视频成对倒回 0.0s 重播完整 GOP 至 2.5s 再接续 4.0s。
+        first_pass = [
+            t for t in media_tags
+            if _read_flv_tag_ts(t) <= 2500 and not (t[0] == 8 and _read_flv_tag_ts(t) < 160)
+        ]
+        replay_full = [t for t in media_tags if _read_flv_tag_ts(t) <= 2500]
+        tail = [t for t in media_tags if _read_flv_tag_ts(t) > 2500]
+        dropped_first_audio = sum(1 for t in media_tags if t[0] == 8 and _read_flv_tag_ts(t) < 160)
+        assert dropped_first_audio >= 5
+        assembled = header + b"".join(config + first_pass + replay_full + tail)
+    else:
+        # 首遍播至 1.3s 时，在 [1.0s, 1.3s] 之间丢失 3 帧音频；随后成对倒回 1.0s（IDR）重播 0.3s 再续至 4.0s。
+        mid_audio = [i for i, t in enumerate(media_tags) if t[0] == 8 and 1000 <= _read_flv_tag_ts(t) <= 1300]
+        drop_set = set(mid_audio[1:4])
+        assert len(drop_set) == 3
+        first_pass = [t for i, t in enumerate(media_tags) if _read_flv_tag_ts(t) <= 1300 and i not in drop_set]
+        replay_full = [t for t in media_tags if 1000 <= _read_flv_tag_ts(t) <= 1300]
+        tail = [t for t in media_tags if _read_flv_tag_ts(t) > 1300]
+        assembled = header + b"".join(config + first_pass + replay_full + tail)
+
+    row = source(store, session, assembled)
+    pk = reserve(store, key, [row])
+    process_volume(store, pk, Finalization(store).check_cancel)
+    vol = volume(store)
+    assert vol["state"] == "published" and vol["sources_cleaned"] == 1, (vol["error_code"], vol["error_detail"])
+    out_mp4 = Path(vol["file_path"])
+    assert out_mp4.is_file()
+    timeline.check_mp4_index(out_mp4)
+    assert timeline.decode(media_tools, out_mp4, strict=True, audio=True) == 0
+    ver = json.loads(vol["verification"])
+    # 视频帧数绝不翻倍重复，首遍丢失的音频帧全部补回。
+    assert ver["kept_counts"]["video"] == orig_v
+    assert ver["kept_counts"]["audio"] == orig_a
+    mono = _ffprobe_packet_monotonicity(media_tools, out_mp4)
+    assert mono["video"]["lt_dts"] == 0 and mono["video"]["eq_dts"] == 0
+    assert mono["audio"]["lt_dts"] == 0 and mono["audio"]["eq_dts"] == 0
+    assert "av" not in sys.modules
+
+
+def test_t161_partial_and_nested_rewind_keeps_first_pass_and_drops_stale_audio(
+    tmp_path, media_tools, monkeypatch
+):
+    """T161：半截重播与嵌套多次倒带夹杂落后旧音频残包时，保完整首遍、剔除残包且严解码全过。"""
+    monkeypatch.setenv("MUMU_ORIGIN_LOCK_DIR", str(tmp_path))
+    base_flv = _make_h264_aac_flv(media_tools, tmp_path / "nested_base.flv")
+    header, config, media_tags = _split_flv_config_and_media(base_flv.read_bytes())
+    orig_v = sum(1 for t in media_tags if t[0] == 9)
+
+    # 首遍完整 0..3.0s（故意在 1.1s 缺 2 帧音频以便让半截重播带入首遍未见过的落后音频包）。
+    stale_audio_idxs = [i for i, t in enumerate(media_tags) if t[0] == 8 and 1050 <= _read_flv_tag_ts(t) <= 1150][:2]
+    assert len(stale_audio_idxs) == 2
+    first_pass = [t for i, t in enumerate(media_tags) if _read_flv_tag_ts(t) <= 3000 and i not in set(stale_audio_idxs)]
+    # 嵌套两次半截重播：1.0s..2.0s，接着立刻又倒回 1.0s..2.3s（均未覆盖到 3.0s 高水位，且含未见过的旧音频包）。
+    partial_1 = [t for t in media_tags if 1000 <= _read_flv_tag_ts(t) <= 2000]
+    partial_2 = [t for t in media_tags if 1000 <= _read_flv_tag_ts(t) <= 2300]
+    tail = [t for t in media_tags if _read_flv_tag_ts(t) > 3000]
+
+    raw = tmp_path / "nested_partial.flv"
+    raw.write_bytes(header + b"".join(config + first_pass + partial_1 + partial_2 + tail))
+    work = tmp_path / "work_nested_partial"
+    result = child.run_process(manifest_for(work, [raw]))
+    out_mp4 = work / "candidate.mp4"
+    timeline.check_mp4_index(out_mp4)
+    assert timeline.decode(media_tools, out_mp4, strict=True, audio=True) == 0
+    assert result["kept_counts"]["video"] == orig_v
+    assert result["kept_counts"]["audio"] == sum(1 for t in first_pass + tail if t[0] == 8)
+    mono = _ffprobe_packet_monotonicity(media_tools, out_mp4)
+    assert mono["video"]["lt_dts"] == 0 and mono["video"]["eq_dts"] == 0
+    assert mono["audio"]["lt_dts"] == 0 and mono["audio"]["eq_dts"] == 0
+    assert "av" not in sys.modules
+
+
+@pytest.mark.parametrize("reset_at_ms", [300, 1800])
+def test_t161_unmatched_video_clock_reset_concatenates_new_epoch(
+    tmp_path, media_tools, monkeypatch, reset_at_ms
+):
+    """T161：无重复视频包的成对时钟归零（含 <= 0.5s 与 > 0.5s），清空去重窗并零丢包顺延拼接。"""
+    monkeypatch.setenv("MUMU_ORIGIN_LOCK_DIR", str(tmp_path))
+    # 两段不同画面内容（testsrc2 vs smptebars）+ 相同静音 AAC，保证视频零重复而静音 AAC 逐字节重复。
+    part1_flv = _make_h264_aac_flv(
+        media_tools,
+        tmp_path / f"epoch1_{reset_at_ms}.flv",
+        video_src="testsrc2=s=160x96:r=20:d=3",
+        audio_src="anullsrc=r=44100:cl=stereo",
+        duration="3",
+    )
+    part2_flv = _make_h264_aac_flv(
+        media_tools,
+        tmp_path / f"epoch2_{reset_at_ms}.flv",
+        video_src="smptebars=s=160x96:r=20:d=3",
+        audio_src="anullsrc=r=44100:cl=stereo",
+        duration="3",
+    )
+    header, config1, media1 = _split_flv_config_and_media(part1_flv.read_bytes())
+    _, _, media2 = _split_flv_config_and_media(part2_flv.read_bytes())
+
+    seg1 = [t for t in media1 if _read_flv_tag_ts(t) <= reset_at_ms]
+    seg2 = [t for t in media2 if _read_flv_tag_ts(t) <= 2000]
+    exp_v = sum(1 for t in seg1 if t[0] == 9) + sum(1 for t in seg2 if t[0] == 9)
+    exp_a = sum(1 for t in seg1 if t[0] == 8) + sum(1 for t in seg2 if t[0] == 8)
+    assert exp_v > 40 and exp_a > 90
+
+    combined = tmp_path / f"clock_reset_{reset_at_ms}.flv"
+    combined.write_bytes(header + b"".join(config1 + seg1 + seg2))
+    work = tmp_path / f"work_reset_{reset_at_ms}"
+    result = child.run_process(manifest_for(work, [combined]))
+    out_mp4 = work / "candidate.mp4"
+    timeline.check_mp4_index(out_mp4)
+    assert timeline.decode(media_tools, out_mp4, strict=True, audio=True) == 0
+    # 绝不误删任何一包新画面或新纪元静音 AAC。
+    assert result["kept_counts"]["video"] == exp_v
+    assert result["kept_counts"]["audio"] == exp_a
+    # 总时长约为两段之和（reset_at_ms + 2000ms）。
+    expected_sec = (reset_at_ms + 2000) / 1000.0
+    assert result["duration_sec"] >= expected_sec - 0.15
+    mono = _ffprobe_packet_monotonicity(media_tools, out_mp4)
+    assert mono["video"]["lt_dts"] == 0 and mono["video"]["eq_dts"] == 0
+    assert mono["audio"]["lt_dts"] == 0 and mono["audio"]["eq_dts"] == 0
+    assert "av" not in sys.modules
+
+
+def test_t161_unpaired_large_single_track_jump_rejected_and_preserves_source(
+    setup, media_tools, tmp_path, monkeypatch
+):
+    """T161 负向护栏：单轨大幅逆跳无配对且无重复视频包时，拒发 media_invalid 并完好保留原 FLV 不删。"""
+    store, session, key = setup
+    monkeypatch.setenv("MUMU_ORIGIN_LOCK_DIR", session["recording_root"])
+    base_flv = _make_h264_aac_flv(media_tools, tmp_path / "single_jump_base.flv")
+    header, config, media_tags = _split_flv_config_and_media(base_flv.read_bytes())
+
+    corrupted = []
+    for t in media_tags:
+        b = bytearray(t)
+        ts = _read_flv_tag_ts(b)
+        # 仅将 2.5s 之后的视频轨大幅回退 1.5s，音频轨继续单调前进且视频无重复载荷。
+        if b[0] == 9 and ts >= 2500:
+            _patch_flv_tag_ts(b, ts - 1500)
+        corrupted.append(bytes(b))
+
+    row = source(store, session, header + b"".join(config + corrupted))
+    pk = reserve(store, key, [row])
+    process_volume(store, pk, Finalization(store).check_cancel)
+    vol = volume(store)
+    assert vol["state"] == "failed"
+    assert vol["error_code"] == "media_invalid"
+    assert vol["sources_cleaned"] == 0
+    assert Path(row["raw_path"]).is_file()
+    assert "av" not in sys.modules
+

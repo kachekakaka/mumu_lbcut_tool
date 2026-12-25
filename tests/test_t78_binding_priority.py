@@ -237,7 +237,7 @@ def test_fixed_binding_borrow_preempt_multi_owner_and_decoupled_enable(tmp_path)
         t_filler = env.store.add_target("filler", auto_record=True)
         assert run_cmd(env, "update", t_filler, {"priority": 0})["status"] == "succeeded"
 
-        # 占满 #1，让特等借用者 guest_top 借用 #2
+        # 占满 #1，让高优先级借用者 guest_top 借用 #2
         for tid, raw, rid, uid in ((t_filler, "filler", "7201", "8201"), (t_guest_top, "guest_top", "7202", "8202")):
             rm = live_room(raw, rid, uid)
             env.network.rooms[raw] = rm
@@ -246,7 +246,7 @@ def test_fixed_binding_borrow_preempt_multi_owner_and_decoupled_enable(tmp_path)
         assert env.store.active_job(t_filler)["vmindex"] == 1
         assert env.store.active_job(t_guest_top)["vmindex"] == 2
 
-        # 二等绑定主人 owner_low 开播：立刻平滑抢回 #2，特等 guest_top 回到排队且绝不反抢主人
+        # 低优先级绑定主人 owner_low 开播：立刻平滑抢回 #2，高优先级 guest_top 回到排队且绝不反抢主人
         rm_owner = live_room("owner_low", "7203", "8203")
         env.network.rooms["owner_low"] = rm_owner
         observe_room(env.store, t_owner_low, rm_owner, env.clock())
@@ -261,12 +261,12 @@ def test_fixed_binding_borrow_preempt_multi_owner_and_decoupled_enable(tmp_path)
             "suppressed_session": None,
             "attempts": 0,
         }
-        # 连续多轮推进，确认特等 guest_top 不会反抢 #2 上的二等主人，稳定保持 pending
+        # 连续多轮推进，确认高优先级 guest_top 不会反抢 #2 上的低优先级主人，稳定保持 pending
         ticks(env, 8)
         assert env.store.active_job(t_owner_low)["vmindex"] == 2
         assert env.store.active_job(t_guest_top)["status"] == "pending"
 
-        # 2) 多主播绑同一台：特等绑定主人 owner_top 绑 #2 开播，顶掉同机二等主人 owner_low；owner_low 绝不换去其他机
+        # 2) 多主播绑同一台：高优先级绑定主人 owner_top 绑 #2 开播，顶掉同机低优先级主人 owner_low；owner_low 绝不换去其他机
         t_owner_top = env.store.add_target("owner_top", auto_record=True)
         assert run_cmd(env, "update", t_owner_top, {"priority": 0, "bound_vmindex": 2})["status"] == "succeeded"
         rm_otop = live_room("owner_top", "7204", "8204")
@@ -296,7 +296,7 @@ def test_fixed_binding_borrow_preempt_multi_owner_and_decoupled_enable(tmp_path)
         assert env.store.active_job(t_miss)["status"] == "pending"
         assert env.store.active_job(t_miss)["error_reason"] == "bound_instance_not_found"
 
-        # 在实例页启用 #3 后，即使特等 guest_top 在排队，绑定主人 t_dis 也能拿到 #3（且随后停用空闲绑定实例允许无需先解绑）
+        # 在实例页启用 #3 后，即使高优先级 guest_top 在排队，绑定主人 t_dis 也能拿到 #3（且随后停用空闲绑定实例允许无需先解绑）
         assert run_cmd(env, "instance", "3", {"enabled": True})["status"] == "succeeded"
         pump(env, lambda: (env.store.active_job(t_dis) or {}).get("status") == "running")
         assert env.store.active_job(t_dis)["vmindex"] == 3
@@ -354,7 +354,7 @@ def test_priority_logged_in_preference_swap_and_account_expired(tmp_path):
         assert run_cmd(env, "instance", "0", {"douyin_logged_in": True})["status"] == "succeeded"
         assert env.store.row("SELECT douyin_logged_in FROM instances WHERE vmindex=0")["douyin_logged_in"] == 1
 
-        # 二等 C 开播：优先避让已登录 #0，选择未登录 #1
+        # 低优先级 C 开播：优先避让已登录 #0，选择未登录 #1
         t_c = env.store.add_target("low_c", auto_record=True)
         rm_c = live_room("low_c", "7401", "8401")
         env.network.rooms["low_c"] = rm_c
@@ -362,7 +362,7 @@ def test_priority_logged_in_preference_swap_and_account_expired(tmp_path):
         pump(env, lambda: (env.store.active_job(t_c) or {}).get("status") == "running")
         assert env.store.active_job(t_c)["vmindex"] == 1
 
-        # 二等 D 开播：无未登录空机，临时借用已登录 #0
+        # 低优先级 D 开播：无未登录空机，临时借用已登录 #0
         t_d = env.store.add_target("low_d", auto_record=True)
         rm_d = live_room("low_d", "7402", "8402")
         env.network.rooms["low_d"] = rm_d
@@ -370,11 +370,11 @@ def test_priority_logged_in_preference_swap_and_account_expired(tmp_path):
         pump(env, lambda: (env.store.active_job(t_d) or {}).get("status") == "running")
         assert env.store.active_job(t_d)["vmindex"] == 0
 
-        # 让 C 停止释放 #1（现在 #0 已登录在录二等 D，#1 未登录空闲）
+        # 让 C 停止释放 #1（现在 #0 已登录在录低优先级 D，#1 未登录空闲）
         assert run_cmd(env, "stop_target", t_c, {"session_key": env.store.row("SELECT session_key FROM targets WHERE id=?", (t_c,))["session_key"]})["status"] == "succeeded"
         pump(env, lambda: env.store.active_job(t_c) is None)
 
-        # 特等 A 开播：即使 #1 空闲，也平滑换出已登录 #0 上的二等 D，A 占 #0，D 自动换去 #1 续录
+        # 高优先级 A 开播：即使 #1 空闲，也平滑换出已登录 #0 上的低优先级 D，A 占 #0，D 自动换去 #1 续录
         t_a = env.store.add_target("top_a", auto_record=True)
         assert run_cmd(env, "update", t_a, {"priority": 0})["status"] == "succeeded"
         rm_a = live_room("top_a", "7403", "8403")
@@ -411,7 +411,7 @@ def test_priority_logged_in_preference_swap_and_account_expired(tmp_path):
 
 
 def test_full_busy_victim_selection_and_boot_before_preempt(tmp_path):
-    # 1) 有未开机已启用实例时：高等开播先拉起离线机，不打断正在录的二等
+    # 1) 有未开机已启用实例时：高优先级开播先拉起离线机，不打断正在录的低优先级
     env = make_env(tmp_path, vms={0: True, 1: False}, preset=[0, 1])
     try:
         t_low = env.store.add_target("low_first", auto_record=True)
@@ -428,7 +428,7 @@ def test_full_busy_victim_selection_and_boot_before_preempt(tmp_path):
         observe_room(env.store, t_top, rm_top, env.clock())
         pump(env, lambda: (env.store.active_job(t_top) or {}).get("status") == "running")
 
-        # 二等全程未被抢占，特等通过拉起 #1 拿到机器
+        # 低优先级全程未被抢占，高优先级通过拉起 #1 拿到机器
         assert env.boot_calls == [1]
         assert env.store.active_job(t_low)["id"] == low_job_id
         assert env.store.active_job(t_top)["vmindex"] == 1
@@ -455,7 +455,7 @@ def test_full_busy_victim_selection_and_boot_before_preempt(tmp_path):
         assert env2.store.active_job(t_early)["vmindex"] == 1
         assert env2.store.active_job(t_late_borrow)["vmindex"] == 2
 
-        # 一等主播开播：优先抢 #2 上临时借用别家绑定机的 low_borrow，保留公共机上较早开录的 low_early
+        # 中优先级主播开播：优先抢 #2 上临时借用别家绑定机的 low_borrow，保留公共机上较早开录的 low_early
         t_p1 = env2.store.add_target("p1_new", auto_record=True)
         assert run_cmd(env2, "update", t_p1, {"priority": 1})["status"] == "succeeded"
         rm_p1 = live_room("p1_new", "7603", "8603")
@@ -465,7 +465,7 @@ def test_full_busy_victim_selection_and_boot_before_preempt(tmp_path):
         assert env2.store.active_job(t_p1)["vmindex"] == 2
         assert env2.store.active_job(t_early)["vmindex"] == 1
 
-        # 同级一等再开播：只抢更低优先级 #1 上的二等 low_early，绝不抢 #2 上同级的一等 p1_new
+        # 同级中优先级再开播：只抢更低优先级 #1 上的低优先级 low_early，绝不抢 #2 上同级的中优先级 p1_new
         t_p1_b = env2.store.add_target("p1_second", auto_record=True)
         assert run_cmd(env2, "update", t_p1_b, {"priority": 1})["status"] == "succeeded"
         rm_p1b = live_room("p1_second", "7604", "8604")
@@ -475,7 +475,7 @@ def test_full_busy_victim_selection_and_boot_before_preempt(tmp_path):
         assert env2.store.active_job(t_p1_b)["vmindex"] == 1
         assert env2.store.active_job(t_p1)["vmindex"] == 2
 
-        # 第三个一等开播：同级绝不互抢，稳稳排队
+        # 第三个中优先级开播：同级绝不互抢，稳稳排队
         t_p1_c = env2.store.add_target("p1_third", auto_record=True)
         assert run_cmd(env2, "update", t_p1_c, {"priority": 1})["status"] == "succeeded"
         rm_p1c = live_room("p1_third", "7605", "8605")
@@ -640,7 +640,7 @@ def test_review_edge_cases_not_discovered_cooldown_demand_and_pending_bound(tmp_
         pump(env3, lambda: (env3.store.active_job(t_borrower) or {}).get("status") == "running")
         assert env3.store.active_job(t_borrower)["vmindex"] == 0
 
-        # 同轮让特等自动分配 A 和二等绑定主人 B 同时开播排队
+        # 同轮让高优先级自动分配 A 和低优先级绑定主人 B 同时开播排队
         rm_a = live_room("top_a", "7705", "8705")
         rm_b = live_room("owner_b", "7706", "8706")
         env3.network.rooms["top_a"] = rm_a
@@ -656,7 +656,7 @@ def test_review_edge_cases_not_discovered_cooldown_demand_and_pending_bound(tmp_
 
 
 def test_tier2_boots_offline_unlogged_before_using_idle_logged_and_falls_back_when_none_available(tmp_path):
-    # 场景 1 & 2：#1 已登录开机空闲，#0 未登录关机（已启用）-> 二等 A 优先拉起 #0；#0 忙后二等 B 兜底借用 #1。
+    # 场景 1 & 2：#1 已登录开机空闲，#0 未登录关机（已启用）-> 低优先级 A 优先拉起 #0；#0 忙后低优先级 B 兜底借用 #1。
     env = make_env(tmp_path / "boot_unlogged", vms={0: False, 1: True}, preset=[0, 1])
     try:
         assert run_cmd(env, "instance", "1", {"douyin_logged_in": True})["status"] == "succeeded"
@@ -679,7 +679,7 @@ def test_tier2_boots_offline_unlogged_before_using_idle_logged_and_falls_back_wh
         env.scheduler.close()
         env.store.close()
 
-    # 场景 3：未登录 #0 未启用时，二等不干等也不开机，直接兜底借用已登录空闲 #1。
+    # 场景 3：未登录 #0 未启用时，低优先级不干等也不开机，直接兜底借用已登录空闲 #1。
     env2 = make_env(tmp_path / "disabled_unlogged", vms={0: False, 1: True}, preset=[1])
     try:
         assert run_cmd(env2, "instance", "1", {"douyin_logged_in": True})["status"] == "succeeded"

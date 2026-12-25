@@ -1,4 +1,4 @@
-"""T154 & T155 自动化验收测试：模拟器原任务持锁原地重启保号、二等撞墙借机、早夭自动结案、查房限流免停服与后台隔离。"""
+"""T154 & T155 自动化验收测试：模拟器原任务持锁原地重启保号、低优先级撞墙借机、早夭自动结案、查房限流免停服与后台隔离。"""
 
 from __future__ import annotations
 
@@ -332,7 +332,7 @@ def test_t154_scheduler_device_offline_bootable_cooldown_fallback_and_binding(tm
             db.execute("UPDATE instances SET douyin_logged_in=1 WHERE vmindex=0")
             db.execute("UPDATE instances SET douyin_logged_in=0 WHERE vmindex=1")
 
-        # 自动分配一等主播 A：优先用已登录 vm0（模拟开录前原地重启失败退出）
+        # 自动分配中优先级主播 A：优先用已登录 vm0（模拟开录前原地重启失败退出）
         env.child_options["record"] = False
         t_auto = env.store.add_target("auto-p1", auto_record=True)
         with env.store.transaction() as db:
@@ -352,7 +352,7 @@ def test_t154_scheduler_device_offline_bootable_cooldown_fallback_and_binding(tm
         assert inst0["boot_retry_at"] > env.clock()
         env.child_options["record"] = True
 
-        # 冷却期内：自动分配一等主播 A 回退借用健康空闲未登录 vm1 续录画面
+        # 冷却期内：自动分配中优先级主播 A 回退借用健康空闲未登录 vm1 续录画面
         env.clock.advance(6)
         ticks(env, 5)
         assert len(env.children) == 2 and env.children[1].spec.vmindex == 1
@@ -380,14 +380,14 @@ def test_t154_scheduler_device_offline_bootable_cooldown_fallback_and_binding(tm
 
 
 def test_t154_priority_2_borrows_idle_logged_in_after_login_blocked_without_preemption(tmp_path):
-    """T154：二等主播本场撞 EXIT_LOGIN_BLOCKED(15) 后优先借空闲已登录机，不抢占在录任务，且高优开播可平滑收回。"""
+    """T154：低优先级主播本场撞 EXIT_LOGIN_BLOCKED(15) 后优先借空闲已登录机，不抢占在录任务，且高优开播可平滑收回。"""
     env = make_env(tmp_path, vms={0: True, 1: True})
     try:
         with env.store.transaction() as db:
             db.execute("UPDATE instances SET douyin_logged_in=1 WHERE vmindex=0")
             db.execute("UPDATE instances SET douyin_logged_in=0 WHERE vmindex=1")
 
-        # 1) 二等主播首发避让已登录机 -> 选 vm1（模拟进房前撞登录墙）
+        # 1) 低优先级主播首发避让已登录机 -> 选 vm1（模拟进房前撞登录墙）
         env.child_options["record"] = False
         t_p2 = env.store.add_target("p2-wall", auto_record=True)
         r_p2 = live_room("p2-wall", "2001", "9001")
@@ -408,7 +408,7 @@ def test_t154_priority_2_borrows_idle_logged_in_after_login_blocked_without_pree
         borrowing_child = env.children[1]
         ticks(env, 2)
 
-        # 2) 特等主播开播：可正常平滑抢占收回 vm0
+        # 2) 高优先级主播开播：可正常平滑抢占收回 vm0
         t_p0 = env.store.add_target("p0-vip", auto_record=True)
         with env.store.transaction() as db:
             db.execute("UPDATE targets SET priority=0 WHERE id=?", (t_p0,))
@@ -422,7 +422,7 @@ def test_t154_priority_2_borrows_idle_logged_in_after_login_blocked_without_pree
         p0_jobs = [c for c in env.children if c.spec.web_rid == "p0-vip"]
         assert len(p0_jobs) == 1 and p0_jobs[0].spec.vmindex == 0
 
-        # 3) 反向断言：若已登录机 vm0 正忙于另一路高优任务，撞墙二等任务严禁抢占 vm0
+        # 3) 反向断言：若已登录机 vm0 正忙于另一路高优任务，撞墙低优先级任务严禁抢占 vm0
         env.clock.advance(10)
         ticks(env, 4)
         assert p0_jobs[0].alive

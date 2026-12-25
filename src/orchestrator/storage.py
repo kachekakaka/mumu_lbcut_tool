@@ -876,7 +876,7 @@ class Store:
                     )
 
     def claim_boot(self, now: float, *, unavailable=(), preferred_vms=()) -> int | None:
-        """按调度优先级顺序认领 1 台未开机已启用实例进入 booting。"""
+        """按优先级顺序认领 1 台未开机已启用实例进入 booting。"""
         if not preferred_vms:
             return None
         with self.transaction() as db:

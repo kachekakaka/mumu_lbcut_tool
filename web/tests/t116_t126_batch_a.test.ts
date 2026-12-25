@@ -247,8 +247,8 @@ describe('T117 主播表模拟器列收拢与设置小弹窗', () => {
     expect(headers).not.toContain('绑定模拟器')
     expect(headers).not.toContain('清晰度')
 
-    // 表格单元格内直接展示紧凑摘要
-    expect(view.text()).toContain('一等 · 1080P/6M/30fps · 二号机 (#2)')
+    // 表格单元格内直接展示紧凑摘要（T160：优先级前缀 + 高/中/低）
+    expect(view.text()).toContain('优先级:中 · 1080P/6M/30fps · 二号机 (#2)')
 
     // 点击「设置」打开轻量小弹窗并修改优先级
     const simSettingsBtn = view.findAll('button').find((b) => b.text().trim() === '设置')!

@@ -1994,6 +1994,59 @@ def test_10014_uses_intervening_observations_without_a_recording_job(tmp_path, m
         manager.store.close()
 
 
+@pytest.mark.parametrize(
+    "stop_reason,expect_natural",
+    [
+        ("preempted", True),
+        ("rebind_switch", True),
+        ("scheduler_shutdown", True),
+        ("simulator_disabled", True),
+        ("manual_stop", False),
+    ],
+)
+def test_t159_rank_health_natural_exempts_handoff_and_shutdown_stops(
+    tmp_path, monkeypatch, stop_reason, expect_natural
+):
+    """T159：中途经历抢占、换绑、主控重启或单关模拟器后自然下播时，10014 榜单响应正常豁免不误报。"""
+    from src.companion import rank_health
+    from src.orchestrator import storage
+    import time
+
+    manager, target, _ = _capture_env(tmp_path)
+    try:
+        now = [STARTED + 1]
+        monkeypatch.setattr(storage, "time", SimpleNamespace(time=lambda: now[0], monotonic=time.monotonic))
+        spec = next(iter(manager._discover_active_targets().values()))
+        observe_room(manager.store, target, room(), STARTED + .1, ended_interval=10)
+        with manager.store.transaction() as db:
+            db.execute(
+                """INSERT INTO jobs(id,target_id,session_key,room_id,status,stop_reason,exit_code,created_at,ended_at)
+                   VALUES('job-handoff',?,?,'1200','finished',?,0,?,?)""",
+                (target, spec.session_key, stop_reason, STARTED + 2, STARTED + 10),
+            )
+        live = rank_health.snapshot(manager.store, spec)
+        health = rank_health.RankHealth()
+        health.defer("thousand", STARTED + 20, live, scan=30)
+        for at in (30, 60):
+            now[0] = STARTED + at + .5
+            observe_room(
+                manager.store,
+                target,
+                ResolvedRoom("live-a", RoomStatus.ENDED, "1200"),
+                STARTED + at,
+                ended_interval=10,
+            )
+        observed = rank_health.snapshot(manager.store, spec)
+        assert bool(observed["natural"]) is expect_natural
+        assert health.reconcile(observed, STARTED + 61, 30, closing=True)
+        if expect_natural:
+            assert health.error() == (None, None)
+        else:
+            assert health.error()[0] == "thousand_parse_failed"
+    finally:
+        manager.store.close()
+
+
 def test_fansclub_and_social_extract_common_display_text():
     """粉丝团与关注/分享优先提取平台 common.display_text 原话，缺失时回退默认文案。"""
     from src.companion.parser import parse_webcast_message

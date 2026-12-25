@@ -142,11 +142,17 @@ describe('T78 主播页总开关、优先级、绑定实例与弹窗交互', () 
         makeInstance(2, '维护机', { enabled: false }),
       ],
     )
+    // T160：紧凑摘要带「优先级:」前缀，弹窗表单标题为「优先级」，选项为高/中/低
+    expect(view.text()).toContain('优先级:高 · ')
     // T117：点击「模拟器」列中的「设置」打开小窗检查实例选项
     const settingsBtn = view.findAll('button').find((b) => b.text().trim() === '设置')!
     expect(settingsBtn).toBeDefined()
     await settingsBtn.trigger('click')
     await flushPromises()
+    const priSelect = view.get('select[aria-label="优先级"]')
+    expect(priSelect.findAll('option').map((o) => o.text())).toEqual(['高', '中', '低'])
+    expect(view.findAll('.el-form-item__label').map((l) => l.text().trim())).toContain('优先级')
+    expect(view.text()).not.toContain('调度优先级')
     const boundSelect = view.get('select[aria-label="绑定模拟器"]')
     const labels = boundSelect.findAll('option').map((o) => o.text())
     expect(labels).toEqual(['自动分配', '主录机 (#1)', '维护机 (#2)（未启用）', '#9（未发现）'])
