@@ -2,7 +2,7 @@
 
 ## Status
 
-proposed（2026-12-25 经 `/grill-with-docs` 访谈达成设计边界，覆盖 `T140`～`T146` 及其同批次同类缺陷，待 `/to-spec` 落方案并在合包完成压测与台式机 E 盘短长测验收后置为 `accepted`；演进 [ADR 0024](0024-session-companion-data-capture.md)、[ADR 0026](0026-room-companion-visualization-read-model.md)、[ADR 0027](0027-origin-stream-bypass-capture.md)、[ADR 0032](0032-companion-raw-archive-annual-visitor-index-and-direct-baidu-delivery.md)、[ADR 0037](0037-multi-anchor-pk-companion-capture-and-external-visitor-index.md) 与 [ADR 0038](0038-companion-delta-rank-history-per-streamer-visitor-index-and-transport-isolation.md)）
+accepted（2026-12-25 已按[T140～T146 归档方案](../../archive/docs/方案/20261225-T140至T146原始流与模拟器防丢片、大热房伴随瘦身及压测体系方案.md)完成实施、通过本机双层压测与 Playwright 浏览器护栏、通过[候选 76 台式机 E 盘全流程实机验收](../证据/验证/20261225-候选76台式机E盘T140至T146全流程实机验收.md)并随[候选 76 台式机日常版换版验收](../证据/验证/20261225-候选76台式机日常版换版验收.md)正式上线；演进 [ADR 0024](0024-session-companion-data-capture.md)、[ADR 0026](0026-room-companion-visualization-read-model.md)、[ADR 0027](0027-origin-stream-bypass-capture.md)、[ADR 0032](0032-companion-raw-archive-annual-visitor-index-and-direct-baidu-delivery.md)、[ADR 0037](0037-multi-anchor-pk-companion-capture-and-external-visitor-index.md) 与 [ADR 0038](0038-companion-delta-rank-history-per-streamer-visitor-index-and-transport-isolation.md)）
 
 ## Context
 

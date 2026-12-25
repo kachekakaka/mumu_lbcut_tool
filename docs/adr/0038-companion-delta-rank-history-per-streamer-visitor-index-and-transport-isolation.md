@@ -2,7 +2,7 @@
 
 ## Status
 
-proposed（2026-12-24 已按[T136～T139 实施方案](../方案/20261224-T136至T139伴随读缓存榜单瘦身每主播年库与连接池隔离方案.md)完成全部后端代码实施、文档同步与本机自动化测试，待合打新候选包在台式机机械 `E:` 盘完成短长测验收后置为 `accepted`；演进 [ADR 0026](0026-room-companion-visualization-read-model.md)、[ADR 0032](0032-companion-raw-archive-annual-visitor-index-and-direct-baidu-delivery.md)、[ADR 0033](0033-companion-selective-collection-and-guest-auth-routing.md)、[ADR 0035](0035-rank-webcast-uid-consolidation-and-mystery-alias-isolation.md) 与 [ADR 0037](0037-multi-anchor-pk-companion-capture-and-external-visitor-index.md)）
+accepted（2026-12-25 已按[T136～T139 归档方案](../../archive/docs/方案/20261224-T136至T139伴随读缓存榜单瘦身每主播年库与连接池隔离方案.md)完成实施、通过[候选 75 台式机 E 盘 3 小时大热房短长测验收](../证据/验证/20261225-候选75台式机E盘T136至T139全流程实机验收.md)并随[候选 76 台式机日常版换版验收](../证据/验证/20261225-候选76台式机日常版换版验收.md)正式上线；演进 [ADR 0026](0026-room-companion-visualization-read-model.md)、[ADR 0032](0032-companion-raw-archive-annual-visitor-index-and-direct-baidu-delivery.md)、[ADR 0033](0033-companion-selective-collection-and-guest-auth-routing.md)、[ADR 0035](0035-rank-webcast-uid-consolidation-and-mystery-alias-isolation.md) 与 [ADR 0037](0037-multi-anchor-pk-companion-capture-and-external-visitor-index.md)）
 
 ## Context
 
