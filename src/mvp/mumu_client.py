@@ -25,20 +25,21 @@ CONNECT_BUDGET_SEC = 20
 SETTINGS_BUDGET_SEC = 45
 PRESET_TIMEOUT_SEC = 12.0
 
-# MuMu 录播统一基础预设：外放静音、防降帧、60 帧、性能优先、DX 稳定、900×1600 竖屏(custom 900×1600@320，避免 phone.N 随显示器分辨率漂移)与窗口防呆。
+# MuMu 录播统一基础预设：外放静音、防降帧、30 帧性能优先配中档 GPU（省约 1/3 宿主机 CPU）、DX 稳定、720×1280 竖屏(custom 720×1280@320，与默认 720P 录播 1:1 对齐且避免 phone.N 随显示器分辨率漂移)与窗口防呆。
 _MUTE_SETTINGS: tuple[tuple[str, str], ...] = (
     ("system_volume_close", "true"),
 )
 _PERF_SETTINGS: tuple[tuple[str, str], ...] = (
     ("dynamic_adjust_frame_rate", "false"),
     ("dynamic_low_frame_rate_limit", "30"),
-    ("max_frame_rate", "60"),
+    ("max_frame_rate", "30"),
     ("renderer_strategy", "perf"),
+    ("gpu_mode", "middle"),
 )
 _DISPLAY_WINDOW_SETTINGS: tuple[tuple[str, str], ...] = (
     ("renderer_mode", "dx"),
-    ("resolution_width.custom", "900"),
-    ("resolution_height.custom", "1600"),
+    ("resolution_width.custom", "720"),
+    ("resolution_height.custom", "1280"),
     ("resolution_dpi.custom", "320"),
     ("resolution_mode", "custom"),
     ("window_auto_rotate", "false"),
@@ -612,7 +613,7 @@ class MuMuClient:
         stop_event=None,
     ) -> bool:
         """为录播环境执行模拟器底层调优：
-        1. 统一应用录播基础预设（外放静音、禁用省电降频、60 帧、性能优先、DX 稳定、900×1600 竖屏与窗口防呆）；
+        1. 统一应用录播基础预设（外放静音、禁用省电降频、30 帧、性能优先、gpu_mode=middle、DX 稳定、720×1280 竖屏与窗口防呆）；
         2. 绝不覆写用户已摆放的桌面窗口坐标文件，仅按 window_mode 控制前台/置底/屏外/隐藏显示。
         """
         self.check_stop(stop_event)
@@ -620,9 +621,9 @@ class MuMuClient:
         if mute:
             pairs.extend(_MUTE_SETTINGS)
         if disable_dynamic_fps:
-            logger.info(f"设置实例 {vmindex} 禁用省电降频: dynamic_adjust_frame_rate = false, max_frame_rate = 60")
+            logger.info(f"设置实例 {vmindex} 录播性能预设: dynamic_adjust_frame_rate = false, max_frame_rate = 30, gpu_mode = middle")
             pairs.extend(_PERF_SETTINGS)
-        # 复用统一基础录播参数（DX 稳定渲染、900×1600 竖屏与窗口防呆），下次开机完全生效。
+        # 复用统一基础录播参数（DX 稳定渲染、720×1280 竖屏与窗口防呆），下次开机完全生效。
         pairs.extend(_DISPLAY_WINDOW_SETTINGS)
         try:
             self._apply_settings_batch(vmindex, pairs, timeout=SETTINGS_BUDGET_SEC, stop_event=stop_event)

@@ -97,13 +97,23 @@ def test_optimize_performance_window_modes_and_renderer(fake_client, tmp_path):
         fake_client.optimize_performance_for_recording(2, mute=False, disable_dynamic_fps=False, window_mode="hidden")
         mock_apply.assert_called_with(2, window_mode="hidden", pos_x=None, pos_y=None)
 
-    assert len(calls) == 2
+        fake_client.optimize_performance_for_recording(2, mute=True, disable_dynamic_fps=True, window_mode="bottom")
+        mock_apply.assert_called_with(2, window_mode="bottom", pos_x=None, pos_y=None)
+
+    assert len(calls) == 3
+    third_kv = dict(zip(calls[2][4::4], calls[2][6::4]))
+    assert third_kv["max_frame_rate"] == "30"
+    assert third_kv["gpu_mode"] == "middle"
+    assert (
+        third_kv["resolution_width.custom"],
+        third_kv["resolution_height.custom"],
+    ) == ("720", "1280")
     first_kv = dict(zip(calls[0][4::4], calls[0][6::4]))
     assert first_kv == {
         "system_volume_close": "true",
         "renderer_mode": "dx",
-        "resolution_width.custom": "900",
-        "resolution_height.custom": "1600",
+        "resolution_width.custom": "720",
+        "resolution_height.custom": "1280",
         "resolution_dpi.custom": "320",
         "resolution_mode": "custom",
         "window_auto_rotate": "false",
@@ -117,7 +127,7 @@ def test_optimize_performance_window_modes_and_renderer(fake_client, tmp_path):
         second_kv["resolution_width.custom"],
         second_kv["resolution_height.custom"],
         second_kv["resolution_dpi.custom"],
-    ) == ("900", "1600", "320")
+    ) == ("720", "1280", "320")
     assert second_kv["window_auto_rotate"] == "false"
     # 开录调优绝不擅改 customer_config.json 里用户摆放的窗口坐标。
     assert cfg2.read_text(encoding="utf-8") == before
@@ -425,11 +435,12 @@ def test_apply_recording_preset_writes_base_settings_and_layouts_offline_windows
         "system_volume_close": "true",
         "dynamic_adjust_frame_rate": "false",
         "dynamic_low_frame_rate_limit": "30",
-        "max_frame_rate": "60",
+        "max_frame_rate": "30",
         "renderer_strategy": "perf",
+        "gpu_mode": "middle",
         "renderer_mode": "dx",
-        "resolution_width.custom": "900",
-        "resolution_height.custom": "1600",
+        "resolution_width.custom": "720",
+        "resolution_height.custom": "1280",
         "resolution_dpi.custom": "320",
         "resolution_mode": "custom",
         "window_auto_rotate": "false",
@@ -519,8 +530,8 @@ def test_apply_recording_preset_falls_back_to_single_key_and_isolates_timeout(fa
         assert fake_client.apply_recording_preset(
             2, enabled_vmindices=[2], force_window_layout=False, is_running=True, work_area_provider=lambda: (0, 0, 2560, 1400)
         ) is True
-    # 1 次批量失败 + 13 次单键成功；运行中非强制模式绝不碰 customer_config.json。
-    assert len(calls) == 14
+    # 1 次批量失败 + 14 次单键成功；运行中非强制模式绝不碰 customer_config.json。
+    assert len(calls) == 15
     assert cfg2.read_text(encoding="utf-8") == before
 
     # 超时或取消只返回 False，不抛异常阻塞开机。

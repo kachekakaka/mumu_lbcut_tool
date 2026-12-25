@@ -33,3 +33,9 @@ accepted（2026-11-12 访谈确定，替代 [ADR 0015](0015-auto-retry-while-liv
   3. **跨进程安全边界与非阻塞容错**：关机前必须成功获取对应实例的共享 OS 锁（`WorkerInstanceLock`），防误关隔离测试或外部 Worker 占用；`isolated_test` 隔离测试模式自动禁用闲时关机；未启用实例（`enabled=0`）绝不触碰。关机期间调度器内部锁定该实例不派新单、不同步开机或停用，关机完成后状态落入既有 `offline`（原因记 `idle_shutdown`，不计故障告警、不触发开机冷却，下次开播照常按需自动开机）；若关机命令失败或超时，仅记录告警并施加 30 分钟关机冷却，绝不阻断正常录制。
   4. **配置轻量落盘与参数不动**：闲时关机配置存放在工作目录独立 JSON 文件中，不升级主调度 `v11` 数据库；暂不改动已验证稳定的 `renderer_strategy=perf` 与 `max_frame_rate=60` 录制参数。
 - **权衡**：放弃全天候热机换取闲时彻底释放 7～10 GB 内存与消除长期外壳泄漏；将触发窗口限定在凌晨闲时并叠加 30 分钟连续空闲与 OS 锁保护，把开播冷启动（约 7～10 秒）和误关人工操作的代价压到最低。详见[模拟器闲时自动关机与录制清晰度配置方案](../../archive/docs/方案/20261219-模拟器闲时自动关机与录制清晰度配置方案.md)。
+
+## 2026-12-25 补充决定（低负载统一录播基础预设：`720×1280 / 30fps / gpu_mode=middle`）
+
+- **背景**：2026-12-25 台式机（`NVIDIA GeForce GTX 1660 SUPER`）同直播间对照实测证实：MuMu Android 15 仅向安卓暴露 CPU 软编器 `OMX.google.h264.encoder`（`nvidia-smi` 实测 `enc_pct=0%`、`dec_pct=0%`，未桥接独显 NVENC）；原有 `900×1600 / max_frame_rate=60 / gpu_mode=high` 下单台开录即占用宿主机 **`43.21%`** CPU（其中抖音播流本身即占 `39.63%`），且画面比默认 `720P / 30fps` 录制多画一圈像素再缩放；将模拟器降为 `720×1280 / 30fps / gpu_mode=middle` 后，同直播间开录 CPU 直接降至 **`28.57%`**（下降 `14.64` 个百分点、相对降幅 **`34%`**），待机 CPU 由 `6.30%` 降至 `3.81%`，继续降到 `540×960` 开录仅再降 `0.36%`（`28.21%`）而损失画质。
+- **决定**：将 `src/mvp/mumu_client.py` 统一录播基础预设（`RECORDING_BASE_SETTINGS`）收敛为 **`resolution_width.custom=720`、`resolution_height.custom=1280`、`resolution_dpi.custom=320`、`max_frame_rate=30`、`gpu_mode=middle`**（保持 `renderer_mode=dx`、`renderer_strategy=perf`、`dynamic_adjust_frame_rate=false` 及 9:16 竖屏窗口排版规则不变），让全部已启用实例开箱永久享受约 `34%` 的 CPU 降幅。
+- **权衡**：统一固定预设改动极小且零额外重启切换复杂度，与抖音直播原生 `30fps` 及系统默认 `720P / 30fps` 模拟器录制参数 1:1 对齐；确需原生 `1080P / 60fps` 原画的场次由零转码、极低 CPU 的原始流旁路录制承担。
