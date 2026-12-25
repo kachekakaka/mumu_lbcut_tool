@@ -683,6 +683,65 @@ class _IncrementalBattleState:
         users = sum(len(grp[2].get("users") or ()) for grp in self.contributors_best.values())
         return 4096 + len(self.anchors_map) * 512 + len(self.score_changes) * 512 + users * 384 + len(self.prev_army_scores) * 64
 
+    def to_cache_dict(self) -> dict[str, Any]:
+        return {
+            "battle_id": self.battle_id,
+            "channel_id": self.channel_id,
+            "mode_label": self.mode_label,
+            "mode_priority": self.mode_priority,
+            "is_team_mode": self.is_team_mode,
+            "duration_seconds": self.duration_seconds,
+            "punish_duration_seconds": self.punish_duration_seconds,
+            "start_time_ms": self.start_time_ms,
+            "end_time_ms": self.end_time_ms,
+            "punish_start_ms": self.punish_start_ms,
+            "season_hint": self.season_hint,
+            "pk_value_unit_type": self.pk_value_unit_type,
+            "anchor_relative_score": self.anchor_relative_score,
+            "contributer_total_uv": self.contributer_total_uv,
+            "phase": self.phase,
+            "state": self.state,
+            "ranklist_status_by_anchor": {k: list(v) for k, v in self.ranklist_status_by_anchor.items()},
+            "default_ranklist_status": list(self.default_ranklist_status) if self.default_ranklist_status else None,
+            "first_received_at": self.first_received_at,
+            "last_received_at": self.last_received_at,
+            "anchors_map": self.anchors_map,
+            "contributors_best": {k: [v[0], v[1], v[2]] for k, v in self.contributors_best.items()},
+            "score_changes": list(self.score_changes),
+        }
+
+    @classmethod
+    def from_cache_dict(cls, raw: dict[str, Any]) -> "_IncrementalBattleState":
+        st = cls(str(raw["battle_id"]))
+        st.channel_id = raw.get("channel_id")
+        st.mode_label = raw.get("mode_label")
+        st.mode_priority = int(raw.get("mode_priority") or 0)
+        st.is_team_mode = bool(raw.get("is_team_mode"))
+        st.duration_seconds = raw.get("duration_seconds")
+        st.punish_duration_seconds = raw.get("punish_duration_seconds")
+        st.start_time_ms = raw.get("start_time_ms")
+        st.end_time_ms = raw.get("end_time_ms")
+        st.punish_start_ms = raw.get("punish_start_ms")
+        st.season_hint = raw.get("season_hint")
+        st.pk_value_unit_type = raw.get("pk_value_unit_type")
+        st.anchor_relative_score = raw.get("anchor_relative_score")
+        st.contributer_total_uv = raw.get("contributer_total_uv")
+        st.phase = str(raw.get("phase") or "unknown")
+        st.state = str(raw.get("state") or "unknown")
+        st.ranklist_status_by_anchor = {
+            str(k): (str(v[0]), v[1]) for k, v in (raw.get("ranklist_status_by_anchor") or {}).items()
+        }
+        d_st = raw.get("default_ranklist_status")
+        st.default_ranklist_status = (str(d_st[0]), d_st[1]) if d_st else None
+        st.first_received_at = raw.get("first_received_at")
+        st.last_received_at = float(raw.get("last_received_at") or 0.0)
+        st.anchors_map = dict(raw.get("anchors_map") or {})
+        st.contributors_best = {
+            str(k): (int(v[0]), int(v[1]), v[2]) for k, v in (raw.get("contributors_best") or {}).items()
+        }
+        st.score_changes = deque(raw.get("score_changes") or (), maxlen=MAX_SCORE_CHANGES)
+        return st
+
 
 class IncrementalPkProjector:
     """T140：按 pk_events.jsonl 偏移增量喂入的战局投影器，零原始列表常驻，O(battles) 输出 summary。"""
@@ -818,3 +877,25 @@ class IncrementalPkProjector:
 
     def estimated_bytes(self) -> int:
         return 4096 + sum(st.estimated_bytes() for st in self.battles.values())
+
+    def to_cache_dict(self) -> dict[str, Any]:
+        return {
+            "order_ids": list(self.order_ids),
+            "by_channel": dict(self.by_channel),
+            "active_battle_id": self.active_battle_id,
+            "active_last_ts": self.active_last_ts,
+            "battles": {bid: st.to_cache_dict() for bid, st in self.battles.items()},
+        }
+
+    @classmethod
+    def from_cache_dict(cls, raw: dict[str, Any]) -> "IncrementalPkProjector":
+        proj = cls()
+        proj.order_ids = [str(x) for x in (raw.get("order_ids") or ())]
+        proj.by_channel = {str(k): str(v) for k, v in (raw.get("by_channel") or {}).items()}
+        proj.active_battle_id = raw.get("active_battle_id")
+        proj.active_last_ts = float(raw.get("active_last_ts") or 0.0)
+        proj.battles = {
+            str(bid): _IncrementalBattleState.from_cache_dict(st_raw)
+            for bid, st_raw in (raw.get("battles") or {}).items()
+        }
+        return proj

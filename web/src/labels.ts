@@ -24,6 +24,9 @@ export const INSTANCE_REASON: Record<string, string> = {
   android_not_started: '安卓系统未启动',
   booting: '正在自动开机',
   launch_failed: '自动开机失败（冷却重试中）',
+  device_offline: '实例已离线（等待自动重启）',
+  instance_reboot_failed: '原地重启实例失败（冷却重试中）',
+  recovery_failed_after_instance_reboot: '原地重启后仍起流失败（冷却重试中）',
   boot_interrupted: '开机被停服中断，等待重新探测',
   idle_shutdown: '闲时已自动关机',
   not_discovered: '未发现该实例',
@@ -105,12 +108,14 @@ export const ALERT_TYPE: Record<string, string> = {
   instance_login_expired: '模拟器账号掉线',
   companion_credential_invalid: '伴随凭据失效', companion_rate_limited: '伴随采集限流', companion_disconnected: '伴随弹幕断连',
   origin_volume_failed: '原始流合卷失败', origin_volume_cleanup: '原始流清理告警',
+  query_pool_throttled: '查房池滞留限流',
 }
 const ALERT_TAG: Record<string, TagType> = {
   retrying: 'warning', needs_fix: 'danger', needs_reconcile: 'danger', archive_failed: 'danger', segment_quality: 'warning', segment_aborted: 'danger',
   instance_login_expired: 'warning',
   companion_credential_invalid: 'danger', companion_rate_limited: 'warning', companion_disconnected: 'warning',
   origin_volume_failed: 'danger', origin_volume_cleanup: 'warning',
+  query_pool_throttled: 'danger',
 }
 
 export const COMPANION_STATE: Record<string, string> = {
@@ -150,6 +155,7 @@ export const companionChannelModeLabel = (v: unknown) => (typeof v === 'string' 
 export const EVENT: Record<string, string> = {
   room_identity_check: '运行期身份核验',
   recovery_attempt_failed: '续录尝试中断',
+  instance_reboot: '实例原地重启保号',
   worker_started: 'Worker 启动', room_navigation: '进房导航', stall_detected: '发现卡顿', stall_healed: '卡顿恢复',
   overlay_recovery: '遮挡处理', login_blocked: '登录阻断', stream_ended: '直播流结束', worker_stopped: 'Worker 结束',
   worker_failed: 'Worker 失败', segment_quality_warning: '切片质量标记', login_status_checked: '登录后的开播状态复核',
@@ -193,6 +199,7 @@ export const ERROR_CODE: Record<string, string> = {
   live_status_unknown: '暂时无法确认开播状态',
   live_query_timeout: '开播查询超时',
   query_busy: '开播查询繁忙，请稍后重试',
+  query_pool_throttled: '查房子进程滞留限流中，已暂停新查房等待自动回收',
   target_changed: '主播状态已变化，请刷新后重试',
   session_changed: '直播场次已变化，未停止新场次',
   job_stopping: '任务正在停止，结束后再操作',

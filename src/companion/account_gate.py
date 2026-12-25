@@ -25,6 +25,79 @@ class GateError(RuntimeError):
 MAX_RETRY_AFTER_SEC = 300.0
 
 
+async def _acquire_lock_or_stop(lock: asyncio.Lock, stop_event: asyncio.Event | None) -> bool:
+    """获取异步门禁锁；若提供了 stop_event 且停录先到达或协程被取消，严防锁泄漏并返回 False。"""
+    if stop_event is None:
+        await lock.acquire()
+        return True
+    if stop_event.is_set():
+        return False
+    if not lock.locked():
+        await lock.acquire()
+        if stop_event.is_set():
+            lock.release()
+            return False
+        return True
+    acquire_task = asyncio.create_task(lock.acquire())
+    stop_task = asyncio.create_task(stop_event.wait())
+    handed_off = False
+    released = False
+
+    def _release_if_orphaned(t: asyncio.Task[bool]) -> None:
+        nonlocal released
+        if not handed_off and not released and not t.cancelled() and t.exception() is None:
+            released = True
+            lock.release()
+
+    try:
+        done, _ = await asyncio.wait({acquire_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+        if acquire_task in done and not acquire_task.cancelled() and acquire_task.exception() is None:
+            if not stop_event.is_set():
+                handed_off = True
+                return True
+        return False
+    finally:
+        if not stop_task.done():
+            stop_task.cancel()
+        if not handed_off:
+            acquire_task.add_done_callback(_release_if_orphaned)
+            if not acquire_task.done():
+                acquire_task.cancel()
+            try:
+                await asyncio.gather(acquire_task, stop_task, return_exceptions=True)
+            finally:
+                if acquire_task.done():
+                    _release_if_orphaned(acquire_task)
+        else:
+            await asyncio.gather(stop_task, return_exceptions=True)
+
+
+async def _sleep_or_stop(
+    sleep_fn: Callable[[float], object],
+    seconds: float,
+    stop_event: asyncio.Event | None,
+) -> bool:
+    """门禁冷却或最小间隔等待；收到 stop_event 立即返回 False。"""
+    if stop_event is None:
+        await sleep_fn(seconds)
+        return True
+    if stop_event.is_set():
+        return False
+    sleep_task = asyncio.create_task(sleep_fn(seconds))
+    stop_task = asyncio.create_task(stop_event.wait())
+    try:
+        done, _ = await asyncio.wait({sleep_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+        for t in (sleep_task, stop_task):
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(sleep_task, stop_task, return_exceptions=True)
+        return not stop_event.is_set()
+    finally:
+        for t in (sleep_task, stop_task):
+            if not t.done():
+                t.cancel()
+
+
 def has_retry_after(headers: dict[str, str]) -> bool:
     return any(k.lower() == "retry-after" and str(v).strip() != "" for k, v in headers.items())
 
@@ -161,13 +234,16 @@ class AccountGate:
         detail: str = "抖音网页凭据已失效（401/403）",
         *,
         persist: bool = True,
+        memory_store: bool = False,
         version=None,
     ) -> None:
         with self.credential_store._lock:
             if version is not None:
                 self.check_version(version)
             if persist:
-                self.credential_store.mark_invalid(detail, expected_version=version)
+                self.credential_store.mark_invalid(detail, expected_version=version, persist=True)
+            elif memory_store:
+                self.credential_store.mark_invalid(detail, expected_version=version, persist=False)
             self._credential_invalid = True
             self._last_error = detail
             self._set_ready_event(False)
@@ -213,15 +289,25 @@ class AccountGate:
                 if not task.done():
                     task.cancel()
 
-    async def http_get(self, request: PreparedRequest, *, timeout: float = 10.0, version=None) -> HttpResponse:
-        """取消在途请求时由上下文释放本房占用，保留已发请求的间隔与全局冷却。"""
+    async def http_get(
+        self,
+        request: PreparedRequest,
+        *,
+        timeout: float = 10.0,
+        version=None,
+        stop_event: asyncio.Event | None = None,
+        mark_invalid_on_auth_error: bool = True,
+    ) -> HttpResponse:
+        """取消在途请求时由上下文释放本房占用，保留已发请求的间隔与全局冷却；timeout 仅计锁后真实网络耗时。"""
         if version is None:
             version = self.credential_version
         self.check_version(version)
         if self._credential_invalid:
             raise GateError("credential_invalid", self._last_error or "网页采集凭据已失效，等待本机更新")
 
-        async with self._lock:
+        if not await _acquire_lock_or_stop(self._lock, stop_event):
+            raise GateError("stopped", "会话已停止")
+        try:
             self.check_version(version)
             if self._credential_invalid:
                 raise GateError("credential_invalid", self._last_error or "网页采集凭据已失效，等待本机更新")
@@ -231,7 +317,12 @@ class AccountGate:
             if self._last_request_mono is not None:
                 deadline = max(deadline, self._last_request_mono + min_interval)
             while (remaining := deadline - self.monotonic()) > 0:
-                await self._sleep(max(remaining, time.get_clock_info("monotonic").resolution))
+                if not await _sleep_or_stop(
+                    self._sleep,
+                    max(remaining, time.get_clock_info("monotonic").resolution),
+                    stop_event,
+                ):
+                    raise GateError("stopped", "会话已停止")
                 deadline = max(deadline, self.rate_limiter.cooldown_until)
             self.check_version(version)
 
@@ -240,13 +331,20 @@ class AccountGate:
 
             self._last_request_mono = self.monotonic()
             try:
-                response = await self.transport.http_get(request, timeout=timeout)
+                response = await asyncio.wait_for(self.transport.http_get(request, timeout=timeout), timeout=timeout)
+            except TimeoutError:
+                self.check_version(version)
+                raise
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 self.check_version(version)
                 raise GateError("network_error", f"HTTP 请求失败：{type(exc).__name__}") from None
 
             self.check_version(version)
             if response.status in (401, 403):
+                if not mark_invalid_on_auth_error:
+                    return response
                 self.bind_loop(asyncio.get_running_loop())
                 # T139：遇 401/403 立即释放登录通道底层连接池，切断失效账号长连接复用。
                 reset_pool = getattr(self.transport, "reset_http_pool", None)
@@ -255,9 +353,13 @@ class AccountGate:
                         await reset_pool()
                     except Exception:
                         pass
+                status_info = await asyncio.to_thread(self.credential_store.public_status)
+                persist = status_info.get("mode") != "external_yaml"
                 await asyncio.to_thread(
                     self.mark_credential_invalid,
                     f"抖音接口拒绝访问（HTTP {response.status}），请在本机更新网页采集凭据",
+                    persist=persist,
+                    memory_store=not persist,
                     version=version,
                 )
                 if not self._credential_invalid:
@@ -285,6 +387,8 @@ class AccountGate:
                     http_status=response.status,
                 )
             return response
+        finally:
+            self._lock.release()
 
 
 class GuestGate:
@@ -356,22 +460,36 @@ class GuestGate:
         build_request: Callable[[str], PreparedRequest],
         *,
         timeout: float = 10.0,
+        stop_event: asyncio.Event | None = None,
     ) -> HttpResponse:
-        """在纯游客通道串行节拍与共享冷却下发请求；遇 401/403 或空包仅刷新一次游客 ttwid 重试，绝不回退登录。"""
+        """在纯游客通道串行节拍与共享冷却下发请求；timeout 仅计锁后真实网络耗时，遇 401/403 仅刷游客 ttwid。"""
         for attempt in range(2):
+            if stop_event is not None and stop_event.is_set():
+                raise GateError("stopped", "会话已停止")
             cookie = await self.guest_cookie(force_refresh=(attempt > 0))
             request = build_request(cookie)
-            async with self._lock:
+            if not await _acquire_lock_or_stop(self._lock, stop_event):
+                raise GateError("stopped", "会话已停止")
+            try:
                 deadline = self.rate_limiter.cooldown_until
                 if self._last_request_mono is not None:
                     deadline = max(deadline, self._last_request_mono + self.min_interval_sec)
                 while (remaining := deadline - self.monotonic()) > 0:
-                    await self._sleep(max(remaining, time.get_clock_info("monotonic").resolution))
+                    if not await _sleep_or_stop(
+                        self._sleep,
+                        max(remaining, time.get_clock_info("monotonic").resolution),
+                        stop_event,
+                    ):
+                        raise GateError("stopped", "会话已停止")
                     deadline = max(deadline, self.rate_limiter.cooldown_until)
 
                 self._last_request_mono = self.monotonic()
                 try:
-                    response = await self.transport.http_get(request, timeout=timeout)
+                    response = await asyncio.wait_for(self.transport.http_get(request, timeout=timeout), timeout=timeout)
+                except TimeoutError:
+                    raise
+                except asyncio.CancelledError:
+                    raise
                 except Exception as exc:
                     raise GateError("network_error", f"游客通道 HTTP 请求失败：{type(exc).__name__}") from None
 
@@ -401,4 +519,6 @@ class GuestGate:
                         http_status=response.status,
                     )
                 return response
+            finally:
+                self._lock.release()
         raise GateError("http_error", "游客通道请求失败")

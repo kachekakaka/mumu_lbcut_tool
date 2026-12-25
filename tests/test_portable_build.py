@@ -5,7 +5,17 @@ from zipfile import ZipFile
 
 import pytest
 
-from scripts.portable.build import COMBINED_ROOT, ROOT, TEMPLATES, finish_package, is_portable_app_file
+from scripts.portable.build import (
+    COMBINED_ROOT,
+    PYTHON,
+    ROOT,
+    TEMPLATES,
+    finish_package,
+    is_portable_app_file,
+    resolve_runtime_cache,
+    stage_upload_directory,
+    wheelhouse_matches_lock,
+)
 
 
 UPLOAD = {"release.json": b'{"release":"fixture.6"}', "bin/core.dat": b"abc"}
@@ -135,3 +145,95 @@ def test_origin_package_and_lock():
     assert all(is_portable_app_file(m.relative_to(ROOT)) for m in modules)
     assert not is_portable_app_file(Path("src/origin_stream/sample.flv"))
     assert not is_portable_app_file(Path("src/origin_stream/work/example.py"))
+
+
+def _write_fake_wheel(directory: Path, pkg_name: str, version: str) -> Path:
+    dist_name = pkg_name.replace("-", "_")
+    wheel_path = directory / f"{dist_name}-{version}-py3-none-any.whl"
+    write_zip(wheel_path, {
+        f"{dist_name}-{version}.dist-info/METADATA": f"Metadata-Version: 2.1\nName: {pkg_name}\nVersion: {version}\n".encode("utf-8"),
+    })
+    return wheel_path
+
+
+def test_t153_build_cache_auto_detect_embed_and_wheelhouse(tmp_path, capsys):
+    cache_dir = tmp_path / "build_cache"
+    lock_file = tmp_path / "lock.txt"
+    lock_file.write_text("demo_pkg==1.2.3\nother-lib==4.5.0\n", encoding="utf-8")
+
+    # 缓存目录为空时返回 None
+    assert resolve_runtime_cache(None, None, lock_path=lock_file, cache_dir=cache_dir) == (None, None)
+
+    # 损坏的嵌入式 ZIP 与不完整 wheelhouse 均不被误命中
+    bad_embed = cache_dir / f"python-{PYTHON}-embed-amd64.zip"
+    bad_embed.parent.mkdir(parents=True, exist_ok=True)
+    bad_embed.write_bytes(b"not-a-zip")
+    wheel_dir = cache_dir / "wheelhouse"
+    _write_fake_wheel(wheel_dir, "demo-pkg", "1.2.3")
+    assert not wheelhouse_matches_lock(wheel_dir, lock_file)
+    assert resolve_runtime_cache(None, None, lock_path=lock_file, cache_dir=cache_dir) == (None, None)
+
+    # 补全有效嵌入式 ZIP 与全部锁定 wheel 后自动离线命中
+    bad_embed.unlink()
+    valid_embed = write_zip(bad_embed, {"python.exe": b"stub"})
+    _write_fake_wheel(wheel_dir, "other_lib", "4.5.0")
+    assert wheelhouse_matches_lock(wheel_dir, lock_file)
+    got_embed, got_wheels = resolve_runtime_cache(None, None, lock_path=lock_file, cache_dir=cache_dir)
+    assert got_embed == valid_embed and got_wheels == wheel_dir
+    out = capsys.readouterr().out
+    assert "复用本地嵌入式 Python 缓存" in out
+    assert "复用本地 wheel 缓存" in out
+
+    # 显式传参优先级高于自动缓存
+    explicit_embed = tmp_path / "custom.zip"
+    explicit_wh = tmp_path / "custom_wh"
+    assert resolve_runtime_cache(explicit_embed, explicit_wh, lock_path=lock_file, cache_dir=cache_dir) == (
+        explicit_embed,
+        explicit_wh,
+    )
+
+
+def test_t153_previous_combined_only_reuses_upload_and_verifies_byte_for_byte(tmp_path, capsys):
+    full_upload = {
+        "release.json": b'{"release":"fixture.9"}',
+        "runtime/python.exe": b"MZstub",
+        "runtime/Lib/site-packages/upload_platform/portable_control.py": b"# ok\n",
+        "bin/core.dat": b"payload-bytes-1234",
+    }
+    previous = combined_zip(tmp_path / "prev76.zip", full_upload, "test.76")
+    package_dir = tmp_path / "pkg"
+    work_dir = tmp_path / "work"
+    package_dir.mkdir()
+    work_dir.mkdir()
+
+    # 仅传 previous_combined_zip 提取上传目录并保留原 upload_package 元数据
+    pkg_name = stage_upload_directory(package_dir, work_dir, previous_combined_zip=previous)
+    assert pkg_name == "upload.zip"
+    assert (package_dir / "上传/bin/core.dat").read_bytes() == b"payload-bytes-1234"
+    assert (package_dir / "上传/runtime/python.exe").read_bytes() == b"MZstub"
+
+    # finish_package 仅凭 previous_combined_zip 逐字节核验并通过
+    staged = combined_zip(tmp_path / "work/new77.zip", full_upload, "test.77")
+    output = tmp_path / "dist/new77.zip"
+    finish_package(staged, output, upload_zip=None, previous_combined_zip=previous)
+    assert output.is_file() and not staged.exists()
+    out = capsys.readouterr().out
+    assert "配套上传版本 fixture.9" in out
+    assert "上一版对照通过 prev76.zip （test.76），4 个文件" in out
+    assert "已验证沿用上一版" in out
+
+    # 篡改单个字节仍被上一版对照拦截，保留暂存包
+    tampered = combined_zip(
+        tmp_path / "work/bad77.zip",
+        {**full_upload, "bin/core.dat": b"payload-bytes-9999"},
+        "test.77",
+    )
+    bad_output = tmp_path / "dist/bad77.zip"
+    with pytest.raises(ValueError, match="上一版对照失败"):
+        finish_package(tampered, bad_output, upload_zip=None, previous_combined_zip=previous)
+    assert tampered.is_file() and not bad_output.exists()
+
+    # 缺少上传核心文件的坏上一版整合包在提取阶段即被拒绝
+    incomplete_prev = combined_zip(tmp_path / "incomplete.zip", {"release.json": b'{"release":"x"}'}, "test.75")
+    with pytest.raises(ValueError, match="上传目录不完整"):
+        stage_upload_directory(tmp_path / "pkg2", tmp_path / "work2", previous_combined_zip=incomplete_prev)

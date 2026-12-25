@@ -11,6 +11,7 @@ from . import GIB, MIB
 from .timeline import MediaInvalid, PayloadMismatch
 
 FLOOR = 10 * GIB
+RESUME_FLOOR = 12 * GIB
 IO_DELAYS = (15, 30, 60, 120, 300)
 TIMEOUT_MAX_RETRIES = 2
 TIMEOUT_RETRY_DELAY = 300

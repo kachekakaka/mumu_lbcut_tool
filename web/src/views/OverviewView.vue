@@ -51,6 +51,7 @@ const credentialBannerTitle = computed(() =>
 )
 
 function objectName(a: Alert): string {
+  if (a.object_type === 'system') return a.nickname || '系统运行状态'
   if (a.object_type === 'companion') return a.nickname ? `网页采集账号 · ${a.nickname}` : '网页采集凭据'
   const name = a.nickname || a.target_raw || (a.target_id ? `主播 ${shortId(a.target_id)}` : '')
   if (a.object_type === 'segment') return `${name} · 任务 ${shortId(a.job_id)} 第 ${a.segment_index} 片`

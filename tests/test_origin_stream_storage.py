@@ -438,7 +438,8 @@ def test_transport_fallback_renewal_and_faults(setup, ts, mode, monkeypatch):
     if continuous:
         assert calls == ["flv", "hls", "hls"] and sleeps == [1, 3] and len(binds) == 1
     else:
-        assert calls == (["flv"] if mode == "flv" else ["flv", "hls"]) * 2
+        # T156：首轮 FLV 建连失败后进入 120s 冷却，短重连直接走已验证可用的 HLS 候选，不再 3 秒重撞坏 FLV。
+        assert calls == (["flv", "flv"] if mode == "flv" else ["flv", "hls", "hls"])
         assert sleeps == [3, 3] and len(binds) == 2
     rows = store.rows("SELECT * FROM origin_stream_segments ORDER BY run_seq,part_seq")
     assert [(r["run_seq"], r["part_seq"], r["state"]) for r in rows] == [

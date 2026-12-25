@@ -50,11 +50,68 @@ def unpack(archive, dest):
                 shutil.copyfileobj(source, output)
 
 
-def runtime(stage, work, embed, wheelhouse):
+def _atomic_copy_cache(src, dst):
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_name(f"{dst.name}.tmp.{os.getpid()}")
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, dst)
+    except OSError:
+        pass
+
+
+def _wheel_package_spec(wheel_path):
+    with zipfile.ZipFile(wheel_path) as archive:
+        metadata, = (n for n in archive.namelist() if re.fullmatch(r"[^/]+\.dist-info/METADATA", n))
+        msg = BytesParser().parsebytes(archive.read(metadata))
+        return str(msg["Name"]).lower().replace("_", "-") + "==" + msg["Version"]
+
+
+def wheelhouse_matches_lock(wheelhouse, lock_path):
+    if not wheelhouse or not Path(wheelhouse).is_dir():
+        return False
+    expected = {line.strip().lower().replace("_", "-")
+                for line in Path(lock_path).read_text(encoding="utf-8").splitlines() if line.strip()}
+    if not expected:
+        return False
+    found = set()
+    for wheel in Path(wheelhouse).glob("*.whl"):
+        try:
+            found.add(_wheel_package_spec(wheel))
+        except (OSError, ValueError, KeyError, zipfile.BadZipFile):
+            continue
+    return expected <= found
+
+
+def resolve_runtime_cache(embed, wheelhouse, lock_path=None, cache_dir=None):
+    """未显式指定参数时，自动探测仓外 build_cache/ 中的本地嵌入式 Python 与完整 wheelhouse。"""
+    cache_root = Path(cache_dir) if cache_dir is not None else (DEV / "build_cache")
+    lock = Path(lock_path) if lock_path is not None else (TEMPLATES / "requirements-win311.lock")
+    resolved_embed = Path(embed) if embed is not None else None
+    resolved_wheelhouse = Path(wheelhouse) if wheelhouse is not None else None
+    if resolved_embed is None:
+        candidate = cache_root / f"python-{PYTHON}-embed-amd64.zip"
+        if candidate.is_file() and zipfile.is_zipfile(candidate):
+            resolved_embed = candidate
+            print(f"复用本地嵌入式 Python 缓存 {candidate}", flush=True)
+    if resolved_wheelhouse is None:
+        candidate = cache_root / "wheelhouse"
+        if wheelhouse_matches_lock(candidate, lock):
+            resolved_wheelhouse = candidate
+            print(f"复用本地 wheel 缓存 {candidate}", flush=True)
+    return resolved_embed, resolved_wheelhouse
+
+
+def runtime(stage, work, embed, wheelhouse, *, cache_dir=None):
+    cache_root = Path(cache_dir) if cache_dir is not None else (DEV / "build_cache")
+    lock = TEMPLATES / "requirements-win311.lock"
+    embed, wheelhouse = resolve_runtime_cache(embed, wheelhouse, lock_path=lock, cache_dir=cache_root)
+    downloaded_embed = False
     if embed is None:
         filename = f"python-{PYTHON}-embed-amd64.zip"
         embed = work / filename
         urllib.request.urlretrieve(f"https://www.python.org/ftp/python/{PYTHON}/{filename}", embed)
+        downloaded_embed = True
     py_dir = stage / "python"
     with zipfile.ZipFile(embed) as archive:
         unpack(archive, py_dir)
@@ -62,8 +119,9 @@ def runtime(stage, work, embed, wheelhouse):
         "import sys,struct;print(sys.version.split()[0],struct.calcsize('P'))"], encoding="ascii").strip()
     if version != f"{PYTHON} 8":
         raise ValueError(f"需要 Python {PYTHON} x64 的嵌入式发行包，输入为 {version}")
+    if downloaded_embed:
+        _atomic_copy_cache(embed, cache_root / embed.name)
     (py_dir / "python311._pth").write_text("python311.zip\n.\n../app\nLib/site-packages\n", encoding="ascii")
-    lock = TEMPLATES / "requirements-win311.lock"
     wheels = work / "wheels"
     cmd = [sys.executable, "-m", "pip", "download", "--disable-pip-version-check", "--only-binary=:all:",
            "-d", str(wheels), "-r", str(ROOT / "requirements.txt"), "-c", str(lock)]
@@ -83,6 +141,11 @@ def runtime(stage, work, embed, wheelhouse):
             unpack(archive, py_dir / "Lib/site-packages")
     if expected != actual:
         raise ValueError(f"解析出的依赖与锁定清单不同：{sorted(actual ^ expected)}")
+    if not wheelhouse:
+        for wheel in sorted(wheels.glob("*.whl")):
+            target = cache_root / "wheelhouse" / wheel.name
+            if not target.is_file():
+                _atomic_copy_cache(wheel, target)
     return sorted(actual)
 
 
@@ -114,7 +177,7 @@ def application(stage, work):
     npm = shutil.which("npm.cmd")
     if not npm:
         raise FileNotFoundError("构建机 PATH 中缺少 npm.cmd")
-    subprocess.run([npm, "ci", "--no-audit", "--no-fund"], cwd=work / "web", check=True)
+    subprocess.run([npm, "ci", "--no-audit", "--no-fund", "--prefer-offline"], cwd=work / "web", check=True)
     subprocess.run([npm, "run", "build"], cwd=work / "web", check=True)
     web = work / "web/dist"
     if not (web / ".vite/license.md").is_file() or not (web / "index.html").is_file():
@@ -199,11 +262,57 @@ def check_upload_reference(candidate, members, source_path, *, previous):
     print(f"{label}通过 {description}，{len(members)} 个文件", flush=True)
 
 
-def finish_package(staged_zip, output, upload_zip=None, previous_combined_zip=None):
+UPLOAD_REQUIRED_FILES = (
+    "runtime/python.exe",
+    "release.json",
+    "runtime/Lib/site-packages/upload_platform/portable_control.py",
+)
+
+
+def stage_upload_directory(package, work, *, upload_zip=None, previous_combined_zip=None):
+    """装配整合包内的「上传/」目录；支持独立上传包或仅凭上一版整合成品包直接复刻。"""
     if upload_zip is not None:
+        upload_stage = work / "upload-input"
+        with zipfile.ZipFile(upload_zip) as archive:
+            unpack(archive, upload_stage)
+        (upload,) = upload_stage.iterdir()
+        if not all((upload / path).is_file() for path in UPLOAD_REQUIRED_FILES):
+            raise ValueError(f"上传 ZIP 不是完整的 Windows 便携包：{upload_zip}")
+        upload.rename(package / "上传")
+        return upload_zip.name
+    if previous_combined_zip is not None:
+        upload_stage = work / "upload-input"
+        upload_stage.mkdir(parents=True, exist_ok=True)
+        try:
+            with zipfile.ZipFile(previous_combined_zip) as archive:
+                members = upload_members(archive, combined=True)
+                for rel_text, member in members.items():
+                    rel = PurePosixPath(rel_text)
+                    if rel.is_absolute() or ".." in rel.parts or "\\" in rel_text or ":" in rel_text:
+                        raise ValueError(f"输入存档含非法路径：{member.filename}")
+                    target = upload_stage / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with target.open("xb") as output, archive.open(member) as source:
+                        shutil.copyfileobj(source, output)
+                try:
+                    upload_package_name = release_field(archive, f"{COMBINED_ROOT}/录播/release.json", "upload_package")
+                except (KeyError, ValueError, json.JSONDecodeError):
+                    upload_package_name = previous_combined_zip.name
+        except (OSError, ValueError, KeyError, zipfile.BadZipFile) as exc:
+            raise ValueError(f"从上一版整合 ZIP 提取上传目录失败 {previous_combined_zip}：{exc}") from exc
+        if not all((upload_stage / path).is_file() for path in UPLOAD_REQUIRED_FILES):
+            raise ValueError(f"上一版整合 ZIP 的上传目录不完整：{previous_combined_zip}")
+        upload_stage.rename(package / "上传")
+        return upload_package_name
+    return None
+
+
+def finish_package(staged_zip, output, upload_zip=None, previous_combined_zip=None):
+    if upload_zip is not None or previous_combined_zip is not None:
         with zipfile.ZipFile(staged_zip) as candidate:
             members = upload_members(candidate, combined=True)
-            check_upload_reference(candidate, members, upload_zip, previous=False)
+            if upload_zip is not None:
+                check_upload_reference(candidate, members, upload_zip, previous=False)
             release = release_field(candidate, f"{COMBINED_ROOT}/上传/release.json", "release")
             print(f"配套上传版本 {release}", flush=True)
             if previous_combined_zip is not None:
@@ -221,23 +330,22 @@ def main():
     parser.add_argument("--wheelhouse", type=Path)
     parser.add_argument("--tools-dir", type=Path, default=DEV / "tools")
     parser.add_argument("--upload-zip", type=Path, help="同时制作含指定上传便携包的整合候选")
-    parser.add_argument("--previous-combined-zip", type=Path, help="与指定的上一版整合成品核对上传目录")
+    parser.add_argument("--previous-combined-zip", type=Path, help="与上一版整合成品核对（未传 --upload-zip 时直接复用其上传目录）")
     args = parser.parse_args()
-    if args.previous_combined_zip and not args.upload_zip:
-        parser.error("--previous-combined-zip 需要同时传入 --upload-zip")
     if os.name != "nt" or sys.version_info[:2] != (3, 11) or struct.calcsize("P") != 8 or args.candidate < 1:
         parser.error("请使用 Windows x64 Python 3.11 和正数候选号")
+    combined = bool(args.upload_zip or args.previous_combined_zip)
     version = json.loads((ROOT / "web/package.json").read_text())["version"]
     name = f"mumu_lbcut_tool-{version}-windows-x64-portable-test.{args.candidate}"
     dist = DEV / "mumu_lbcut_tool_dists"
-    output = dist / (name + ("-combined" if args.upload_zip else "") + ".zip")
+    output = dist / (name + ("-combined" if combined else "") + ".zip")
     if output.exists():
         raise FileExistsError(f"候选已存在，请使用新的编号：{output}")
     temp = DEV / "mumu_lbcut_tool_tmp"
     temp.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(dir=temp, prefix=f"T24-build-{args.candidate}-"))
-    package = work / (COMBINED_ROOT if args.upload_zip else name)
-    stage = package / "录播" if args.upload_zip else package
+    package = work / (COMBINED_ROOT if combined else name)
+    stage = package / "录播" if combined else package
     stage.mkdir(parents=True)
     print(f"构建目录 {work}", flush=True)
     dependencies = runtime(stage, work, args.embed_zip, args.wheelhouse)
@@ -253,26 +361,24 @@ def main():
         else:
             copy(TEMPLATES / name_in, stage / name_in)
     copy(ROOT / "requirements.txt", stage / "app/requirements.txt")
+    upload_package_name = None
+    if combined:
+        upload_package_name = stage_upload_directory(
+            package,
+            work,
+            upload_zip=args.upload_zip,
+            previous_combined_zip=args.previous_combined_zip,
+        )
+        text = (TEMPLATES / "启动MuMu.cmd").read_text(encoding="ascii")
+        (package / "启动MuMu.cmd").write_bytes(text.replace("\n", "\r\n").encode("ascii"))
     status = git("status", "--porcelain", "--untracked-files=all", "--",
                  "src", "web", "scripts/portable", "scripts/build_windows_portable.ps1", "requirements.txt")
     manifest = {"name": name, "version": version, "revision": git("rev-parse", "HEAD"),
                 "working_tree_dirty": bool(git("status", "--porcelain")), "build_input_changes": status.splitlines(),
                 "frontend": "web/package-lock.json / npm ci / npm run build", "python": PYTHON,
                 "dependencies": dependencies, "scrcpy": "5.0.1", "ffmpeg": "9.0.2-full_build-www.gyan.dev",
-                "upload_package": args.upload_zip.name if args.upload_zip else None}
+                "upload_package": upload_package_name}
     (stage / "release.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-    if args.upload_zip:
-        upload_stage = work / "upload-input"
-        with zipfile.ZipFile(args.upload_zip) as archive:
-            unpack(archive, upload_stage)
-        (upload,) = upload_stage.iterdir()
-        if not all((upload / path).is_file() for path in (
-            "runtime/python.exe", "release.json", "runtime/Lib/site-packages/upload_platform/portable_control.py",
-        )):
-            raise ValueError(f"上传 ZIP 不是完整的 Windows 便携包：{args.upload_zip}")
-        upload.rename(package / "上传")
-        text = (TEMPLATES / "启动MuMu.cmd").read_text(encoding="ascii")
-        (package / "启动MuMu.cmd").write_bytes(text.replace("\n", "\r\n").encode("ascii"))
     staged_zip = work / output.name
     archive_package(package, staged_zip)
     finish_package(staged_zip, output, args.upload_zip, args.previous_combined_zip)

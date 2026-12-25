@@ -106,7 +106,11 @@ class FlvSegmenter(Boundary):
         self.header = b""
         self.config = {}
         self.has_media = False
+        self.has_audio_media = False
         self.pending_change = False
+        self._video_config_changed = False
+        self._awaiting_paired_audio_config = False
+        self._audio_header_emitted = True
         self.avc_length = 0
         self.skipped_audio = self.skipped_video = 0
         self.wait_since = None
@@ -161,10 +165,31 @@ class FlvSegmenter(Boundary):
                 old = self.config.get(kind)
                 if kind == 9:
                     self.avc_length = _avc_length(payload[5:])
-                if self.has_media and (not old or old[11:-4] != tag[11:-4]):
-                    self.pending_change = True
+                changed = not old or old[11:-4] != tag[11:-4]
                 # 重放配置头时清零旧时间戳，不改媒体包时钟。
-                self.config[kind] = tag[:4] + bytes(4) + tag[8:]
+                normalized = tag[:4] + bytes(4) + tag[8:]
+                self.config[kind] = normalized
+                if self.has_media and changed:
+                    if (
+                        kind == 8
+                        and self._awaiting_paired_audio_config
+                        and not self.pending_change
+                        and not self.has_audio_media
+                    ):
+                        # 跨切点视频头触发切段后、尚未写入本段首个音频包期间紧邻到达的新音频头：
+                        # 直接更新当前段音频头并随段首写出，不触发第二次 pending_change 丢弃首段 GOP。
+                        self._awaiting_paired_audio_config = False
+                        self._audio_header_emitted = True
+                        yield self.account(Block(normalized, False, ""))
+                        if self.closed:
+                            raise NoEntry()
+                    else:
+                        if kind == 9:
+                            self._video_config_changed = True
+                        elif kind == 8 and self.pending_change:
+                            # 在下个关键帧切段之前新音频头已经随视频头一并到达，切段时直接写出完整新音视频头。
+                            self._video_config_changed = False
+                        self.pending_change = True
                 continue
             waiting = not self.has_media or self.pending_change
             entry = (waiting or self.full_at is not None) and key and _idr(payload[5:], self.avc_length)
@@ -182,10 +207,35 @@ class FlvSegmenter(Boundary):
                 cut = "codec_change"
             elif entry and self.full_at is not None:
                 cut = "size"
+            if cut:
+                self.has_audio_media = False
+                if cut == "codec_change" and self._video_config_changed:
+                    self._video_config_changed = False
+                    # 仅在切段时尚有旧音频配置时暂缓写出旧音频头，等待紧邻配对新音频头或首个音频包。
+                    self._awaiting_paired_audio_config = 8 in self.config
+                    self._audio_header_emitted = not self._awaiting_paired_audio_config
+                else:
+                    self._video_config_changed = False
+                    self._awaiting_paired_audio_config = False
+                    self._audio_header_emitted = True
+            elif entry and self._awaiting_paired_audio_config:
+                # 已到下一个视频关键帧仍无音频配置切换，退出紧邻配对窗口。
+                self._awaiting_paired_audio_config = False
             if cut or not self.has_media:
-                prefix = self.header + b"".join(self.config.values())
+                if self._awaiting_paired_audio_config:
+                    prefix = self.header + b"".join(v for k, v in self.config.items() if k != 8)
+                else:
+                    prefix = self.header + b"".join(self.config.values())
                 tag = prefix + tag
+            elif kind == 8 and media and not self._audio_header_emitted and 8 in self.config:
+                # 音频配置实际未变更：首个音频包到达时补写旧音频头再写出音频包。
+                tag = self.config[8] + tag
+                self._audio_header_emitted = True
+                self._awaiting_paired_audio_config = False
             self.has_media |= media
+            if kind == 8 and media:
+                self.has_audio_media = True
+                self._awaiting_paired_audio_config = False
             yield self.account(Block(tag, media, cut))
             if self.closed:
                 raise NoEntry()

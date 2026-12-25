@@ -142,20 +142,50 @@ class QueryProcesses:
         self.closing = threading.Event()
         self.close_lock = threading.Lock()
         self.close_deadline = None
-        self.fatal_error = None
+        self._throttled_since: float | None = None
+        self._job_assign_error_logged: bool = False
         self.monitor = threading.Thread(target=self._monitor, name="room-query-monitor", daemon=True)
         self.monitor.start()
 
+    @property
+    def stuck_count(self) -> int:
+        with self.lock:
+            return len(self._stuck_reclaims)
+
+    @property
+    def throttled(self) -> bool:
+        with self.lock:
+            return len(self._stuck_reclaims) >= MAX_STUCK_RECLAIMS
+
+    def throttle_status(self) -> dict:
+        with self.lock:
+            count = len(self._stuck_reclaims)
+            return {
+                "throttled": count >= MAX_STUCK_RECLAIMS,
+                "stuck_count": count,
+                "max_stuck": MAX_STUCK_RECLAIMS,
+                "since": self._throttled_since,
+            }
+
     def available(self, source):
         with self.lock:
-            return not self.closing.is_set() and not self.fatal_error and any(
-                s.source == source and s.active is None for s in self.slots)
+            return (
+                not self.closing.is_set()
+                and len(self._stuck_reclaims) < MAX_STUCK_RECLAIMS
+                and any(s.source == source and s.active is None for s in self.slots)
+            )
 
     def submit(self, source, raw):
         with self.lock:
-            if not self.available(source):
+            if self.closing.is_set():
                 return None
-            slot = next(s for s in self.slots if s.source == source and s.active is None)
+            if len(self._stuck_reclaims) >= MAX_STUCK_RECLAIMS:
+                future = Future()
+                future.set_result(QueryResult(ResolvedRoom(raw, RoomStatus.UNKNOWN), "query_pool_throttled"))
+                return future
+            slot = next((s for s in self.slots if s.source == source and s.active is None), None)
+            if slot is None:
+                return None
             future = Future()
             attempt = _Attempt(source, raw, future, time.monotonic() + self.timeout)
             slot.active = attempt
@@ -236,9 +266,10 @@ class QueryProcesses:
         count = len(self._stuck_reclaims)
         logger.warning("查房子进程回收超时，已摘离后台滞留队列并释放槽位（用途=%s，pid=%s，滞留=%d/%d）",
                        source, entry.pid, count, MAX_STUCK_RECLAIMS)
-        if count >= MAX_STUCK_RECLAIMS and not self.fatal_error:
-            self.fatal_error = f"查询进程滞留未回收达到上限（{count}）"
-            logger.error("查房子进程滞留未回收达到上限（%d），触发调度保护停服", count)
+        if count >= MAX_STUCK_RECLAIMS and self._throttled_since is None:
+            self._throttled_since = time.time()
+            logger.error("查房子进程滞留未回收达到上限（%d/%d），暂停派生新查房并等待自动回收（在录任务不受影响）",
+                         count, MAX_STUCK_RECLAIMS)
 
     def _reap_idle_proc(self, proc):
         with self.lock:
@@ -278,6 +309,9 @@ class QueryProcesses:
                 with self.lock:
                     if attempt.expired_at is not None or attempt.detached or self.closing.is_set():
                         raise RuntimeError("查询已取消")
+                    if len(self._stuck_reclaims) >= MAX_STUCK_RECLAIMS:
+                        result = QueryResult(ResolvedRoom(raw, RoomStatus.UNKNOWN), "query_pool_throttled")
+                        return
                 proc = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE, cwd=Path(__file__).resolve().parents[2],
                     creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
@@ -294,9 +328,9 @@ class QueryProcesses:
                     try:
                         self.job.assign(proc)
                     except Exception as exc:
-                        if not self.fatal_error:
-                            self.fatal_error = f"查询进程 Job Object 关联失败: {exc}"
-                            logger.error("%s", self.fatal_error)
+                        if not self._job_assign_error_logged:
+                            self._job_assign_error_logged = True
+                            logger.error("查询进程 Job Object 关联失败（局部隔离不中断主服务）: %s", exc)
                         raise
             with self.lock:
                 if attempt.expired_at is not None or attempt.detached or self.closing.is_set():
@@ -433,8 +467,14 @@ class QueryProcesses:
                     self._finalize_proc_handles(stuck.proc)
                 with self.lock:
                     remaining = len(self._stuck_reclaims)
+                    lifted = self._throttled_since is not None and remaining < MAX_STUCK_RECLAIMS
+                    if lifted:
+                        self._throttled_since = None
                 logger.info("滞留查房子进程已恢复回收（用途=%s，pid=%s，剩余滞留=%d）",
                             stuck.source, stuck.pid, remaining)
+                if lifted:
+                    logger.info("查房子进程滞留数降至 %d/%d，自动解除限流并恢复查房派发",
+                                remaining, MAX_STUCK_RECLAIMS)
             self._reap_idle_procs(to_reap)
 
     def _reap(self, proc, deadline):
@@ -446,7 +486,7 @@ class QueryProcesses:
             if self.closing.is_set():
                 return
             deadline = time.monotonic() + self.reclaim_timeout
-            errors = [self.fatal_error] if self.fatal_error else []
+            errors = []
             idle_to_reap = []
             stuck_to_reap = []
             try:
@@ -520,8 +560,6 @@ class QueryProcesses:
                     errors.append("查询监控线程超过共用回收预算")
             finally:
                 self.job.close()
-            if self.fatal_error and self.fatal_error not in errors:
-                errors.append(self.fatal_error)
             if errors:
                 raise RuntimeError("；".join(errors))
 

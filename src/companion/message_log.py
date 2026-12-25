@@ -7,6 +7,7 @@ from pathlib import Path
 
 
 ALL_EVENT_TYPES = ("chat", "emoji_chat", "gift", "light_gift", "member", "social", "fansclub", "thousand_milestone", "pk")
+_EVENT_TYPE_SET = frozenset(ALL_EVENT_TYPES)
 TYPE_CODE = {name: index for index, name in enumerate(ALL_EVENT_TYPES)}
 
 
@@ -25,7 +26,7 @@ def parse_line(line: bytes):
         return None
     try:
         rec = json.loads(line.decode("utf-8"))
-        if not isinstance(rec, dict) or rec.get("event_type") not in ALL_EVENT_TYPES:
+        if not isinstance(rec, dict) or rec.get("event_type") not in _EVENT_TYPE_SET:
             return None
         stamp = rec.get("received_at")
         if type(stamp) not in (int, float) or not math.isfinite(stamp):
@@ -33,15 +34,16 @@ def parse_line(line: bytes):
         detail = rec.get("detail")
         if detail is not None and (not isinstance(detail, dict) or isinstance(detail.get("gift_id"), (list, dict))):
             return None
-        for field in ("sender", "recipient"):
-            user = rec.get(field)
-            if user is not None and (not isinstance(user, dict)
-                                     or any(isinstance(v, (dict, list)) for v in user.values())):
-                return None
+        sender = rec.get("sender")
+        if sender is not None and not isinstance(sender, dict):
+            return None
+        recipient = rec.get("recipient")
+        if recipient is not None and not isinstance(recipient, dict):
+            return None
         if rec["event_type"] == "thousand_milestone":
             number = (detail or {}).get("milestone_no")
             if not (isinstance(number, str) and number.isascii() and number.isdigit()
-                    and not number.startswith("0") and rec.get("sender")):
+                    and not number.startswith("0") and sender):
                 return None
         return rec
     except (ValueError, OverflowError, RecursionError):

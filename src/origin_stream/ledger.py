@@ -41,7 +41,11 @@ def opened(db, target, root, now):
         target_max_tier=excluded.target_max_tier,updated_at=excluded.updated_at,
         started_at=CASE WHEN origin_stream_sessions.started_at>0 THEN origin_stream_sessions.started_at ELSE excluded.started_at END,
         epoch=epoch+(state IN ('finalizing','finished')),
-        state=CASE WHEN state IN ('finalizing','finished') THEN 'recording' ELSE state END
+        state=CASE WHEN state IN ('finalizing','finished') THEN 'recording' ELSE state END,
+        permanent_error_code=CASE WHEN state IN ('finalizing','finished') AND permanent_error_code='stopped_by_user' THEN NULL ELSE permanent_error_code END,
+        permanent_error_detail=CASE WHEN state IN ('finalizing','finished') AND permanent_error_code='stopped_by_user' THEN NULL ELSE permanent_error_detail END,
+        last_error_code=CASE WHEN state IN ('finalizing','finished') AND last_error_code IN ('stopped_by_user','no_media') THEN NULL ELSE last_error_code END,
+        last_error_detail=CASE WHEN state IN ('finalizing','finished') AND last_error_code IN ('stopped_by_user','no_media') THEN NULL ELSE last_error_detail END
         WHERE disk_stopped=0 OR state IN ('recording','queued')""",
         (*key, uuid4().hex, row["recording_root"] or str(root), row["room_id"], row["anchor_uid"],
          target["canonical"], config["min_tier"], config["max_tier"], row["recording_directory"], now, now))

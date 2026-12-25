@@ -18,7 +18,6 @@ export const tick = ref(0)
 export const actionTick = ref(0)
 
 const VISIBLE_MS = 2000
-const HIDDEN_MS = 10000
 
 let loader: Loader | null = null
 let running = false
@@ -50,8 +49,13 @@ async function runOnce() {
 }
 
 function schedule() {
-  if (timer) clearTimeout(timer)
-  timer = setTimeout(() => void refreshNow(), document.hidden ? HIDDEN_MS : VISIBLE_MS)
+  if (timer) {
+    clearTimeout(timer)
+    timer = null
+  }
+  // T152：标签页切后台后完全暂停周期轮询，切回前台时再立即单次补刷并恢复 2s 节拍。
+  if (document.hidden) return
+  timer = setTimeout(() => void refreshNow(), VISIBLE_MS)
 }
 
 /** 立即刷新；上一轮未完成时不叠加请求，结束后再补一轮。 */
@@ -80,7 +84,14 @@ export async function notifyAction(): Promise<void> {
 }
 
 function onVisibilityChange() {
-  if (!document.hidden) void refreshNow()
+  if (document.hidden) {
+    if (timer) {
+      clearTimeout(timer)
+      timer = null
+    }
+    return
+  }
+  if (started) void refreshNow()
 }
 
 export function startPolling() {

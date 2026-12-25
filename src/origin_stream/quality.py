@@ -1,7 +1,7 @@
 """抖音查房回包的五档候选。只在查房管道和拉流任务内存中传递地址。"""
 import json
 import re
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 
 LABELS = ("", "标清", "高清", "超清", "蓝光", "原画")
@@ -32,6 +32,21 @@ def media_url(value):
                 and parsed.username is None and parsed.password is None and "\\" not in parsed.netloc)
     except ValueError:
         return False
+
+
+def _is_audio_only_url(url):
+    if not isinstance(url, str) or not url:
+        return False
+    try:
+        query = urlsplit(url).query
+    except ValueError:
+        return False
+    if not query:
+        return False
+    for key, value in parse_qsl(query, keep_blank_values=True):
+        if key.lower() in ("only_audio", "audio_only") and value.strip().lower() in ("1", "true", "yes"):
+            return True
+    return False
 
 
 def _blocked(*values):
@@ -73,7 +88,7 @@ def extract_candidates(stream):
     def collect(name, proto, url, meta, params, rejected):
         if not media_url(url):
             return
-        if rejected or name in ("ao", "audio_only"):
+        if rejected or name in ("ao", "audio_only") or _is_audio_only_url(url):
             blocked.add(url)
             return
         tier = TIERS.get(name) or TIERS.get(str(meta.get("name", "")).lower())
@@ -127,7 +142,8 @@ def ordered(candidates, min_tier, max_tier):
         raise ValueError("清晰度区间无效")
     return sorted(
         (item for item in candidates if item.get("tier") in range(1, 6)
-         and item.get("protocol") in PROTOCOLS and media_url(item.get("url"))),
+         and item.get("protocol") in PROTOCOLS and media_url(item.get("url"))
+         and not _is_audio_only_url(item.get("url"))),
         key=lambda row: tier_rank(row, min_tier, max_tier),
     )
 

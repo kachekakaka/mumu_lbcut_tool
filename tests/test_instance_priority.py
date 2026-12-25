@@ -204,44 +204,50 @@ def test_missing_lock_result_waits_for_journal_then_releases_once(system, monkey
     from src.orchestrator.queries import Queries
     e = system
     one_device(e, monkeypatch)
+    locks = ExitStack()
 
     def start(child):
         path = child.spec.event_log_path
         path.parent.mkdir(exist_ok=True)
+        # 外部进程持有共享锁时，未写取锁事件的退出不能直接认定锁空闲，须等待日志补齐。
+        locks.enter_context(independent_lock())
         event = child.emit("worker_started", pid=child.proc.pid, vmindex=1)
         path.write_text(json.dumps(event)+"\n", encoding="utf8")
         child.code, child.events_complete = 21, True
 
     monkeypatch.setattr(Child, "start", start)
-    pump(e, lambda: e.store.row("SELECT 1 FROM jobs WHERE status='needs_reconcile'"))
-    child, = e.children
-    job, path = child.spec.job_id, child.spec.event_log_path
-    check = e.store.row("SELECT * FROM job_rechecks")
-    assert check["journal_size"] == path.stat().st_size
-    e.clock.advance(11)
-    e.scheduler._retry_jobs()
-    assert job not in e.scheduler._replays
-    assert e.store.row("SELECT job_id FROM instances WHERE vmindex=1")["job_id"] == job
-    assert e.store.row("SELECT attempts FROM job_rechecks")["attempts"] == 2
-    assert len(e.store.rows("SELECT * FROM launch_events")) == 1
-    with path.open("a", encoding="utf8") as stream:
-        for seq, kind in enumerate(["instance_lock", "worker_failed", "worker_stopped"], 2):
-            fields = dict(vmindex=1, result="busy") if seq == 2 else dict(exit_code=21)
-            event = dict(event=kind, event_seq=seq, event_id=f"{job}:{seq}", job_id=job, run_id=job,
-                         reason="instance_busy", timestamp=e.clock(), **fields)
-            stream.write(json.dumps(event)+"\n")
-    e.clock.advance(21)
-    e.scheduler._retry_jobs()
-    assert e.scheduler._replays == {job: 0}
-    e.scheduler._finish_orphan(e.store.row("SELECT * FROM jobs"))
-    assert e.store.row("SELECT status FROM jobs")["status"] == "pending"
-    assert e.store.row("SELECT job_id FROM instances WHERE vmindex=1")["job_id"] is None
-    assert e.store.row("SELECT outcome FROM launch_attempts WHERE ended IS NOT NULL")["outcome"] == "busy"
-    assert len(e.store.rows("SELECT * FROM launch_events")) == 4
-    assert Queries(e.store, e.clock).job(job)["automatic_retry"] is None
-    assert not e.store.rows("SELECT * FROM job_rechecks")
-    assert not e.store.rows("SELECT * FROM events") and not e.store.rows("SELECT * FROM recording_admissions")
-    assert len(e.children) == 1
+    try:
+        pump(e, lambda: e.store.row("SELECT 1 FROM jobs WHERE status='needs_reconcile'"))
+        child, = e.children
+        job, path = child.spec.job_id, child.spec.event_log_path
+        check = e.store.row("SELECT * FROM job_rechecks")
+        assert check["journal_size"] == path.stat().st_size
+        e.clock.advance(11)
+        e.scheduler._retry_jobs()
+        assert job not in e.scheduler._replays
+        assert e.store.row("SELECT job_id FROM instances WHERE vmindex=1")["job_id"] == job
+        assert e.store.row("SELECT attempts FROM job_rechecks")["attempts"] == 2
+        assert len(e.store.rows("SELECT * FROM launch_events")) == 1
+        with path.open("a", encoding="utf8") as stream:
+            for seq, kind in enumerate(["instance_lock", "worker_failed", "worker_stopped"], 2):
+                fields = dict(vmindex=1, result="busy") if seq == 2 else dict(exit_code=21)
+                event = dict(event=kind, event_seq=seq, event_id=f"{job}:{seq}", job_id=job, run_id=job,
+                             reason="instance_busy", timestamp=e.clock(), **fields)
+                stream.write(json.dumps(event)+"\n")
+        e.clock.advance(21)
+        e.scheduler._retry_jobs()
+        assert e.scheduler._replays == {job: 0}
+        e.scheduler._finish_orphan(e.store.row("SELECT * FROM jobs"))
+        assert e.store.row("SELECT status FROM jobs")["status"] == "pending"
+        assert e.store.row("SELECT job_id FROM instances WHERE vmindex=1")["job_id"] is None
+        assert e.store.row("SELECT outcome FROM launch_attempts WHERE ended IS NOT NULL")["outcome"] == "busy"
+        assert len(e.store.rows("SELECT * FROM launch_events")) == 4
+        assert Queries(e.store, e.clock).job(job)["automatic_retry"] is None
+        assert not e.store.rows("SELECT * FROM job_rechecks")
+        assert not e.store.rows("SELECT * FROM events") and not e.store.rows("SELECT * FROM recording_admissions")
+        assert len(e.children) == 1
+    finally:
+        locks.close()
 
 
 @pytest.mark.parametrize("cancel",[True,False])

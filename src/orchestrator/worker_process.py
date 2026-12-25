@@ -316,15 +316,22 @@ class WorkerProcessHandle:
                     raise subprocess.TimeoutExpired(self.command or "worker_start", timeout_sec)
                 self._control_ready.wait(timeout=min(.05, remaining))
             self.request_stop()
+            # “正在等待旧采集退出”最多顺延 30s，避免被卡死的采集进程无限续命拖死主控停机/回收。
+            max_wait_exit_deadline = deadline + 30.0
             while True:
                 try:
                     return self.wait(timeout=max(0.01, deadline - time.monotonic()))
                 except subprocess.TimeoutExpired:
                     heartbeat = self.latest_heartbeat or {}
-                    if (heartbeat.get("wait_reason") not in ("正在等待旧采集退出", "正在校验并保存切片")
+                    wait_reason = heartbeat.get("wait_reason")
+                    if (wait_reason not in ("正在等待旧采集退出", "正在校验并保存切片")
                             or time.time() - heartbeat.get("timestamp", 0) > max(5, self.spec.heartbeat_interval_sec * 3)):
                         raise
+                    if wait_reason == "正在等待旧采集退出" and time.monotonic() >= max_wait_exit_deadline:
+                        raise
                     deadline = time.monotonic() + max(5, self.spec.heartbeat_interval_sec * 3)
+                    if wait_reason == "正在等待旧采集退出":
+                        deadline = min(deadline, max_wait_exit_deadline)
         except subprocess.TimeoutExpired:
             self.forced_stop = True
             # 只处理这个句柄创建的进程树，禁止按进程名全局终止。
@@ -343,9 +350,12 @@ class WorkerProcessHandle:
                     # 本句柄已核对根 PID/出生时间，连续采集子进程以唯一命名管道为归属特征。
                     owned_pipe = name.startswith("scrcpy") and any(
                         arg.startswith("--record=" + "\\\\.\\pipe\\mumu_capture_") for arg in command)
+                    owned_analyzer = bool(self.spec.job_id) and name.startswith("ffmpeg") and any(
+                        arg == f"comment=mumu_capture_{self.spec.job_id}" for arg in command)
                     owned_media = name.startswith(("scrcpy", "ffprobe", "ffmpeg")) and (
                         any(str(self.spec.output_dir.resolve()).lower() in arg.lower() for arg in command)
-                        or owned_pipe)
+                        or owned_pipe
+                        or owned_analyzer)
                     if owned_media:
                         child.kill()
                 except psutil.Error:

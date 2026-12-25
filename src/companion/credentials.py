@@ -22,10 +22,30 @@ CREDENTIAL_FILENAME = "douyin_web_credential.yaml"
 
 
 class CredentialError(ValueError):
-    def __init__(self, code: str, message: str, status: int = 422):
+    def __init__(self, code: str, message: str, status: int = 422, *, transient: bool = False):
         super().__init__(message)
         self.code = code
         self.status = status
+        self.transient = bool(transient)
+
+
+def _is_transient_io_error(exc: BaseException) -> bool:
+    if isinstance(exc, PermissionError):
+        return True
+    if isinstance(exc, OSError):
+        winerr = getattr(exc, "winerror", None)
+        if winerr in (5, 32, 33):
+            return True
+        if exc.errno in (11, 13):
+            return True
+    return False
+
+
+def _is_sqlite_busy_error(exc: sqlite3.Error) -> bool:
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
 
 
 @dataclass(frozen=True)
@@ -74,6 +94,8 @@ def extract_cookie_from_yaml(path: Path | str) -> tuple[str, Path]:
     try:
         resolved = source.resolve(strict=True)
     except OSError as exc:
+        if _is_transient_io_error(exc):
+            raise CredentialError("transient_io", f"凭据路径暂被占用：{source.name}", status=503, transient=True) from exc
         raise CredentialError("path_not_found", f"找不到指定路径：{source}", status=422) from exc
 
     yaml_file: Path
@@ -86,9 +108,34 @@ def extract_cookie_from_yaml(path: Path | str) -> tuple[str, Path]:
     else:
         raise CredentialError("invalid_path", "只支持 .yaml/.yml 凭据文件或 douyin_live_lab 账号目录")
 
+    raw_text: str | None = None
+    last_io_exc: Exception | None = None
+    for delay in (0.02, 0.04, None):
+        try:
+            raw_text = yaml_file.read_text(encoding="utf-8-sig")
+            last_io_exc = None
+            break
+        except OSError as exc:
+            last_io_exc = exc
+            if _is_transient_io_error(exc):
+                if delay is not None:
+                    time.sleep(delay)
+                    continue
+                raise CredentialError(
+                    "transient_io",
+                    f"外部凭据文件暂被占用：{yaml_file.name}",
+                    status=503,
+                    transient=True,
+                ) from exc
+            raise CredentialError("invalid_yaml", f"无法读取或解析凭据 YAML：{yaml_file.name}") from exc
+        except UnicodeError as exc:
+            raise CredentialError("invalid_yaml", f"无法读取或解析凭据 YAML：{yaml_file.name}") from exc
+    if raw_text is None:
+        raise CredentialError("invalid_yaml", f"无法读取或解析凭据 YAML：{yaml_file.name}") from last_io_exc
+
     try:
-        root = yaml.safe_load(yaml_file.read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeError, yaml.YAMLError) as exc:
+        root = yaml.safe_load(raw_text)
+    except yaml.YAMLError as exc:
         raise CredentialError("invalid_yaml", f"无法读取或解析凭据 YAML：{yaml_file.name}") from exc
 
     matches: list[str] = []
@@ -131,7 +178,8 @@ def _resolve_from_account_directory(directory: Path) -> Path:
 
 def _resolve_from_directory_db(db_path: Path) -> Path:
     try:
-        with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as conn:
+        with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=3.0)) as conn:
+            conn.execute("PRAGMA busy_timeout=3000")
             has_table = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='credential'"
             ).fetchone()
@@ -148,6 +196,22 @@ def _resolve_from_directory_db(db_path: Path) -> Path:
                    ORDER BY (c.slot != 'A') ASC, c.number ASC, c.version DESC"""
             ).fetchall()
     except sqlite3.Error as exc:
+        if _is_sqlite_busy_error(exc):
+            raise CredentialError(
+                "transient_db_locked",
+                f"外部账号目录库暂时忙锁：{db_path.name}",
+                status=503,
+                transient=True,
+            ) from exc
+        raise CredentialError("invalid_account_directory", f"只读打开账号目录库失败：{db_path.name}") from exc
+    except OSError as exc:
+        if _is_transient_io_error(exc):
+            raise CredentialError(
+                "transient_io",
+                f"外部账号目录库暂被占用：{db_path.name}",
+                status=503,
+                transient=True,
+            ) from exc
         raise CredentialError("invalid_account_directory", f"只读打开账号目录库失败：{db_path.name}") from exc
 
     for _, _, _, raw_path, _ in rows:
@@ -250,11 +314,38 @@ class CredentialStore:
         data, _ = self._read_raw_checked()
         return data
 
-    def _invalidate_status_cache(self) -> None:
+    def _invalidate_status_cache(self, *, clear_memory_invalid: bool = True) -> None:
         self._active_cache = None
         resolved = self.path.resolve()
         with self._STATUS_CACHE_LOCK:
             self._STATUS_CACHE.pop(resolved, None)
+            if clear_memory_invalid:
+                self._MEMORY_INVALID.pop(resolved, None)
+
+    def _active_memory_invalid(
+        self,
+        resolved: Path,
+        main_stamp: tuple[int, int, int] | None,
+        source_path: str | None,
+    ) -> str | None:
+        with self._STATUS_CACHE_LOCK:
+            mem = self._MEMORY_INVALID.get(resolved)
+        if mem is None:
+            return None
+        mem_main, mem_yaml, mem_ext, mem_err = mem
+        if main_stamp != mem_main:
+            with self._STATUS_CACHE_LOCK:
+                if self._MEMORY_INVALID.get(resolved) is mem:
+                    self._MEMORY_INVALID.pop(resolved, None)
+            return None
+        if source_path:
+            cur_ext = self._external_stamps(source_path, mem_yaml)
+            if cur_ext != mem_ext:
+                with self._STATUS_CACHE_LOCK:
+                    if self._MEMORY_INVALID.get(resolved) is mem:
+                        self._MEMORY_INVALID.pop(resolved, None)
+                return None
+        return mem_err
 
     @staticmethod
     def _path_stamp(path: Path) -> tuple[int, int, int] | None:
@@ -302,7 +393,20 @@ class CredentialStore:
             discard_temp(tmp_path)
 
     _STATUS_CACHE: dict[Path, tuple[tuple[int, int, int] | None, dict[str, Any]]] = {}
+    _MEMORY_INVALID: dict[Path, tuple[tuple[int, int, int] | None, Path | None, tuple[Any, ...], str]] = {}
     _STATUS_CACHE_LOCK = threading.Lock()
+
+    def _apply_memory_invalid(
+        self,
+        resolved: Path,
+        stamp: tuple[int, int, int] | None,
+        status: dict[str, Any],
+    ) -> dict[str, Any]:
+        if status.get("state") == "valid":
+            mem_err = self._active_memory_invalid(resolved, stamp, status.get("source_path"))
+            if mem_err is not None:
+                return {**status, "state": "invalid", "last_error": mem_err}
+        return status
 
     def public_status(self) -> dict[str, Any]:
         """脱敏状态摘要，绝不返回 Cookie 原文；按文件印记缓存免重复读盘。"""
@@ -317,11 +421,22 @@ class CredentialStore:
             stamp = None
             transient_stat_err = True
         if not transient_stat_err:
+            cached_hit: dict[str, Any] | None = None
             with self._STATUS_CACHE_LOCK:
                 cached = self._STATUS_CACHE.get(resolved)
                 if cached is not None and cached[0] == stamp:
-                    return dict(cached[1])
+                    cached_hit = dict(cached[1])
+            if cached_hit is not None:
+                return self._apply_memory_invalid(resolved, stamp, cached_hit)
         raw, transient_read_err = self._read_raw_checked()
+        if transient_read_err or (transient_stat_err and not raw):
+            fallback_hit: tuple[tuple[int, int, int] | None, dict[str, Any]] | None = None
+            with self._STATUS_CACHE_LOCK:
+                cached = self._STATUS_CACHE.get(resolved)
+                if cached is not None:
+                    fallback_hit = (cached[0], dict(cached[1]))
+            if fallback_hit is not None:
+                return self._apply_memory_invalid(resolved, fallback_hit[0], fallback_hit[1])
         if not raw:
             status = {
                 "mode": None,
@@ -350,23 +465,33 @@ class CredentialStore:
                 if len(self._STATUS_CACHE) > 64:
                     self._STATUS_CACHE.clear()
                 self._STATUS_CACHE[resolved] = (stamp, dict(status))
-        return status
+        return self._apply_memory_invalid(resolved, stamp, status)
 
     def load_active(self) -> LoadedCredential | None:
         with self._lock:
             return self._load_active()
 
     def _load_active(self) -> LoadedCredential | None:
+        resolved = self.path.resolve()
         main_stamp = self._path_stamp(self.path)
-        if main_stamp is not None and self._active_cache is not None:
-            cached_key, cached_cred = self._active_cache
+        prev_cache = self._active_cache
+        if main_stamp is not None and prev_cache is not None:
+            cached_key, cached_cred = prev_cache
             c_ver, c_main, c_src, c_yaml, c_ext = cached_key
-            if c_ver == self.version and c_main == main_stamp:
+            if (
+                c_ver == self.version
+                and c_main == main_stamp
+                and self._active_memory_invalid(resolved, main_stamp, c_src) is None
+            ):
                 if cached_cred.mode != "external_yaml":
                     return cached_cred
                 if self._external_stamps(c_src, c_yaml) == c_ext:
                     return cached_cred
-        raw = self._read_raw()
+        raw, transient_read_err = self._read_raw_checked()
+        if transient_read_err:
+            if prev_cache is not None and prev_cache[0][0] == self.version:
+                return prev_cache[1]
+            raise CredentialError("transient_io", "本机凭据文件暂被占用", status=503, transient=True)
         if not raw:
             self._active_cache = None
             return None
@@ -374,6 +499,11 @@ class CredentialStore:
         source_path = raw.get("source_path")
         state = raw.get("state") if raw.get("state") in ("valid", "invalid") else "invalid"
         last_error = raw.get("last_error")
+        if state == "valid":
+            mem_err = self._active_memory_invalid(resolved, main_stamp, source_path)
+            if mem_err is not None:
+                state = "invalid"
+                last_error = mem_err
         cookie = ""
         resolved_yaml: Path | None = None
         if mode == "external_yaml":
@@ -385,6 +515,16 @@ class CredentialStore:
                 try:
                     cookie, resolved_yaml = extract_cookie_from_yaml(source_path)
                 except CredentialError as exc:
+                    if exc.transient:
+                        # 瞬时文件锁／SQLITE_BUSY：严禁持久化覆写本机 invalid，优先复用同路径内存缓存。
+                        if (
+                            prev_cache is not None
+                            and prev_cache[1].mode == "external_yaml"
+                            and prev_cache[1].state == "valid"
+                            and prev_cache[1].source_path == source_path
+                        ):
+                            return prev_cache[1]
+                        raise
                     last_error = str(exc)
                     self.mark_invalid(last_error)
                     state = "invalid"
@@ -446,10 +586,29 @@ class CredentialStore:
             self.version += 1
             return self.public_status()
 
-    def mark_invalid(self, error_message: str, *, expected_version=None) -> dict[str, Any]:
+    def mark_invalid(self, error_message: str, *, expected_version=None, persist: bool = True) -> dict[str, Any]:
         with self._lock:
             self._check(expected_version)
             raw = self._read_raw()
+            if not persist:
+                if raw:
+                    resolved = self.path.resolve()
+                    main_stamp = self._path_stamp(self.path)
+                    source_path = raw.get("source_path")
+                    yaml_file: Path | None = None
+                    if self._active_cache is not None and self._active_cache[0][2] == source_path:
+                        yaml_file = self._active_cache[0][3]
+                    ext_stamps = self._external_stamps(source_path, yaml_file) if source_path else ()
+                    entry = (main_stamp, yaml_file, ext_stamps, error_message)
+                    with self._STATUS_CACHE_LOCK:
+                        prev = self._MEMORY_INVALID.get(resolved)
+                        if prev != entry:
+                            if len(self._MEMORY_INVALID) > 64:
+                                self._MEMORY_INVALID.clear()
+                            self._MEMORY_INVALID[resolved] = entry
+                            self._active_cache = None
+                            self.version += 1
+                return self.public_status()
             if raw and (raw.get("state") != "invalid" or raw.get("last_error") != error_message):
                 self._write_raw({**raw, "state": "invalid", "last_error": error_message})
                 self.version += 1

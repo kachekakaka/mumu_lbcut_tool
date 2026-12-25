@@ -582,13 +582,17 @@ class ContinuousPipeline:
         tail=self.mux_error_tail()[-1200:]
         return f'capture={self._proc.poll() if self._proc else None}, mux={self._mux.poll() if self._mux else None}; bridge={self.bridge.error if self.bridge else None}; '+tail+'; '+' | '.join(self.logs)[-1200:]
 
+    # 强杀外部进程后仅在短回收窗内汇报等待状态；超窗不再发射心跳以免无限拖延主控强停超时。
+    WAIT_KILLED_HEARTBEAT_MAX_SEC = 15.0
+
     def _wait_killed(self, proc, deadline):
         proc.kill()
+        kill_started = time.monotonic()
         try:
-            proc.wait(timeout=max(.001, deadline-time.monotonic()))
+            proc.wait(timeout=max(.001, deadline-kill_started))
         except subprocess.TimeoutExpired:
             while proc.poll() is None:
-                if self.stop_wait_hook:
+                if self.stop_wait_hook and (time.monotonic() - kill_started) < ContinuousPipeline.WAIT_KILLED_HEARTBEAT_MAX_SEC:
                     self.stop_wait_hook()
                 try:
                     proc.wait(timeout=.5)
@@ -641,7 +645,7 @@ class ContinuousPipeline:
         if self.bridge:
             self.bridge.cancel.set()
             while not self.bridge.join(.5):
-                if self.stop_wait_hook:
+                if self.stop_wait_hook and not self.forced_stop:
                     self.stop_wait_hook()
         if self._capture_drainer:self._capture_drainer.join(timeout=max(1.0,deadline-time.monotonic()))
         self.stop_details['device_disconnected'] = self.device_disconnected

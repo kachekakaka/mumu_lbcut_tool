@@ -115,3 +115,55 @@ async def test_pure_guest_candidates_and_expired_cache_refresh(case, monkeypatch
     monkeypatch.setattr(asyncio, "sleep", AsyncMock())
     assert not await c.manager.candidates(session)
     assert c.store.origin_cache.take_requests() == {c.target}
+
+
+def test_t147_extract_candidates_blocks_audio_only_query_params():
+    from src.origin_stream.quality import extract_candidates, ordered
+
+    stream = {
+        "live_core_sdk_data": {
+            "pull_data": {
+                "options": {
+                    "qualities": [
+                        {"sdk_key": "origin", "name": "原画", "level": 5},
+                        {"sdk_key": "hd1", "name": "超清", "level": 3},
+                    ]
+                },
+                "stream_data": json.dumps({
+                    "data": {
+                        "origin": {
+                            "main": {
+                                "flv": "https://cdn.invalid/live/origin.flv?only_audio=1&expire=999",
+                                "hls": "https://cdn.invalid/live/origin.m3u8?AUDIO_ONLY=true",
+                            }
+                        },
+                        "hd1": {
+                            "main": {
+                                "flv": "https://cdn.invalid/live/hd1.flv?only_audio=0",
+                                "hls": "https://cdn.invalid/live/hd1.m3u8?audio_only=YES",
+                            }
+                        },
+                    }
+                }),
+            }
+        },
+        # 即使传统兼容字段原样回传同一条纯音频 URL，也不能被放行
+        "flv_pull_url": {
+            "FULL_HD1": "https://cdn.invalid/live/origin.flv?only_audio=1&expire=999",
+            "SD1": "https://cdn.invalid/live/sd1.flv?audio_only=1",
+            "SD2": "https://cdn.invalid/live/sd2.flv?only_audio=false",
+        },
+        "hls_pull_url_map": {
+            "FULL_HD1": "https://cdn.invalid/live/fh1.m3u8?only_audio=TRUE",
+        },
+    }
+    got = extract_candidates(stream)
+    urls = [item["url"] for item in got]
+    assert urls == [
+        "https://cdn.invalid/live/hd1.flv?only_audio=0",
+        "https://cdn.invalid/live/sd2.flv?only_audio=false",
+    ]
+    assert ordered([
+        {"tier": 5, "protocol": "flv", "url": "https://cdn.invalid/a.flv?only_audio=1"},
+        {"tier": 4, "protocol": "flv", "url": "https://cdn.invalid/b.flv?only_audio=0"},
+    ], 1, 5) == [{"tier": 4, "protocol": "flv", "url": "https://cdn.invalid/b.flv?only_audio=0"}]

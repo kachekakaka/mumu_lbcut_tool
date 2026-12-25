@@ -177,7 +177,7 @@ def record(store, job, event, now, *, replay=False, attempt=None):
         return record_in_tx(db, store, job, event, now, replay=replay, attempt=attempt)
 
 
-def finish(store, job, now, code, isolated):
+def finish(store, job, now, code, isolated, *, process_absent: bool = False):
     """只在已确认进程退出、读取完日志后调用。未知归属禁止自动再次派发。"""
     with store.transaction() as db:
         launch = db.execute("SELECT * FROM launch_attempts WHERE job_id=? AND ended IS NULL", (job,)).fetchone()
@@ -213,6 +213,24 @@ def finish(store, job, now, code, isolated):
                               WHERE job_id=? AND attempt=?""", (now, entries[0]["run_id"], *key))
                 store.finish_job(job, 0, now, True, "cancelled_before_launch")
                 return "cancelled"
+            # T154：取锁事件前早夭退出——当进程树已彻底 absent 且非阻塞试探确认共享实例锁空闲时，
+            # 直接按启动前失败释放实例并按退避规则重排，不再永久卡入 needs_reconcile。
+            if not outcome and process_absent:
+                lock_free = False
+                try:
+                    lock_free = not busy(launch["vmindex"])
+                except (OSError, ValueError):
+                    lock_free = False
+                if lock_free:
+                    run_id = entries[0].get("run_id") if entries else None
+                    db.execute(
+                        """UPDATE launch_attempts SET ended=?,run_id=COALESCE(run_id,?),reason='worker_exited_before_lock'
+                           WHERE job_id=? AND attempt=?""",
+                        (now, run_id, *key),
+                    )
+                    exit_code = code if isinstance(code, int) and code != 0 else 30
+                    store.finish_job(job, exit_code, now, True, "worker_exited_before_lock")
+                    return "exited_before_lock"
             store.mark_waiting_exit(job,now,reason="instance_lock_unconfirmed",quarantine=True)
             return "unknown"
         db.execute("UPDATE launch_attempts SET ended=? WHERE job_id=? AND attempt=?", (now,*key))

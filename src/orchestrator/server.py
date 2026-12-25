@@ -166,10 +166,15 @@ class Runtime:
         cred_state = CredentialStore(self.config.data_dir).public_status()["state"]
         raw_mode = getattr(self.scheduler, "mumu_mode", None) if self.scheduler else None
         raw_detail = getattr(self.scheduler, "mumu_status_detail", None) if self.scheduler else None
+        room_queries = getattr(self.scheduler, "room_queries", None) if self.scheduler else None
+        raw_q = room_queries.throttle_status() if (room_queries is not None and callable(getattr(room_queries, "throttle_status", None))) else None
+        q_status = raw_q if isinstance(raw_q, dict) else None
         return dict(scheduler_running=self.state == "running" and bool(self.thread and self.thread.is_alive()),
                     discovered_instance_count=self.scheduler.discovered_instance_count if self.scheduler else None,
                     mumu_mode=raw_mode if isinstance(raw_mode, str) else "ready",
                     mumu_status_detail=raw_detail if isinstance(raw_detail, str) else "",
+                    query_pool_throttled=bool(q_status and q_status.get("throttled")),
+                    query_pool_stuck_count=int(q_status.get("stuck_count", 0)) if q_status else 0,
                     service_state=self.state, last_tick_at=self.last_tick_at, server_time=time.time(),
                     upload_retry_available=self.config.retry_upload is not None,
                     companion_credential_state=cred_state,

@@ -44,8 +44,8 @@ def test_completed_window_and_inflight_are_independent(stop_at):
     assert output.count('查询开始') == output.count('查询结束') == 0
 
 
-@pytest.mark.parametrize('inject_loss', [True, False])
-def test_minute_stop_and_identity_survive_replay(monkeypatch, tmp_path, valid_media, inject_loss):
+@pytest.mark.parametrize('mode', ['none', 'exempt_timeout', 'warning_loss'])
+def test_minute_stop_and_identity_survive_replay(monkeypatch, tmp_path, valid_media, mode):
     from src.orchestrator.queries import Queries
     from src.orchestrator.storage import Store
     from src.worker.runtime_identity import IdentityObservation
@@ -61,9 +61,10 @@ def test_minute_stop_and_identity_survive_replay(monkeypatch, tmp_path, valid_me
     delivered = []
     def probe(nav, *args):
         o = original(nav, *args)
-        if inject_loss and h.pipelines and h.pipelines[0].span() > 12 and not delivered:
+        if mode != 'none' and h.pipelines and h.pipelines[0].span() > 12 and not delivered:
             delivered.append(True)
-            return IdentityObservation(None, 'identity_probe_timeout', o.started, o.finished, o.wall_started)
+            reason = 'identity_probe_timeout' if mode == 'exempt_timeout' else 'room_evidence_unavailable'
+            return IdentityObservation(None, reason, o.started, o.finished, o.wall_started)
         return o
     monkeypatch.setattr(h.navigator_type, 'inspect_live_identity', probe)
     deadline = diag.deadline
@@ -78,7 +79,11 @@ def test_minute_stop_and_identity_survive_replay(monkeypatch, tmp_path, valid_me
         confirmations = [e for e in events if e['event'] == 'room_identity_check'
                          and e['action'] in ('confirmed', 'recovered')]
         # 合成定位证据先进入开录复核，首次可靠确认在此场景以 recovered 报告。
-        assert len(confirmations) == 1 + int(inject_loss)
+        assert len(confirmations) == 1 + int(mode != 'none')
+        if mode == 'exempt_timeout':
+            assert any(e['event'] == 'room_identity_check' and e['action'] == 'probe_timeout_exempt' for e in events)
+        elif mode == 'warning_loss':
+            assert any(e['event'] == 'room_identity_check' and e['action'] == 'suspect' for e in events)
         for event in events:
             store.record_event(job, event, event['timestamp'])
             if event['event'] == 'room_identity_check' and event.get('accepted'):
@@ -87,7 +92,8 @@ def test_minute_stop_and_identity_survive_replay(monkeypatch, tmp_path, valid_me
                 assert page['room_identity_confirmed_at'] == event['room_identity_confirmed_at']
         store.finish_worker(job, time.time(), 0)
         before = Queries(store).job(job)
-        assert before['status'] == ('finished_with_warnings' if inject_loss else 'finished')
+        expected_status = 'finished_with_warnings' if mode == 'warning_loss' else 'finished'
+        assert before['status'] == expected_status
         for event in events:
             store.record_event(job, event, time.time(), replay=True)
         assert Queries(store).job(job) == before

@@ -41,6 +41,12 @@ _MESSAGE_TYPE_MAP: dict[str, tuple[str, ...]] = {
 _CONFIG_LOCK = threading.RLock()
 _CONFIG_CACHE_MAX = 64
 _CONFIG_CACHE: dict[Path, tuple[tuple[int, int, int] | None, "CompanionConfig"]] = {}
+_CONFIG_MEMORY_REV: dict[Path, int] = {}
+
+
+def get_config_memory_revision(path: Path) -> int:
+    """无磁盘 stat 读取某配置路径在进程内的更新代数（T151）。"""
+    return _CONFIG_MEMORY_REV.get(path, 0)
 
 
 def _cache_put(path: Path, stamp: tuple[int, int, int] | None, cfg: "CompanionConfig") -> None:
@@ -325,6 +331,9 @@ def _save_locked(data_dir: Path, config: CompanionConfig) -> CompanionConfig:
         _cache_put(target, stamp, validated)
     else:
         _CONFIG_CACHE.pop(target, None)
+    _CONFIG_MEMORY_REV[target] = _CONFIG_MEMORY_REV.get(target, 0) + 1
+    if len(_CONFIG_MEMORY_REV) > _CONFIG_CACHE_MAX * 2:
+        _CONFIG_MEMORY_REV.pop(next(iter(_CONFIG_MEMORY_REV)))
     return validated
 
 

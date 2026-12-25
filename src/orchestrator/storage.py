@@ -52,6 +52,17 @@ NEEDS_FIX = "needs_fix: "          # 目标无效，直到显式 record 查询�
 RETRY_BASE_SEC, RETRY_MAX_SEC = 5, 300
 BOOT_RETRY_BASE_SEC, BOOT_RETRY_MAX_SEC = 30, 300
 SCHEMA_VERSION = 12
+INSTANCE_FAULT_REASONS = (
+    "launch_failed",
+    "device_offline",
+    "instance_reboot_failed",
+    "recovery_failed_after_instance_reboot",
+)
+BOOTABLE_OFFLINE_REASONS = (
+    "android_not_started",
+    "idle_shutdown",
+    *INSTANCE_FAULT_REASONS,
+)
 # 这些停止原因已由目标状态或调度控制决定后续（移除、下播、换场、停服、让位、抢占、换绑、关闭模拟器），无需失败退避。
 SETTLED_STOPS = (
     "target_removed", "anchor_offline", "live_session_changed", "scheduler_shutdown",
@@ -740,11 +751,17 @@ class Store:
                     LEFT JOIN recording_sessions s ON s.target_id=o.target_id AND s.session_key=o.session_key
                     WHERE c.target_id=? AND c.enabled=1 AND (o.target_id IS NULL OR (
                       o.state IN ('finalizing','finished') AND
-                      (o.last_error_code='stopped_by_user' OR s.close_reason='anchor_offline')))""",
+                      ('stopped_by_user' IN (COALESCE(o.last_error_code,''), COALESCE(o.permanent_error_code,''))
+                       OR s.close_reason='anchor_offline')))""",
                     (session, target_id)).fetchone()
+                disk_stopped_waiting = db.execute("""SELECT 1 FROM origin_stream_sessions o
+                    JOIN origin_stream_settings c ON c.target_id=o.target_id AND c.enabled=1
+                    WHERE o.target_id=? AND o.session_key=? AND o.disk_stopped=1
+                      AND o.state IN ('finalizing','finished')""",
+                    (target_id, session)).fetchone()
                 if changed or missing or not t["room_id"] or not t["anchor_uid"]:
                     self._accept_recording(db, target_id, now, observation=changed, origin_request=bool(missing))
-                if changed or missing:
+                if changed or missing or disk_stopped_waiting:
                     should_wake = True
             else:
                 count = t["ended_count"] + 1
@@ -808,15 +825,31 @@ class Store:
                 if index in protected_vms or existing["updated_at"] > observed_at or self._instance_busy_or_reconcile(db, existing, allow_booting=clear_booting):
                     continue
                 is_idle = status == "idle"
-                # 开机失败冷却期保留 launch_failed；闲时自动关机后离线期间保留 idle_shutdown，避免周期刷新抹掉提示。
-                keep_failed = not is_idle and existing["reason"] == "launch_failed" and existing["boot_attempts"] > 0
+                # 开机失败或原地重启失败冷却期保留既有原因与退避时间戳；
+                # 若宿主机探测到实例已被手动开启（is_idle），仅对重启后仍连败的实例在冷却期内维持屏蔽，其余立清冷却。
+                keep_fault_cooldown = (
+                    existing["reason"] in ("launch_failed", "instance_reboot_failed")
+                    and existing["boot_attempts"] > 0
+                    and not is_idle
+                ) or (
+                    existing["reason"] == "recovery_failed_after_instance_reboot"
+                    and existing["boot_attempts"] > 0
+                    and existing["boot_retry_at"] > observed_at
+                )
                 keep_idle_shutdown = not is_idle and existing["reason"] == "idle_shutdown"
-                next_reason = "launch_failed" if keep_failed else ("idle_shutdown" if keep_idle_shutdown else reason)
-                boot_attempts = 0 if is_idle else existing["boot_attempts"]
-                boot_retry_at = 0 if is_idle else existing["boot_retry_at"]
+                if keep_fault_cooldown:
+                    next_status = existing["status"] if existing["boot_retry_at"] > observed_at else status
+                    next_reason = existing["reason"]
+                    boot_attempts = existing["boot_attempts"]
+                    boot_retry_at = existing["boot_retry_at"]
+                else:
+                    next_status = status
+                    next_reason = "idle_shutdown" if keep_idle_shutdown else reason
+                    boot_attempts = 0 if is_idle else existing["boot_attempts"]
+                    boot_retry_at = 0 if is_idle else existing["boot_retry_at"]
                 db.execute(
                     "UPDATE instances SET name=?,status=?,reason=?,boot_attempts=?,boot_retry_at=?,updated_at=? WHERE vmindex=?",
-                    (name or existing["name"], status, next_reason, boot_attempts, boot_retry_at, observed_at, index),
+                    (name or existing["name"], next_status, next_reason, boot_attempts, boot_retry_at, observed_at, index),
                 )
 
             if preset is not None:
@@ -853,10 +886,11 @@ class Store:
             for candidate in preferred_vms:
                 if candidate in unavailable:
                     continue
+                placeholders = ",".join("?" for _ in BOOTABLE_OFFLINE_REASONS)
                 slot = db.execute(
                     "SELECT vmindex FROM instances WHERE vmindex=? AND enabled=1 AND status='offline' "
-                    "AND job_id IS NULL AND boot_retry_at<=? AND reason IN ('android_not_started','launch_failed','idle_shutdown')",
-                    (candidate, now),
+                    f"AND job_id IS NULL AND boot_retry_at<=? AND reason IN ({placeholders})",
+                    (candidate, now, *BOOTABLE_OFFLINE_REASONS),
                 ).fetchone()
                 if slot:
                     vmindex = int(slot["vmindex"])
@@ -1396,9 +1430,27 @@ class Store:
                 db.execute("DELETE FROM job_archive_retries WHERE job_id=?", (job_id,))
             db.execute("DELETE FROM job_rechecks WHERE job_id=?", (job_id,))
             if job["vmindex"] is not None:
-                slot_status = "offline" if code == 20 else "idle"
-                db.execute("UPDATE instances SET status=?,job_id=NULL,reason=?,updated_at=? WHERE vmindex=? AND job_id=?",
-                           (slot_status, reason or None, now, job["vmindex"], job_id))
+                reboot_fault = reason in (
+                    "instance_reboot_failed",
+                    "recovery_failed_after_instance_reboot",
+                )
+                if reboot_fault:
+                    slot = db.execute(
+                        "SELECT boot_attempts FROM instances WHERE vmindex=?", (job["vmindex"],)
+                    ).fetchone()
+                    attempts = (int(slot["boot_attempts"]) if slot else 0) + 1
+                    retry_at = now + boot_retry_delay(attempts)
+                    db.execute(
+                        "UPDATE instances SET status='offline',job_id=NULL,reason=?,boot_attempts=?,boot_retry_at=?,updated_at=? "
+                        "WHERE vmindex=? AND job_id=?",
+                        (reason, attempts, retry_at, now, job["vmindex"], job_id),
+                    )
+                else:
+                    slot_status = "offline" if code == 20 else "idle"
+                    db.execute(
+                        "UPDATE instances SET status=?,job_id=NULL,reason=?,updated_at=? WHERE vmindex=? AND job_id=?",
+                        (slot_status, reason or None, now, job["vmindex"], job_id),
+                    )
             stop = job["stop_reason"]
             target = db.execute("SELECT * FROM targets WHERE id=?", (job["target_id"],)).fetchone()
             revision = db.execute("SELECT revision FROM job_control_versions WHERE job_id=?", (job_id,)).fetchone()
@@ -1810,7 +1862,7 @@ class Store:
                     db.execute("DELETE FROM instances WHERE vmindex=?", (vmindex,))
                     return dict(vmindex=vmindex, enabled=False, douyin_logged_in=bool(slot["douyin_logged_in"]), cleaned=True)
                 if enabled:
-                    reason = "android_not_started" if (slot["status"] == "offline" and slot["reason"] == "launch_failed") else slot["reason"]
+                    reason = "android_not_started" if (slot["status"] == "offline" and slot["reason"] in INSTANCE_FAULT_REASONS) else slot["reason"]
                     db.execute("UPDATE instances SET enabled=1,boot_attempts=0,boot_retry_at=0,reason=?,updated_at=? WHERE vmindex=?",
                                (reason, now, vmindex))
                 else:

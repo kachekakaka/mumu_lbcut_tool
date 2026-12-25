@@ -16,6 +16,10 @@ class MumuNotInstalledError(FileNotFoundError):
     """本机未配置 MUMU_HOME 且未检测到 MuMu 安装目录时抛出，供调度器合法进入无模拟器运行态。"""
 
 
+class MumuConfigInvalidError(FileNotFoundError):
+    """用户显式配置的 MUMU_HOME 路径无效时抛出，启动阶段应明确拦住而非静默重试。"""
+
+
 class InstancePool:
     """MuMu 实例查询、按需开机与闲时安全关机；应用收尾归 Worker 所有。"""
 
@@ -29,7 +33,7 @@ class InstancePool:
             if env.status == "not_installed":
                 raise MumuNotInstalledError(env.message)
             if env.status == "invalid":
-                raise FileNotFoundError(env.message)
+                raise MumuConfigInvalidError(env.message)
             self._mumu = MuMuClient(env.manager_exe, env.adb_exe)
         return self._mumu
 

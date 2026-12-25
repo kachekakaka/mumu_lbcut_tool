@@ -74,7 +74,7 @@ def test_blocking_phase_deadline_reclaims_before_reuse(phase):
         wait_for(lambda: all(s.future is None for s in queries.slots))
         assert not psutil.pid_exists(pid)
         assert queries.submit('manual', 'ok').result(5).error is None
-        assert not queries.fatal_error
+        assert not queries.throttled
     finally:
         queries.close()
 
@@ -124,9 +124,9 @@ def test_single_reclaim_timeout_detaches_recovers_slot_and_deduplicates_warnings
             stuck_pid = next(s.proc.pid for s in queries.slots if s.proc)
             blocked_pids.add(stuck_pid)
 
-            # 单个查房子进程回收超时后：不触发 fatal_error、Future 立即超时返回、单槽位 verify 秒恢复接单。
+            # 单个查房子进程回收超时后：不触发限流、Future 立即超时返回、单槽位 verify 秒恢复接单。
             assert f1.result(3).error == 'live_query_timeout'
-            assert not queries.fatal_error
+            assert not queries.throttled
             wait_for(lambda: queries.available('verify'), timeout=2)
             fresh = queries.submit('verify', 'ok').result(5)
             assert fresh.error is None
@@ -141,33 +141,61 @@ def test_single_reclaim_timeout_detaches_recovers_slot_and_deduplicates_warnings
             blocked_pids.clear()
             wait_for(lambda: not psutil.pid_exists(stuck_pid), timeout=5)
             wait_for(lambda: any("恢复回收" in r.getMessage() for r in caplog.records), timeout=5)
-            assert not queries.fatal_error
+            assert not queries.throttled
     finally:
         blocked_pids.clear()
         queries.reclaim_timeout = 5
         queries.close()
 
 
-def test_three_concurrent_stuck_reclaims_trip_fatal_circuit_breaker(caplog):
+def test_three_concurrent_stuck_reclaims_throttle_locally_and_auto_recover(caplog):
     queries = QueryProcesses(timeout=.2, reclaim_timeout=.15, child_command=[sys.executable, str(CHILD)])
     real_kill = queries._kill_proc
-    queries._kill_proc = lambda proc: None
+    blocked_pids = set()
+    block_all = [True]
+
+    def controlled_kill(proc):
+        if proc is None:
+            return
+        if block_all[0] or proc.pid in blocked_pids:
+            return
+        real_kill(proc)
+
+    queries._kill_proc = controlled_kill
     try:
-        with caplog.at_level("ERROR", logger="src.orchestrator.room_query_process"):
+        with caplog.at_level("INFO", logger="src.orchestrator.room_query_process"):
             for source in ('verify', 'login', 'manual'):
                 res = queries.submit(source, 'block_dns').result(3)
                 assert res.error == 'live_query_timeout'
-            wait_for(lambda: queries.fatal_error, timeout=3)
-            assert "上限" in queries.fatal_error
+            wait_for(lambda: queries.throttled, timeout=3)
+            assert not hasattr(queries, 'fatal_error')
+            assert queries.stuck_count == 3
             assert not queries.available('scan')
+            # 限流态直接 submit 立即快速返回 query_pool_throttled 且绝不新派生子进程。
+            throttled_res = queries.submit('scan', 'ok').result(1)
+            assert throttled_res.error == 'query_pool_throttled'
+            assert queries.stuck_count == 3
             time.sleep(0.15)
-            fatal_errs = [r for r in caplog.records if r.levelname == "ERROR" and "上限" in r.getMessage()]
-            assert len(fatal_errs) == 1
+            throttle_errs = [r for r in caplog.records if r.levelname == "ERROR" and "上限" in r.getMessage()]
+            assert len(throttle_errs) == 1
+
+            # 仅放行 1 个滞留进程恢复回收：滞留数降至 2 (<3) 即自动解除限流并恢复查房。
+            stuck_pids = [s.pid for s in queries._stuck_reclaims if s.pid is not None]
+            assert len(stuck_pids) == 3
+            blocked_pids.update(stuck_pids[1:])
+            block_all[0] = False
+            wait_for(lambda: not queries.throttled, timeout=5)
+            assert queries.stuck_count == 2
+            assert queries.available('scan')
+            assert any("自动解除限流" in r.getMessage() for r in caplog.records)
+            ok_res = queries.submit('scan', 'ok').result(5)
+            assert ok_res.error is None
     finally:
+        block_all[0] = False
+        blocked_pids.clear()
         queries._kill_proc = real_kill
         queries.reclaim_timeout = 5
-        with pytest.raises(RuntimeError):
-            queries.close()
+        queries.close()
 
 
 def test_stderr_diagnostics_sanitized_and_in_memory_ttwid_reused_across_respawns(caplog):
@@ -210,21 +238,20 @@ def test_stderr_diagnostics_sanitized_and_in_memory_ttwid_reused_across_respawns
         queries.close()
 
 
-def test_job_object_assign_failure_triggers_fatal_and_logs_error_once(caplog):
+def test_job_object_assign_failure_isolates_error_and_logs_once(caplog):
     queries = QueryProcesses(timeout=10, reclaim_timeout=2, child_command=[sys.executable, str(CHILD)])
     queries.job.assign = lambda proc: (_ for _ in ()).throw(OSError("job assign denied"))
     try:
         with caplog.at_level("ERROR", logger="src.orchestrator.room_query_process"):
             res = queries.submit('manual', 'ok').result(5)
             assert res.error == 'live_query_failed'
-            wait_for(lambda: queries.fatal_error, timeout=3)
-            assert "Job Object" in queries.fatal_error
-            assert not queries.available('scan')
+            res2 = queries.submit('manual', 'ok').result(5)
+            assert res2.error == 'live_query_failed'
+            assert not hasattr(queries, 'fatal_error')
             errs = [r for r in caplog.records if r.levelname == "ERROR" and "Job Object" in r.getMessage()]
             assert len(errs) == 1
     finally:
-        with pytest.raises(RuntimeError, match="Job Object"):
-            queries.close()
+        queries.close()
 
 
 def test_room_resolver_seeded_ttwid_auto_refreshes_on_empty_body_and_sanitizer_strips_pipe_ttwid(monkeypatch):
@@ -336,7 +363,7 @@ def test_mru_reuses_hot_process_reclaims_cold_burst_and_drops_to_zero():
         assert reborn.error is None
         reborn_pid = int(reborn.room.room_id.split(':')[0])
         assert reborn_pid != hot_pid and psutil.pid_exists(reborn_pid)
-        assert not queries.fatal_error
+        assert not queries.throttled
     finally:
         queries.close()
 
@@ -357,7 +384,7 @@ def test_dead_idle_process_is_discarded_transparently():
         assert second.error is None
         pid2 = int(second.room.room_id.split(':')[0])
         assert pid2 != pid1 and psutil.pid_exists(pid2)
-        assert not queries.fatal_error
+        assert not queries.throttled
     finally:
         queries.close()
 

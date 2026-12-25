@@ -5,7 +5,7 @@ import inspect
 import logging
 from pathlib import Path
 import time
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 
@@ -22,7 +22,28 @@ IDLE_SECONDS = 30
 UPGRADE_CHECK_INTERVAL_SEC = 5.0
 UPGRADE_MIN_STABLE_SEC = 10.0
 UPGRADE_FAIL_COOLDOWN_SEC = 120.0
+UPGRADE_BACKOFF_FACTORS = (1.0, 5.0, 15.0)
+_UNSUPPORTED_STREAM_MARKERS = (
+    "不支持的视频包",
+    "不支持的音频包",
+    "TS 无 AVC 视频",
+    "不支持加密、索引或非 TS 播放列表",
+)
 logger = logging.getLogger(__name__)
+
+
+def _is_unsupported_stream_error(exc: Exception) -> bool:
+    return isinstance(exc, InvalidStream) and any(marker in str(exc) for marker in _UNSUPPORTED_STREAM_MARKERS)
+
+
+def _candidate_path(item: dict) -> str:
+    url = item.get("url")
+    if not isinstance(url, str) or not url:
+        return ""
+    try:
+        return urlsplit(url).path or ""
+    except ValueError:
+        return ""
 
 
 class DiskStopped(Exception):
@@ -116,18 +137,52 @@ class Recorder:
         self.next_space_check = 0
         self.since_check = 0
         self._upgrade_cooldowns = {}
+        self._upgrade_fail_counts = {}
+        self._blocked_candidates = set()
+        self._blocked_paths = set()
         self._last_peek_key = None
         self._next_upgrade_check = 0.0
+
+    def _is_blocked(self, item) -> bool:
+        key = (item.get("tier"), item.get("protocol"))
+        if key in self._blocked_candidates:
+            return True
+        path = _candidate_path(item)
+        return bool(path and path in self._blocked_paths)
+
+    def _filter_blocked(self, rows):
+        return [item for item in rows if not self._is_blocked(item)]
 
     def _filter_cooldown(self, rows, now):
         return [
             item for item in rows
-            if self._upgrade_cooldowns.get((item.get("tier"), item.get("protocol")), 0.0) <= now
+            if not self._is_blocked(item)
+            and self._upgrade_cooldowns.get((item.get("tier"), item.get("protocol")), 0.0) <= now
         ]
 
-    def _mark_upgrade_cooldown(self, item, upgrading):
-        if upgrading and self.last_media is None:
-            self._upgrade_cooldowns[(item["tier"], item["protocol"])] = self.clock() + self.upgrade_cooldown_sec
+    def _mark_candidate_failure(self, item, exc=None):
+        if self.last_media is not None:
+            return
+        key = (item.get("tier"), item.get("protocol"))
+        if exc is not None and _is_unsupported_stream_error(exc):
+            self._blocked_candidates.add(key)
+            path = _candidate_path(item)
+            if path:
+                self._blocked_paths.add(path)
+            self._upgrade_cooldowns.pop(key, None)
+            logger.info("原始流本场屏蔽不支持编码/格式候选 tier=%s protocol=%s reason=%s",
+                        item.get("tier"), item.get("protocol"), exc)
+            return
+        count = self._upgrade_fail_counts.get(key, 0) + 1
+        self._upgrade_fail_counts[key] = count
+        factor = UPGRADE_BACKOFF_FACTORS[min(count - 1, len(UPGRADE_BACKOFF_FACTORS) - 1)]
+        delay = self.upgrade_cooldown_sec * factor
+        self._upgrade_cooldowns[key] = self.clock() + delay
+
+    def _clear_candidate_cooldown(self, item):
+        key = (item.get("tier"), item.get("protocol"))
+        self._upgrade_fail_counts.pop(key, None)
+        self._upgrade_cooldowns.pop(key, None)
 
     async def _call_peek(self):
         if self.peek is None:
@@ -148,7 +203,9 @@ class Recorder:
         stamp, rows = peeked
         min_tier = self.session["target_min_tier"]
         max_tier = self.session["target_max_tier"]
-        peek_key = (stamp, min_tier, max_tier)
+        active_cooldowns = tuple(sorted(k for k, until in self._upgrade_cooldowns.items() if until > now))
+        blocked_keys = tuple(sorted(self._blocked_candidates))
+        peek_key = (stamp, min_tier, max_tier, active_cooldowns, blocked_keys)
         if not stamp or peek_key == self._last_peek_key:
             return None
         self._last_peek_key = peek_key
@@ -191,6 +248,7 @@ class Recorder:
         if media:
             now = self.clock()
             if self.last_media is None:
+                self._clear_candidate_cooldown(candidate)
                 await self.first_media()
                 await asyncio.to_thread(
                     self._record_first_media,
@@ -253,6 +311,7 @@ class Recorder:
                 if block:
                     await _disk_call(writer.write, block)
                     await self.progress(candidate, len(data), block.media)
+                    self._deadline()
                     if block.forced:
                         raise NoEntry()
                     if better := await self._eligible_upgrade(candidate):
@@ -296,8 +355,9 @@ class Recorder:
                         candidates = await self.refresh()
                     except (httpx.HTTPError, TimeoutError, OSError, ValueError):
                         candidates = []
-                    eligible = self._filter_cooldown(candidates, self.clock())
-                    ranked_items = ordered(eligible or candidates, self.session["target_min_tier"], self.session["target_max_tier"])
+                    non_blocked = self._filter_blocked(candidates)
+                    eligible = self._filter_cooldown(non_blocked, self.clock())
+                    ranked_items = ordered(eligible or non_blocked, self.session["target_min_tier"], self.session["target_max_tier"])
                 for item in ranked_items:
                     if not self.live():
                         return
@@ -310,9 +370,9 @@ class Recorder:
                         pending_candidates = up.candidates
                         upgraded = True
                         break
-                    except NoEntry:
+                    except NoEntry as exc:
                         reason, reason_detail = "forced_cut_no_entry", None
-                        self._mark_upgrade_cooldown(item, upgrading)
+                        self._mark_candidate_failure(item, exc)
                         if upgrading and self.last_media is None:
                             continue
                         break
@@ -322,7 +382,7 @@ class Recorder:
                             reason_detail = f"{reason}({exc.response.status_code})"
                         else:
                             reason_detail = format_exception_detail(exc)
-                        self._mark_upgrade_cooldown(item, upgrading)
+                        self._mark_candidate_failure(item, exc)
                     except OSError as exc:
                         reason = type(exc).__name__
                         reason_detail = format_exception_detail(exc)
@@ -332,7 +392,7 @@ class Recorder:
                             self.next_space_check = 0
                             await self.check_space()
                             break
-                        self._mark_upgrade_cooldown(item, upgrading)
+                        self._mark_candidate_failure(item, exc)
                     if self.last_media is not None:
                         break
                 if not self.live():

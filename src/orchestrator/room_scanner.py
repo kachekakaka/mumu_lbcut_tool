@@ -63,8 +63,6 @@ class ObservationDispatcher:
         return True
 
     def collect(self):
-        if self.executor.fatal_error:
-            raise RuntimeError(self.executor.fatal_error)
         for key, (meta, subject, future) in list(self.pending.items()):
             if future.done():
                 del self.pending[key]

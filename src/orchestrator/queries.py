@@ -768,7 +768,7 @@ class Queries:
         rows = text.splitlines(keepends=True)
         return dict(job_id=key, available=True, text="".join(rows[-lines:]), returned_lines=min(lines, len(rows)), truncated=start > 0 or len(rows) > lines, reason=None)
 
-    def overview(self, limit=50, offset=0):
+    def overview(self, limit=50, offset=0, *, system_alerts=()):
         now = self.clock()
         midnight = datetime.fromtimestamp(now, timezone(timedelta(hours=8))).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
         with self.store.read_snapshot() as db:
@@ -940,6 +940,8 @@ class Queries:
                     retry_at=v["retry_at"] if v["state"] == "retry_io" else None,
                     timestamp=v["published_at"] or v["session_updated_at"] or now,
                 ))
+            if system_alerts:
+                alerts.extend(system_alerts)
             alerts.sort(key=lambda a: (a["timestamp"], a["type"], a["target_id"] or "", a["job_id"] or "", a["segment_index"] or 0), reverse=True)
             return dict(instance_counts=instances, job_counts=jobs, recording_count=jobs["running"], pending_count=jobs["pending"], today_finished_segments=today,
                         statistics_timezone="Asia/Shanghai", generated_at=now,

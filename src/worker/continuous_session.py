@@ -49,6 +49,10 @@ TAIL_STALL_REASONS = frozenset({'video_frozen', 'file_progress_stalled', 'player
 STARTUP_SURFACE_TIMEOUT_SEC = 5.0
 STARTUP_SURFACE_RETRY_PHASES = frozenset({'before_capture', 'before_recording', 'after_recovery_observation'})
 RESUME_FORCE_STOP_FAILURES = 2
+RESUME_INSTANCE_REBOOT_FAILURES = 4
+POST_REBOOT_RESUME_FAILURES = 2
+HOME_REENTRY_OBSTRUCTED_SEC = 30.0
+STABLE_RECORDING_RESET_REBOOT_SEC = 60.0
 HEALTHY_VIDEO_FROZEN_TOLERANCE_SEC = 10.0
 HEALTHY_FILE_STALL_TOLERANCE_SEC = 10.0
 
@@ -1227,14 +1231,21 @@ class ContinuousSession:
         if home_confirmed and self.clock() - self.last_surface < HOME_RECHECK_INTERVAL:
             return True
         previous_page = None
+        page_none_since = None
         while not c.stop_requested:
+            reboots_before = getattr(c, '_instance_reboot_count', 0)
             serial = c._wait_for_admission(c._device_manager, self.adb, on_poll=self.collect)
             if c.stop_requested:
                 break
-            if serial != self.serial:
+            rebooted = getattr(c, '_instance_reboot_count', 0) != reboots_before
+            if serial != self.serial or rebooted:
                 c._bind_device(serial, self.adb)
                 self.serial = serial
                 previous_page = None
+                page_none_since = None
+                if rebooted:
+                    self.identity.suspect(self.clock(), 'startup_identity_recheck')
+                    return True
             try:
                 page = recording_page(c._navigator.inspect_live_surface())
             except Exception:
@@ -1246,8 +1257,26 @@ class ContinuousSession:
                 return False
             if page is not None and page == previous_page:
                 return True
+            if page is None:
+                now = self.clock()
+                if page_none_since is None:
+                    page_none_since = now
+                elif now - page_none_since >= HOME_REENTRY_OBSTRUCTED_SEC:
+                    log.warning(
+                        '退回首页复查前台窗口连续 %.1f 秒无法识别，直接转入定位清障重进',
+                        now - page_none_since,
+                    )
+                    return True
+            else:
+                page_none_since = None
             previous_page = page
-            interval = HOME_RECHECK_INTERVAL if page == 'home' else SURFACE_INTERVAL
+            if page == 'home':
+                interval = HOME_RECHECK_INTERVAL
+            elif page is None and page_none_since is not None:
+                remaining = HOME_REENTRY_OBSTRUCTED_SEC - (self.clock() - page_none_since)
+                interval = min(SURFACE_INTERVAL, max(1.0, remaining))
+            else:
+                interval = SURFACE_INTERVAL
             until = self.clock() + interval
             while not c.stop_requested and self.clock() < until:
                 c.wait_status("等待确认抖音前台窗口")
@@ -1260,15 +1289,20 @@ class ContinuousSession:
 
     def _prepare_resume(self, relocate, *, force_stop_app=False, force_reset=False, force_stop_reason=''):
         c = self.c
+        reboots_before = getattr(c, '_instance_reboot_count', 0)
         serial = c._wait_for_admission(c._device_manager, self.adb, on_poll=self.collect)
-        if serial != self.serial:
+        rebooted = getattr(c, '_instance_reboot_count', 0) != reboots_before
+        if serial != self.serial or rebooted:
             c._bind_device(serial, self.adb)
             self.serial = serial
+        if rebooted:
+            relocate = True
+            force_reset = True
         if c.stop_requested:
             return False
         self.identity.suspect(self.clock(), 'startup_identity_recheck')
         if relocate:
-            if force_stop_app:
+            if force_stop_app and not rebooted:
                 c.force_stop_douyin(reason=force_stop_reason or "连续恢复失败重进房")
             if c.stop_requested:
                 return False
@@ -1286,6 +1320,7 @@ class ContinuousSession:
         c = self.c
         self.resuming = True
         consecutive_failures = 0
+        post_reboot_failures = 0
         pending_force_stop = force_stop_first
         try:
             while not c.stop_requested:
@@ -1297,6 +1332,7 @@ class ContinuousSession:
                 stop_reason = ("短时重复播放器停播冷启" if pending_force_stop
                                else "连续恢复失败重进房")
                 pending_force_stop = False
+                reboots_before = getattr(c, '_instance_reboot_count', 0)
                 if not self._prepare_resume(
                     relocate,
                     force_stop_app=stop_now,
@@ -1304,6 +1340,10 @@ class ContinuousSession:
                     force_stop_reason=stop_reason,
                 ):
                     continue
+                if getattr(c, '_instance_reboot_count', 0) != reboots_before:
+                    consecutive_failures = 0
+                    post_reboot_failures = 0
+                    relocate = True
                 try:
                     if not self.start_epoch(local_restart=not relocate):
                         return False
@@ -1312,9 +1352,16 @@ class ContinuousSession:
                         interrupted_indices=self.interrupted_candidates(interrupted_epoch),
                         generation_id=c.current_generation_id if self.pipe else 0))
                     self.end_epoch(interrupted='device_offline')
+                    if getattr(c, '_in_place_rebooted', False):
+                        post_reboot_failures += 1
+                        if post_reboot_failures >= POST_REBOOT_RESUME_FAILURES:
+                            c._exit_code = EXIT_DEVICE_UNAVAILABLE
+                            c._failure_reason = 'device_offline'
+                            c._fatal_error = True
+                            c.request_stop('device_offline')
+                            return False
                     continue
                 except (RuntimeError, TimeoutError) as exc:
-                    consecutive_failures += 1
                     reason = exc.reason if isinstance(exc, RecoveryTimeout) else str(exc) or 'capture_restart_failed'
                     c.emitter.emit(RecoveryAttemptFailedEvent(reason=reason,
                         progress=getattr(exc, 'progress', None),
@@ -1324,6 +1371,31 @@ class ContinuousSession:
                     if c.stop_requested:
                         return False
                     relocate = True
+                    if getattr(c, '_in_place_rebooted', False):
+                        post_reboot_failures += 1
+                        if post_reboot_failures >= POST_REBOOT_RESUME_FAILURES:
+                            log.error('原地重启实例后仍连续 %d 次起流失败，退出交由调度冷却切机：%s',
+                                      post_reboot_failures, exc)
+                            c._exit_code = 30
+                            c._failure_reason = 'recovery_failed_after_instance_reboot'
+                            c._fatal_error = True
+                            c.request_stop('recovery_failed_after_instance_reboot')
+                            return False
+                    else:
+                        consecutive_failures += 1
+                        if (consecutive_failures >= RESUME_INSTANCE_REBOOT_FAILURES
+                                and callable(getattr(c, 'reboot_instance_in_place', None))):
+                            if not c.reboot_instance_in_place(c._device_manager, 'consecutive_recovery_failures'):
+                                if not c.stop_requested:
+                                    c._exit_code = EXIT_DEVICE_UNAVAILABLE
+                                    c._failure_reason = 'instance_reboot_failed'
+                                    c._fatal_error = True
+                                    c.request_stop('instance_reboot_failed')
+                                return False
+                            consecutive_failures = 0
+                            post_reboot_failures = 0
+                            force_reset = True
+                            continue
                     log.warning('本轮恢复未成功，重新核对后进房：%s', exc)
                     continue
                 c._failure_reason = ''
@@ -1729,6 +1801,10 @@ class ContinuousSession:
             self.check_embedded_popup()
             if c.stop_requested or self.limit_reached:break
             now=self.clock()
+            if (getattr(c, '_in_place_rebooted', False)
+                    and now - self.epoch_start_mono >= STABLE_RECORDING_RESET_REBOOT_SEC
+                    and (self.pipe.media_time() or 0.0) >= STABLE_RECORDING_RESET_REBOOT_SEC):
+                c._in_place_rebooted = False
             if now-self.last_heartbeat>=c.config.heartbeat_interval_sec:
                 snap=c._watchdog.snapshot() if c._watchdog else None
                 c.emitter.emit(HeartbeatEvent(elapsed_sec=int(now-self.started),

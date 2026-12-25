@@ -76,7 +76,14 @@ def test_t145_hot_room_concurrent_read_write_stress_and_rss_budget(tmp_path: Pat
 
         # 2. 并发执行：写线程持续追加实时消息／PK 跳分并推进临时游客工作库，读线程高频轮询核心接口。
         errors: list[str] = []
-        latencies: dict[str, list[float]] = {"summary": [], "pk": [], "visitors_weight": [], "messages": [], "search": []}
+        latencies: dict[str, list[float]] = {
+            "summary": [],
+            "pk": [],
+            "visitors_weight": [],
+            "messages": [],
+            "search": [],
+            "search_fuzzy": [],
+        }
         commit_ms: list[float] = []
 
         def writer_loop() -> None:
@@ -151,6 +158,7 @@ def test_t145_hot_room_concurrent_read_write_stress_and_rss_budget(tmp_path: Pat
                 ("visitors_weight", f"/api/companion/rooms/{tid}/{rid}/visitors", {"sort": "weight", "limit": 50}),
                 ("messages", f"/api/companion/rooms/{tid}/{rid}/messages", {"limit": 50, "offset": 0}),
                 ("search", "/api/companion/visitors/search", {"q": ds["sample_uid"], "limit": 20}),
+                ("search_fuzzy", "/api/companion/visitors/search", {"q": "观众", "limit": 20}),
             ]
             # 同步覆盖已封口历史房（高压档合计 3 房并发读），验证跨房读槽隔离与 LRU 预算稳定。
             sealed_endpoints = [
@@ -182,14 +190,40 @@ def test_t145_hot_room_concurrent_read_write_stress_and_rss_budget(tmp_path: Pat
             wf.result()
             rf.result()
 
+        # 3. T149 稳态只读采样（无并发写干扰时，验证万人热房活跃子集增量排序延迟 P50 < 25ms / P95 < 60ms）
+        steady_vis_ms: list[float] = []
+        for _ in range(10):
+            t0 = time.perf_counter()
+            r_sv = client.get(f"/api/companion/rooms/{tid}/{rid}/visitors", params={"sort": "weight", "limit": 50})
+            steady_vis_ms.append((time.perf_counter() - t0) * 1000.0)
+            assert r_sv.status_code == 200
+        steady_vis_p50 = sorted(steady_vis_ms)[len(steady_vis_ms) // 2]
+        steady_vis_p95 = _p95(steady_vis_ms)
+
+        # 4. T148 已封口历史场次按需读索引冷重开耗时（换全新应用实例模拟重启冷开）
+        sr0 = ds["sealed"][0]
+        r_warm_s = client.get(f"/api/companion/rooms/{sr0['target_id']}/{sr0['room_id']}/summary")
+        assert r_warm_s.status_code == 200
+        app2 = create_app(cfg, runtime=TestRuntime(store))
+        client2 = TestClient(app2)
+        assert client2.get("/api/system").status_code == 200  # 预热 TestClient 端口与路由，仅测真实读索引冷重开耗时
+        t_reopen = time.perf_counter()
+        r_reopen = client2.get(f"/api/companion/rooms/{sr0['target_id']}/{sr0['room_id']}/summary")
+        sealed_reopen_ms = (time.perf_counter() - t_reopen) * 1000.0
+        assert r_reopen.status_code == 200
+        assert r_reopen.json()["metrics"]["total_messages"] == r_warm_s.json()["metrics"]["total_messages"]
+
         rss_delta_mib = (proc.memory_info().rss - rss_before) / (1024 * 1024)
         tier = "HEAVY" if heavy else "FAST"
         print(
             f"\n[T145-{tier}] msgs={msg_n} visitors={vis_n} pk={pk_n} "
             f"summary_p95={_p95(latencies['summary']):.1f}ms pk_p95={_p95(latencies['pk']):.1f}ms "
             f"visitors_p95={_p95(latencies['visitors_weight']):.1f}ms "
+            f"steady_vis_p50={steady_vis_p50:.1f}ms steady_vis_p95={steady_vis_p95:.1f}ms "
+            f"sealed_reopen={sealed_reopen_ms:.1f}ms "
             f"messages_p95={_p95(latencies['messages']):.1f}ms "
             f"search_p95={_p95(latencies['search']):.1f}ms "
+            f"fuzzy_p95={_p95(latencies['search_fuzzy']):.1f}ms "
             f"wb_commit_p95={_p95(commit_ms):.1f}ms rss_delta=+{rss_delta_mib:.1f}MiB"
         )
         assert not errors, f"并发压测出现异常: {errors[:5]}"
@@ -198,7 +232,10 @@ def test_t145_hot_room_concurrent_read_write_stress_and_rss_budget(tmp_path: Pat
         assert _p95(latencies["summary"]) < p95_budget_ms, f"summary P95={_p95(latencies['summary']):.1f}ms"
         assert _p95(latencies["pk"]) < p95_budget_ms, f"pk P95={_p95(latencies['pk']):.1f}ms"
         assert _p95(latencies["visitors_weight"]) < p95_budget_ms, f"visitors_weight P95={_p95(latencies['visitors_weight']):.1f}ms"
+        assert steady_vis_p95 < 60.0, f"T149 稳态 visitors_weight P95 超限: {steady_vis_p95:.1f}ms"
+        assert sealed_reopen_ms < 100.0, f"T148 封口读索引冷重开超限: {sealed_reopen_ms:.1f}ms"
         assert _p95(latencies["search"]) < 120.0, f"UID search P95={_p95(latencies['search']):.1f}ms"
+        assert _p95(latencies["search_fuzzy"]) < (300.0 if heavy else 150.0), f"T150 fuzzy search P95={_p95(latencies['search_fuzzy']):.1f}ms"
         assert _p95(commit_ms) < 250.0, f"visitor workbook commit P95={_p95(commit_ms):.1f}ms"
         rss_limit_mib = 550.0 if heavy else 260.0
         assert rss_delta_mib < rss_limit_mib, f"RSS 增量超预算: +{rss_delta_mib:.1f} MiB"

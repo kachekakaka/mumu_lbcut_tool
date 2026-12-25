@@ -1,8 +1,10 @@
 """后台切片核验。每次只领取空闲槽位能处理的工作，等待期间不占线程。"""
 from concurrent.futures import ThreadPoolExecutor, wait
 import json
+import logging
 from pathlib import Path
 import shutil
+import sqlite3
 import tempfile
 import threading
 import time
@@ -12,6 +14,7 @@ import psutil
 from src.worker import executor, segment_verifier as media
 from . import quality_decisions, recording_archive as archive, recording_review, segment_checks as checks, session_ledger
 
+logger = logging.getLogger(__name__)
 SLOTS = 2
 
 
@@ -398,8 +401,25 @@ def publish(store, row, clock):
         session_ledger.archived(db, row, now, store.merge_grace_sec())
 
 
-def process(store, key, clock, cancel):
+def _defer_after_db_error(store, key, now) -> bool:
+    """数据库瞬时忙锁后尝试回滚 running 状态并延后重试；再次忙锁时交由主控下轮补救。"""
+    try:
+        with store.transaction() as db:
+            db.execute(
+                """UPDATE segment_checks
+                   SET phase=CASE WHEN phase='running' THEN 'retry' ELSE phase END,
+                       due=MAX(COALESCE(due, 0), ?)
+                   WHERE job_id=? AND segment_index=?""",
+                (now + 15, *key),
+            )
+        return True
+    except sqlite3.Error:
+        return False
+
+
+def process(store, key, clock, cancel, *, db_retry_keys: set | None = None):
     token = executor.media_cancel.set(cancel)
+    row = None
     try:
         row = store.row(checks.ROW, key)
         if not row or cancel.is_set():
@@ -429,19 +449,40 @@ def process(store, key, clock, cancel):
             row = checks.get(db, key)
         check(store, row, clock, cancel)
         current = store.row(checks.ROW, key)
-        if current["phase"] == "retry" and current["work"] and not current["checkpoint"] and gone(current["process"]):
+        if current and current["phase"] == "retry" and current["work"] and not current["checkpoint"] and gone(current["process"]):
             cleanup(store, current, clock())
+    except sqlite3.Error as exc:
+        logger.warning("后台切片核验遇数据库忙锁，将延后重试 job=%s segment=%s: %s", *key, exc)
+        if not _defer_after_db_error(store, key, clock()) and db_retry_keys is not None:
+            db_retry_keys.add(key)
     except (ValueError, KeyError, TypeError, RuntimeError, FileNotFoundError) as exc:
-        if isinstance(exc, FileNotFoundError) and not archive.root_available(Path(row["recording_root"])):
-            with store.transaction() as db:
-                db.execute("UPDATE segment_checks SET due=? WHERE job_id=? AND segment_index=?", (clock()+15, *key))
-        else:
-            hold(store, row, str(exc), clock())
+        if row is None:
+            logger.warning("后台切片核验读取记录失败，将延后重试 job=%s segment=%s: %s", *key, exc)
+            return
+        try:
+            if isinstance(exc, FileNotFoundError) and not archive.root_available(Path(row["recording_root"])):
+                with store.transaction() as db:
+                    db.execute("UPDATE segment_checks SET due=? WHERE job_id=? AND segment_index=?", (clock()+15, *key))
+            else:
+                hold(store, row, str(exc), clock())
+        except sqlite3.Error as db_exc:
+            logger.warning("后台切片核验写入失败状态遇数据库忙锁，将延后重试 job=%s segment=%s: %s", *key, db_exc)
+            if not _defer_after_db_error(store, key, clock()) and db_retry_keys is not None:
+                db_retry_keys.add(key)
     except OSError as exc:
-        with store.transaction() as db:
-            error = json.dumps(media.problem(exc, "归档"))
-            db.execute("""UPDATE segment_checks SET due=?,last_error=?,first_error=COALESCE(first_error,?)
-                WHERE job_id=? AND segment_index=?""", (clock()+10, error, error, *key))
+        try:
+            with store.transaction() as db:
+                error = json.dumps(media.problem(exc, "归档"))
+                db.execute("""UPDATE segment_checks SET due=?,last_error=?,first_error=COALESCE(first_error,?)
+                    WHERE job_id=? AND segment_index=?""", (clock()+10, error, error, *key))
+        except sqlite3.Error as db_exc:
+            logger.warning("后台切片核验写入 IO 错误遇数据库忙锁，将延后重试 job=%s segment=%s: %s", *key, db_exc)
+            if not _defer_after_db_error(store, key, clock()) and db_retry_keys is not None:
+                db_retry_keys.add(key)
+    except Exception:
+        logger.exception("后台切片核验出现未预期异常（已局部隔离，将延后重试）job=%s segment=%s", *key)
+        if not _defer_after_db_error(store, key, clock()) and db_retry_keys is not None:
+            db_retry_keys.add(key)
     finally:
         executor.media_cancel.reset(token)
 
@@ -455,6 +496,7 @@ class MediaQueue:
         self.files = ThreadPoolExecutor(max_workers=1, thread_name_prefix="segment-publish")
         self.file_key = None
         self.retry_first = False
+        self._db_retry_keys: set[tuple[str, int]] = set()
         with store.transaction() as db:
             db.execute("UPDATE segment_checks SET phase='retry',due=0 WHERE phase='running'")
 
@@ -464,7 +506,19 @@ class MediaQueue:
                 del self.active[key]
                 if self.file_key == key:
                     self.file_key = None
-                future.result()
+                try:
+                    future.result()
+                except Exception:
+                    logger.exception("后台切片核验任务异常（已局部隔离，不影响主调度）job=%s segment=%s", *key)
+                    if not _defer_after_db_error(self.store, key, self.clock()):
+                        self._db_retry_keys.add(key)
+        if self._db_retry_keys and not self.cancel.is_set():
+            now = self.clock()
+            for key in list(self._db_retry_keys):
+                if key in self.active:
+                    continue
+                if _defer_after_db_error(self.store, key, now):
+                    self._db_retry_keys.discard(key)
         if self.cancel.is_set():
             return
         # 已验副本的发布不与媒体命令争槽位。旧任务未完成进程对账前不领取。
@@ -485,7 +539,9 @@ class MediaQueue:
                                           and key[0] not in live_jobs):
                     continue
                 pool = self.files if files else self.pool
-                self.active[key] = pool.submit(process, self.store, key, self.clock, self.cancel)
+                self.active[key] = pool.submit(
+                    process, self.store, key, self.clock, self.cancel, db_retry_keys=self._db_retry_keys
+                )
                 if files:
                     self.file_key = key
                     break

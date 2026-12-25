@@ -18,7 +18,7 @@ from src.worker.events import (
     WorkerEventEmitter,
     WorkerStartedEvent, InstanceLockEvent,
     HeartbeatEvent, AdmissionEvent,
-    LoginBlockedEvent,
+    LoginBlockedEvent, InstanceRebootEvent,
     WorkerStoppedEvent, WorkerFailedEvent, RoomNavigationEvent,
 )
 from src.worker.state_machine import WorkerState, WorkerStateMachine, GenerationActionDispatcher
@@ -44,6 +44,7 @@ EXIT_DEVICE_UNAVAILABLE = 20      # 设备离线或未就绪
 EXIT_INSTANCE_BUSY = 21
 EXIT_LOCK_ERROR = 22
 EXIT_RECORDING_FAILED = 30        # 录制崩溃或产物校验失败无法自愈
+ADMISSION_DEVICE_TIMEOUT_SEC = 45.0
 
 
 @dataclass
@@ -112,6 +113,8 @@ class WorkerController:
         self._wait_reason = ""
         self._admission_replies = None
         self._wait_since = 0.0
+        self._in_place_rebooted = False
+        self._instance_reboot_count = 0
 
         # 当前采集会话同步过来的切片位置
         self.current_segment_index: int = 0
@@ -246,25 +249,7 @@ class WorkerController:
                 mumu.verify_serial(self.config.vmindex, serial, stop_event=self.stop_event)
 
             # 录播底层调优：拦截 Windows 声卡外放静音 + 禁用后台动态降频 + 灵活窗口模式 (foreground/bottom/offscreen/hidden)
-            try:
-                eff_mode = self.config.window_mode
-                if self.config.background_mode and eff_mode == "foreground":
-                    eff_mode = "hidden"
-                displayed = mumu.optimize_performance_for_recording(
-                    self.config.vmindex,
-                    mute=True,
-                    disable_dynamic_fps=True,
-                    window_mode=eff_mode,
-                    pos_x=self.config.window_pos_x,
-                    pos_y=self.config.window_pos_y,
-                    stop_event=self.stop_event,
-                )
-                if displayed is False:
-                    logger.warning("实例 %s 未能应用窗口显示模式 %s", self.config.vmindex, eff_mode)
-            except InterruptedError:
-                raise
-            except Exception as e:
-                logger.warning(f"设置模拟器录播环境调优异常 (不影响录制): {e}")
+            self._apply_recording_environment(mumu)
 
             mumu.check_stop(self.stop_event)
             try:
@@ -378,9 +363,120 @@ class WorkerController:
             return False
         return reply == [self.config.job_id, self.config.session_key, token]
 
+    def _effective_window_mode(self) -> str:
+        eff_mode = self.config.window_mode
+        if self.config.background_mode and eff_mode == "foreground":
+            eff_mode = "hidden"
+        return eff_mode
+
+    def _apply_recording_environment(self, mumu) -> None:
+        """统一应用外放静音、禁用动态降频及窗口置底／隐藏模式，防止冷启或原地重启后弹窗出声。"""
+        if not mumu or not hasattr(mumu, "optimize_performance_for_recording"):
+            return
+        eff_mode = self._effective_window_mode()
+        try:
+            displayed = mumu.optimize_performance_for_recording(
+                self.config.vmindex,
+                mute=True,
+                disable_dynamic_fps=True,
+                window_mode=eff_mode,
+                pos_x=self.config.window_pos_x,
+                pos_y=self.config.window_pos_y,
+                stop_event=self.stop_event,
+            )
+            if displayed is False:
+                logger.warning("实例 %s 未能应用窗口显示模式 %s", self.config.vmindex, eff_mode)
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            logger.warning("设置模拟器录播环境调优异常 (不影响录制): %s", exc)
+
+    def _check_android_not_started(self, mumu) -> bool:
+        """仅当 MuMu 管理接口明确返回安卓未启动时返回 True；通信超时或替身未实现时返回 False。"""
+        check = getattr(mumu, "is_android_started", None)
+        if not callable(check):
+            return False
+        try:
+            return check(self.config.vmindex) is False
+        except Exception:
+            return False
+
+    def reboot_instance_in_place(self, mumu, reason: str) -> bool:
+        """受调度任务持共享实例锁原地重启当前 MuMu 实例 1 次，保住该实例抖音登录态并恢复静默窗口模式。"""
+        if not self.config.session_key or not mumu or self.stop_requested:
+            return False
+        self._in_place_rebooted = True
+        self._instance_reboot_count += 1
+        vmindex = self.config.vmindex
+        logger.warning("实例 %s 触发原任务持锁原地重启保号（reason=%s）", vmindex, reason)
+        self.emitter.emit(InstanceRebootEvent(
+            vmindex=vmindex,
+            action="started",
+            reason=reason,
+            generation_id=self.current_generation_id,
+        ))
+        self.wait_status("正在原地重启模拟器保号", reason)
+        try:
+            shutdown_fn = getattr(mumu, "shutdown_player", None)
+            if callable(shutdown_fn):
+                shutdown_fn(vmindex, stop_event=self.stop_event)
+            if self.stop_requested:
+                return False
+            apply_preset = getattr(mumu, "apply_recording_preset", None)
+            if callable(apply_preset):
+                try:
+                    apply_preset(vmindex, force_window_layout=False, is_running=False, stop_event=self.stop_event)
+                except InterruptedError:
+                    raise
+                except Exception as exc:
+                    logger.warning("实例 %s 原地重启前写入静默预设异常（继续启动）: %s", vmindex, exc)
+            if self.stop_requested:
+                return False
+            launched = bool(mumu.launch_player(vmindex, stop_event=self.stop_event))
+            if not launched or self.stop_requested:
+                if not self.stop_requested:
+                    self.emitter.emit(InstanceRebootEvent(
+                        vmindex=vmindex,
+                        action="failed",
+                        reason=reason,
+                        generation_id=self.current_generation_id,
+                    ))
+                return False
+            # 夜间静默底线：launch_player 成功后第一步立即恢复外放静音与置底／隐藏窗口模式。
+            self._apply_recording_environment(mumu)
+            if self.stop_requested:
+                return False
+            self.emitter.emit(InstanceRebootEvent(
+                vmindex=vmindex,
+                action="succeeded",
+                reason=reason,
+                generation_id=self.current_generation_id,
+            ))
+            logger.info("实例 %s 原地重启保号启动成功，已重新应用静音与窗口模式", vmindex)
+            return True
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            logger.warning("实例 %s 原地重启保号异常: %s", vmindex, exc)
+            self.emitter.emit(InstanceRebootEvent(
+                vmindex=vmindex,
+                action="failed",
+                reason=f"{reason}: {exc}",
+                generation_id=self.current_generation_id,
+            ))
+            return False
+
+    def _fail_device_unavailable(self, reason: str) -> None:
+        self._failure_reason = reason
+        self._exit_code = EXIT_DEVICE_UNAVAILABLE
+        self._fatal_error = True
+        self.request_stop(reason)
+        raise InterruptedError(reason)
+
     def _wait_for_admission(self, mumu, adb_exe, *, on_poll=None):
         token = ""
         bound = None
+        device_unready_since: float | None = None
         while not self.stop_requested:
             if on_poll:
                 on_poll()
@@ -400,6 +496,8 @@ class WorkerController:
                     phase = "等待 ADB 连接"
                     if not device.ensure_connected():
                         raise RuntimeError(f"{serial} 尚未在线")
+                # ADB 已在线且设备就绪：此后等待调度侧复核开播准入回执，不计入设备失联超时。
+                device_unready_since = None
                 if not token:
                     token = self.request_live_admission()
                 self.wait_status("等待确认本场直播")
@@ -414,7 +512,24 @@ class WorkerController:
                 raise
             except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
                 token = ""
+                now = time.monotonic()
+                if device_unready_since is None:
+                    device_unready_since = now
                 self.wait_status(phase, str(exc))
+                if self.config.session_key:
+                    android_stopped = self._check_android_not_started(mumu)
+                    timed_out = (now - device_unready_since) >= ADMISSION_DEVICE_TIMEOUT_SEC
+                    if android_stopped or timed_out:
+                        trigger_reason = "instance_not_started" if android_stopped else "admission_device_timeout"
+                        if not self._in_place_rebooted:
+                            if not self.reboot_instance_in_place(mumu, trigger_reason):
+                                if self.stop_requested:
+                                    raise InterruptedError("开录等待已停止")
+                                self._fail_device_unavailable("instance_reboot_failed")
+                            device_unready_since = None
+                            bound = None
+                            continue
+                        self._fail_device_unavailable("instance_reboot_failed")
                 self.stop_event.wait(2)
         raise InterruptedError("开录等待已停止")
 

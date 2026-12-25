@@ -450,12 +450,15 @@ def build_pk_milestone_message(
     preview = score_preview(scores)
     if preview:
         detail["score_preview"] = preview
+    source_room = pk.get("source_room_id") or pk.get("room_id")
+    if source_room is not None and str(source_room) != str(room_id):
+        detail["source_room_id"] = str(source_room)
     return {
         "schema_version": SCHEMA_VERSION,
         "event_type": "pk",
         "method": method,
         "message_id": message_id,
-        "room_id": str(pk.get("source_room_id") or room_id),
+        "room_id": str(room_id),
         "platform_time": pk.get("source_time_ms"),
         "platform_time_unit": "ms" if pk.get("source_time_ms") is not None else None,
         "received_at": received_at,

@@ -860,3 +860,212 @@ def test_review_edge_cases_sorted_gaps_legacy_fallback_guest_fail_and_hot_degrad
             mgr.store.close()
 
     asyncio.run(check_hot_none_and_degrade())
+
+
+def test_t147_push_server_whitelist_and_edge_fallback_for_auth_and_guest(tmp_path):
+    """T147：白名单拦截非官方/带参/非法端口 push_server；登录与纯游客复用签名顺位回退，401/403 立即停退。"""
+    from contextlib import asynccontextmanager
+    from urllib.parse import parse_qs, urlsplit
+    from src.companion.protocol import (
+        WS_GUEST_PRIMARY_URL,
+        WS_PUSH_URL,
+        build_ws_push_candidates,
+        normalize_push_server,
+        parse_im_fetch_response,
+    )
+
+    # 1) 白名单正反例
+    assert (
+        normalize_push_server("wss://webcast100-ws-web-lf.douyin.com/webcast/im/push/v2/")
+        == "wss://webcast100-ws-web-lf.douyin.com/webcast/im/push/v2/"
+    )
+    assert (
+        normalize_push_server("WSS://WEBCAST100-WS-WEB-HL.DOUYIN.COM:443/webcast/im/push/v2")
+        == "wss://webcast100-ws-web-hl.douyin.com/webcast/im/push/v2/"
+    )
+    bad_urls = [
+        "",
+        None,
+        "ws://webcast100-ws-web-lf.douyin.com/webcast/im/push/v2/",
+        "https://webcast100-ws-web-lf.douyin.com/webcast/im/push/v2/",
+        "wss://webcast100-ws-web-lf.douyin.com:8443/webcast/im/push/v2/",
+        "wss://user:pass@webcast100-ws-web-lf.douyin.com/webcast/im/push/v2/",
+        "wss://evil.com/webcast/im/push/v2/",
+        "wss://webcast.evil.douyin.com/webcast/im/push/v2/",
+        "wss://webcast100-ws-web-lf.douyin.com.evil.com/webcast/im/push/v2/",
+        "wss://webcast-.douyin.com/webcast/im/push/v2/",
+        "wss://webcast100-ws-web-lf.douyin.com/webcast/im/push/v2/?evil=1",
+        "wss://webcast100-ws-web-lf.douyin.com/webcast/im/push/v2/#frag",
+        "wss://webcast100-ws-web-lf.douyin.com/other/path/",
+        "wss://webcast100-ws-web-lf.douyin.com/webcast/im/push/v2/\r\n",
+    ]
+    for bad in bad_urls:
+        assert normalize_push_server(bad) is None, f"非法节点未被拦截: {bad!r}"
+
+    # 候选序构造
+    assert build_ws_push_candidates(
+        mode="auth",
+        push_server="wss://webcast100-ws-web-lf.douyin.com/webcast/im/push/v2/",
+        recent_url="wss://webcast100-ws-web-hl.douyin.com/webcast/im/push/v2/",
+    ) == (
+        "wss://webcast100-ws-web-lf.douyin.com/webcast/im/push/v2/",
+        "wss://webcast100-ws-web-hl.douyin.com/webcast/im/push/v2/",
+        WS_PUSH_URL,
+    )
+    assert build_ws_push_candidates(mode="guest", recent_url=None) == (WS_GUEST_PRIMARY_URL, WS_PUSH_URL)
+
+    # im/fetch 解析提取白名单 push_server，非法 push_server 静默置 None
+    proto = load_webcast_proto()
+    r_ok = proto.Response()
+    r_ok.cursor = "c1"
+    r_ok.internal_ext = "e1"
+    r_ok.push_server = "wss://webcast100-ws-web-lq.douyin.com/webcast/im/push/v2"
+    assert parse_im_fetch_response(r_ok.SerializeToString(), "1200")[3] == (
+        "wss://webcast100-ws-web-lq.douyin.com/webcast/im/push/v2/"
+    )
+    r_evil = proto.Response()
+    r_evil.cursor = "c2"
+    r_evil.internal_ext = "e2"
+    r_evil.push_server = "wss://attacker.example/webcast/im/push/v2/"
+    assert parse_im_fetch_response(r_evil.SerializeToString(), "1200")[3] is None
+
+    # 2) 登录态 WS：首选握手下发节点连接失败后顺位回退默认节点，不重发 im/fetch 也不重算签名；401 立即中止回退
+    async def check_auth_fallback_and_401():
+        auth_dir = tmp_path / "auth_fb"
+        auth_dir.mkdir()
+        mgr, _, tx = _capture_env(auth_dir)
+        sign_calls = 0
+
+        def counting_sign(room_id: str, uid: str) -> str:
+            nonlocal sign_calls
+            sign_calls += 1
+            return f"sig-{sign_calls}"
+
+        mgr.sign_ws = counting_sign
+        im_fetch_calls = 0
+
+        def build_fetch_with_edge(edge_url: str) -> bytes:
+            raw = _build_im_fetch_body(1200)
+            resp = proto.Response()
+            resp.ParseFromString(gzip.decompress(raw))
+            resp.push_server = edge_url
+            return gzip.compress(resp.SerializeToString())
+
+        async def handler(req: PreparedRequest) -> HttpResponse:
+            nonlocal im_fetch_calls
+            if "/im/fetch/" in req.url:
+                im_fetch_calls += 1
+                return HttpResponse(200, {}, build_fetch_with_edge("wss://webcast100-ws-web-lf.douyin.com/webcast/im/push/v2/"))
+            if "/paygrade_seats/" in req.url:
+                return HttpResponse(200, {}, _thousand_json())
+            if "rank_type=34" in req.url:
+                return HttpResponse(200, {}, _audience34_json())
+            if "rank_type=30" in req.url:
+                return HttpResponse(200, {}, _audience30_json())
+            raise AssertionError(req.url)
+
+        tx.http_handler = handler
+        orig_ws_connect = tx.ws_connect
+        attempted_hosts: list[tuple[str, str]] = []
+        fail_first = {"left": 1}
+
+        @asynccontextmanager
+        async def flaky_ws_connect(req: PreparedRequest, *, timeout: float = 15.0):
+            parsed = urlsplit(req.url)
+            sig = parse_qs(parsed.query).get("signature", [""])[0]
+            attempted_hosts.append((parsed.hostname or "", sig))
+            if fail_first["left"] > 0:
+                fail_first["left"] -= 1
+                raise OSError("edge handshake timeout")
+            async with orig_ws_connect(req, timeout=timeout) as ws:
+                yield ws
+
+        tx.ws_connect = flaky_ws_connect
+        try:
+            await mgr.sync_once()
+            await _until(lambda: bool(tx.sockets and tx.sockets[0].sent))
+            assert im_fetch_calls == 1
+            assert sign_calls == 1
+            assert attempted_hosts == [
+                ("webcast100-ws-web-lf.douyin.com", "sig-1"),
+                ("webcast5-ws-web-hl.douyin.com", "sig-1"),
+            ]
+            assert mgr.recent_ws_url == WS_PUSH_URL
+        finally:
+            await mgr.shutdown()
+            mgr.store.close()
+
+        # 401 鉴权拒绝立即停止回退（只尝试第 1 个节点，不继续尝试备用节点）
+        auth_401_dir = tmp_path / "auth_401"
+        auth_401_dir.mkdir()
+        mgr2, _, tx2 = _capture_env(auth_401_dir)
+        tried_401: list[str] = []
+
+        class _Fake401(Exception):
+            status_code = 401
+
+        async def handler2(req: PreparedRequest) -> HttpResponse:
+            if "/im/fetch/" in req.url:
+                return HttpResponse(200, {}, build_fetch_with_edge("wss://webcast100-ws-web-lq.douyin.com/webcast/im/push/v2/"))
+            if "/paygrade_seats/" in req.url:
+                return HttpResponse(200, {}, _thousand_json())
+            if "rank_type=34" in req.url:
+                return HttpResponse(200, {}, _audience34_json())
+            if "rank_type=30" in req.url:
+                return HttpResponse(200, {}, _audience30_json())
+            raise AssertionError(req.url)
+
+        @asynccontextmanager
+        async def ws_401(req: PreparedRequest, *, timeout: float = 15.0):
+            tried_401.append(urlsplit(req.url).hostname or "")
+            raise _Fake401("HTTP 401")
+            yield  # pragma: no cover
+
+        tx2.http_handler = handler2
+        tx2.ws_connect = ws_401
+        try:
+            await mgr2.sync_once()
+            runner2 = next(iter(mgr2._runners.values()))
+            await _until(lambda: runner2.state == "reconnecting" and len(tried_401) >= 1)
+            assert tried_401 == ["webcast100-ws-web-lq.douyin.com"]
+        finally:
+            await mgr2.shutdown()
+            mgr2.store.close()
+
+        # 3) 纯游客直连 WS：优先官方边缘 webcast100-ws-web-lf，失败顺位回退默认老节点 webcast5-ws-web-hl
+        guest_dir = tmp_path / "guest_fb"
+        guest_dir.mkdir()
+        mgr3, _, tx3 = _capture_env(guest_dir)
+        mgr3.credentials.clear()
+        mgr3.notify_credential_updated()
+        mgr3.guest_gate._ttwid_provider = lambda: "guest-edge-tok"
+        save_companion_config(
+            mgr3.runtime.config.data_dir,
+            CompanionConfig(default_items=CompanionItems(gift=False, rank_thousand=False)),
+        )
+        guest_hosts: list[str] = []
+        guest_fail = {"left": 1}
+        orig_guest_ws = tx3.ws_connect
+
+        @asynccontextmanager
+        async def flaky_guest_ws(req: PreparedRequest, *, timeout: float = 15.0):
+            guest_hosts.append(urlsplit(req.url).hostname or "")
+            if guest_fail["left"] > 0:
+                guest_fail["left"] -= 1
+                raise TimeoutError("edge connect timeout")
+            async with orig_guest_ws(req, timeout=timeout) as ws:
+                yield ws
+
+        tx3.ws_connect = flaky_guest_ws
+        try:
+            await mgr3.sync_once()
+            await _until(lambda: bool(tx3.sockets and tx3.sockets[0].sent))
+            assert guest_hosts == [
+                "webcast100-ws-web-lf.douyin.com",
+                "webcast5-ws-web-hl.douyin.com",
+            ]
+        finally:
+            await mgr3.shutdown()
+            mgr3.store.close()
+
+    asyncio.run(check_auth_fallback_and_401())

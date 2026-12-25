@@ -775,12 +775,45 @@ def install_api(app: FastAPI, runtime):
 
     @router.get("/overview")
     def overview(request: Request):
-        data = query().overview(**parameters(request, Pagination))
+        import time as _time
+        from src.orchestrator.reasons import reason_object
         scheduler = getattr(runtime, "scheduler", None)
+        room_queries = getattr(scheduler, "room_queries", None) if scheduler is not None else None
+        raw_q = (
+            room_queries.throttle_status()
+            if (room_queries is not None and callable(getattr(room_queries, "throttle_status", None)))
+            else None
+        )
+        q_status = raw_q if isinstance(raw_q, dict) else None
+        system_alerts = []
+        if q_status and q_status.get("throttled"):
+            stuck = int(q_status.get("stuck_count", 0))
+            max_stuck = int(q_status.get("max_stuck", 3))
+            system_alerts.append(
+                dict(
+                    type="query_pool_throttled",
+                    object_type="system",
+                    target_id=None,
+                    nickname="查房子进程池",
+                    target_raw=None,
+                    job_id=None,
+                    segment_index=None,
+                    reason=reason_object(
+                        f"query_pool_throttled: 滞留未回收查房子进程达 {stuck}/{max_stuck} 个，已暂停新查房等待自动回收（在录任务不受影响）",
+                        "query_pool_throttled",
+                    ),
+                    attempts=None,
+                    retry_at=None,
+                    timestamp=float(q_status.get("since") or _time.time()),
+                )
+            )
+        data = query().overview(**parameters(request, Pagination), system_alerts=system_alerts)
         raw_mode = getattr(scheduler, "mumu_mode", None) if scheduler is not None else None
         raw_detail = getattr(scheduler, "mumu_status_detail", None) if scheduler is not None else None
         data["mumu_mode"] = raw_mode if isinstance(raw_mode, str) else "ready"
         data["mumu_status_detail"] = raw_detail if isinstance(raw_detail, str) else ""
+        data["query_pool_throttled"] = bool(q_status and q_status.get("throttled"))
+        data["query_pool_stuck_count"] = int(q_status.get("stuck_count", 0)) if q_status else 0
         return data
 
     def list_route(kind, model, response):

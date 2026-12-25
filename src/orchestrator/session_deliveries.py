@@ -336,8 +336,13 @@ class SessionDeliveries:
                     manual = await asyncio.to_thread(self.ledger.rows, """SELECT id FROM deliveries
                         WHERE auto_target IS NULL AND sent=1 AND rejected=0 AND task_id IS NULL AND retry_at<=?
                         ORDER BY retry_at LIMIT 4""", (self.clock(),))
-                    await asyncio.gather(*(self.uploads.drive(row["id"]) for row in manual))
-                except (sqlite3.Error, BridgeError):
+                    manual_results = await asyncio.gather(*(self.uploads.drive(row["id"]) for row in manual), return_exceptions=True)
+                    for result in manual_results:
+                        if isinstance(result, Exception):
+                            logger.error("后台处理手动交付失败", exc_info=result)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
                     logger.exception("后台交付暂不可用")
             try:
                 await asyncio.wait_for(stop.wait(), .5)

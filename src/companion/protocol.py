@@ -13,9 +13,10 @@ import inspect
 import json
 from pathlib import Path
 import random
+import re
 import threading
 from typing import Any, AsyncIterator, Protocol
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 
 from src.mvp.vendor.abogus import ABogus, BrowserFingerprintGenerator
 from .http_context import shared_context
@@ -33,6 +34,9 @@ RANK_AUDIENCE_PATH = "/webcast/ranklist/audience/"
 PK_LINKMIC_LIST_PATH = "/webcast/linkmic/list/"
 PK_RANKLIST_ARMIES_PATH = "/webcast/linkmic/battle/ranklist_armies/"
 WS_PUSH_URL = "wss://webcast5-ws-web-hl.douyin.com/webcast/im/push/v2/"
+WS_GUEST_PRIMARY_URL = "wss://webcast100-ws-web-lf.douyin.com/webcast/im/push/v2/"
+_WS_PUSH_PATH = "/webcast/im/push/v2/"
+_WS_OFFICIAL_SUBDOMAIN_RE = re.compile(r"^webcast(?:[a-z0-9-]*[a-z0-9])?$")
 
 VENDOR_DIR = Path(__file__).resolve().parents[1] / "mvp" / "vendor"
 WEBCAST_PB_PATH = VENDOR_DIR / "webcast.pb"
@@ -366,6 +370,57 @@ def websocket_signature(room_id: str, collector_uid: str, *, user_agent: str = U
     return sig
 
 
+def normalize_push_server(raw_url: str | None) -> str | None:
+    """严格白名单校验抖音官方弹幕推送边缘节点，拒绝非官方域名、内嵌凭据、非常规端口与夹带查询串。"""
+    if not isinstance(raw_url, str) or not raw_url:
+        return None
+    if any(ord(ch) <= 32 or ord(ch) >= 127 or ch in "\\?#" for ch in raw_url):
+        return None
+    try:
+        parsed = urlsplit(raw_url)
+    except ValueError:
+        return None
+    if parsed.scheme != "wss" or parsed.query or parsed.fragment:
+        return None
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if ":" in parsed.netloc and port != 443:
+        return None
+    if port is not None and port != 443:
+        return None
+    host = (parsed.hostname or "").lower()
+    labels = host.split(".")
+    if len(labels) != 3 or labels[1] != "douyin" or labels[2] != "com":
+        return None
+    if not labels[0] or len(labels[0]) > 63 or not _WS_OFFICIAL_SUBDOMAIN_RE.fullmatch(labels[0]):
+        return None
+    if parsed.path not in ("/webcast/im/push/v2", _WS_PUSH_PATH):
+        return None
+    return f"wss://{host}{_WS_PUSH_PATH}"
+
+
+def build_ws_push_candidates(
+    *,
+    mode: str,
+    push_server: str | None = None,
+    recent_url: str | None = None,
+) -> tuple[str, ...]:
+    """按登录／纯游客模式构造去重后的官方 WS 边缘回退序列（最多 3 个节点）。"""
+    if mode == "auth":
+        raw_nodes = (normalize_push_server(push_server), normalize_push_server(recent_url), WS_PUSH_URL)
+    else:
+        raw_nodes = (normalize_push_server(recent_url), WS_GUEST_PRIMARY_URL, WS_PUSH_URL)
+    ordered_nodes: list[str] = []
+    for node in raw_nodes:
+        if node and node not in ordered_nodes:
+            ordered_nodes.append(node)
+    return tuple(ordered_nodes[:3])
+
+
 def websocket_request(
     room_id: str,
     collector_uid: str,
@@ -374,6 +429,7 @@ def websocket_request(
     signature: str,
     cookie: str,
     user_agent: str = USER_AGENT,
+    push_server: str | None = None,
 ) -> PreparedRequest:
     params = dict(
         _webcast_params(room_id, collector_uid, user_agent),
@@ -386,11 +442,12 @@ def websocket_request(
         internal_ext=internal_ext,
         signature=signature,
     )
-    return PreparedRequest(url=WS_PUSH_URL + "?" + _serialize_query(params), headers=_headers(cookie, user_agent))
+    base_url = normalize_push_server(push_server) or WS_PUSH_URL
+    return PreparedRequest(url=base_url + "?" + _serialize_query(params), headers=_headers(cookie, user_agent))
 
 
-def parse_im_fetch_response(body: bytes, expected_room_id: str) -> tuple[str, str, list[Any]]:
-    """解析 /webcast/im/fetch/ Protobuf 响应，提取 cursor、internal_ext 与初始消息。"""
+def parse_im_fetch_response(body: bytes, expected_room_id: str) -> tuple[str, str, list[Any], str | None]:
+    """解析 /webcast/im/fetch/ Protobuf 响应，提取 cursor、internal_ext、初始消息与经白名单校验的边缘节点。"""
     from .parser import first_bytes, first_varint
 
     proto = load_webcast_proto()
@@ -411,7 +468,8 @@ def parse_im_fetch_response(body: bytes, expected_room_id: str) -> tuple[str, st
         raise ProtocolError(f"初始化消息房间号不匹配：预期 {expected_room_id}，实际 {sorted(rooms)}")
     if not response.cursor or not response.internal_ext:
         raise ProtocolError("初始化响应缺少 cursor 或 internal_ext")
-    return str(response.cursor), str(response.internal_ext), list(response.messages)
+    push_server = normalize_push_server(str(getattr(response, "push_server", "") or ""))
+    return str(response.cursor), str(response.internal_ext), list(response.messages), push_server
 
 
 def build_ack_frame(log_id: int, internal_ext: str) -> bytes:

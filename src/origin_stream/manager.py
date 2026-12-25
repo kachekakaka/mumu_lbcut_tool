@@ -9,7 +9,7 @@ from src.orchestrator import recording_archive, baidu_ledger
 from .finalization import Finalization, recover
 from .recorder import Recorder, _disk_call
 from .segments import KEY, fault
-from .space import format_exception_detail
+from .space import RESUME_FLOOR, available as disk_available, format_exception_detail
 
 log = logging.getLogger(__name__)
 ACTIVE = """SELECT o.*,t.nickname,t.created_at,c.min_tier,c.max_tier
@@ -19,7 +19,21 @@ ACTIVE = """SELECT o.*,t.nickname,t.created_at,c.min_tier,c.max_tier
     WHERE t.enabled=1 AND c.enabled=1 AND t.trusted_status='live'
     AND o.state IN ('recording','queued') AND i.room_id=o.room_id AND i.anchor_uid=o.anchor_uid
     AND NOT EXISTS (SELECT 1 FROM isolated_test WHERE ended IS NOT NULL)
-    ORDER BY t.created_at,t.id"""
+    ORDER BY t.priority ASC,t.created_at ASC,t.id ASC"""
+DISK_STOPPED_RESUMABLE = """SELECT o.target_id,o.session_key,o.recording_root,o.epoch
+    FROM origin_stream_sessions o JOIN targets t ON t.id=o.target_id AND t.session_key=o.session_key
+    JOIN origin_stream_settings c ON c.target_id=t.id
+    JOIN target_session_identity i ON i.target_id=t.id
+    WHERE o.disk_stopped=1 AND o.state IN ('finalizing','finished') AND o.writer_epoch IS NULL
+    AND t.enabled=1 AND c.enabled=1 AND t.trusted_status='live'
+    AND i.room_id=o.room_id AND i.anchor_uid=o.anchor_uid
+    AND (t.auto_record=1 OR t.record_session_key=t.session_key)
+    AND (t.suppressed_session IS NULL OR t.suppressed_session<>t.session_key)
+    AND COALESCE(t.note,'') NOT LIKE 'needs_fix: %'
+    AND COALESCE(o.last_error_code,'')<>'stopped_by_user'
+    AND COALESCE(o.permanent_error_code,'')<>'stopped_by_user'
+    AND NOT EXISTS (SELECT 1 FROM isolated_test WHERE ended IS NOT NULL)
+    ORDER BY t.priority ASC,t.created_at ASC,t.id ASC"""
 
 
 def _key(session):
@@ -163,7 +177,48 @@ class OriginStreamManager:
         finally:
             await asyncio.to_thread(self._release_writer, key, epoch)
 
+    def _resume_disk_stopped(self) -> int:
+        """同盘可用预算回升至 >= 12 GiB（2 GiB 回差）时，为低盘停拉且仍在播的原始流自动开新 epoch 续拉。"""
+        if self.closing or self.store is None:
+            return 0
+        rows = self.store.rows(DISK_STOPPED_RESUMABLE)
+        if not rows:
+            return 0
+        budget_by_root: dict[str, int | None] = {}
+        resumed = 0
+        now = time.time()
+        for row in rows:
+            root_str = row["recording_root"]
+            if root_str not in budget_by_root:
+                try:
+                    budget_by_root[root_str] = disk_available(self.store, Path(root_str))
+                except OSError:
+                    budget_by_root[root_str] = None
+            avail = budget_by_root[root_str]
+            if avail is None or avail < RESUME_FLOOR:
+                continue
+            key = _key(row)
+            with self.store.transaction() as db:
+                updated = db.execute(
+                    f"""UPDATE origin_stream_sessions
+                        SET epoch=epoch+1,disk_stopped=0,state='queued',
+                            last_error_code=NULL,last_error_detail=NULL,updated_at=?
+                        WHERE {KEY} AND epoch=? AND disk_stopped=1
+                          AND state IN ('finalizing','finished') AND writer_epoch IS NULL""",
+                    (now, *key, row["epoch"]),
+                ).rowcount
+                if updated:
+                    baidu_ledger.opened(db, key, origin=True)
+            if updated:
+                resumed += 1
+                self.store.origin_cache.request(row["target_id"])
+                log.info("原始流录像盘空间回升至 %.2f GiB，自动开新代次续拉 target=%s session=%s",
+                         avail / (1024 ** 3), row["target_id"], row["session_key"])
+        return resumed
+
     async def sync(self):
+        if not self.closing:
+            await asyncio.to_thread(self._resume_disk_stopped)
         desired = {_key(row): row for row in await asyncio.to_thread(self.store.rows, ACTIVE)}
         for key, (epoch, task) in list(self.writers.items()):
             if key not in desired or desired[key]["epoch"] != epoch:
@@ -251,20 +306,26 @@ class OriginStreamManager:
     async def _finalize(self, stop):
         while not stop.is_set():
             self._finalize_wake.clear()
-            pending = await asyncio.to_thread(self._pending_finalize)
-            for row in pending:
-                if stop.is_set():
-                    return
-                key = _key(row)
-                live = row["state"] in ("recording", "queued") or row["writer_epoch"] is not None
-                try:
-                    if not row["directory"]:
-                        await _disk_call(self._bind_pending, key)
-                    await self.finalization.step(key, live)
-                    if not live and row["state"] == "finalizing":
-                        await asyncio.to_thread(self._finish, key, row["epoch"])
-                except Exception as exc:
-                    log.warning("原始流收尾将在下一轮重试（%s）", format_exception_detail(exc))
+            pending = []
+            try:
+                pending = await asyncio.to_thread(self._pending_finalize)
+                for row in pending:
+                    if stop.is_set():
+                        return
+                    key = _key(row)
+                    live = row["state"] in ("recording", "queued") or row["writer_epoch"] is not None
+                    try:
+                        if not row["directory"]:
+                            await _disk_call(self._bind_pending, key)
+                        await self.finalization.step(key, live)
+                        if not live and row["state"] == "finalizing":
+                            await asyncio.to_thread(self._finish, key, row["epoch"])
+                    except Exception as exc:
+                        log.warning("原始流收尾将在下一轮重试（%s）", format_exception_detail(exc))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("原始流收尾巡检将在下一轮重试（%s）", format_exception_detail(exc))
             idle = not pending and not self.writers
             timeout = self.idle_poll_interval_sec if idle else self.finalize_interval_sec
             await self._wait_event_or_stop(stop, self._finalize_wake, timeout)

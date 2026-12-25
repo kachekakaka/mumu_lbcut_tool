@@ -15,6 +15,8 @@ export interface SystemInfo {
   discovered_instance_count: number | null
   mumu_mode?: 'ready' | 'bypass_only'
   mumu_status_detail?: string
+  query_pool_throttled?: boolean
+  query_pool_stuck_count?: number
   service_state: string
   last_tick_at: number | null
   server_time: number
@@ -56,6 +58,8 @@ export interface Overview {
   generated_at: number
   mumu_mode?: 'ready' | 'bypass_only'
   mumu_status_detail?: string
+  query_pool_throttled?: boolean
+  query_pool_stuck_count?: number
   companion_credential_state?: 'unconfigured' | 'valid' | 'invalid'
   alerts: Page<Alert>
 }

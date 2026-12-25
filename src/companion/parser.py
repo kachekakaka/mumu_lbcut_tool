@@ -270,13 +270,56 @@ def _platform_time_indexed(
 _DISPLAY_PLACEHOLDER_RE = re.compile(r"\{(\d+)(?::([^}]+))?\}")
 
 
-def _render_common_display_text(decoded: Any, *, omit_sender_piece: bool = True) -> str | None:
-    """提取平台 common.display_text 文案模板，并可略去首段发送者占位避免与前端昵称列重复。"""
-    display_text = getattr(getattr(decoded, "common", None), "display_text", None)
-    pattern = str(getattr(display_text, "default_pattern", "") or "").strip() if display_text is not None else ""
+def _extract_text_wire(text_wire: bytes | None) -> tuple[str, list[bytes]]:
+    """纯 wire 提取 Text(default_pattern=2, repeated pieces=4)。"""
+    if not text_wire:
+        return "", []
+    pattern_raw: bytes | None = None
+    pieces: list[bytes] = []
+    for f in parse_wire_fields(text_wire):
+        if f.number == 2 and f.wire_type == 2:
+            pattern_raw = bytes(f.value)
+        elif f.number == 4 and f.wire_type == 2:
+            pieces.append(bytes(f.value))
+    return (_text(pattern_raw) or ""), pieces
+
+
+def _piece_string_and_nick_wire(piece_wire: bytes) -> tuple[str, str]:
+    """纯 wire 提取 TextPiece(string_value=11, user_value=21->user=1->nickname=3)。"""
+    s_raw: bytes | None = None
+    uv_raw: bytes | None = None
+    for f in parse_wire_fields(piece_wire):
+        if f.number == 11 and f.wire_type == 2:
+            s_raw = bytes(f.value)
+        elif f.number == 21 and f.wire_type == 2:
+            uv_raw = bytes(f.value)
+    s_val = _text(s_raw) or ""
+    nick = ""
+    if uv_raw:
+        u_raw = first_bytes(uv_raw, 1)
+        if u_raw:
+            nick = _text(first_bytes(u_raw, 3)) or ""
+    return s_val, nick
+
+
+def _render_common_display_text_wire(
+    common_idx: tuple[dict[int, int], dict[int, bytes]],
+    *,
+    omit_sender_piece: bool = True,
+) -> str | None:
+    """纯 wire 提取平台 common.display_text 文案模板，与原反射解码语义逐字等价。"""
+    pattern_raw, pieces = _extract_text_wire(common_idx[1].get(8))
+    pattern = pattern_raw.strip()
     if not pattern:
         return None
-    pieces = list(getattr(display_text, "pieces", ()) or ())
+    piece_cache: dict[int, tuple[str, str]] = {}
+
+    def _get_piece(idx: int) -> tuple[str, str]:
+        cached = piece_cache.get(idx)
+        if cached is None:
+            cached = _piece_string_and_nick_wire(pieces[idx])
+            piece_cache[idx] = cached
+        return cached
 
     def _replace(match: re.Match[str]) -> str:
         idx = int(match.group(1))
@@ -285,33 +328,56 @@ def _render_common_display_text(decoded: Any, *, omit_sender_piece: bool = True)
             if kind == "user":
                 return ""
             if idx < len(pieces):
-                piece0 = pieces[0]
-                s0 = str(getattr(piece0, "string_value", "") or "").strip()
-                if not s0:
+                s0, _ = _get_piece(0)
+                if not s0.strip():
                     return ""
             else:
                 return ""
         if idx < len(pieces):
-            piece = pieces[idx]
-            s_val = str(getattr(piece, "string_value", "") or "").strip()
-            if s_val:
-                return s_val
-            u_val = getattr(getattr(piece, "user_value", None), "user", None)
-            nick = str(getattr(u_val, "nickname", "") or "").strip() if u_val is not None else ""
-            if nick:
-                return nick
+            s_val, nick = _get_piece(idx)
+            s_clean = s_val.strip()
+            if s_clean:
+                return s_clean
+            nick_clean = nick.strip()
+            if nick_clean:
+                return nick_clean
         return ""
 
     rendered = re.sub(r"\s+", " ", _DISPLAY_PLACEHOLDER_RE.sub(_replace, pattern)).strip()
     return rendered or None
 
 
-def _member_display_content(decoded: Any, action: int | None) -> str | None:
+def _render_emoji_text_wire(emoji_content_wire: bytes | None) -> str:
+    """纯 wire 渲染 EmojiChatMessage.emoji_content(field 4)。"""
+    pattern, pieces = _extract_text_wire(emoji_content_wire)
+    if not pattern:
+        return ""
+    piece_cache: dict[int, tuple[str, str]] = {}
+
+    def _replace(match: re.Match[str]) -> str:
+        idx = int(match.group(1))
+        if idx < len(pieces):
+            cached = piece_cache.get(idx)
+            if cached is None:
+                cached = _piece_string_and_nick_wire(pieces[idx])
+                piece_cache[idx] = cached
+            s_val, nick = cached
+            return s_val or nick or "[表情]"
+        return "[表情]"
+
+    return _DISPLAY_PLACEHOLDER_RE.sub(_replace, pattern)
+
+
+def _member_display_content_wire(
+    common_idx: tuple[dict[int, int], dict[int, bytes]],
+    p_blobs: dict[int, bytes],
+    action: int | None,
+) -> str | None:
     """优先提取平台 common.display_text 中的原始进场描述（如「通过用户推荐来了」），缺失时回退。"""
-    rendered = _render_common_display_text(decoded, omit_sender_piece=True)
+    rendered = _render_common_display_text_wire(common_idx, omit_sender_piece=True)
     if rendered:
         return rendered
-    desc = str(getattr(decoded, "action_description", "") or "").strip()
+    desc = (_text(p_blobs.get(11)) or "").strip()
     if desc:
         return desc
     return "来了" if action == 1 else None
@@ -325,23 +391,16 @@ def parse_webcast_message(
     anchor_uid: str | None = None,
     enabled_types: frozenset[str] | None = None,
 ) -> dict[str, Any] | None:
-    """解析单条 Response.messages 条目；显式过滤点赞、未启用类型与范围外消息。"""
+    """解析单条 Response.messages 条目；高频消息全程单遍 wire 解码，显式过滤点赞与未启用类型。"""
     method = str(getattr(raw_message, "method", "") or "")
     if method == "WebcastLikeMessage" or method not in SUPPORTED_METHODS:
         return None
-    event_type, class_name = SUPPORTED_METHODS[method]
+    event_type, _class_name = SUPPORTED_METHODS[method]
     if enabled_types is not None and event_type not in enabled_types:
         return None
-    proto = load_webcast_proto()
-    cls = proto.get(class_name)
-    if cls is None:
-        return None
     payload = bytes(raw_message.payload)
-    if method != "WebcastRoomMessage":
-        decoded = cls()
-        decoded.ParseFromString(payload)
 
-    # T93：单遍扫描 payload 与 common 的 wire 字段并复用，避免同一消息重复扫描 7～20 次。
+    # T151：彻底移除高频消息的动态 message_factory 反射 ParseFromString，单遍扫描 wire 索引提取全部字段。
     payload_idx = _index_wire_fields(payload)
     p_blobs = payload_idx[1]
     common = p_blobs.get(1)
@@ -365,30 +424,24 @@ def parse_webcast_message(
         detail = {"milestone_no": number}
         content = f"本场千钻达标 · No.{number}"
     elif method == "WebcastChatMessage":
-        sender = _extract_user(decoded.user, p_blobs.get(2), anchor_uid)
-        content = str(decoded.content)
+        sender = _extract_user(None, p_blobs.get(2, b""), anchor_uid)
+        content = _text(p_blobs.get(3)) or ""
     elif method == "WebcastEmojiChatMessage":
-        sender = _extract_user(decoded.user, p_blobs.get(2), anchor_uid)
-        text = str(decoded.default_content or "")
-        if not text and decoded.emoji_content.default_pattern:
-            pieces = decoded.emoji_content.pieces
-
-            def _replace(match: re.Match[str]) -> str:
-                idx = int(match.group(1))
-                if idx < len(pieces):
-                    return pieces[idx].string_value or pieces[idx].user_value.user.nickname or "[表情]"
-                return "[表情]"
-
-            text = _DISPLAY_PLACEHOLDER_RE.sub(_replace, decoded.emoji_content.default_pattern)
+        sender = _extract_user(None, p_blobs.get(2, b""), anchor_uid)
+        text = _text(p_blobs.get(5)) or ""
+        if not text:
+            text = _render_emoji_text_wire(p_blobs.get(4))
         content = text or "[表情]"
-        detail = {"emoji_id": str(decoded.emoji_id) if decoded.emoji_id else None}
+        emoji_id = _indexed_num(payload_idx, 3)
+        detail = {"emoji_id": str(emoji_id) if emoji_id else None}
     elif method == "WebcastGiftMessage":
-        sender = _extract_user(decoded.user, p_blobs.get(7), anchor_uid)
+        sender = _extract_user(None, p_blobs.get(7, b""), anchor_uid)
         to_user_wire = p_blobs.get(8)
-        recipient = _extract_user(decoded.to_user, to_user_wire, anchor_uid) if to_user_wire is not None else None
+        recipient = _extract_user(None, to_user_wire, anchor_uid) if to_user_wire is not None else None
         gift_idx = _index_wire_fields(p_blobs.get(15))
-        gift_name = str(decoded.gift.name) or None
+        gift_name = _text(gift_idx[1].get(16)) or None
         content = gift_name
+        repeat_end = _indexed_num(payload_idx, 9)
         detail = {
             "gift_id": _indexed_num(payload_idx, 2),
             "gift_name": gift_name,
@@ -399,22 +452,17 @@ def parse_webcast_message(
             "repeat_count": _indexed_num(payload_idx, 5),
             "combo_count": _indexed_num(payload_idx, 6),
             "total_count": _indexed_num(payload_idx, 29),
-            "repeat_end": val if (val := _indexed_num(payload_idx, 9)) is not None else int(decoded.repeat_end),
+            "repeat_end": repeat_end if repeat_end is not None else 0,
         }
     elif method == "WebcastLightGiftMessage":
         gift_info_wire = p_blobs.get(7)
         gift_struct_wire = p_blobs.get(13)
         gift_struct_idx = _index_wire_fields(gift_struct_wire)
-        gift_name = str(decoded.gift_struct.name) or None
+        gift_name = _text(gift_struct_idx[1].get(16)) or None
         content = gift_name
-        gift_id = (
-            int(decoded.gift_info.gift_id)
-            if gift_info_wire is not None and decoded.gift_info.gift_id
-            else _indexed_num(gift_struct_idx, 5)
-        )
+        gift_info_id = _indexed_num(_index_wire_fields(gift_info_wire), 1) if gift_info_wire is not None else None
+        gift_id = gift_info_id if gift_info_id else _indexed_num(gift_struct_idx, 5)
         diamond_count = _indexed_num(gift_struct_idx, 12)
-        if diamond_count is None and gift_struct_wire is not None and decoded.gift_struct.diamond_count:
-            diamond_count = int(decoded.gift_struct.diamond_count)
         detail = {
             "gift_id": gift_id,
             "gift_name": gift_name,
@@ -427,29 +475,31 @@ def parse_webcast_message(
             "sender_unavailable": True,
         }
     elif method == "WebcastMemberMessage":
-        sender = _extract_user(decoded.user, p_blobs.get(2), anchor_uid)
+        sender = _extract_user(None, p_blobs.get(2, b""), anchor_uid)
         action = _indexed_num(payload_idx, 10)
-        content = _member_display_content(decoded, action)
+        content = _member_display_content_wire(common_idx, p_blobs, action)
         detail = {
             "action": action,
             "enter_type": _indexed_num(payload_idx, 9),
             "member_count": _indexed_num(payload_idx, 3),
         }
     elif method == "WebcastSocialMessage":
-        sender = _extract_user(decoded.user, p_blobs.get(2), anchor_uid)
-        action = int(decoded.action)
+        sender = _extract_user(None, p_blobs.get(2, b""), anchor_uid)
+        action_val = _indexed_num(payload_idx, 4)
+        action = action_val if action_val is not None else 0
         kind = {1: "follow", 3: "share"}.get(action, "other")
         content = (
-            _render_common_display_text(decoded, omit_sender_piece=True)
+            _render_common_display_text_wire(common_idx, omit_sender_piece=True)
             or {1: "关注了主播", 3: "分享了直播间"}.get(action, f"社交互动({action})")
         )
         detail = {"action": action, "kind": kind}
     elif method == "WebcastFansclubMessage":
-        sender = _extract_user(decoded.user, p_blobs.get(4), anchor_uid)
+        sender = _extract_user(None, p_blobs.get(4, b""), anchor_uid)
         action = _indexed_num(payload_idx, 2)
+        raw_content = (_text(p_blobs.get(3)) or "").strip()
         content = (
-            str(decoded.content).strip()
-            or _render_common_display_text(decoded, omit_sender_piece=True)
+            raw_content
+            or _render_common_display_text_wire(common_idx, omit_sender_piece=True)
             or "粉丝团通知"
         )
         detail = {"action": action}
@@ -486,17 +536,9 @@ def parse_like_visitor(
         return None
     payload_idx = _index_wire_fields(payload)
     user_wire = payload_idx[1].get(5)
-    user_obj = None
-    proto = load_webcast_proto()
-    like_cls = proto.get("LikeMessage")
-    if like_cls is not None:
-        try:
-            decoded = like_cls()
-            decoded.ParseFromString(payload)
-            user_obj = decoded.user
-        except Exception:
-            user_obj = None
-    user = _extract_user(user_obj, user_wire, anchor_uid)
+    if user_wire is None:
+        return None
+    user = _extract_user(None, user_wire, anchor_uid)
     if not user:
         return None
     if not any(user.get(k) for k in ("uid", "sec_uid", "webcast_uid", "nickname")):

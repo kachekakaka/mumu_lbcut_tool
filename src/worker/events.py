@@ -183,6 +183,15 @@ class LoginBlockedEvent(BaseWorkerEvent):
 
 
 @dataclass
+class InstanceRebootEvent(BaseWorkerEvent):
+    event: str = "instance_reboot"
+    vmindex: int = 0
+    action: str = ""
+    reason: str = ""
+    generation_id: int = 0
+
+
+@dataclass
 class WorkerStoppedEvent(BaseWorkerEvent):
     event: str = "worker_stopped"
     exit_code: int = 0

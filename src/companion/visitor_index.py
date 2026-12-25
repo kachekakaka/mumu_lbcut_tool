@@ -17,6 +17,7 @@ from .archive_writer import META_FILE, PK_EVENTS_FILE
 from .parser import _clean_id, _positive
 from .pk_parser import is_anonymous_uid
 from .pk_projection import extract_external_pk_appearances
+from .readonly_pool import SHARED_READONLY_POOL
 from .visitors import VISITORS, account, remove_book, valid_name
 
 logger = logging.getLogger(__name__)
@@ -190,9 +191,14 @@ def available_years(data_dir: Path, *, target_id: str | None = None) -> list[int
     return sorted(years, reverse=True)
 
 
-def connect_year(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
+def connect_year(path: Path, *, readonly: bool = False, check_same_thread: bool = True) -> sqlite3.Connection:
     if readonly:
-        db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.5)
+        db = sqlite3.connect(
+            path.as_uri() + "?mode=ro",
+            uri=True,
+            timeout=0.5,
+            check_same_thread=check_same_thread,
+        )
         try:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA cache_size=-4096")
@@ -226,9 +232,10 @@ def connect_year(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
         except sqlite3.DatabaseError:
             reset_needed = True
     if reset_needed:
+        SHARED_READONLY_POOL.evict_path(path)
         remove_book(path)
 
-    db = sqlite3.connect(path, timeout=5.0)
+    db = sqlite3.connect(path, timeout=5.0, check_same_thread=check_same_thread)
     try:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA cache_size=-4096")
@@ -242,6 +249,16 @@ def connect_year(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
         db.close()
         raise
     return db
+
+
+def open_year_readonly(path: Path, *, begin_read: bool = True):
+    """从共享有界只读连接池借出主播年库只读连接（T149）。"""
+    return SHARED_READONLY_POOL.acquire(
+        path,
+        kind="visitor_index",
+        opener=lambda p: connect_year(p, readonly=True, check_same_thread=False),
+        begin_read=begin_read,
+    )
 
 
 def _encode_flags(
@@ -342,14 +359,6 @@ def _int_score(value: Any) -> int | None:
     return None
 
 
-def _find_person_by_sec(db: sqlite3.Connection, sec_uid: str) -> sqlite3.Row | None:
-    # 一元 + 阻止 SQLite 把完整值常量传播到 substr，确保命中 person_sec_suf 索引。
-    return db.execute(
-        "SELECT * FROM person WHERE sec_uid IS NOT NULL AND substr(sec_uid, -12)=? AND +sec_uid=? LIMIT 1",
-        (sec_uid[-12:], sec_uid),
-    ).fetchone()
-
-
 def _recompute_person(db: sqlite3.Connection, person_id: int) -> None:
     """重算单个人物的最新昵称、真实历史曾用名（不含现用名）、财富等级与分离计数。"""
     room_rows = db.execute(
@@ -434,93 +443,64 @@ def _recompute_person(db: sqlite3.Connection, person_id: int) -> None:
         )
 
 
-def _resolve_or_create_person(
+def _prefetch_existing_persons(
     db: sqlite3.Connection,
-    *,
-    uid: str | None,
-    sec_uid: str | None,
-    nickname: str | None,
-    display_name: str | None,
-    pay_grade: int | None,
-    started_at: float,
-    recompute_ids: set[int],
-) -> tuple[int | None, bool, dict[str, Any] | None]:
-    """解析或合并单条打卡对应的人物 ID；返回 (person_id, conflict_detected, person_row)。"""
-    p_uid = db.execute("SELECT * FROM person WHERE uid=?", (uid,)).fetchone() if uid else None
-    p_sec = _find_person_by_sec(db, sec_uid) if sec_uid else None
+    uids: set[str],
+    secs: set[str],
+) -> tuple[dict[int, dict[str, Any]], dict[str, int], dict[str, int]]:
+    """T150：按 _BATCH_KEYS 批量预加载本场涉及的全部既有 person 行到内存映射，替代 O(N) 逐条查询。"""
+    person_by_id: dict[int, dict[str, Any]] = {}
+    pid_by_uid: dict[str, int] = {}
+    pid_by_sec: dict[str, int] = {}
 
-    if p_uid is None and p_sec is None:
-        stored_display = None if display_name == nickname else display_name
-        nick_lower = nickname.lower() if nickname else None
-        cur = db.execute(
-            """INSERT INTO person(uid, sec_uid, latest_nickname, nick_lower, latest_display_name, pay_grade_level,
-                                  first_seen_at, last_seen_at, session_count, external_pk_count)
-               VALUES(?,?,?,?,?,?,?,?,0,0)""",
-            (uid, sec_uid, nickname, nick_lower, stored_display, pay_grade, started_at, started_at),
-        )
-        pid = int(cur.lastrowid)
-        return pid, False, {
-            "id": pid,
-            "uid": uid,
-            "sec_uid": sec_uid,
-            "latest_nickname": nickname,
-            "latest_display_name": display_name,
-            "pay_grade_level": pay_grade,
-            "first_seen_at": started_at,
-            "last_seen_at": started_at,
-            "session_count": 0,
-            "external_pk_count": 0,
-        }
+    def _absorb(row: sqlite3.Row) -> None:
+        pid = int(row["id"])
+        if pid not in person_by_id:
+            d = dict(row)
+            if d["latest_display_name"] is None:
+                d["latest_display_name"] = d["latest_nickname"]
+            d["external_pk_count"] = int(d.get("external_pk_count") or 0)
+            person_by_id[pid] = d
+            if d["uid"]:
+                pid_by_uid[d["uid"]] = pid
+            if d["sec_uid"]:
+                pid_by_sec[d["sec_uid"]] = pid
 
-    if p_uid is not None and p_sec is not None and p_uid["id"] != p_sec["id"]:
-        if (p_uid["sec_uid"] and p_uid["sec_uid"] != sec_uid) or (p_sec["uid"] and p_sec["uid"] != uid):
-            return None, True, None
-        keep_id = min(int(p_uid["id"]), int(p_sec["id"]))
-        drop_id = max(int(p_uid["id"]), int(p_sec["id"]))
-        db.execute("UPDATE session_appearance SET person_id=? WHERE person_id=?", (keep_id, drop_id))
-        db.execute("UPDATE pk_external_appearance SET person_id=? WHERE person_id=?", (keep_id, drop_id))
-        db.execute(
-            """INSERT INTO person_alias(person_id, name, last_seen_at)
-               SELECT ?, name, last_seen_at FROM person_alias WHERE person_id=?
-               ON CONFLICT(person_id, name) DO UPDATE SET
-                 last_seen_at=MAX(person_alias.last_seen_at, excluded.last_seen_at)""",
-            (keep_id, drop_id),
-        )
-        db.execute("DELETE FROM person WHERE id=?", (drop_id,))
-        db.execute("UPDATE person SET uid=?, sec_uid=? WHERE id=?", (uid, sec_uid, keep_id))
-        recompute_ids.add(keep_id)
-        return keep_id, False, None
+    uid_list = list(uids)
+    for start in range(0, len(uid_list), _BATCH_KEYS):
+        chunk = uid_list[start : start + _BATCH_KEYS]
+        marks = ",".join("?" for _ in chunk)
+        for row in db.execute(f"SELECT * FROM person WHERE uid IN ({marks})", chunk):
+            _absorb(row)
 
-    existing = p_uid or p_sec
-    assert existing is not None
-    if (uid and existing["uid"] and existing["uid"] != uid) or (sec_uid and existing["sec_uid"] and existing["sec_uid"] != sec_uid):
-        return None, True, None
+    sec_suffixes = list({s[-12:] for s in secs})
+    for start in range(0, len(sec_suffixes), _BATCH_KEYS):
+        chunk = sec_suffixes[start : start + _BATCH_KEYS]
+        marks = ",".join("?" for _ in chunk)
+        for row in db.execute(
+            f"SELECT * FROM person WHERE sec_uid IS NOT NULL AND substr(sec_uid,-12) IN ({marks})",
+            chunk,
+        ):
+            if row["sec_uid"] in secs:
+                _absorb(row)
 
-    pid = int(existing["id"])
-    new_uid = existing["uid"] or uid
-    new_sec = existing["sec_uid"] or sec_uid
-    if new_uid != existing["uid"] or new_sec != existing["sec_uid"]:
-        db.execute("UPDATE person SET uid=?, sec_uid=? WHERE id=?", (new_uid, new_sec, pid))
-    row_dict = dict(existing)
-    row_dict["uid"] = new_uid
-    row_dict["sec_uid"] = new_sec
-    if row_dict["latest_display_name"] is None:
-        row_dict["latest_display_name"] = row_dict["latest_nickname"]
-    return pid, False, row_dict
+    return person_by_id, pid_by_uid, pid_by_sec
 
 
-def _update_person_incremental(
-    db: sqlite3.Connection,
-    person_id: int,
+def _apply_mem_person_incremental(
     row: dict[str, Any],
     *,
+    person_id: int,
     nickname: str | None,
     display_name: str | None,
     pay_grade: int | None,
     started_at: float,
     increment_session: bool,
-    increment_external_pk: bool = False,
+    increment_external_pk: bool,
+    alias_upserts: dict[tuple[int, str], float],
+    alias_deletes: set[tuple[int, str]],
 ) -> None:
+    """在内存中演进单个人物增量状态并收集曾用名变更集，供事务末尾 executemany 批量落盘。"""
     prev_last_seen = float(row["last_seen_at"])
     first_seen = min(float(row["first_seen_at"]), started_at)
     last_seen = max(prev_last_seen, started_at)
@@ -528,33 +508,33 @@ def _update_person_incremental(
     latest_nick = old_nick
     latest_display = row["latest_display_name"]
 
+    def _mark_upsert(name: str, ts: float) -> None:
+        key = (person_id, name)
+        alias_deletes.discard(key)
+        prev = alias_upserts.get(key)
+        if prev is None or ts > prev:
+            alias_upserts[key] = ts
+
+    def _mark_delete(name: str) -> None:
+        key = (person_id, name)
+        alias_upserts.pop(key, None)
+        alias_deletes.add(key)
+
     if started_at >= prev_last_seen:
         if nickname:
             if old_nick and old_nick != nickname:
-                db.execute(
-                    """INSERT INTO person_alias(person_id, name, last_seen_at)
-                       VALUES(?,?,?)
-                       ON CONFLICT(person_id, name) DO UPDATE SET
-                         last_seen_at=MAX(person_alias.last_seen_at, excluded.last_seen_at)""",
-                    (person_id, old_nick, prev_last_seen),
-                )
+                _mark_upsert(old_nick, prev_last_seen)
             if nickname != old_nick:
-                db.execute("DELETE FROM person_alias WHERE person_id=? AND name=?", (person_id, nickname))
+                _mark_delete(nickname)
             latest_nick = nickname
         if display_name:
             latest_display = display_name
     else:
         if not latest_nick and nickname:
             latest_nick = nickname
-            db.execute("DELETE FROM person_alias WHERE person_id=? AND name=?", (person_id, nickname))
+            _mark_delete(nickname)
         elif nickname and nickname != latest_nick:
-            db.execute(
-                """INSERT INTO person_alias(person_id, name, last_seen_at)
-                   VALUES(?,?,?)
-                   ON CONFLICT(person_id, name) DO UPDATE SET
-                     last_seen_at=MAX(person_alias.last_seen_at, excluded.last_seen_at)""",
-                (person_id, nickname, started_at),
-            )
+            _mark_upsert(nickname, started_at)
         if not latest_display and display_name:
             latest_display = display_name
 
@@ -562,24 +542,15 @@ def _update_person_incremental(
     new_pay = cur_pay
     if pay_grade is not None:
         new_pay = pay_grade if cur_pay is None else max(int(cur_pay), pay_grade)
-    session_count = int(row["session_count"]) + (1 if increment_session else 0)
-    external_pk_count = int(row.get("external_pk_count") or 0) + (1 if increment_external_pk else 0)
-    stored_display = None if latest_display == latest_nick else latest_display
-    nick_lower = latest_nick.lower() if latest_nick else None
-    db.execute(
-        """UPDATE person
-           SET latest_nickname=?, nick_lower=?, latest_display_name=?, pay_grade_level=?,
-               first_seen_at=?, last_seen_at=?, session_count=?, external_pk_count=?
-           WHERE id=?""",
-        (latest_nick, nick_lower, stored_display, new_pay, first_seen, last_seen, session_count, external_pk_count, person_id),
-    )
     row["first_seen_at"] = first_seen
     row["last_seen_at"] = last_seen
     row["latest_nickname"] = latest_nick
     row["latest_display_name"] = latest_display
     row["pay_grade_level"] = new_pay
-    row["session_count"] = session_count
-    row["external_pk_count"] = external_pk_count
+    if increment_session:
+        row["session_count"] = int(row["session_count"]) + 1
+    if increment_external_pk:
+        row["external_pk_count"] = int(row.get("external_pk_count") or 0) + 1
 
 
 def ingest_session(
@@ -595,7 +566,7 @@ def ingest_session(
     pk_events_path: Path | None = None,
     now: float | None = None,
 ) -> int:
-    """将单场已封口 visitors.jsonl 与外房 PK 贡献者幂等批量写入该主播对应自然年库，返回本房游客行数。"""
+    """将单场已封口 visitors.jsonl 与外房 PK 贡献者幂等批量写入该主播对应自然年库（T150 批预取 + executemany），返回本房游客行数。"""
     safe_tid = _validate_target_id(target_id)
     started_at = float(session_started_at) if isinstance(session_started_at, (int, float)) and session_started_at > 0 else time.time()
     year = beijing_year(started_at)
@@ -634,6 +605,92 @@ def ingest_session(
         if pk_records:
             external_pk_rows = extract_external_pk_appearances(pk_records, host_anchor_id=anchor_uid)
 
+    # 锁外预清洗本场打卡与外房 PK 记录，同时收集批量预取所需的去重 uid/sec_uid 键集合
+    clean_room_items: list[tuple[Any, ...]] = []
+    clean_ext_items: list[tuple[Any, ...]] = []
+    all_uids: set[str] = set()
+    all_secs: set[str] = set()
+
+    for item in parsed_rows:
+        uid = account(item.get("uid"), True)
+        sec_uid = account(item.get("sec_uid"))
+        display_raw = item.get("display_name", item.get("nickname"))
+        display_name = display_raw.strip() if isinstance(display_raw, str) and display_raw.strip() else None
+        raw_nick = item.get("nickname")
+        nickname = valid_name({
+            "display_name": display_name,
+            "nickname": raw_nick,
+            "hidden": item.get("hidden"),
+            "rank_hidden": item.get("rank_hidden"),
+            "mystery_man": item.get("mystery_man"),
+            "is_anonymous": item.get("is_anonymous"),
+            "id_placeholder": item.get("id_placeholder"),
+            "placeholder_privacy": item.get("placeholder_privacy"),
+            "uid": item.get("uid"),
+            "sec_uid": item.get("sec_uid"),
+        }) if isinstance(raw_nick, str) else None
+        hidden_raw = item.get("hidden")
+        hidden_opt = None if hidden_raw is None else bool(hidden_raw)
+        rank_hidden_raw = item.get("rank_hidden")
+        rank_hidden_opt = None if rank_hidden_raw is None else bool(rank_hidden_raw)
+        is_anon_raw = item.get("is_anonymous")
+        is_anon_opt = None if is_anon_raw is None else bool(is_anon_raw)
+        mystery_man = item.get("mystery_man") if type(item.get("mystery_man")) is int else None
+        fans_level = _positive(item.get("fans_club_level"))
+        pay_level = _positive(item.get("pay_grade_level"))
+        conflict = bool(item.get("conflict"))
+        wconflict = bool(item.get("wconflict"))
+        id_placeholder = bool(item.get("id_placeholder"))
+        placeholder_privacy = bool(item.get("placeholder_privacy"))
+        if not conflict:
+            if uid:
+                all_uids.add(uid)
+            if sec_uid:
+                all_secs.add(sec_uid)
+        clean_room_items.append((
+            uid, sec_uid, display_name, nickname, hidden_opt, rank_hidden_opt, is_anon_opt,
+            mystery_man, fans_level, pay_level, conflict, wconflict, id_placeholder, placeholder_privacy,
+        ))
+
+    for ext in external_pk_rows:
+        if ext.get("is_anonymous"):
+            continue
+        uid = account(ext.get("uid"), True)
+        if is_anonymous_uid(uid):
+            uid = None
+        sec_uid = account(ext.get("sec_uid"))
+        if not uid and not sec_uid:
+            continue
+        display_raw = ext.get("display_name", ext.get("nickname"))
+        display_name = display_raw.strip() if isinstance(display_raw, str) and display_raw.strip() else None
+        raw_nick = ext.get("nickname")
+        nickname = valid_name({
+            "display_name": display_name,
+            "nickname": raw_nick,
+            "uid": uid,
+            "sec_uid": sec_uid,
+            "hidden": ext.get("hidden"),
+            "mystery_man": ext.get("mystery_man"),
+            "is_anonymous": ext.get("is_anonymous"),
+        }) if isinstance(raw_nick, str) else None
+        pay_level = _positive(ext.get("pay_grade_level"))
+        obs_raw = ext.get("observed_at")
+        obs_at = float(obs_raw) if isinstance(obs_raw, (int, float)) and obs_raw > 0 else started_at
+        if uid:
+            all_uids.add(uid)
+        if sec_uid:
+            all_secs.add(sec_uid)
+        clean_ext_items.append((
+            uid, sec_uid, display_name, nickname, pay_level, obs_at,
+            str(ext.get("battle_id") or ""),
+            str(ext.get("peer_anchor_id") or ""),
+            ext.get("peer_anchor_nickname"),
+            ext.get("peer_room_id"),
+            ext.get("mode_label"),
+            _int_score(ext.get("score_value")),
+            ext.get("rank_position") if type(ext.get("rank_position")) is int else None,
+        ))
+
     with _WRITE_LOCK:
         with closing(connect_year(db_path)) as db:
             with db:
@@ -670,53 +727,139 @@ def ingest_session(
                 )
                 session_id = int(cur_sess.lastrowid)
 
+                # 2. 批量预取本场涉及的全部既有 person，并在事务内顺序预分配新 person.id
+                person_by_id, pid_by_uid, pid_by_sec = _prefetch_existing_persons(db, all_uids, all_secs)
+                next_pid = int(db.execute("SELECT COALESCE(MAX(id), 0) FROM person").fetchone()[0]) + 1
+
+                new_persons: set[int] = set()
+                dirty_persons: set[int] = set()
+                merged_into: dict[int, int] = {}
                 recompute_ids: set[int] = set(prev_pids)
+                alias_upserts: dict[tuple[int, str], float] = {}
+                alias_deletes: set[tuple[int, str]] = set()
+
+                def _final_pid(pid: int | None) -> int | None:
+                    if pid is None:
+                        return None
+                    cur = pid
+                    while cur in merged_into:
+                        cur = merged_into[cur]
+                    return cur
+
+                def _resolve_mem_person(
+                    *,
+                    uid: str | None,
+                    sec_uid: str | None,
+                    nickname: str | None,
+                    display_name: str | None,
+                    pay_grade: int | None,
+                    ts: float,
+                ) -> tuple[int | None, bool, dict[str, Any] | None]:
+                    nonlocal next_pid
+                    p_uid_id = pid_by_uid.get(uid) if uid else None
+                    p_sec_id = pid_by_sec.get(sec_uid) if sec_uid else None
+                    p_uid = person_by_id.get(p_uid_id) if p_uid_id is not None else None
+                    p_sec = person_by_id.get(p_sec_id) if p_sec_id is not None else None
+
+                    if p_uid is None and p_sec is None:
+                        pid = next_pid
+                        next_pid += 1
+                        row = {
+                            "id": pid,
+                            "uid": uid,
+                            "sec_uid": sec_uid,
+                            "latest_nickname": nickname,
+                            "latest_display_name": display_name,
+                            "pay_grade_level": pay_grade,
+                            "first_seen_at": ts,
+                            "last_seen_at": ts,
+                            "session_count": 0,
+                            "external_pk_count": 0,
+                        }
+                        person_by_id[pid] = row
+                        new_persons.add(pid)
+                        if uid:
+                            pid_by_uid[uid] = pid
+                        if sec_uid:
+                            pid_by_sec[sec_uid] = pid
+                        return pid, False, row
+
+                    if p_uid is not None and p_sec is not None and p_uid["id"] != p_sec["id"]:
+                        if (p_uid["sec_uid"] and p_uid["sec_uid"] != sec_uid) or (p_sec["uid"] and p_sec["uid"] != uid):
+                            return None, True, None
+                        keep_id = min(int(p_uid["id"]), int(p_sec["id"]))
+                        drop_id = max(int(p_uid["id"]), int(p_sec["id"]))
+                        drop_is_new = drop_id in new_persons
+                        keep_is_new = keep_id in new_persons
+                        if not drop_is_new and not keep_is_new:
+                            db.execute("UPDATE session_appearance SET person_id=? WHERE person_id=?", (keep_id, drop_id))
+                            db.execute("UPDATE pk_external_appearance SET person_id=? WHERE person_id=?", (keep_id, drop_id))
+                            db.execute(
+                                """INSERT INTO person_alias(person_id, name, last_seen_at)
+                                   SELECT ?, name, last_seen_at FROM person_alias WHERE person_id=?
+                                   ON CONFLICT(person_id, name) DO UPDATE SET
+                                     last_seen_at=MAX(person_alias.last_seen_at, excluded.last_seen_at)""",
+                                (keep_id, drop_id),
+                            )
+                            db.execute("DELETE FROM person WHERE id=?", (drop_id,))
+                            db.execute("UPDATE person SET uid=?, sec_uid=? WHERE id=?", (uid, sec_uid, keep_id))
+                        elif drop_is_new:
+                            new_persons.discard(drop_id)
+                            if not keep_is_new:
+                                dirty_persons.add(keep_id)
+                        keep_row = person_by_id[keep_id]
+                        keep_row["uid"] = uid
+                        keep_row["sec_uid"] = sec_uid
+                        person_by_id.pop(drop_id, None)
+                        dirty_persons.discard(drop_id)
+                        recompute_ids.discard(drop_id)
+                        recompute_ids.add(keep_id)
+                        merged_into[drop_id] = keep_id
+                        if uid:
+                            pid_by_uid[uid] = keep_id
+                        if sec_uid:
+                            pid_by_sec[sec_uid] = keep_id
+                        return keep_id, False, None
+
+                    existing = p_uid or p_sec
+                    assert existing is not None
+                    if (uid and existing["uid"] and existing["uid"] != uid) or (
+                        sec_uid and existing["sec_uid"] and existing["sec_uid"] != sec_uid
+                    ):
+                        return None, True, None
+
+                    pid = int(existing["id"])
+                    new_uid = existing["uid"] or uid
+                    new_sec = existing["sec_uid"] or sec_uid
+                    if new_uid != existing["uid"] or new_sec != existing["sec_uid"]:
+                        existing["uid"] = new_uid
+                        existing["sec_uid"] = new_sec
+                        if new_uid:
+                            pid_by_uid[new_uid] = pid
+                        if new_sec:
+                            pid_by_sec[new_sec] = pid
+                        if pid not in new_persons:
+                            dirty_persons.add(pid)
+                    return pid, False, existing
+
                 seen_in_session: set[int] = set()
+                sa_rows: list[list[Any]] = []
                 inserted = 0
 
-                for item in parsed_rows:
-                    uid = account(item.get("uid"), True)
-                    sec_uid = account(item.get("sec_uid"))
-                    display_raw = item.get("display_name", item.get("nickname"))
-                    display_name = display_raw.strip() if isinstance(display_raw, str) and display_raw.strip() else None
-                    raw_nick = item.get("nickname")
-                    nickname = valid_name({
-                        "display_name": display_name,
-                        "nickname": raw_nick,
-                        "hidden": item.get("hidden"),
-                        "rank_hidden": item.get("rank_hidden"),
-                        "mystery_man": item.get("mystery_man"),
-                        "is_anonymous": item.get("is_anonymous"),
-                        "id_placeholder": item.get("id_placeholder"),
-                        "placeholder_privacy": item.get("placeholder_privacy"),
-                        "uid": item.get("uid"),
-                        "sec_uid": item.get("sec_uid"),
-                    }) if isinstance(raw_nick, str) else None
-
-                    hidden_raw = item.get("hidden")
-                    hidden_opt = None if hidden_raw is None else bool(hidden_raw)
-                    rank_hidden_raw = item.get("rank_hidden")
-                    rank_hidden_opt = None if rank_hidden_raw is None else bool(rank_hidden_raw)
-                    is_anon_raw = item.get("is_anonymous")
-                    is_anon_opt = None if is_anon_raw is None else bool(is_anon_raw)
-                    mystery_man = item.get("mystery_man") if type(item.get("mystery_man")) is int else None
-                    fans_level = _positive(item.get("fans_club_level"))
-                    pay_level = _positive(item.get("pay_grade_level"))
-                    conflict = bool(item.get("conflict"))
-                    wconflict = bool(item.get("wconflict"))
-
+                for (
+                    uid, sec_uid, display_name, nickname, hidden_opt, rank_hidden_opt, is_anon_opt,
+                    mystery_man, fans_level, pay_level, conflict, wconflict, id_placeholder, placeholder_privacy,
+                ) in clean_room_items:
                     person_id: int | None = None
                     person_row: dict[str, Any] | None = None
                     if (uid or sec_uid) and not conflict:
-                        person_id, cross_conflict, person_row = _resolve_or_create_person(
-                            db,
+                        person_id, cross_conflict, person_row = _resolve_mem_person(
                             uid=uid,
                             sec_uid=sec_uid,
                             nickname=nickname,
                             display_name=display_name,
                             pay_grade=pay_level,
-                            started_at=started_at,
-                            recompute_ids=recompute_ids,
+                            ts=started_at,
                         )
                         if cross_conflict:
                             conflict = True
@@ -727,131 +870,216 @@ def ingest_session(
                         hidden=hidden_opt,
                         rank_hidden=rank_hidden_opt,
                         is_anonymous=is_anon_opt,
-                        id_placeholder=bool(item.get("id_placeholder")),
-                        placeholder_privacy=bool(item.get("placeholder_privacy")),
+                        id_placeholder=id_placeholder,
+                        placeholder_privacy=placeholder_privacy,
                         conflict=conflict,
                         wconflict=wconflict,
                     )
                     stored_nick = "" if (nickname and nickname == display_name) else nickname
-                    # 关联到 person 后不冗余复写 uid/sec_uid；仅冲突未关联行保留便于排障
                     stored_uid = None if person_id is not None else uid
                     stored_sec = None if person_id is not None else sec_uid
-
-                    db.execute(
-                        """INSERT INTO session_appearance(
-                               session_id, person_id, uid, sec_uid,
-                               display_name, nickname, flags, mystery_man,
-                               fans_club_level, pay_grade_level, started_at
-                           ) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
-                        (
-                            session_id, person_id, stored_uid, stored_sec,
-                            display_name, stored_nick, flags, mystery_man,
-                            fans_level, pay_level, started_at,
-                        ),
-                    )
+                    sa_rows.append([
+                        session_id, person_id, stored_uid, stored_sec,
+                        display_name, stored_nick, flags, mystery_man,
+                        fans_level, pay_level, started_at,
+                    ])
                     inserted += 1
 
                     if person_id is not None:
                         first_in_room = person_id not in seen_in_session
                         seen_in_session.add(person_id)
                         if person_id not in recompute_ids and person_row is not None:
-                            _update_person_incremental(
-                                db,
-                                person_id,
+                            _apply_mem_person_incremental(
                                 person_row,
+                                person_id=person_id,
                                 nickname=nickname,
                                 display_name=display_name,
                                 pay_grade=pay_level,
                                 started_at=started_at,
                                 increment_session=first_in_room,
+                                increment_external_pk=False,
+                                alias_upserts=alias_upserts,
+                                alias_deletes=alias_deletes,
                             )
+                            if person_id not in new_persons:
+                                dirty_persons.add(person_id)
 
-                # 2. 外房 PK 贡献者独立入 pk_external_appearance（共用 person 花名册，不混入本房统计）
+                # 3. 外房 PK 贡献者独立收集待批插行（共用 person 花名册，不混入本房统计）
                 seen_ext_in_session: set[tuple[int, str, str]] = set()
-                for ext in external_pk_rows:
-                    if ext.get("is_anonymous"):
-                        continue
-                    uid = account(ext.get("uid"), True)
-                    if is_anonymous_uid(uid):
-                        uid = None
-                    sec_uid = account(ext.get("sec_uid"))
-                    if not uid and not sec_uid:
-                        continue
-                    display_raw = ext.get("display_name", ext.get("nickname"))
-                    display_name = display_raw.strip() if isinstance(display_raw, str) and display_raw.strip() else None
-                    raw_nick = ext.get("nickname")
-                    nickname = valid_name({
-                        "display_name": display_name,
-                        "nickname": raw_nick,
-                        "uid": uid,
-                        "sec_uid": sec_uid,
-                        "hidden": ext.get("hidden"),
-                        "mystery_man": ext.get("mystery_man"),
-                        "is_anonymous": ext.get("is_anonymous"),
-                    }) if isinstance(raw_nick, str) else None
-                    pay_level = _positive(ext.get("pay_grade_level"))
-                    obs_raw = ext.get("observed_at")
-                    obs_at = float(obs_raw) if isinstance(obs_raw, (int, float)) and obs_raw > 0 else started_at
-                    person_id, cross_conflict, person_row = _resolve_or_create_person(
-                        db,
+                ext_rows: list[list[Any]] = []
+                for (
+                    uid, sec_uid, display_name, nickname, pay_level, obs_at,
+                    bid_str, peer_str, peer_anchor_nickname, peer_room_id, mode_label, score_val, rank_pos,
+                ) in clean_ext_items:
+                    person_id, cross_conflict, person_row = _resolve_mem_person(
                         uid=uid,
                         sec_uid=sec_uid,
                         nickname=nickname,
                         display_name=display_name,
                         pay_grade=pay_level,
-                        started_at=obs_at,
-                        recompute_ids=recompute_ids,
+                        ts=obs_at,
                     )
                     if cross_conflict:
                         person_id = None
                         person_row = None
-                    bid_str = str(ext.get("battle_id") or "")
-                    peer_str = str(ext.get("peer_anchor_id") or "")
                     stored_nick = "" if (nickname and nickname == display_name) else nickname
                     stored_uid = None if person_id is not None else uid
                     stored_sec = None if person_id is not None else sec_uid
-                    db.execute(
-                        """INSERT INTO pk_external_appearance(
-                               session_id, battle_id, peer_anchor_id,
-                               peer_anchor_nickname, peer_room_id, mode_label, person_id,
-                               uid, sec_uid, display_name, nickname, pay_grade_level,
-                               score_value, rank_position, observed_at, started_at
-                           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                        (
-                            session_id,
-                            bid_str,
-                            peer_str,
-                            ext.get("peer_anchor_nickname"),
-                            ext.get("peer_room_id"),
-                            ext.get("mode_label"),
-                            person_id,
-                            stored_uid,
-                            stored_sec,
-                            display_name,
-                            stored_nick,
-                            pay_level,
-                            _int_score(ext.get("score_value")),
-                            ext.get("rank_position") if type(ext.get("rank_position")) is int else None,
-                            obs_at,
-                            started_at,
-                        ),
-                    )
+                    ext_rows.append([
+                        session_id,
+                        bid_str,
+                        peer_str,
+                        peer_anchor_nickname,
+                        peer_room_id,
+                        mode_label,
+                        person_id,
+                        stored_uid,
+                        stored_sec,
+                        display_name,
+                        stored_nick,
+                        pay_level,
+                        score_val,
+                        rank_pos,
+                        obs_at,
+                        started_at,
+                    ])
                     if person_id is not None:
                         ext_key = (person_id, bid_str, peer_str)
                         first_ext = ext_key not in seen_ext_in_session
                         seen_ext_in_session.add(ext_key)
                         if person_id not in recompute_ids and person_row is not None:
-                            _update_person_incremental(
-                                db,
-                                person_id,
+                            _apply_mem_person_incremental(
                                 person_row,
+                                person_id=person_id,
                                 nickname=nickname,
                                 display_name=display_name,
                                 pay_grade=pay_level,
                                 started_at=obs_at,
                                 increment_session=False,
                                 increment_external_pk=first_ext,
+                                alias_upserts=alias_upserts,
+                                alias_deletes=alias_deletes,
                             )
+                            if person_id not in new_persons:
+                                dirty_persons.add(person_id)
+
+                # 4. 按外键顺序 executemany 批量落盘（先 person，再 alias / session_appearance / pk_external_appearance）
+                if new_persons:
+                    new_person_params = []
+                    for pid in sorted(new_persons):
+                        row = person_by_id[pid]
+                        latest_nick = row["latest_nickname"]
+                        latest_disp = row["latest_display_name"]
+                        stored_disp = None if latest_disp == latest_nick else latest_disp
+                        nick_lower = latest_nick.lower() if latest_nick else None
+                        new_person_params.append((
+                            pid,
+                            row["uid"],
+                            row["sec_uid"],
+                            latest_nick,
+                            nick_lower,
+                            stored_disp,
+                            row["pay_grade_level"],
+                            row["first_seen_at"],
+                            row["last_seen_at"],
+                            row["session_count"],
+                            row["external_pk_count"],
+                        ))
+                    db.executemany(
+                        """INSERT INTO person(
+                               id, uid, sec_uid, latest_nickname, nick_lower, latest_display_name,
+                               pay_grade_level, first_seen_at, last_seen_at, session_count, external_pk_count
+                           ) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                        new_person_params,
+                    )
+
+                if dirty_persons:
+                    upd_person_params = []
+                    for pid in sorted(dirty_persons):
+                        row = person_by_id.get(pid)
+                        if row is None:
+                            continue
+                        latest_nick = row["latest_nickname"]
+                        latest_disp = row["latest_display_name"]
+                        stored_disp = None if latest_disp == latest_nick else latest_disp
+                        nick_lower = latest_nick.lower() if latest_nick else None
+                        upd_person_params.append((
+                            row["uid"],
+                            row["sec_uid"],
+                            latest_nick,
+                            nick_lower,
+                            stored_disp,
+                            row["pay_grade_level"],
+                            row["first_seen_at"],
+                            row["last_seen_at"],
+                            row["session_count"],
+                            row["external_pk_count"],
+                            pid,
+                        ))
+                    if upd_person_params:
+                        db.executemany(
+                            """UPDATE person
+                               SET uid=?, sec_uid=?, latest_nickname=?, nick_lower=?, latest_display_name=?,
+                                   pay_grade_level=?, first_seen_at=?, last_seen_at=?, session_count=?, external_pk_count=?
+                               WHERE id=?""",
+                            upd_person_params,
+                        )
+
+                if alias_deletes:
+                    del_params = [
+                        (pid, name)
+                        for pid, name in alias_deletes
+                        if pid not in recompute_ids and pid not in merged_into
+                    ]
+                    if del_params:
+                        db.executemany(
+                            "DELETE FROM person_alias WHERE person_id=? AND name=?",
+                            del_params,
+                        )
+
+                if alias_upserts:
+                    ups_params = [
+                        (pid, name, ts)
+                        for (pid, name), ts in alias_upserts.items()
+                        if pid not in recompute_ids and pid not in merged_into
+                    ]
+                    if ups_params:
+                        db.executemany(
+                            """INSERT INTO person_alias(person_id, name, last_seen_at)
+                               VALUES(?,?,?)
+                               ON CONFLICT(person_id, name) DO UPDATE SET
+                                 last_seen_at=MAX(person_alias.last_seen_at, excluded.last_seen_at)""",
+                            ups_params,
+                        )
+
+                if merged_into:
+                    for row in sa_rows:
+                        if row[1] is not None:
+                            row[1] = _final_pid(row[1])
+                    for row in ext_rows:
+                        if row[6] is not None:
+                            row[6] = _final_pid(row[6])
+
+                if sa_rows:
+                    db.executemany(
+                        """INSERT INTO session_appearance(
+                               session_id, person_id, uid, sec_uid,
+                               display_name, nickname, flags, mystery_man,
+                               fans_club_level, pay_grade_level, started_at
+                           ) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                        sa_rows,
+                    )
+
+                if ext_rows:
+                    db.executemany(
+                        """INSERT INTO pk_external_appearance(
+                               session_id, battle_id, peer_anchor_id,
+                               peer_anchor_nickname, peer_room_id, mode_label, person_id,
+                               uid, sec_uid, display_name, nickname, pay_grade_level,
+                               score_value, rank_position, observed_at, started_at
+                           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        ext_rows,
+                    )
 
                 for pid in recompute_ids:
                     _recompute_person(db, pid)
@@ -881,7 +1109,7 @@ def ensure_session_indexed(
     db_path = year_db_path(data_dir, year, safe_tid)
     if db_path.is_file():
         try:
-            with closing(connect_year(db_path, readonly=True)) as db:
+            with open_year_readonly(db_path) as db:
                 row = db.execute(
                     "SELECT visitor_generation FROM indexed_session WHERE room_id=?",
                     (room_id,),
@@ -1108,8 +1336,10 @@ def list_session_visitors_by_ids(
 def iter_session_visitor_sort_rows(
     db: sqlite3.Connection,
     room_id: str,
+    *,
+    after_id: int = 0,
 ) -> tuple[Iterator[tuple[int, str | None, str | None, str | None, str | None]], int]:
-    """流式返回单场排序所需的最小标识元组 (row_id, uid, sec_uid, display_name, nickname) 与总数。"""
+    """流式返回单场排序所需的最小标识元组 (row_id, uid, sec_uid, display_name, nickname) 与总数，支持按 after_id 增量拉取。"""
     idx_row = db.execute(
         "SELECT session_id, visitor_count FROM indexed_session WHERE room_id=?",
         (room_id,),
@@ -1120,17 +1350,30 @@ def iter_session_visitor_sort_rows(
     total = int(idx_row["visitor_count"])
 
     def _gen() -> Iterator[tuple[int, str | None, str | None, str | None, str | None]]:
-        cur = db.execute(
-            """SELECT sa.id, COALESCE(p.uid, sa.uid), COALESCE(p.sec_uid, sa.sec_uid),
-                      sa.display_name, sa.nickname
-               FROM session_appearance sa
-               LEFT JOIN person p ON p.id = sa.person_id
-               WHERE sa.session_id=?
-               ORDER BY sa.id""",
-            (session_id,),
-        )
+        cur = db.cursor()
+        cur.row_factory = None
+        if after_id > 0:
+            cur.execute(
+                """SELECT sa.id, COALESCE(p.uid, sa.uid), COALESCE(p.sec_uid, sa.sec_uid),
+                          sa.display_name, sa.nickname
+                   FROM session_appearance sa
+                   LEFT JOIN person p ON p.id = sa.person_id
+                   WHERE sa.session_id=? AND sa.id > ?
+                   ORDER BY sa.id""",
+                (session_id, after_id),
+            )
+        else:
+            cur.execute(
+                """SELECT sa.id, COALESCE(p.uid, sa.uid), COALESCE(p.sec_uid, sa.sec_uid),
+                          sa.display_name, sa.nickname
+                   FROM session_appearance sa
+                   LEFT JOIN person p ON p.id = sa.person_id
+                   WHERE sa.session_id=?
+                   ORDER BY sa.id""",
+                (session_id,),
+            )
         while True:
-            batch = cur.fetchmany(2000)
+            batch = cur.fetchmany(4096)
             if not batch:
                 break
             for r in batch:
@@ -1198,6 +1441,7 @@ def _merge_cross_shard_persons(records: list[dict[str, Any]]) -> list[dict[str, 
             "external_pk_count": int(rec.get("external_pk_count") or 0),
             "alias_map": incoming_aliases,
             "years": {int(rec["year"])},
+            "source_refs": list(rec.get("source_refs") or ()),
         }
         if target_idx is None:
             target_idx = len(groups)
@@ -1236,6 +1480,8 @@ def _merge_cross_shard_persons(records: list[dict[str, Any]]) -> list[dict[str, 
             "session_count": grp["session_count"],
             "external_pk_count": grp["external_pk_count"],
             "years": sorted(grp["years"], reverse=True),
+            "_alias_map": grp["alias_map"],
+            "_source_refs": grp["source_refs"],
         })
     return merged
 
@@ -1270,31 +1516,23 @@ def _merge_group_into(dest: dict[str, Any], incoming: dict[str, Any]) -> None:
         if prev is None or ts > prev:
             dest["alias_map"][name] = ts
     dest["years"].update(incoming["years"])
+    if incoming.get("source_refs"):
+        dest.setdefault("source_refs", []).extend(incoming["source_refs"])
 
 
-def _hydrate_shard_rows(
-    db: sqlite3.Connection,
+def _scalar_shard_rows(
     year: int,
+    db_path: Path,
     rows: list[sqlite3.Row],
 ) -> list[dict[str, Any]]:
-    if not rows:
-        return []
-    pids = [int(r["id"]) for r in rows]
-    alias_by_pid: dict[int, dict[str, float]] = {}
-    for start in range(0, len(pids), _BATCH_KEYS):
-        chunk = pids[start : start + _BATCH_KEYS]
-        marks = ",".join("?" for _ in chunk)
-        for a in db.execute(
-            f"SELECT person_id, name, last_seen_at FROM person_alias WHERE person_id IN ({marks})",
-            chunk,
-        ):
-            alias_by_pid.setdefault(int(a["person_id"]), {})[a["name"]] = float(a["last_seen_at"])
+    """T150：阶段 1 轻量标量转换，完全不查 person_alias。"""
     out: list[dict[str, Any]] = []
     for r in rows:
+        pid = int(r["id"])
         latest_nick = r["latest_nickname"]
         latest_disp = r["latest_display_name"] if r["latest_display_name"] is not None else latest_nick
         out.append({
-            "pid": int(r["id"]),
+            "pid": pid,
             "uid": r["uid"],
             "sec_uid": r["sec_uid"],
             "latest_nickname": latest_nick,
@@ -1304,10 +1542,56 @@ def _hydrate_shard_rows(
             "last_seen_at": float(r["last_seen_at"]),
             "session_count": int(r["session_count"]),
             "external_pk_count": int(r["external_pk_count"] or 0),
-            "alias_map": alias_by_pid.get(int(r["id"]), {}),
+            "alias_map": {},
             "year": year,
+            "source_refs": [(db_path, pid)],
         })
     return out
+
+
+def _hydrate_page_aliases(page_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """T150：阶段 2 仅对当前分页 Top-K 条记录按分库批量查询 person_alias 并清理内部字段。"""
+    if not page_items:
+        return []
+    pids_by_db: dict[Path, set[int]] = {}
+    for item in page_items:
+        for db_path, pid in item.get("_source_refs") or ():
+            pids_by_db.setdefault(db_path, set()).add(pid)
+
+    alias_by_ref: dict[tuple[Path, int], list[tuple[str, float]]] = {}
+    for db_path, pid_set in pids_by_db.items():
+        pid_list = sorted(pid_set)
+        try:
+            with open_year_readonly(db_path) as db:
+                for start in range(0, len(pid_list), _BATCH_KEYS):
+                    chunk = pid_list[start : start + _BATCH_KEYS]
+                    marks = ",".join("?" for _ in chunk)
+                    for a in db.execute(
+                        f"SELECT person_id, name, last_seen_at FROM person_alias WHERE person_id IN ({marks})",
+                        chunk,
+                    ):
+                        alias_by_ref.setdefault((db_path, int(a["person_id"])), []).append(
+                            (a["name"], float(a["last_seen_at"]))
+                        )
+        except sqlite3.Error:
+            logger.warning("读取分页观众曾用名失败 db=%s", db_path.name)
+
+    final_items: list[dict[str, Any]] = []
+    for item in page_items:
+        alias_map = dict(item.pop("_alias_map", {}) or {})
+        refs = item.pop("_source_refs", ()) or ()
+        for ref in refs:
+            for name, ts in alias_by_ref.get(ref, ()):
+                prev = alias_map.get(name)
+                if prev is None or ts > prev:
+                    alias_map[name] = ts
+        latest_nick = item["latest_nickname"]
+        item["aliases"] = [
+            name for name, _ in sorted(alias_map.items(), key=lambda kv: (-kv[1], kv[0]))
+            if name != latest_nick
+        ]
+        final_items.append(item)
+    return final_items
 
 
 def _find_matching_person_ids(db: sqlite3.Connection, needle: str, needle_lower: str) -> set[int]:
@@ -1421,85 +1705,93 @@ def search_visitors(
     limit: int = 30,
     offset: int = 0,
 ) -> dict[str, Any]:
-    """跨场、跨年、单主播或全站跨主播按昵称/曾用名/UID/sec_uid 检索观众。"""
+    """跨场、跨年、单主播或全站跨主播按昵称/曾用名/UID/sec_uid 检索观众（T150 两阶段 Top-K 延迟别名水合）。"""
     if scope not in ("room", "all", "pk_external"):
         raise ValueError("scope 必须为 room、all 或 pk_external")
     needle = q.strip()
     needle_lower = needle.lower()
+    exact_needle = needle[4:].strip() if needle.startswith(("uid:", "sec:")) else needle
     all_years = available_years(data_dir, target_id=target_id)
     shards = available_target_years(data_dir, target_id=target_id, year=year)
 
     per_shard_records: list[dict[str, Any]] = []
     seen_shard_pids: dict[tuple[str, int], set[int]] = {}
-    matched_uids: set[str] = set()
-    matched_secs: set[str] = set()
 
+    # 阶段 1：借用有界只读连接池初筛各分库轻量标量行（完全不查 person_alias）
     for tid, y, db_path in shards:
         try:
-            with closing(connect_year(db_path, readonly=True)) as db:
+            with open_year_readonly(db_path) as db:
                 pids = _find_matching_person_ids(db, needle, needle_lower)
                 if not pids:
                     continue
                 rows = _fetch_persons_by_ids(db, list(pids), scope=scope)
-                hydrated = _hydrate_shard_rows(db, y, rows)
-                per_shard_records.extend(hydrated)
+                scalar_rows = _scalar_shard_rows(y, db_path, rows)
+                per_shard_records.extend(scalar_rows)
                 seen_set = seen_shard_pids.setdefault((tid, y), set())
-                for rec in hydrated:
+                for rec in scalar_rows:
                     seen_set.add(rec["pid"])
-                    if rec["uid"]:
-                        matched_uids.add(rec["uid"])
-                    if rec["sec_uid"]:
-                        matched_secs.add(rec["sec_uid"])
         except sqlite3.Error:
             logger.warning("读取主播观众索引年库失败 target_id=%s year=%s", tid, y)
 
-    # 跨年／跨主播补全：若某人在 A 库以曾用名命中，补查其余待扫分库中同一 uid/sec_uid 的完整场次与最新昵称。
-    if len(shards) > 1 and (matched_uids or matched_secs):
-        uid_list = list(matched_uids)
-        sec_list = list(matched_secs)
-        sec_suffixes = list({s[-12:] for s in sec_list})
-        for tid, y, db_path in shards:
-            already = seen_shard_pids.setdefault((tid, y), set())
-            try:
-                with closing(connect_year(db_path, readonly=True)) as db:
-                    extra_pids: set[int] = set()
-                    for start in range(0, len(uid_list), _BATCH_KEYS):
-                        chunk = uid_list[start : start + _BATCH_KEYS]
-                        marks = ",".join("?" for _ in chunk)
-                        for r in db.execute(f"SELECT id FROM person WHERE uid IN ({marks})", chunk):
-                            if int(r[0]) not in already:
-                                extra_pids.add(int(r[0]))
-                    for start in range(0, len(sec_suffixes), _BATCH_KEYS):
-                        chunk = sec_suffixes[start : start + _BATCH_KEYS]
-                        marks = ",".join("?" for _ in chunk)
-                        for r in db.execute(
-                            f"SELECT id, sec_uid FROM person WHERE sec_uid IS NOT NULL AND substr(sec_uid,-12) IN ({marks})",
-                            chunk,
-                        ):
-                            if r[1] in matched_secs and int(r[0]) not in already:
-                                extra_pids.add(int(r[0]))
-                    if extra_pids:
-                        rows = _fetch_persons_by_ids(db, list(extra_pids), scope=scope)
-                        hydrated = _hydrate_shard_rows(db, y, rows)
-                        per_shard_records.extend(hydrated)
-                        already.update(rec["pid"] for rec in hydrated)
-            except sqlite3.Error:
-                logger.warning("跨分库补全观众索引失败 target_id=%s year=%s", tid, y)
-
-    merged = _merge_cross_shard_persons(per_shard_records)
-    exact_needle = needle[4:].strip() if needle.startswith(("uid:", "sec:")) else needle
-    merged.sort(
-        key=lambda p: (
+    def _sort_key(p: dict[str, Any]):
+        return (
             1 if (p["uid"] == exact_needle or p["sec_uid"] == exact_needle) else 0,
             1 if ((p["latest_nickname"] or "").lower() == needle_lower) else 0,
             p["last_seen_at"],
             p["session_count"] + p["external_pk_count"],
-        ),
-        reverse=True,
-    )
+        )
+
+    merged = _merge_cross_shard_persons(per_shard_records)
+    merged.sort(key=_sort_key, reverse=True)
+
+    # 跨分库标量补全：命中集正常时全补齐；单字超大命中时按 Top-K 收敛上界仅补全前 top_cap 候选（零 person_alias 查询）
+    if len(shards) > 1 and merged:
+        top_cap = max(200, (offset + limit) * 4)
+        probe_candidates = merged if len(merged) <= top_cap else merged[:top_cap]
+        matched_uids = {p["uid"] for p in probe_candidates if p["uid"]}
+        matched_secs = {p["sec_uid"] for p in probe_candidates if p["sec_uid"]}
+        if matched_uids or matched_secs:
+            uid_list = list(matched_uids)
+            sec_suffixes = list({s[-12:] for s in matched_secs})
+            added_any = False
+            for tid, y, db_path in shards:
+                already = seen_shard_pids.setdefault((tid, y), set())
+                try:
+                    with open_year_readonly(db_path) as db:
+                        extra_pids: set[int] = set()
+                        for start in range(0, len(uid_list), _BATCH_KEYS):
+                            chunk = uid_list[start : start + _BATCH_KEYS]
+                            marks = ",".join("?" for _ in chunk)
+                            for r in db.execute(f"SELECT id FROM person WHERE uid IN ({marks})", chunk):
+                                if int(r[0]) not in already:
+                                    extra_pids.add(int(r[0]))
+                        for start in range(0, len(sec_suffixes), _BATCH_KEYS):
+                            chunk = sec_suffixes[start : start + _BATCH_KEYS]
+                            marks = ",".join("?" for _ in chunk)
+                            for r in db.execute(
+                                f"SELECT id, sec_uid FROM person WHERE sec_uid IS NOT NULL AND substr(sec_uid,-12) IN ({marks})",
+                                chunk,
+                            ):
+                                if r[1] in matched_secs and int(r[0]) not in already:
+                                    extra_pids.add(int(r[0]))
+                        if extra_pids:
+                            rows = _fetch_persons_by_ids(db, list(extra_pids), scope=scope)
+                            if rows:
+                                scalar_rows = _scalar_shard_rows(y, db_path, rows)
+                                per_shard_records.extend(scalar_rows)
+                                already.update(rec["pid"] for rec in scalar_rows)
+                                added_any = True
+                except sqlite3.Error:
+                    logger.warning("跨分库补全观众索引失败 target_id=%s year=%s", tid, y)
+            if added_any:
+                merged = _merge_cross_shard_persons(per_shard_records)
+                merged.sort(key=_sort_key, reverse=True)
+
+    # 阶段 2：仅对最终分页 [offset : offset + limit] 内的少量人物查询 person_alias 水合曾用名
     total = len(merged)
+    page_items = _hydrate_page_aliases(merged[offset : offset + limit])
     return {
-        "items": merged[offset : offset + limit],
+        "items": page_items,
         "total": total,
         "limit": limit,
         "offset": offset,
@@ -1570,7 +1862,7 @@ def list_visitor_appearances(
         before = (len(known_uids), len(known_secs))
         for _tid, _y, db_path in all_shards:
             try:
-                with closing(connect_year(db_path, readonly=True)) as db:
+                with open_year_readonly(db_path) as db:
                     for r in _find_person_rows_by_keys(db, known_uids, known_secs):
                         if r["uid"]:
                             known_uids.add(r["uid"])
@@ -1588,7 +1880,7 @@ def list_visitor_appearances(
 
     for tid, y, db_path in scan_shards:
         try:
-            with closing(connect_year(db_path, readonly=True)) as db:
+            with open_year_readonly(db_path) as db:
                 prows = _find_person_rows_by_keys(db, known_uids, known_secs)
                 if not prows:
                     continue
@@ -1789,9 +2081,12 @@ def rebuild_index(
     safe_tid = _validate_target_id(target_id) if target_id is not None else None
     with _WRITE_LOCK:
         for _tid, _y, db_path in available_target_years(data_dir, target_id=safe_tid, year=year):
+            SHARED_READONLY_POOL.evict_path(db_path)
             remove_book(db_path)
         if safe_tid is not None and year is not None:
-            remove_book(year_db_path(data_dir, year, safe_tid))
+            target_db = year_db_path(data_dir, year, safe_tid)
+            SHARED_READONLY_POOL.evict_path(target_db)
+            remove_book(target_db)
 
     with store.read_snapshot() as db:
         sql = """SELECT cs.target_id, cs.room_id, cs.anchor_uid, cs.directory, cs.started_at, cs.updated_at,

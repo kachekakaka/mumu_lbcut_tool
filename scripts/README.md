@@ -10,17 +10,19 @@
 pwsh -NoProfile -File scripts/build_windows_portable.ps1 -Candidate 1
 ```
 
-可选参数：`-EmbedZip` 指定 Python 3.11.9 x64 嵌入式 ZIP、`-Wheelhouse` 指定匹配[依赖锁](portable/requirements-win311.lock)的本地 wheels、`-ToolsDirectory` 指定工具目录（默认分别从 python.org、pip 源与仓外 `tools` 获取）。前端在独立临时目录按锁文件构建，成品输出至仓外 `mumu_lbcut_tool_dists`，包内 `release.json` 记录源码版本、工作区改动与依赖清单。便携包日常使用见[运行说明](../docs/运行说明.md#windows-便携包)。
+可选参数：`-EmbedZip` 指定 Python 3.11.9 x64 嵌入式 ZIP、`-Wheelhouse` 指定匹配[依赖锁](portable/requirements-win311.lock)的本地 wheels、`-ToolsDirectory` 指定工具目录。未显式传入 `-EmbedZip` 或 `-Wheelhouse` 时，构建脚本会自动探测并复用仓外 `mumu_lbcut_tool_dev/build_cache/` 下的 `python-3.11.9-embed-amd64.zip` 与完整 `wheelhouse/`（离线命中零联网，缺失时下载并自动缓存），前端 `npm ci` 附带 `--prefer-offline` 优先复用本地缓存。前端在独立临时目录按锁文件构建，成品输出至仓外 `mumu_lbcut_tool_dists`，包内 `release.json` 记录源码版本、工作区改动与依赖清单。便携包日常使用见[运行说明](../docs/运行说明.md#windows-便携包)。
 
-制作含上传平台的整合候选（文件名以 `-combined.zip` 结尾，入口「启动MuMu.cmd」）需传入支持 `upload_platform.portable_control` 的上传便携包；若要求沿用上一版上传端，同时传入上一版实际整合成品：
+制作含上传平台的整合候选（文件名以 `-combined.zip` 结尾，入口「启动MuMu.cmd」）需传入支持 `upload_platform.portable_control` 的上传便携包；若要求沿用上一版上传端，既可同时传入 `-UploadZip` 与 `-PreviousCombinedZip`，也可仅传入 `-PreviousCombinedZip` 直接从上一版整合成品包复刻「上传」目录：
 
 ```powershell
+pwsh -NoProfile -File scripts/build_windows_portable.ps1 -Candidate $Candidate -PreviousCombinedZip $PreviousCombinedZip
+# 升级或显式对照独立上传包时同时传入：
 pwsh -NoProfile -File scripts/build_windows_portable.ps1 -Candidate $Candidate -UploadZip $UploadZip -PreviousCombinedZip $PreviousCombinedZip
 ```
 
 构建脚本会逐文件、逐字节核对最终 ZIP 的「上传」目录与本次输入包及上一版成品的一致性：仅核对全部通过才会移入成品目录并打印「已验证沿用上一版」，失败时候选保留在构建目录。
 
-锁定的二进制依赖包括 CPython 3.11 Windows x64 的 PyAV。整合包解压后在「录播」目录执行 `.\python\python.exe -B -X utf8 launcher.py check --combined`。自检会验证固定的 FFmpeg 与 ffprobe，在独立低优先级子进程取得共享锁后，用合成双轨 FLV 在内存封装 MP4 并逐包回读，检查 PyAV 的版本、来源、解释器隔离和主控未加载情况。普通启动不重复执行合成样本测试。
+锁定的二进制依赖包括 CPython 3.11 Windows x64 的 PyAV。整合包解压后在「录播」目录执行 `.\python\python.exe -B -X utf8 launcher.py check --combined`。自检会验证固定的 FFmpeg 与 ffprobe，在独立低优先级子进程取得共享锁后，用合成双轨 FLV 在内存封装 MP4 并逐包回读，检查 PyAV 的版本、来源、解释器隔离和主控未加载情况。普通启动不重复执行合成样本测试。远端台式机实机测试采用「GitHub 拉取基线 ＋ 轻量增量包 → 台式机原地出包」的低流量流程，详见[台式机隔离测试](../tests/README.md#台式机隔离测试)。
 
 ## 入口与参数
 

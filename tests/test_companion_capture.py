@@ -655,9 +655,11 @@ def test_handoff_respects_cooldown_and_leaves_other_room_queued(tmp_path, new_ke
         original = tx.http_handler
 
         async def wait(seconds):
+            target_t = now[0] + seconds
             paused.set()
             await release.wait()
-            now[0] += seconds
+            if now[0] < target_t:
+                now[0] = target_t
 
         async def handle(req):
             if req.url.endswith("/limit"):
@@ -2101,4 +2103,224 @@ def test_companion_error_diagnostics_include_integer_codes_and_never_leak_paths(
         assert "private_marker" not in (runner.visitor_error or "") and "secret" not in (runner.visitor_error or "")
     finally:
         mgr.store.close()
+
+
+def test_t151_single_pass_wire_decode_equivalence_and_zero_reflection(monkeypatch):
+    """T151：全类型互动消息与点赞提取走单遍 wire 解码，不触发动态 Protobuf ParseFromString，输出逐字段等价。"""
+    from src.companion import parser as comp_parser
+    from src.companion.parser import decode_push_frame, parse_like_visitor, parse_webcast_message
+    from src.companion.protocol import load_webcast_proto
+
+    proto = load_webcast_proto()
+    frame_bytes = _build_all_message_types_frame(1200)
+    decoded_frame = decode_push_frame(frame_bytes)
+
+    # 额外构造含 emoji_content 模板、GiftMessage to_user、LightGiftMessage gift_info 与 Member display_text 的边界消息
+    extra_msgs = []
+    emoji = proto.EmojiChatMessage()
+    emoji.common.room_id = 1200
+    emoji.common.create_time = 1763640551000
+    emoji.user.CopyFrom(_make_user(proto, 3001, "MS4wLjAB_em", "表情观众"))
+    emoji.emoji_id = 778899
+    emoji.emoji_content.default_pattern = "发送了{0:string}给{1:user}"
+    p0 = emoji.emoji_content.pieces.add()
+    p0.string_value = "[比心]"
+    p1 = emoji.emoji_content.pieces.add()
+    p1.user_value.user.nickname = "主播小美"
+    em_raw = proto.Message()
+    em_raw.method = "WebcastEmojiChatMessage"
+    em_raw.msg_id = 9101
+    em_raw.payload = emoji.SerializeToString()
+    extra_msgs.append(em_raw)
+
+    lg = proto.LightGiftMessage()
+    lg.common.room_id = 1200
+    lg.common.create_time = 1763640552000
+    lg.group_count = 1
+    lg.repeat_count = 3
+    lg.combo_count = 3
+    lg.to_user_id = 9001
+    lg.count = 3
+    lg.gift_info.gift_id = 606
+    lg.gift_struct.id = 505
+    lg.gift_struct.name = "轻量玫瑰"
+    lg.gift_struct.diamond_count = 10
+    lg_raw = proto.Message()
+    lg_raw.method = "WebcastLightGiftMessage"
+    lg_raw.msg_id = 9102
+    lg_raw.payload = lg.SerializeToString()
+    extra_msgs.append(lg_raw)
+
+    like = proto.LikeMessage()
+    like.common.room_id = 1200
+    like.user.CopyFrom(_make_user(proto, 3002, "MS4wLjAB_lk", "点赞用户"))
+    like.count = 5
+    lk_raw = proto.Message()
+    lk_raw.method = "WebcastLikeMessage"
+    lk_raw.msg_id = 9103
+    lk_raw.payload = like.SerializeToString()
+
+    # 封堵 parse_webcast_message / parse_like_visitor 内部的 load_webcast_proto，确保零动态反射调用
+    monkeypatch.setattr(
+        comp_parser,
+        "load_webcast_proto",
+        lambda: (_ for _ in ()).throw(AssertionError("高频消息解析不得调用 load_webcast_proto 反射")),
+    )
+
+    all_parsed = [
+        parse_webcast_message(m, room_id="1200", received_at=1763640555.0, anchor_uid="9001")
+        for m in (*decoded_frame.messages, *extra_msgs)
+    ]
+    non_none = [m for m in all_parsed if m is not None]
+    types_seen = {m["event_type"] for m in non_none}
+    assert {"chat", "emoji_chat", "gift", "light_gift", "member", "social", "fansclub"} <= types_seen
+
+    em_out = next(m for m in non_none if m["message_id"] == "9101")
+    assert em_out["content"] == "发送了[比心]给主播小美"
+    assert em_out["detail"] == {"emoji_id": "778899"}
+    assert em_out["sender"]["uid"] == "3001" and em_out["sender"]["nickname"] == "表情观众"
+
+    lg_out = next(m for m in non_none if m["message_id"] == "9102")
+    assert lg_out["content"] == "轻量玫瑰"
+    assert lg_out["detail"]["gift_id"] == 606
+    assert lg_out["detail"]["diamond_count"] == 10
+    assert lg_out["detail"]["to_user_id"] == "9001"
+    assert lg_out["detail"]["sender_unavailable"] is True
+
+    lk_out = parse_like_visitor(lk_raw, received_at=1763640556.0, anchor_uid="9001")
+    assert lk_out is not None
+    assert lk_out["user"]["uid"] == "3002" and lk_out["user"]["nickname"] == "点赞用户"
+
+
+def test_t151_dedicated_write_pool_coalesced_frames_lockfree_raw_and_zero_stat_config(tmp_path, monkeypatch):
+    """T151：默认读线程池满载阻塞下 WS 落盘与 ACK 不卡死；积压帧合并写盘并有序回 ACK；锁外 gzip 完整回读；配置零 stat。"""
+    import concurrent.futures
+    import threading
+    from src.companion import config as comp_config
+    from src.companion.raw_archive import RawArchiveWriter, iter_raw_ws_records
+
+    # 1) 锁外 gzip 分块压缩（超过 64 KiB 阈值 + 并发 flush/close）逐字节完整回读
+    raw_writer = RawArchiveWriter(disk_floor_bytes=0)
+    raw_dir_parent = tmp_path / "raw_case"
+    raw_dir_parent.mkdir()
+    chunks = [bytes([i % 251]) * 20_000 for i in range(6)]  # 120 KiB -> 触发多次锁外压缩
+    for idx, ch in enumerate(chunks):
+        assert raw_writer.write_ws(raw_dir_parent, 1, ch, 1000.0 + idx)
+    raw_writer.flush()
+    raw_writer.close()
+    ws_files = list((raw_dir_parent / "raw").glob("ws_*.bin.gz"))
+    assert len(ws_files) == 1
+    recovered = [rec.payload for rec in iter_raw_ws_records(ws_files[0])]
+    assert recovered == chunks
+
+    # 2) 默认读线程池完全阻塞时，CompanionManager 仍能在专用写池上完成 WS 多帧合并落盘与有序 ACK，且每帧零 stat
+    async def check_isolation():
+        mgr, _, tx = _capture_env(tmp_path / "iso")
+        # 预置 5 帧积压消息
+        tx.ws_frames = [_build_all_message_types_frame(1200) for _ in range(5)]
+        # 配置读取先预热一次，随后统计后续 50 次 current_config 触发的 stat 次数应为 0
+        _ = mgr.current_config()
+        stat_calls = 0
+        orig_stat = comp_config._stat_stamp
+
+        def spy_stat(p):
+            nonlocal stat_calls
+            stat_calls += 1
+            return orig_stat(p)
+
+        monkeypatch.setattr(comp_config, "_stat_stamp", spy_stat)
+        for _ in range(50):
+            _ = mgr.current_config()
+        assert stat_calls == 0
+
+        # 更新配置后无需 stat 即可感知新配置，notify_config_updated 后亦立即生效
+        updated = comp_config.CompanionConfig(thousand_interval_sec=45)
+        comp_config.save_companion_config(mgr.runtime.config.data_dir, updated)
+        assert mgr.current_config().thousand_interval_sec == 45
+
+        # 先让伴随采集建连就绪（使用与 websockets 12 一致的 .messages 队列协议），再把默认读池彻底占满阻塞
+        from collections import deque
+        from contextlib import asynccontextmanager
+
+        class _QueuedWS:
+            def __init__(self):
+                self.messages: deque[bytes] = deque()
+                self.sent: list[bytes] = []
+                self._ready = asyncio.Event()
+                self._closed = False
+
+            def push_batch(self, frames: list[bytes]) -> None:
+                self.messages.extend(frames)
+                self._ready.set()
+
+            async def recv(self) -> bytes:
+                while not self.messages:
+                    if self._closed:
+                        raise ConnectionResetError("closed")
+                    self._ready.clear()
+                    await self._ready.wait()
+                return self.messages.popleft()
+
+            async def send(self, data: bytes) -> None:
+                self.sent.append(data)
+
+        live_ws = _QueuedWS()
+        connected = asyncio.Event()
+
+        @asynccontextmanager
+        async def queued_ws_connect(req, *, timeout: float = 15.0):
+            connected.set()
+            try:
+                yield live_ws
+            finally:
+                live_ws._closed = True
+                live_ws._ready.set()
+
+        tx.ws_connect = queued_ws_connect
+        await mgr.sync_once()
+        await asyncio.wait_for(connected.wait(), timeout=3.0)
+
+        loop = asyncio.get_running_loop()
+        tiny_default = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="fake-read-pool")
+        loop.set_default_executor(tiny_default)
+        release_blockers = threading.Event()
+        started_blockers = threading.Event()
+        entered = {"n": 0}
+        entered_lock = threading.Lock()
+
+        def blocker():
+            with entered_lock:
+                entered["n"] += 1
+                if entered["n"] >= 2:
+                    started_blockers.set()
+            release_blockers.wait(8.0)
+
+        blocker_futs = [loop.run_in_executor(None, blocker) for _ in range(2)]
+        await _until(started_blockers.is_set)
+        try:
+            # 此时默认线程池已 100% 卡死，一次性推入 5 帧积压 WS，专用写池仍应毫秒级合并落盘并按序回齐 5 个 ACK
+            runner = next(iter(mgr._runners.values()))
+            append_calls = 0
+            orig_append = runner.writer.append_messages
+
+            def spy_append(*args, **kwargs):
+                nonlocal append_calls
+                append_calls += 1
+                return orig_append(*args, **kwargs)
+
+            monkeypatch.setattr(runner.writer, "append_messages", spy_append)
+            sample_frame = _build_all_message_types_frame(1200)
+            live_ws.push_batch([sample_frame for _ in range(5)])
+            await _until(lambda: len(live_ws.sent) == 5, timeout=3.0)
+            assert runner.writer.message_count >= 40
+            assert len(live_ws.sent) == 5
+            assert append_calls == 1  # 5 帧积压合并为单次 .jsonl 落盘！
+        finally:
+            release_blockers.set()
+            await asyncio.gather(*blocker_futs, return_exceptions=True)
+            await mgr.shutdown()
+            tiny_default.shutdown(wait=True)
+            mgr.store.close()
+
+    asyncio.run(check_isolation())
 

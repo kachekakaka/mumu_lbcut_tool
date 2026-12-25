@@ -7,6 +7,7 @@ import sqlite3
 from pathlib import Path
 
 from .parser import _clean_id, _positive, valid_name
+from .readonly_pool import SHARED_READONLY_POOL
 
 VISITORS = "visitors.jsonl"
 MILESTONES = "rank_thousand_milestones.jsonl"
@@ -43,8 +44,9 @@ def book_path(data_dir, token):
 
 
 def remove_book(path: Path) -> None:
-    """删除可重建的游客库及其 WAL/SHM 伴随文件，避免孤儿 WAL 残留或重建损坏。"""
+    """删除可重建的游客库及其 WAL/SHM 伴随文件，删前先驱逐只读连接池中的句柄（T149）。"""
     p = Path(path)
+    SHARED_READONLY_POOL.evict_path(p)
     p.unlink(missing_ok=True)
     for suffix in ("-wal", "-shm"):
         try:

@@ -31,7 +31,7 @@ _Avoid_: 虚拟机, 窗口, 手机, 未纳管幽灵行
 _Avoid_: MuMu 环境异常, 强制隐藏模拟器配置, 悄悄篡改已有主播开关
 
 **Logged-In Instance (已登录实例)**:
-在控制台「实例」页人工标记为已登录抖音账号的录播实例，与「网页采集凭据」彼此独立；自动分配时优先供「特等／一等」主播使用，「二等」主播优先避让至未登录实例，且仅在 Worker 明确识别到账号掉线（`account_expired`）时自动取消标记并告警。[调度与原始流演进决定](docs/adr/0028-instance-binding-priority-preemption-and-guest-origin-stream.md)
+在控制台「实例」页人工标记为已登录抖音账号的录播实例，与「网页采集凭据」彼此独立；自动分配时优先供「特等／一等」主播使用，「二等」主播平时避让至未登录实例（仅在本场遭遇 `Login Blocked (登录强阻断)` 后临时允许借用空闲已登录实例，不抢占在录任务且在高等级主播需要时平滑让位），仅在 Worker 明确识别到账号掉线（`account_expired`）时自动取消标记并告警。[调度与原始流演进决定](docs/adr/0028-instance-binding-priority-preemption-and-guest-origin-stream.md) / [原地重启实例与三通道防断流自愈决定](docs/adr/0041-in-place-vm-reboot-local-query-throttling-and-pipeline-self-healing.md)
 _Avoid_: 网页采集凭据, 临时登录引导页, 自动探测登录态
 
 **Recording Pipeline (录制管线)**:
@@ -115,7 +115,7 @@ Worker 正式登记切片前结合直播页状态、目标身份和动态画面�
 _Avoid_: 前置检查, 开工校验
 
 **Login Blocked (登录强阻断)**:
-抖音前台停在登录页且 Worker 无法用非登录动作退出的状态；视为无登录基线下的应用状态异常，收尾关闭抖音后按任务退避重试，不隔离实例或等待人工登录。
+抖音前台停在登录页且 Worker 无法用非登录动作退出的状态；视为无登录基线下的应用状态异常，收尾关闭抖音后按任务退避重试，不隔离实例或等待人工登录（自动分配的二等主播本场命中后临时允许借用空闲 `Logged-In Instance (已登录实例)` 重试）。
 _Avoid_: 登录超时, 账号封禁, 实例隔离
 
 **模拟器内抖音登录失效**:
@@ -173,8 +173,8 @@ _Avoid_: 纯先来后到不区分重要度, 无序抢单
 _Avoid_: 专机永久独占锁, 按实例名称硬绑, 停用实例前强拆解绑
 
 **Streamer Priority (主播优先级)**:
-按主播设置的模拟器录制优先档位（`特等` > `一等` > `二等`，默认 `二等`），决定排队先后与无可用空闲实例时的抢占资格；同档内按先来后到排队且互不抢占。
-_Avoid_: 伴随采集优先级, 原始流带宽权重, 同级互抢
+按主播设置的录制优先档位（`特等` > `一等` > `二等`，默认 `二等`），决定模拟器实例排队先后、无可用空闲实例时的平滑抢占资格以及原始流旁路并发槽位的排队顺序（不中途抢占已在录原始流）；同档内按先来后到排队且互不抢占。
+_Avoid_: 伴随采集优先级, 原始流带宽配额权重, 同级互抢
 
 **Preemption (抢占让位)**:
 由绑定的实例主人（针对临时借用者）、无空闲及无可开机槽位时的更高优先级主播，或无可用及无可开机已登录实例时的「特等／一等」主播（针对已登录实例上更低优先级的非绑定任务）触发的平滑让位机制；冲突时绑定主人优先于非绑定借用者，同机多绑定及公共池内高优先级优先于低优先级，同级绝不互抢。被抢占任务平滑封口保存已录切片后自动回到队列等待换机续录，不设本场抑制；若后续续录成功且自然下播，交付链路照常自动发单，未能续上至自然下播则转整场待核对。[调度与原始流演进决定](docs/adr/0028-instance-binding-priority-preemption-and-guest-origin-stream.md)
@@ -188,9 +188,9 @@ _Avoid_: 自动删除器, 磁盘监控器, 本地切片轮转
 本场自动交单暂停，等待用户核对录像并决定是否投稿。这个状态只描述本场的交付决定，其他合格片仍可保留和回看，后续录制照常进行。
 _Avoid_: 待核对原片, 取消本场录制, 全部切片损坏
 
-**Dynamic Failover & Background Boot (动态切机、按需开机与闲时回收)**:
-自动分配的主播在播期间失败重试可切换其他空闲已启用实例；固定绑定实例的主播不换机，仅在绑定实例上排队与按需开机。无空闲槽位时后台串行拉起已启用离线实例；在可配置的凌晨闲时窗口内（默认 `03:00～07:00`、连续空闲满 `30 分钟`），全站无就绪排队任务且非隔离测试时，对已启用空闲安卓实例持共享 OS 锁串行自动关机释放内存（保留 `MuMuNxMain.exe` 常驻、不触碰未启用实例），关机后记 `offline / idle_shutdown`，下次开播零退避自动按需拉起（[ADR 0019](docs/adr/0019-scheduler-on-demand-instance-boot.md#2026-12-19-补充决定t98-闲时窗口自动关机回收)）。模拟器录制清晰度通过 `<data_dir>/emulator_config.json` 支持全局默认与单主播覆盖（`720P` 默认 / `1080P`），仅对下次开录或续录生效。
-_Avoid_: 暴力重试, 静态死锁, 人工解封
+**Dynamic Failover & Background Boot (动态切机、原地重启、按需开机与闲时回收)**:
+受调度的 Worker 在当前实例闪退、ADB 连续失联超时或强关抖音后仍连续起流失败时，先持锁在原任务内**原地重启当前这台 MuMu 实例 1 次**（重新应用静音与窗口布局并复核在播准入，优先保住当前机器的抖音登录态与任务号）；仅当原地重启当前实例仍无法恢复时，才退出交总调度将该故障实例置入开机冷却，自动分配主播按「优先同登录偏好其他实例 → 无则兜底借用异类健康空机」切换续录，固定绑定实例的主播严格不换机、仅在绑定实例上排队与冷却重试开机。无空闲槽位时后台串行拉起已启用离线实例；在可配置的凌晨闲时窗口内（默认 `03:00～07:00`、连续空闲满 `30 分钟`），全站无就绪排队任务且非隔离测试时，对已启用空闲安卓实例持共享 OS 锁串行自动关机释放内存（保留 `MuMuNxMain.exe` 常驻、不触碰未启用实例），关机后记 `offline / idle_shutdown`，下次开播零退避自动按需拉起（[ADR 0019](docs/adr/0019-scheduler-on-demand-instance-boot.md#2026-12-19-补充决定t98-闲时窗口自动关机回收) / [ADR 0041](docs/adr/0041-in-place-vm-reboot-local-query-throttling-and-pipeline-self-healing.md)）。模拟器录制清晰度通过 `<data_dir>/emulator_config.json` 支持全局默认与单主播覆盖（`720P` 默认 / `1080P`），仅对下次开录或续录生效。
+_Avoid_: 暴力无限重启同一坏机, 未重启原机就急切跳去未登录机丢登录态, 静态死锁, 人工解封
 
 **Session Suppression (本场抑制)**:
 由人工停止本场（统停本场模拟器、原始流与伴随全部通道）或设定总时长正常录满触发，阻止系统在本场自动开录或续录。手动停止后，同一主播、同一场次号（`room_id`）复播仍保持停止，直到用户主动重新开录或进入新场次。
@@ -225,8 +225,8 @@ _Avoid_: B 站自动投稿, 历史场次补传, 伴随强依赖阻断, 修改已
 _Avoid_: Worker 启动参数, 录制任务, 切片完成事件
 
 **Restart Reconciliation (重启对账)**:
-主控重启后核对遗留 Worker 进程与事件日志的过程：能确认归属的旧进程等待其平滑退出，已退出的补齐事件再续录，归属不明的转人工对账而不强杀。
-_Avoid_: 自动接管旧 Worker, 强杀残留进程
+主控重启或任务异常退出后核对遗留 Worker 进程与事件日志的过程：能确认归属的旧进程等待其平滑退出，已退出（含取锁确认前早夭且共享 OS 实例锁确认空闲）的任务补齐事件或按启动前失败结案后继续续录，仅在进程存活超时或锁占用归属不明时转人工对账而不强杀。
+_Avoid_: 自动接管旧 Worker, 强杀残留进程, 已死且锁空闲的早夭进程永久锁死
 
 **Orchestrator Console (调度控制台)**:
 由调度服务同端口托管的网页操作界面；录制管理页（含主播通道、优先级、绑定实例与纯游客原始流设置）支持局域网免登录访问，B 站／百度网盘账号与投稿设置以及网页采集凭据管理限录制机本机。
@@ -235,16 +235,16 @@ _Avoid_: 外部运维面板, 前端直连数据库
 ### 场次互动与榜单伴随采集
 
 **Session Companion Capture (场次伴随采集)**:
-按主播独立总开关启用、并支持全局默认与单主播覆盖按项开关的旁路网页数据采集，绑定直播场次跨单次任务重试运行，涵盖公屏互动（弹幕、进场、礼物／千钻里程碑、关注/分享、粉丝团）、`PK Battle Capture (PK 战局伴随采集)`、千钻排行、34 榜单、30 在线榜（纯游客、不取分值）及仅写入观众归档的点赞游客提取（不写入公屏消息流）；按接口能力自动分流纯游客通道与登录通道（34 榜、30 榜始终纯游客，PK 归游客可用并在有登录凭据时自动补终局百人榜），异常或凭据失效只记告警与缺口，绝不中断视频录制或阻断自动投稿。[伴随按项开关与游客登录分流决定](docs/adr/0033-companion-selective-collection-and-guest-auth-routing.md) / [多人 PK 与外房观众索引决定](docs/adr/0037-multi-anchor-pk-companion-capture-and-external-visitor-index.md)
-_Avoid_: 录制主链路, 单次任务绑定, 把点赞写入公屏消息流, 重型复盘系统, 跨场人物画像库
+按主播独立总开关启用、并支持全局默认与单主播覆盖按项开关的旁路网页数据采集，绑定直播场次跨单次任务重试运行，涵盖公屏互动（弹幕、进场、礼物／千钻里程碑、关注/分享、粉丝团）、`PK Battle Capture (PK 战局伴随采集)`、千钻排行、34 榜单、30 在线榜（纯游客、不取分值）及仅写入观众归档的点赞游客提取（不写入公屏消息流）；按接口能力自动分流纯游客通道与登录通道（34 榜、30 榜始终纯游客，PK 归游客可用并在有登录凭据时自动补终局百人榜；弹幕 WS 优先接入握手下发的官方白名单边缘节点并在单次预算内顺位回退），异常或凭据失效只记告警与缺口，绝不中断视频录制或阻断自动投稿。[伴随按项开关与游客登录分流决定](docs/adr/0033-companion-selective-collection-and-guest-auth-routing.md) / [多人 PK 与外房观众索引决定](docs/adr/0037-multi-anchor-pk-companion-capture-and-external-visitor-index.md) / [WS 边缘回退与读写解耦决定](docs/adr/0040-ws-edge-fallback-lazy-sealed-read-index-and-companion-pipeline-isolation.md)
+_Avoid_: 录制主链路, 单次任务绑定, 把点赞写入公屏消息流, 重型复盘系统, 跨场人物画像库, 写死单一老 WS 节点无边缘回退
 
 **PK Battle Capture (PK 战局伴随采集)**:
 伴随采集的独立按项开关能力（归游客可用项，默认开），支持 2～9+ 位主播个人混战与双阵营团战及平台原文玩法识别（巅峰赛／比拼／投票／团战／PK）：公屏 `messages.jsonl` 仅记每局开打／结束进惩罚／惩罚结束里程碑，经去重、防倒退与 1～2 秒节流后的比分轨迹（里程碑／大额跳变／贡献者变动不节流）与助力榜独立落盘 `pk_events.jsonl`；平时零 HTTP 轮询，仅中途进房用纯游客通道单次补查 `/webcast/linkmic/list/`、PK 结束在持有有效登录凭据时自动留存本房 `/webcast/linkmic/battle/ranklist_armies/` 终局百人榜（遇临时失败短间隔补试 1 次、顺带吸收 `anchor_users_map`）并支持在播期录制机本机手动按需查榜，无凭据或补试仍败平滑降级留 WS 前 20 名且不告警、不阻断录制或网盘交付。[多人 PK 与外房观众索引决定](docs/adr/0037-multi-anchor-pk-companion-capture-and-external-visitor-index.md) / [大热房伴随瘦身决定](docs/adr/0039-origin-lossless-repair-adb-health-exemption-and-hot-room-companion-scalability.md)
 _Avoid_: 周期轮询 PK 接口, 9 人局循环连查 9 次登录接口, 把高频比分与百人榜写入公屏消息流, 局域网触发本机登录查榜, 游客直连 WS 替代登录录播, 因终榜失败阻断或告警网盘备份, 无节流写入未排序重复或倒退比分帧
 
 **Guest Fallback Capture (纯游客降级采集 / `collecting_guest`)**:
-本场伴随配置启用了需登录项（礼物／千钻里程碑或千钻排行），但本机缺少有效网页采集凭据或凭据失效时自动切入的保底采集状态：暂停需登录项并改用纯游客通道续采其余互动、点赞游客、34 榜与 30 在线榜，保留凭据告警与 `credential_degraded` 缺口，凭据恢复后自动回升；与主动关闭全部需登录项后正常处于 `collecting`（「纯游客模式」、零凭据告警）相区分。[伴随按项开关与游客登录分流决定](docs/adr/0033-companion-selective-collection-and-guest-auth-routing.md)
-_Avoid_: 主动纯游客模式, 凭据失效全停伴随, 游客通道静默借用登录凭据
+本场伴随配置启用了需登录项（礼物／千钻里程碑或千钻排行），但本机缺少有效网页采集凭据、凭据经实锤失效（HTTP `401`/`403`，或登录态 WS 握手 `401`/`403` 及 `im/fetch`／千钻榜连续 HTTP `200` 业务异常经 `/webcast/user/me/` 核实掉线），或单房间登录链路连续受阻但 `/webcast/user/me/` 证实全局凭据仍有效（此时全站凭据保持 `valid`，仅该受阻房临时借纯游客 WS 保底并定时试回登录态）时自动切入的保底采集状态：暂停当前房需登录项并改用纯游客通道续采其余互动、点赞游客、34 榜与 30 在线榜，保留对应告警或 `credential_degraded` 缺口，凭据恢复或试回成功后自动回升；与主动关闭全部需登录项后正常处于 `collecting`（「纯游客模式」、零凭据告警）相区分。[伴随按项开关与游客登录分流决定](docs/adr/0033-companion-selective-collection-and-guest-auth-routing.md) / [原地重启实例与三通道防断流自愈决定](docs/adr/0041-in-place-vm-reboot-local-query-throttling-and-pipeline-self-healing.md)
+_Avoid_: 主动纯游客模式, 凭据失效全停伴随, 游客通道静默借用登录凭据, 单次半包或单房受阻盲判全站凭据永久失效
 
 **Rank Change Snapshot (榜单变更快照)**:
 定期拉取千钻排行（`paygrade_seats`）、34 榜单（`audience` `rank_type=34`）或 30 在线榜（`audience` `rank_type=30`，纯游客且不取分值）时，34／30 榜单次快照先按无冲突 `webcast_uid` 整合去重（保留高分／前排行原 `rank` 与分值，互补有效 `uid`/`sec_uid`、有效真名与等级，不重排 `rank`；原始未改 HTTP JSON 另存于 `伴随数据/raw/`），仅在**整合去重后的上榜人员名单集合**相比上次成功结果发生变化时（包括 1 进 1 出换人，忽略名次、分值文案和在线状态波动）追加保存历史记录及对应原始 HTTP 响应，与「最新榜单」分别维护（30／34 榜历史采用去空字段的周期关键帧＋增量补丁纯文本 JSONL，千钻榜历史去空保持完整快照；播期最新榜免 `fsync` 仅封口刷盘）；读层复用同一规则做同场跨快照回填并保留历史现场名与双显真名，拉取失败保留上次成功结果，快照不代表完整在线名单或精确消费金额。[第 4 批伴随演进决定](docs/adr/0032-companion-raw-archive-annual-visitor-index-and-direct-baidu-delivery.md) / [伴随按项开关与游客登录分流决定](docs/adr/0033-companion-selective-collection-and-guest-auth-routing.md) / [榜单整合与匿名马甲隔离决定](docs/adr/0035-rank-webcast-uid-consolidation-and-mystery-alias-isolation.md) / [伴随瘦身与隔离决定](docs/adr/0038-companion-delta-rank-history-per-streamer-visitor-index-and-transport-isolation.md)
@@ -255,8 +255,8 @@ _Avoid_: 无脑定时覆盖, 按分值或名次微调刷屏, 落盘保留同场�
 _Avoid_: 保存本机 Cookie 或请求头, 覆盖或向已封口旧段追加, 写入失败阻断录制
 
 **Web Collector Credential (网页采集凭据)**:
-仅在录制机本机配置并保存于工作目录（不进 Git）的抖音网页登录 Cookie，支持本机粘贴、导入或只读引用同机 `douyin_live_lab` 凭据 YAML。仅在场次伴随采集启用需登录项（礼物／千钻里程碑或千钻排行）时使用；34 榜、30 在线榜（不取分值）与纯游客直连 WS 均不携带登录凭据且绝不静默回退登录，与游客通道物理隔离 HTTP 连接池并彻底禁用自动 CookieJar（换凭据或 `401`/`403` 失效时重建登录连接池），仅在进程内与游客通道双向共享 `429`/`503` 冷却；原始流旁路录制不借用，和模拟器内抖音登录状态彼此独立。[伴随按项开关与游客登录分流决定](docs/adr/0033-companion-selective-collection-and-guest-auth-routing.md) / [伴随瘦身与隔离决定](docs/adr/0038-companion-delta-rank-history-per-streamer-visitor-index-and-transport-isolation.md)
-_Avoid_: 模拟器登录态, 游客 ttwid, 主播账号, 原始流登录凭据, 34 榜或 30 榜默认使用登录凭据, 登录与游客共用自动 CookieJar 连接池, 进 Git 配置
+仅在录制机本机配置并保存于工作目录（不进 Git）的抖音网页登录 Cookie，支持本机粘贴、导入或只读引用同机 `douyin_live_lab` 凭据 YAML／账号目录库（外部文件或只读库遇瞬时锁争用时仅重试不覆写本机失效态）。仅在场次伴随采集启用需登录项（礼物／千钻里程碑或千钻排行）时使用；34 榜、30 在线榜（不取分值）与纯游客直连 WS 均不携带登录凭据且绝不静默回退登录，与游客通道物理隔离 HTTP 连接池并彻底禁用自动 CookieJar（换凭据或 `401`/`403` 失效时重建登录连接池），仅在进程内与游客通道双向共享 `429`/`503` 冷却；原始流旁路录制不借用，和模拟器内抖音登录状态彼此独立。[伴随按项开关与游客登录分流决定](docs/adr/0033-companion-selective-collection-and-guest-auth-routing.md) / [伴随瘦身与隔离决定](docs/adr/0038-companion-delta-rank-history-per-streamer-visitor-index-and-transport-isolation.md)
+_Avoid_: 模拟器登录态, 游客 ttwid, 主播账号, 原始流登录凭据, 34 榜或 30 榜默认使用登录凭据, 登录与游客共用自动 CookieJar 连接池, 外部文件瞬时锁占用误覆写本机失效, 进 Git 配置
 
 **Session Merge Grace Window (合场静默等待期)**:
 确认自然下播且本场切片归档完成后，整场自动投稿暂缓交单的时间。到期可开始核对，能否合投仍取决于投稿清单是否已冻结，详见 [ADR 0025](docs/adr/0025-room-id-session-directory-and-merge-grace-window.md)。
@@ -267,8 +267,8 @@ _Avoid_: 下播确认等待, 阻塞释放模拟器实例, 延迟归档录像
 _Avoid_: 等待期满, 开始核对, 上传平台已受理
 
 **Room Companion View (房间数据视图)**:
-控制台用于只读可视化查看「场次伴随采集」档案及通过 `Annual Visitor Index (自然年观众索引库)` 执行轻量跨场观众检索的页面视图：单场视角按 `(target_id, room_id)` 归口呈现互动趋势、去重折叠连击后的估算互动明细、千钻/34/30 榜单变更对比（30 榜纯游客采集，隐藏无意义分值）与切片时间区间对照；列表页对已封口历史场次直接复用台账记录而不逐条扫盘，跨场视角可按昵称、曾用名或稳定账号键反查某观众出现过的全部场次并一键跳入对应单场；支持局域网只读查看，展示的估算钻数不等同平台结算报表。[房间数据读模型决定](docs/adr/0026-room-companion-visualization-read-model.md) / [第 4 批伴随演进决定](docs/adr/0032-companion-raw-archive-annual-visitor-index-and-direct-baidu-delivery.md) / [伴随按项开关与游客登录分流决定](docs/adr/0033-companion-selective-collection-and-guest-auth-routing.md)
-_Avoid_: 重型跨场营收统计库, 主播历史总榜, 平台精确营收报表, 单次任务视图
+控制台用于只读可视化查看「场次伴随采集」档案及通过 `Annual Visitor Index (自然年观众索引库)` 执行轻量跨场观众检索的页面视图：单场视角按 `(target_id, room_id)` 归口呈现互动趋势、去重折叠连击后的估算互动明细、千钻/34/30 榜单变更对比（30 榜纯游客采集，隐藏无意义分值）与切片时间区间对照；列表页对已封口历史场次直接复用台账记录而不逐条扫盘，已封口场次首次点开回看后在工作数据目录（`companion_cache/`）按需保存受容量上限淘汰的可丢弃单场读索引（与场次录像目录权威 `.jsonl` 物理隔离、不随百度网盘上传），跨场视角可按昵称、曾用名或稳定账号键反查某观众出现过的全部场次并一键跳入对应单场；支持局域网只读查看，展示的估算钻数不等同平台结算报表。[房间数据读模型决定](docs/adr/0026-room-companion-visualization-read-model.md) / [第 4 批伴随演进决定](docs/adr/0032-companion-raw-archive-annual-visitor-index-and-direct-baidu-delivery.md) / [伴随按项开关与游客登录分流决定](docs/adr/0033-companion-selective-collection-and-guest-auth-routing.md) / [封口场次按需读索引与读写解耦决定](docs/adr/0040-ws-edge-fallback-lazy-sealed-read-index-and-companion-pipeline-isolation.md)
+_Avoid_: 重型跨场营收统计库, 主播历史总榜, 平台精确营收报表, 单次任务视图, 把单场派生读索引写进场次录像目录
 
 **Annual Visitor Index (自然年观众索引库)**:
 按主播与场次开始时间对应的自然年分卷维护在工作数据目录（`visitor_index/<target_id>/visitors_YYYY.sqlite3`，`PRAGMA user_version = 2`）下的可重建轻量检索索引，在场次封口导出 `visitors.jsonl` 时一次性批量写入，保存按有效 `uid`/`sec_uid` 归并的人物花名册（最新昵称、`nick_lower` 覆盖索引、仅存真实历史改名的曾用名、已知财富等级）、本监控主播场次打卡记录（`session_appearance`，含本房主播侧非匿名 PK 贡献者；移出单场 `webcast_uid`，回看旧场次遇蒙面行时按需懒读本场 `visitors.jsonl`）及独立分表的外房 PK 出场记录（`pk_external_appearance`，记录对面主播侧非匿名 PK 贡献者、对面主播与分值／排位，与本房场次计数彻底分开，不混入单场游客列表且不把对面粉丝团混作本主播粉丝团）；跨场搜人默认仅检索来过本方监控主播的观众并支持一键切换包含纯外房 PK 观众（全局不限主播时合并现存主播年库，支持按单主播或按年重建），各场次目录内的 `visitors.jsonl` 与 `pk_events.jsonl` 仍为权威原档，既无有效 `uid` 也无有效 `sec_uid` 的纯神秘人及 `uid=111111` 匿名位绝不跨场合并。[第 4 批伴随演进决定](docs/adr/0032-companion-raw-archive-annual-visitor-index-and-direct-baidu-delivery.md) / [多人 PK 与外房观众索引决定](docs/adr/0037-multi-anchor-pk-companion-capture-and-external-visitor-index.md) / [伴随瘦身与隔离决定](docs/adr/0038-companion-delta-rank-history-per-streamer-visitor-index-and-transport-isolation.md)
@@ -285,8 +285,8 @@ _Avoid_: 等同真神秘人或占位隐身, 整行丢弃或一刀切屏蔽真实
 ### 原始流旁路录制
 
 **Origin Stream Capture (原始流旁路录制)**:
-按主播独立开关并配置期望清晰度区间（覆盖原画／1080P／720P／540P／标清，区间内从高到低、区间外先升档后降档保底）、绑定直播场次并在调度侧旁路拉取抖音原始直播流的能力；不占用录播实例，全程仅复用免登录游客查房、不借用网页采集凭据，在播期间低频持续重连不提前放弃，并在录中发现更优可用画质时平滑升档切回，异常绝不中断模拟器录制或未选原始流的 B 站投稿。成片按约 3 GiB 分卷无损整理为标准 MP4 存入场次 `原始流/` 目录，可独立或与模拟器成片一并参与 B 站自动／手动投稿及百度网盘自动上传。[原始流旁路录制决定](docs/adr/0027-origin-stream-bypass-capture.md)
-_Avoid_: 模拟器录制管线, 伴随采集, 单次录制任务, 强绑实例录播, 借用登录凭据拉流
+按主播独立开关并配置期望清晰度区间（覆盖原画／1080P／720P／540P／标清，区间内从高到低、区间外先升档后降档保底，统一剔除档位或 URL 参数标记的纯音频流）、绑定直播场次并在调度侧按 `Streamer Priority (主播优先级)` 排队旁路拉取抖音原始直播流的能力；不占用录播实例，全程仅复用免登录游客查房、不借用网页采集凭据，在播期间低频持续重连不提前放弃，录中发现更优可用画质时平滑升档切回（高档遇不支持编码本场屏蔽、普通连接失败按指数退避冷却升档），低空间停拉后若本场仍在播且可用空间回升跨过回差水位可自动开新代次续拉，异常绝不中断模拟器录制或未选原始流的 B 站投稿。成片按约 3 GiB 分卷无损整理为标准 MP4 存入场次 `原始流/` 目录，可独立或与模拟器成片一并参与 B 站自动／手动投稿及百度网盘自动上传。[原始流旁路录制决定](docs/adr/0027-origin-stream-bypass-capture.md) / [纯音频流 URL 兜底决定](docs/adr/0040-ws-edge-fallback-lazy-sealed-read-index-and-companion-pipeline-isolation.md)
+_Avoid_: 模拟器录制管线, 伴随采集, 单次录制任务, 强绑实例录播, 借用登录凭据拉流, 误选纯音频流, 高档坏流固定短周期反复切断正常低档流
 
 **Origin Stream Volume (原始流分卷成片)**:
 由原始流旁路录制经无损修复、严格按时间顺序仅合并相邻且编码参数兼容的原始段（单卷约 3 GiB 上限，绝不跨段打乱时序）并校验通过后发布到场次 `原始流/` 的标准 MP4，与场次根目录下的模拟器 `Segment (切片视频)` 彼此独立，可按主播设置或人工选择参与 B 站多 P／单卷投稿及百度网盘备份；收尾或探测失败的原始 `.flv` 源段永不自动删除，可在任务详情页手动触发「重试合卷」（成功发布不自动改写已冻结或已发投稿／网盘单）或在本机确认后执行「清理源段」（记为人工已清理且不阻断百度备份）。[无模拟器与原始流投稿决定](docs/adr/0034-bypass-only-mode-and-origin-stream-bilibili-submission.md) / [原始流无损修复与人工处置决定](docs/adr/0039-origin-lossless-repair-adb-health-exemption-and-hot-room-companion-scalability.md)

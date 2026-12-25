@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from dataclasses import dataclass
 import json
+import logging
 import os
 from pathlib import Path
 import tempfile
@@ -12,6 +13,8 @@ from src.temp_cleanup import discard_temp
 import threading
 import time
 from typing import Any, Callable
+
+logger = logging.getLogger(__name__)
 
 from .parser import ParsedRank, _clean_id, format_bj_iso, rank_entries_changed
 from .message_log import count_messages, separate_partial_line
@@ -62,6 +65,22 @@ def _like_visitor_dedupe_key(user: dict[str, Any]) -> str | None:
     if nick:
         return f"nick:{nick}"
     return None
+
+
+def _is_win_sharing_error(exc: OSError) -> bool:
+    code = getattr(exc, "winerror", None)
+    return _WINDOWS and (code in (5, 32, 33) or (code is None and isinstance(exc, PermissionError)))
+
+
+def _retry_win_sharing(fn: Callable[[], Any]):
+    """针对 Windows 短暂共享占用（WinError 5/32/33）做 2 次毫秒级退避重试。"""
+    for delay in (0.01, 0.02, None):
+        try:
+            return fn()
+        except OSError as exc:
+            if not _is_win_sharing_error(exc) or delay is None:
+                raise
+            time.sleep(delay)
 
 
 def _replace_json(tmp_path: Path, path: Path, current: Callable[[], bool]) -> None:
@@ -412,11 +431,13 @@ class CompanionArchiveWriter:
         if self._like_stream is not None and not self._like_stream.closed and self._like_stream_path == path:
             return self._like_stream
         self._close_like_stream_locked()
-        try:
-            stream = path.open("a+b")
-        except FileNotFoundError:
-            self._checked_directory(directory.parent).mkdir(parents=True, exist_ok=True)
-            stream = path.open("a+b")
+        def _open():
+            try:
+                return path.open("a+b")
+            except FileNotFoundError:
+                self._checked_directory(directory.parent).mkdir(parents=True, exist_ok=True)
+                return path.open("a+b")
+        stream = _retry_win_sharing(_open)
         try:
             separate_partial_line(stream)
         except BaseException:
@@ -445,11 +466,13 @@ class CompanionArchiveWriter:
         if self._pk_stream is not None and not self._pk_stream.closed and self._pk_stream_path == path:
             return self._pk_stream
         self._close_pk_stream_locked()
-        try:
-            stream = path.open("a+b")
-        except FileNotFoundError:
-            self._checked_directory(directory.parent).mkdir(parents=True, exist_ok=True)
-            stream = path.open("a+b")
+        def _open():
+            try:
+                return path.open("a+b")
+            except FileNotFoundError:
+                self._checked_directory(directory.parent).mkdir(parents=True, exist_ok=True)
+                return path.open("a+b")
+        stream = _retry_win_sharing(_open)
         try:
             separate_partial_line(stream)
         except BaseException:
@@ -595,13 +618,16 @@ class CompanionArchiveWriter:
             directory = self._dir
         if directory is None:
             directory = self._ensure_directory()
-        try:
-            stream = self._ensure_like_stream_locked(directory)
-            stream.write(lines)
-            stream.flush()
-        except OSError:
-            self._close_like_stream_locked()
-            raise
+        def _write_like():
+            try:
+                stream = self._ensure_like_stream_locked(directory)
+                stream.write(lines)
+                stream.flush()
+            except OSError:
+                self._close_like_stream_locked()
+                raise
+
+        _retry_win_sharing(_write_like)
         self.like_visitor_count += len(to_write)
         self.revision += 1
         self._has_written_data = True
@@ -625,13 +651,16 @@ class CompanionArchiveWriter:
             directory = self._dir
         if directory is None:
             directory = self._ensure_directory()
-        try:
-            stream = self._ensure_pk_stream_locked(directory)
-            stream.write(lines)
-            stream.flush()
-        except OSError:
-            self._close_pk_stream_locked()
-            raise
+        def _write_pk():
+            try:
+                stream = self._ensure_pk_stream_locked(directory)
+                stream.write(lines)
+                stream.flush()
+            except OSError:
+                self._close_pk_stream_locked()
+                raise
+
+        _retry_win_sharing(_write_pk)
         self.pk_event_count += len(records)
         self.revision += 1
         self._has_written_data = True
@@ -694,9 +723,15 @@ class CompanionArchiveWriter:
             self.revision += 1
             self._has_written_data = True
             if like_visitors:
-                self._append_like_visitors_locked(directory, like_visitors)
+                try:
+                    self._append_like_visitors_locked(directory, like_visitors)
+                except OSError as exc:
+                    logger.warning("写入次要副档 like_visitors.jsonl 失败，已局部跳过本批（不影响主公屏与 WS）: %s", exc)
             if pk_events:
-                self._append_pk_events_locked(directory, pk_events)
+                try:
+                    self._append_pk_events_locked(directory, pk_events)
+                except OSError as exc:
+                    logger.warning("写入次要副档 pk_events.jsonl 失败，已局部跳过本批（不影响主公屏与 WS）: %s", exc)
             return len(records)
 
     def flush_ranks(self, *, current=lambda: True) -> None:
@@ -820,9 +855,15 @@ class CompanionArchiveWriter:
                             snapshot = encode_rank_keyframe(hist_meta, rank.entries)
                         else:
                             snapshot = encode_rank_delta(hist_meta, prev, rank.entries)
-                    with history_file.open("a", encoding="utf-8") as stream:
-                        stream.write(json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")) + "\n")
-                        stream.flush()
+                    line_bytes = (json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+
+                    def _append_rank_history():
+                        with history_file.open("a+b") as stream:
+                            separate_partial_line(stream)
+                            stream.write(line_bytes)
+                            stream.flush()
+
+                    _retry_win_sharing(_append_rank_history)
                     if not is_thousand:
                         if snapshot.get("kind") == "keyframe":
                             self._force_rank_keyframe[rank.source] = False

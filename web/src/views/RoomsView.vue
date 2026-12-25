@@ -170,6 +170,44 @@ let msgGen = 0
 let rankGen = 0
 let pkGen = 0
 
+// T152：在播自动轮询水位指纹，按需只刷新确实发生变化的子面板
+interface RoomWatermarks {
+  roomKey: string
+  stateSig: string
+  mainFeedSig: string
+  memberSig: string
+  thousandSig: string
+  audience34Sig: string
+  audience30Sig: string
+  visitorsSig: string
+  pkSig: string
+}
+let lastWatermarks: RoomWatermarks | null = null
+
+function buildRoomWatermarks(s: RoomSummaryResponse): RoomWatermarks {
+  const r = s.room
+  const m = s.metrics
+  const tc = s.type_counts ?? ({} as Record<CompanionEventType, number>)
+  const nonMemberParts = ALL_MESSAGE_TYPES.filter((t) => t !== 'member')
+    .map((t) => `${t}:${tc[t] ?? 0}`)
+    .join(',')
+  const pkActive = s.pk_summary?.active_battle
+  const pkScores = pkActive?.anchors
+    ?.map((a) => `${a.anchor_id}:${a.value ?? ''}:${a.battle_rank ?? ''}`)
+    .join(',') ?? ''
+  return {
+    roomKey: `${r.target_id}::${r.room_id}`,
+    stateSig: `${r.is_live ? 1 : 0}|${r.finalizing ? 1 : 0}|${r.state}|${r.pending_segments ?? 0}|${s.segments?.length ?? 0}`,
+    mainFeedSig: `${nonMemberParts}|${m.estimated_total_diamonds}|${m.standard_gift_groups}|${m.light_gift_count}`,
+    memberSig: `${m.member_events}|${m.unique_member_users}`,
+    thousandSig: `${r.thousand_changes}|${m.thousand_count}|${m.thousand_supplement_count}|${m.thousand_online_count}`,
+    audience34Sig: `${r.audience34_changes}|${m.audience34_count}`,
+    audience30Sig: `${r.audience30_changes}|${r.audience30_updated_at ?? ''}|${m.audience30_count}`,
+    visitorsSig: `${m.total_messages}|${m.like_visitor_count}|${r.thousand_changes}|${r.audience34_changes}|${r.audience30_changes}|${r.data_updated_at ?? ''}`,
+    pkSig: `${s.pk_summary?.battle_count ?? 0}|${pkActive?.battle_id ?? ''}|${pkActive?.phase ?? ''}|${pkActive?.state ?? ''}|${pkActive?.last_received_at ?? ''}|${pkScores}`,
+  }
+}
+
 const currentRoomMeta = computed(() =>
   rooms.value.find((r) => r.target_id === selectedTargetId.value && r.room_id === selectedRoomId.value) ?? null,
 )
@@ -301,6 +339,7 @@ function selectRoom(
     visitorActiveOnly.value = false
     refreshFailed.value = false
     retryDelay.value = 5000
+    lastWatermarks = null
     summary.value = null
     summaryError.value = ''
     messages.value = []
@@ -591,26 +630,68 @@ async function handleFetchPkRanklist(payload: {
 
 async function refreshSelectedRoom(isAuto = false) {
   if (!selectedTargetId.value || !selectedRoomId.value) return
-  if (isAuto && refreshing.value) return
+  if (isAuto && (!pageVisible.value || refreshing.value)) return
   const gen = ++refreshGen
   const wasActive = isCurrentLive.value || isFinalizing.value
+  const currentKey = `${selectedTargetId.value}::${selectedRoomId.value}`
   refreshing.value = true
-  const fetchRoom = async (withList: boolean) => {
+  const fetchRoomFull = async (withList: boolean, forceScroll: boolean) => {
     const tasks: Promise<unknown>[] = [loadSummary()]
-    if (!memberBoxCollapsed.value) tasks.push(loadMemberMessages(!isAuto))
-    tasks.push(loadMessages(!isAuto))
+    if (!memberBoxCollapsed.value) tasks.push(loadMemberMessages(forceScroll))
+    tasks.push(loadMessages(forceScroll))
     if (withList) tasks.push(loadRoomList())
     if (rankTab.value === 'pk') tasks.push(loadPk())
     else if (visitorVisible.value) tasks.push(loadVisitors())
     else if (rankTab.value !== 'gifters' && (!isAuto || selectedRankSeq.value === null)) tasks.push(loadRanks())
-    return !(await Promise.all(tasks)).includes(false)
+    const ok = !(await Promise.all(tasks)).includes(false)
+    if (ok && summary.value) lastWatermarks = buildRoomWatermarks(summary.value)
+    return ok
+  }
+  const fetchRoomByWatermark = async () => {
+    const prevWm = lastWatermarks
+    const sumOk = await loadSummary()
+    if (gen !== refreshGen) return true
+    if (!sumOk || !summary.value) return false
+    const nextWm = buildRoomWatermarks(summary.value)
+    if (!prevWm || prevWm.roomKey !== nextWm.roomKey) {
+      lastWatermarks = nextWm
+      return true
+    }
+    const stateChanged = nextWm.stateSig !== prevWm.stateSig
+    const tasks: Promise<unknown>[] = []
+    const mainFeedChanged = stateChanged
+      || nextWm.mainFeedSig !== prevWm.mainFeedSig
+      || (selectedTypes.value.includes('member') && nextWm.memberSig !== prevWm.memberSig)
+    if (mainFeedChanged) tasks.push(loadMessages(false))
+    if (!memberBoxCollapsed.value && (stateChanged || nextWm.memberSig !== prevWm.memberSig)) {
+      tasks.push(loadMemberMessages(false))
+    }
+    if (drawerOpen.value || stateChanged) tasks.push(loadRoomList())
+    if (rankTab.value === 'pk') {
+      if (stateChanged || pkData.value === null || nextWm.pkSig !== prevWm.pkSig) tasks.push(loadPk())
+    } else if (visitorVisible.value) {
+      if (stateChanged || visitors.value === null || nextWm.visitorsSig !== prevWm.visitorsSig) tasks.push(loadVisitors())
+    } else if (rankTab.value !== 'gifters' && selectedRankSeq.value === null) {
+      const rankChanged = stateChanged
+        || rankData.value === null
+        || (rankTab.value === 'thousand' && nextWm.thousandSig !== prevWm.thousandSig)
+        || (rankTab.value === 'audience34' && nextWm.audience34Sig !== prevWm.audience34Sig)
+        || (rankTab.value === 'audience30' && nextWm.audience30Sig !== prevWm.audience30Sig)
+      if (rankChanged) tasks.push(loadRanks())
+    }
+    const ok = tasks.length === 0 ? true : !(await Promise.all(tasks)).includes(false)
+    if (ok) lastWatermarks = nextWm
+    return ok
   }
   try {
-    let ok = await fetchRoom(isAuto || wasActive || refreshFailed.value)
+    const useWatermark = isAuto && !refreshFailed.value && lastWatermarks !== null && lastWatermarks.roomKey === currentKey
+    let ok = useWatermark
+      ? await fetchRoomByWatermark()
+      : await fetchRoomFull(isAuto || wasActive || refreshFailed.value, !isAuto)
     if (gen !== refreshGen) return
-    // 并发发出的明细可能比终态摘要更早到，确认收尾后再取一轮。
+    // 并发发出的明细可能比终态摘要更早到，确认收尾后再取一轮全量补齐尾片与榜单。
     if (wasActive && !isCurrentLive.value && !isFinalizing.value && (!isAuto || autoRefresh.value)) {
-      ok = await fetchRoom(true)
+      ok = await fetchRoomFull(true, !isAuto)
     }
     if (gen !== refreshGen) return
     refreshFailed.value = !ok
@@ -819,6 +900,9 @@ watch(visitorVisible, (visible) => {
   else resetVisitors()
 })
 watch(selectedRankSeq, () => void loadRanks())
+watch(drawerOpen, (open) => {
+  if (open) void loadRoomList()
+})
 watch([needsPolling, autoRefresh, retryDelay, pageVisible], () => restartLivePolling(), { immediate: true })
 
 onMounted(() => {

@@ -26,7 +26,14 @@ from src.orchestrator.instance_pool import InstancePool
 from src.orchestrator.models import WorkerLaunchSpec
 from src.orchestrator.room_scanner import ObservationDispatcher
 from src.orchestrator.room_query_process import QueryProcesses
-from src.orchestrator.storage import NEEDS_FIX, Store, ControlError, identity_admission, validate_worker_event
+from src.orchestrator.storage import (
+    BOOTABLE_OFFLINE_REASONS,
+    NEEDS_FIX,
+    Store,
+    ControlError,
+    identity_admission,
+    validate_worker_event,
+)
 from src.worker.room_locator import valid_identity_id
 from src.orchestrator.worker_process import WorkerProcessHandle
 
@@ -36,6 +43,7 @@ logger = logging.getLogger(__name__)
 OLD_WORKER_EXIT_WAIT_SEC = 120.0
 OLD_WORKER_PROBE_INTERVAL_SEC = 2.0
 INSTANCE_STARTUP_RETRY_SEC = 5.0
+INSTANCE_STARTUP_BACKOFF = (5.0, 10.0, 30.0)
 LOGIN_CHECK_WINDOW_SEC = 120.0
 LOGIN_REASONS = {"login_prompt_detected", "login_blocked"}
 EVENT_BATCH_SIZE = 200
@@ -216,6 +224,7 @@ class Scheduler:
         self.discovered_instance_count: int | None = None
         self.mumu_mode: str = "ready"
         self.mumu_status_detail: str = ""
+        self._first_refresh_failures: int = 0
         self._next_refresh = 0.0
         self._force_refresh = False
         self._boots = {}
@@ -505,6 +514,8 @@ class Scheduler:
                         if result is None or self._pending_needs_refresh(subject):
                             target = self.store.row("SELECT * FROM targets WHERE id=?", (subject,))
                             if not self.observations.dispatch("manual", target, command["id"]):
+                                if getattr(self.room_queries, "throttled", False):
+                                    raise ControlError("query_pool_throttled", "查房子进程滞留限流中，已暂停新查房等待自动回收")
                                 raise ControlError("query_busy", "手动查询繁忙，请稍后重试")
                             continue
                     else:
@@ -805,12 +816,17 @@ class Scheduler:
 
     def _instances(self):
         """收取实例刷新和自动开机结果，按需刷新掉线实例状态。"""
-        from .instance_pool import MumuNotInstalledError
+        from .instance_pool import MumuConfigInvalidError, MumuNotInstalledError
         if self._refresh_future and self._refresh_future.done():
             first = self.discovered_instance_count is None
             try:
                 slots = self._refresh_future.result()
+            except MumuConfigInvalidError:
+                if first:
+                    raise
+                logger.exception("MUMU_HOME 配置无效，保留原状态")
             except MumuNotInstalledError as exc:
+                self._first_refresh_failures = 0
                 self.mumu_mode = "bypass_only"
                 self.mumu_status_detail = str(exc)
                 self.store.bypass_only = True
@@ -823,12 +839,20 @@ class Scheduler:
             except subprocess.TimeoutExpired:
                 if first:
                     self._next_refresh = self.clock() + INSTANCE_STARTUP_RETRY_SEC
+                    self.mumu_status_detail = f"MuMu 实例查询超时，将于 {int(INSTANCE_STARTUP_RETRY_SEC)} 秒后重试探测"
                 logger.warning("MuMu 实例查询超时，保留已有实例记录")
-            except Exception:
+            except Exception as exc:
                 if first:
-                    raise
-                logger.exception("实例查询失败，保留原状态")
+                    self._first_refresh_failures += 1
+                    delay = INSTANCE_STARTUP_BACKOFF[min(self._first_refresh_failures - 1, len(INSTANCE_STARTUP_BACKOFF) - 1)]
+                    self._next_refresh = self.clock() + delay
+                    self.mumu_status_detail = f"MuMu 实例探测暂失败（{type(exc).__name__}），将于 {int(delay)} 秒后重试"
+                    logger.warning("首次刷新 MuMu 实例列表失败（第 %d 次，%ds 后重试，不切无模拟器态）: %s",
+                                   self._first_refresh_failures, int(delay), exc)
+                else:
+                    logger.exception("实例查询失败，保留原状态")
             else:
+                self._first_refresh_failures = 0
                 self.mumu_mode = "ready"
                 self.mumu_status_detail = ""
                 self.store.bypass_only = False
@@ -1051,6 +1075,19 @@ class Scheduler:
     def _login_pref_rank(logged_in, high: bool) -> int:
         return (0 if logged_in else 1) if high else (1 if logged_in else 0)
 
+    def _recent_session_login_blocked(self, target_id: str, session_key: str | None) -> bool:
+        """查询当前主播同场次最近一次非抢占已结束任务是否命中登录强阻断（退出码 15 或 login_blocked）。"""
+        if not session_key:
+            return False
+        row = self.store.row(
+            """SELECT exit_code, error_reason FROM jobs
+               WHERE target_id=? AND session_key=? AND ended_at IS NOT NULL
+                 AND COALESCE(stop_reason, '') <> 'preempted'
+               ORDER BY ended_at DESC, rowid DESC LIMIT 1""",
+            (target_id, session_key),
+        )
+        return bool(row and (row["exit_code"] == 15 or row["error_reason"] == "login_blocked"))
+
     def _lock_busy(self, vm: int, job: dict, now: float, unavailable: set[int]) -> bool | None:
         if self.observer and vm != self.observer.vmindex:
             return True
@@ -1151,6 +1188,10 @@ class Scheduler:
         """处理未绑定实例的自动分配任务；返回 False 表示本轮需立即中止。"""
         job_id = job["id"]
         high = priority in (0, 1)
+        login_blocked_borrow = (
+            priority == 2 and self._recent_session_login_blocked(job["target_id"], job["session_key"])
+        )
+        want_logged = high or login_blocked_borrow
         inst_map = ctx["inst_map"]
         bound_vms = ctx["bound_vms"]
         pending_bound_vms = ctx["pending_bound_vms"]
@@ -1164,6 +1205,7 @@ class Scheduler:
             if slot["enabled"]
             and slot["status"] == "idle"
             and not slot["job_id"]
+            and slot["boot_retry_at"] <= now
             and vm not in claimed_vms
             and vm not in pending_bound_vms
             and vm not in self._preempt_claims
@@ -1173,14 +1215,14 @@ class Scheduler:
         ]
         idle_pool.sort(
             key=lambda s: (
-                self._login_pref_rank(s["douyin_logged_in"], high),
+                self._login_pref_rank(s["douyin_logged_in"], want_logged),
                 1 if int(s["vmindex"]) in bound_vms else 0,
                 int(s["vmindex"]),
             )
         )
 
-        # 对称偏好选机：特等／一等优先已登录机，二等优先未登录机（先空机、次拉起同偏好离线机；仅高优可换出已登录机上的更低优借用者），最后才兜底异类空机。
-        want_logged = high
+        # 对称偏好选机：特等／一等优先已登录机，二等平时优先未登录机；
+        # 二等本场命中登录强阻断后临时允许借用空闲／可开机已登录机，但绝不触发抢占。
         pref_idle = [s for s in idle_pool if bool(s["douyin_logged_in"]) == want_logged]
         best_pref, aborted = self._first_available(pref_idle, lambda s: int(s["vmindex"]), job, now, unavailable)
         if aborted:
@@ -1227,7 +1269,7 @@ class Scheduler:
         offline_pool = sorted(
             [vm for vm in inst_map if bootable(vm) and vm not in pending_bound_vms],
             key=lambda vm: (
-                self._login_pref_rank(inst_map[vm]["douyin_logged_in"], high),
+                self._login_pref_rank(inst_map[vm]["douyin_logged_in"], want_logged),
                 1 if vm in bound_vms else 0,
                 inst_map[vm]["boot_attempts"],
                 vm,
@@ -1345,7 +1387,7 @@ class Scheduler:
                 and slot["status"] == "offline"
                 and not slot["job_id"]
                 and slot["boot_retry_at"] <= now
-                and slot["reason"] in ("android_not_started", "launch_failed", "idle_shutdown")
+                and slot["reason"] in BOOTABLE_OFFLINE_REASONS
                 and vm not in unavailable
                 and vm not in self._shutdowns
                 and vm not in self._preset_inits
@@ -1538,7 +1580,7 @@ class Scheduler:
         if now < self._next_recheck:
             return
         self._next_recheck = now+5
-        for job in self.store.rows("""SELECT j.id,j.event_log_path,j.error_reason,r.journal_size
+        for job in self.store.rows("""SELECT j.id,j.vmindex,j.event_log_path,j.error_reason,r.journal_size
                 FROM jobs j LEFT JOIN job_rechecks r ON j.id=r.job_id
                 WHERE j.status IN ('needs_reconcile','archive_failed') AND COALESCE(r.due,0)<=?
                 ORDER BY COALESCE(r.due,0),j.rowid LIMIT 4""", (now,)):
@@ -1550,7 +1592,13 @@ class Scheduler:
                     size = Path(job["event_log_path"]).stat().st_size
                 except (OSError,TypeError):
                     size = -1
-                if size == job["journal_size"]:
+                lock_released = False
+                if size == job["journal_size"] and job["error_reason"] == "instance_lock_unconfirmed" and job["vmindex"] is not None:
+                    try:
+                        lock_released = not instance_priority.busy(job["vmindex"])
+                    except (OSError, ValueError):
+                        lock_released = False
+                if size == job["journal_size"] and not lock_released:
                     self._postpone_job(key, "等待取锁日志补齐", size)
                     continue
             self.reconcile(key)
@@ -1678,7 +1726,10 @@ class Scheduler:
 
     def _finish_recording(self, job_id, code, context, media_future=None):
         job = self.store.row("SELECT * FROM jobs WHERE id=?", (job_id,))
-        result = instance_priority.finish(self.store, job_id, self.clock(), code, bool(self.observer))
+        process_absent = self.process_probe(job) == "absent"
+        result = instance_priority.finish(
+            self.store, job_id, self.clock(), code, bool(self.observer), process_absent=process_absent
+        )
         if result:
             if result == "unknown":
                 try:
@@ -1745,8 +1796,13 @@ class Scheduler:
         if self._archive_future is not None:
             if not self._archive_future.done():
                 return
-            missing = self._archive_future.result()
+            future = self._archive_future
             self._archive_future = None
+            try:
+                missing = future.result()
+            except Exception:
+                logger.exception("后台切片归档任务异常（已局部隔离，下轮重试）")
+                missing = ()
             for job_id in missing:
                 job = self.store.row("SELECT status,stop_reason FROM jobs WHERE id=?", (job_id,))
                 if job and job["status"] in ("starting", "running") and not job["stop_reason"]:
