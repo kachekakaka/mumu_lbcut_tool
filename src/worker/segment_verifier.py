@@ -102,6 +102,63 @@ class SegmentValidationResult:
     audio_action: str = ""
     warnings: list[str] = field(default_factory=list)
     video_packets: int | None = None
+    # 与隔离 PyAV 子进程 simulator_signature() 逐字节同构的轨道头部签名。
+    signature: tuple | None = None
+    is_standard_mp4: bool = False
+    verified_path: Path | None = None
+
+
+def _parse_ffprobe_extradata(dump: str | None) -> bytes:
+    """将 ffprobe -show_data 的 hexdump 文本解析为原始 extradata 字节串。"""
+    if not dump or not isinstance(dump, str):
+        return b""
+    chunks: list[str] = []
+    for line in dump.splitlines():
+        if ":" not in line:
+            continue
+        _, _, rest = line.partition(":")
+        hex_part = rest[:41]
+        for token in hex_part.split():
+            if len(token) in (2, 4) and all(c in "0123456789abcdefABCDEF" for c in token):
+                chunks.append(token)
+    if not chunks:
+        return b""
+    try:
+        return bytes.fromhex("".join(chunks))
+    except ValueError:
+        return b""
+
+
+def _extract_simulator_signature(streams: list[dict]) -> tuple | None:
+    """从单次 ffprobe 轨道元数据提取与 PyAV simulator_signature() 完全同构的 10 元编码签名。"""
+    videos = [s for s in streams if s.get("codec_type") == "video"]
+    audios = [s for s in streams if s.get("codec_type") == "audio"]
+    if len(videos) != 1 or len(audios) > 1:
+        return None
+    v = videos[0]
+    a = audios[0] if audios else None
+    v_codec = str(v.get("codec_name") or "").lower()
+    try:
+        width = int(v.get("width") or 0)
+        height = int(v.get("height") or 0)
+    except (TypeError, ValueError):
+        return None
+    v_extra = _parse_ffprobe_extradata(v.get("extradata"))
+    if v_codec != "h264" or width <= 0 or height <= 0 or not v_extra:
+        return None
+    nal_len = (v_extra[4] & 3) + 1 if len(v_extra) >= 5 and v_extra[0] == 1 else 0
+    if a is not None:
+        a_codec = str(a.get("codec_name") or "").lower()
+        try:
+            sample_rate = int(a.get("sample_rate") or 0)
+            channels = int(a.get("channels") or 0)
+        except (TypeError, ValueError):
+            return None
+        if a_codec != "aac" or sample_rate <= 0 or channels <= 0:
+            return None
+        a_extra_hex = _parse_ffprobe_extradata(a.get("extradata")).hex()
+        return (v_codec, width, height, v_extra.hex(), nal_len, True, a_codec, a_extra_hex, sample_rate, channels)
+    return (v_codec, width, height, v_extra.hex(), nal_len, False, "", "", 0, 0)
 
 
 def _track_bounds(streams, container):
@@ -145,8 +202,8 @@ def verify_segment_file(file_path: Path,
         cmd += ["-f", "mp4"]
     if fragment_end:
         cmd += ["-end", str(fragment_end)]
-    cmd += ["-show_entries",
-           "stream=codec_type,codec_name,start_time,duration,nb_frames:format=start_time,duration,size",
+    cmd += ["-show_data", "-show_entries",
+           "stream=codec_type,codec_name,width,height,sample_rate,channels,extradata,start_time,duration,nb_frames:format=start_time,duration,size",
            "-of", "json", ("subfile:" if fragment_end else "") + str(file_path)]
     try:
         output = _run_media(cmd, "媒体信息探测", timeout)
@@ -160,6 +217,7 @@ def verify_segment_file(file_path: Path,
         container = data.get("format", {})
         result.duration = float(container.get("duration", 0))
         result.track_bounds = _track_bounds(streams, container)
+        result.signature = _extract_simulator_signature(streams)
         if not result.has_video:
             result.reject_reason = "视频轨缺失"
         elif not result.has_audio and (not allow_video_only or not all(s.get("codec_type") for s in streams)):
@@ -180,8 +238,8 @@ def verify_segment_file(file_path: Path,
     return result
 
 
-def _fragment_end(path: Path, salvage: bool) -> int | None:
-    """仅承认完整的 moof + mdat；普通 MP4 表示上次已原子提交，可重复核验。"""
+def _inspect_mp4_fragments(path: Path, salvage: bool) -> tuple[bool, int | None, bool]:
+    """扫描顶层箱体：返回 (is_fragmented, valid_end, truncated)。完整封口 fMP4（含 mfra 尾箱）truncated=False。"""
     size = path.stat().st_size
     end = 0
     pending = fragmented = False
@@ -208,10 +266,25 @@ def _fragment_end(path: Path, salvage: bool) -> int | None:
             stream.seek(offset + length)
         else:
             if not pending:
-                return end if fragmented else None
+                if fragmented:
+                    if not end:
+                        raise InvalidMedia("切片尚无可交付的完整音视频，或封口不完整", "container")
+                    return True, end, False
+                return False, None, False
     if not salvage or not end:
         raise InvalidMedia("切片尚无可交付的完整音视频，或封口不完整", "container")
-    return end
+    return True, end, True
+
+
+def _fragment_end(path: Path, salvage: bool) -> int | None:
+    """仅承认完整的 moof + mdat；普通 MP4 表示上次已原子提交，可重复核验。"""
+    fragmented, end, _ = _inspect_mp4_fragments(path, salvage)
+    return end if fragmented else None
+
+
+def fragment_end(path: Path, salvage: bool = False) -> int | None:
+    """公开查询 fMP4 末尾完整片段字节边界（普通 MP4 返回 None）。"""
+    return _fragment_end(path, salvage)
 
 
 def _decode_window(ffmpeg, path, offset, edge_label, tracks, timeout, *, duration=2.0):
@@ -435,6 +508,74 @@ def _managed_copy(path, work, probe, end, timeout, remux_timeout, decode_timeout
     _run_media([*common,"-xerror","-i",str(work),"-map","0:v:0","-abort_on","empty_output_stream",
                 *VIDEO_TIMING,"-f","null","-"], "纯视频副本完整解码",max(remux_timeout,result.duration*2+30))
     result.audio_action = "音轨无法修复，使用已验纯视频副本，原件已保留"
+    return result
+
+
+def prepare_staged_mp4(path, ffprobe_exe=None, *, salvage=False, timeout=PROBE_TIMEOUT,
+                       remux_timeout=REMUX_TIMEOUT, decode_timeout=DECODE_TIMEOUT,
+                       work_factory=None, work_path=None, resume=None, save=None):
+    """1A 零写盘放大核验：完整 fMP4/MP4 就地核验不生成全片副本；仅音轨损坏或断电残尾按需懒建修复副本。"""
+    path = Path(path)
+    original = path.stat()
+    if resume:
+        end = resume["fragment_end"]
+        fragmented = end is not None
+        truncated = True
+    else:
+        fragmented, end, truncated = _inspect_mp4_fragments(path, salvage)
+    probe = Path(ffprobe_exe or DependencyManager().get_media_tools().ffprobe)
+    save_fn = save or (lambda state: None)
+
+    def ensure_work():
+        nonlocal work_path
+        if work_path is None:
+            if work_factory is None:
+                raise ValueError("需要修复副本但未提供工作文件构造器")
+            work_path = Path(work_factory())
+        return work_path
+
+    # 已有断点续传或断电截断（尾部存在未写完的半截 box）时，必须通过独占工作副本生成标准 MP4。
+    if resume or truncated:
+        work = ensure_work()
+        result = _managed_copy(path, work, probe, end, timeout, remux_timeout, decode_timeout, resume, save_fn)
+        result.is_standard_mp4 = True
+        result.verified_path = work
+    else:
+        # 完整标准 MP4（not fragmented）或完整未截断 fMP4（含 mfra 尾箱）：直接就地探测＋首尾解码，零磁盘拷贝。
+        probe_res = verify_segment_file(path, probe, timeout, require_mp4=True, allow_video_only=True)
+        if not probe_res.is_valid:
+            error = ValueError(probe_res.reject_reason)
+            error.failure = probe_res.failure
+            raise error
+        try:
+            result = verify_playable_mp4(
+                path, probe, timeout=timeout, decode_timeout=decode_timeout,
+                allow_video_only=True, require_audio=probe_res.has_audio,
+            )
+            result.is_standard_mp4 = (not fragmented)
+            result.verified_path = path
+        except ValueError as exc:
+            failure = problem(exc)
+            if not probe_res.has_audio or failure["kind"] != "invalid" or not failure["stage"].startswith("音频轨"):
+                raise
+            # 确凿音频轨损坏时才懒建修复副本并复用音频修复／纯视频兜底链。
+            work = ensure_work()
+            repair_state = dict(
+                stage="repair",
+                audio=probe_res.has_audio,
+                bounds=probe_res.track_bounds,
+                fragment_end=end,
+                video_packets=probe_res.video_packets,
+                preserve=failure["detail"],
+            )
+            save_fn(dict(repair_state))
+            result = _managed_copy(path, work, probe, end, timeout, remux_timeout, decode_timeout, repair_state, save_fn)
+            result.is_standard_mp4 = True
+            result.verified_path = work
+
+    after = path.stat()
+    if not os.path.samestat(original, after) or (original.st_size, original.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+        raise ValueError("整理期间原片已变化")
     return result
 
 

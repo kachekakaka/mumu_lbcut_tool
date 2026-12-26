@@ -1583,9 +1583,10 @@ def test_companion_end_to_end_capture_dedup_worker_retry_restart_and_no_video(tm
             job1 = add_job(store, target, room(number="1200"), STARTED + 1)
             dir1 = capture(store, job1, root, first_media=STARTED + 2)
             raw1 = dir1 / "part_000001.mp4"
+            from test_session_deliveries import publish_volumes
             start_clip(store, job1, 1, raw1, STARTED + 2)
             finish_clip(store, job1, 1, raw1, STARTED + 4)
-            archive.publish(store, now=STARTED + 5)
+            publish_volumes(store, now=STARTED + 5)
             finish_worker(store, job1, STARTED + 6, code=20)
             await mgr.sync_once()
 
@@ -1601,7 +1602,7 @@ def test_companion_end_to_end_capture_dedup_worker_retry_restart_and_no_video(tm
             raw2 = capture(store, job2, root, first_media=STARTED + 8) / "part_000001.mp4"
             start_clip(store, job2, 1, raw2, STARTED + 8)
             finish_clip(store, job2, 1, raw2, STARTED + 10)
-            archive.publish(store, now=STARTED + 11)
+            publish_volumes(store, now=STARTED + 11)
             finish_worker(store, job2, STARTED + 12, code=20)
             assert (formal / "002.mp4").is_file()
             assert [p for p in formal.parent.iterdir() if p.is_dir()] == [formal]
@@ -1866,7 +1867,6 @@ def test_local_companion_api_security_yaml_import_external_ref_and_401_recovery(
             directory = capture(store, job, root, first_media=STARTED)
             start_clip(store, job, 1, directory / "part_000001.mp4", STARTED)
             finish_clip(store, job, 1, directory / "part_000001.mp4", STARTED + 2)
-            archive.publish(store, now=STARTED + 3)
 
             import time as _t
             deadline = _t.monotonic() + 5

@@ -116,7 +116,7 @@ CREATE TABLE IF NOT EXISTS companion_refresh (
  PRIMARY KEY(target_id, room_id)
 );
 CREATE TRIGGER IF NOT EXISTS companion_archive_saved AFTER UPDATE OF archive_state ON segments
-WHEN NEW.archive_state IN ('archived','review_published','review_saved') AND NEW.archive_state IS NOT OLD.archive_state
+WHEN NEW.archive_state IN ('published','archived','review_published','review_saved') AND NEW.archive_state IS NOT OLD.archive_state
 BEGIN
  INSERT INTO companion_refresh(target_id,room_id,version)
  SELECT j.target_id,j.room_id,1 FROM jobs j WHERE j.id=NEW.job_id AND j.room_id IS NOT NULL

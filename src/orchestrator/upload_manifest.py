@@ -137,7 +137,8 @@ def _part_title(clip, *, is_dual: bool, multipart: bool) -> str | None:
         return f"原始流-{int(clip['volume_index']):03d}"
     if is_dual:
         suffix = "-中断" if clip.get("interrupted") or Path(clip["file"]["path"]).stem.endswith("-中断") else ""
-        return f"模拟器-{int(clip['session_index']):03d}{suffix}"
+        vol_no = int(clip.get("volume_index") or clip.get("session_index") or 1)
+        return f"模拟器-{vol_no:03d}{suffix}"
     return None
 
 

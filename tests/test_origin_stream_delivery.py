@@ -97,12 +97,16 @@ def add_sim(c, valid_media, stamp=STARTED):
 
 
 def finish_sim(c, stamp=STARTED):
+    from src.orchestrator import simulator_volumes
     with c.store.transaction() as db:
         db.execute("UPDATE jobs SET stop_reason='anchor_offline' WHERE id=?", (c.job,))
     end(c, stamp+60)
     finish_worker(c.store, c.job, stamp+61)
     for when in (62, 65, 66):
         step(c.store, c.job, 1, stamp+when)
+    mgr = simulator_volumes.SimulatorVolumeManager(c.store, clock=lambda: stamp + 68)
+    while mgr.step_once():
+        pass
 
 
 @pytest.mark.asyncio

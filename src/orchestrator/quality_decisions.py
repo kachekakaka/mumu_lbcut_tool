@@ -39,9 +39,14 @@ def _number(value):
 
 def _exclude(row, risks):
     if not (row["coverage"] and row["stop_reason"] == "anchor_offline" and row["is_final"]
-            and row["origin"] == "automatic" and row["phase"] == "archived" and row["decoded"]
-            and row["archive_state"] == "archived" and row["status"] == row["verdict"] == "finished"
-            and row["archive_identity"] and row["archive_path"] and row["last_piece"]):
+            and row["origin"] == "automatic"
+            and row["phase"] in ("staged", "archived") and row["decoded"]
+            and row["archive_state"] in ("staged", "published", "archived")
+            and row["status"] == row["verdict"] == "finished"
+            and row["last_piece"]):
+        return []
+    decoded = json.loads(row["decoded"] or "{}")
+    if not (decoded.get("identity") or (row["archive_path"] and row["archive_identity"])):
         return []
     proof = json.loads(row["coverage"])
     event = json.loads(row["handoff"])
@@ -120,7 +125,7 @@ def recompute(db, job_id, index=None):
         decoded = json.loads(row["decoded"] or "{}")
         issue = bool(decoded.get("warnings") or decoded.get("audio_action") or row["status"] == "aborted"
                      or row["phase"] in ("held", "review", "reviewing")
-                     or row["archive_state"] in ("review", "review_published", "review_saved"))
+                     or row["archive_state"] in ("staged_review", "review", "review_published", "review_saved"))
         db.execute("""INSERT INTO segment_quality(job_id,segment_index,ignored,effective_count,last_effective,media_issue)
             VALUES(?,?,?,?,?,?) ON CONFLICT(job_id,segment_index) DO UPDATE SET ignored=excluded.ignored,
             effective_count=excluded.effective_count,last_effective=excluded.last_effective,media_issue=excluded.media_issue""",
@@ -129,7 +134,8 @@ def recompute(db, job_id, index=None):
     # 验片结果撤销降级，普通任务仍按真实风险、中断和独立归档状态展示。
     flags = db.execute("""SELECT max(coalesce(q.effective_count,coalesce(s.risk_json,'[]')<>'[]')>0
             OR s.status='aborted') risk, max(q.media_issue) issue, max(q.coverage IS NOT NULL) covered,
-        max(q.ignored<>'[]') cleared, min(s.status='finished' AND s.archive_state IS 'archived') complete
+        max(q.ignored<>'[]') cleared,
+        min(s.status='finished' AND s.archive_state IN ('staged','published','archived')) complete
         FROM segments s LEFT JOIN segment_quality q USING(job_id,segment_index) WHERE s.job_id=?""", (job_id,)).fetchone()
     if flags["risk"] or (flags["covered"] and flags["issue"]):
         db.execute("UPDATE jobs SET status='finished_with_warnings' WHERE id=? AND status='finished'", (job_id,))

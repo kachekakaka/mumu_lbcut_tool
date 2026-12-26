@@ -132,6 +132,8 @@ def execute(manifest):
                     results.append(dict(error=error_code(exc), detail=format_exception_detail(exc)))
             return dict(signatures=results)
         tools = DependencyManager().get_media_tools()
+        if data.get("kind") == "simulator":
+            return timeline.finalize_simulator(av, tools, paths, manifest.parent, pulse)
         return timeline.finalize(av, tools, paths, manifest.parent, pulse)
 
 

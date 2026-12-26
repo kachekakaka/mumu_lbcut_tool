@@ -63,15 +63,15 @@ def _make_runtime_app(tmp_path: Path):
 
 
 def test_v11_schema_rejects_v10_and_index_plans(tmp_path):
-    assert SCHEMA_VERSION == 12
-    old = tmp_path / "v10.sqlite3"
+    assert SCHEMA_VERSION == 13
+    old = tmp_path / "v12.sqlite3"
     with sqlite3.connect(old) as raw:
-        raw.executescript("CREATE TABLE legacy(id INT); PRAGMA user_version=10;")
+        raw.executescript("CREATE TABLE legacy(id INT); PRAGMA user_version=12;")
     with pytest.raises(ValueError, match="拒绝覆盖或自动迁移"):
         Store(old)
 
-    with closing(Store(tmp_path / "v12.sqlite3")) as store:
-        assert store.row("PRAGMA user_version")["user_version"] == 12
+    with closing(Store(tmp_path / "v13.sqlite3")) as store:
+        assert store.row("PRAGMA user_version")["user_version"] == 13
         now = 1_797_600_000.0
         checks = {
             "events_job_recent_filtered": (
@@ -284,7 +284,15 @@ def test_segment_upload_draft_and_confirm_io_outside_write_transaction(tmp_path,
         with store.transaction() as db:
             db.execute("INSERT INTO jobs(id,target_id,session_key,room_id,status,recording_root,created_at) VALUES('j902',?,'room:902','902','finished',?,100)", (tid, str(rec)))
             db.execute("INSERT INTO recording_sessions(target_id,session_key,first_job_id,started_at,room_id,anchor_uid,nickname,web_rid,recording_root,recording_directory) VALUES(?,'room:902','j902',100,'902','u902','主播','902',?,?)", (tid, str(rec), str(sdir)))
-            db.execute("INSERT INTO segments(job_id,segment_index,session_index,started,status,file_path,archive_state,archive_path,archive_identity,started_at,ended_at,duration_sec,file_size_mb,created_at,updated_at) VALUES('j902',1,1,1,'finished',?,'archived',?,?,100,200,100.0,1.0,100,200)", (str(mp4), str(mp4), json.dumps(mp4_id)))
+            db.execute("INSERT INTO segments(job_id,segment_index,session_index,volume_index,started,status,file_path,archive_state,archive_path,archive_identity,started_at,ended_at,duration_sec,file_size_mb,created_at,updated_at) VALUES('j902',1,1,1,1,'finished',?,'published',?,?,100,200,100.0,1.0,100,200)", (str(mp4), str(mp4), json.dumps(mp4_id)))
+            db.execute(
+                """INSERT INTO simulator_volumes(
+                    target_id,session_key,volume_index,recording_root,anchor_uid,room_id,batch_seq,kind,
+                    file_name,file_path,file_identity,size_bytes,duration_sec,has_audio,
+                    source_manifest,source_count,quality_flags_json,state,sources_cleaned,published_at,created_at,updated_at)
+                   VALUES(?,'room:902',1,?,'u902','902',1,'normal','001.mp4',?,?,128,100.0,1,'[]',1,'[]','published',1,200,100,200)""",
+                (tid, str(rec), str(mp4), json.dumps(mp4_id)),
+            )
 
         rt = SimpleNamespace(store=store, state="running", config=SimpleNamespace(data_dir=tmp_path, output_dir=rec))
         uploads = segment_uploads.SegmentUploads(rt, core=None, output_dir=rec)
@@ -303,8 +311,9 @@ def test_segment_upload_draft_and_confirm_io_outside_write_transaction(tmp_path,
         monkeypatch.setattr(segment_uploads, "save_manifest", spy_save)
         monkeypatch.setattr(uploads, "asset_clip", spy_clip)
 
-        clip = orig_clip("simulator", ("j902", 1))
-        ticket = uploads.begin_preview("simulator", ("j902", 1), "dep-1")
+        part = (tid, "room:902", 1)
+        clip = orig_clip("simulator", part)
+        ticket = uploads.begin_preview("simulator", part, "dep-1")
         frozen = {
             "recording_root": str(rec),
             "asset_root": str(sdir),
@@ -312,10 +321,10 @@ def test_segment_upload_draft_and_confirm_io_outside_write_transaction(tmp_path,
             "account": {"id": "acc1", "remote_user_id": "mid1"},
             "parameters": {"title": "测试", "description": "", "tags": ["回放"], "source": "转载", "copyright": 2, "publish_mode": "self_only", "category_id": 21},
         }
-        work_id, path, rev, _ = uploads.draft("simulator", ("j902", 1), "dep-1", frozen, None, ticket)
+        work_id, path, rev, _ = uploads.draft("simulator", part, "dep-1", frozen, None, ticket)
         preview = {
             "asset_kind": "simulator",
-            "part": ("j902", 1),
+            "part": part,
             "deployment": "dep-1",
             "work_id": work_id,
             "path": path,
@@ -671,7 +680,7 @@ def test_nan_quality_event_safe_and_segment_upload_store_checks_state(tmp_path):
         assert dstore.mark_sent(row, lambda j, idx: (called.append((j, idx)), {})[1]) is False
         assert called == []
 
-        # assert_clip_unchanged_in_db 在 segment_checks 进入非 archived 态（如复验重入）时拒绝
+        # assert_simulator_unchanged_in_db 在 simulator_volumes 处于非 published 态时拒绝
         rec = tmp_path / "rec"
         sdir = rec / "主播" / "场次"
         sdir.mkdir(parents=True)
@@ -682,22 +691,24 @@ def test_nan_quality_event_safe_and_segment_upload_store_checks_state(tmp_path):
             db.execute("UPDATE jobs SET status='finished',recording_root=? WHERE id='j9'", (str(rec),))
             db.execute("INSERT INTO recording_admissions VALUES('j9','990','9901','主播','990',100)")
             db.execute("INSERT INTO recording_sessions(target_id,session_key,first_job_id,started_at,room_id,anchor_uid,nickname,web_rid,recording_root,recording_directory) VALUES(?,'room:990','j9',100,'990','9901','主播','990',?,?)", (tid, str(rec), str(sdir)))
-            db.execute("INSERT OR REPLACE INTO segments(job_id,segment_index,session_index,started,status,file_path,archive_state,archive_path,archive_identity,started_at,ended_at,duration_sec,created_at,updated_at) VALUES('j9',1,1,1,'finished',?,'archived',?,?,100,160,60,100,160)", (str(arch), str(arch), json.dumps(ident)))
             db.execute(
-                """INSERT INTO segment_checks(job_id,segment_index,run_id,generation,origin,source,source_id,handoff,phase,verdict,created,attempt,version)
-                   VALUES('j9',1,'run_1',1,'automatic',?,?,?,'ready','finished',100,1,2)""",
-                (str(arch), json.dumps(ident), "{}"),
+                """INSERT INTO simulator_volumes(
+                    target_id,session_key,volume_index,recording_root,anchor_uid,room_id,batch_seq,kind,
+                    file_name,file_path,file_identity,size_bytes,duration_sec,has_audio,
+                    source_manifest,source_count,quality_flags_json,state,sources_cleaned,created_at,updated_at)
+                   VALUES(?,'room:990',1,?,'9901','990',1,'normal','001.mp4',?,?,8,60.0,1,'[]',1,'[]','preparing',0,100,160)""",
+                (tid, str(rec), str(arch), json.dumps(ident)),
             )
         expected_clip = {
             "recording_root": str(rec),
             "asset_root": str(sdir),
-            "session_index": 1,
+            "volume_index": 1,
             "file": {"path": str(arch), "device": ident[0], "file_id": ident[1], "size": ident[2], "mtime_ns": ident[3]},
             "quality_flags": [],
         }
         with pytest.raises(BridgeError) as exc_info:
             with store.transaction() as db:
-                dstore.assert_clip_unchanged_in_db(db, "j9", 1, expected_clip)
+                dstore.assert_simulator_unchanged_in_db(db, tid, "room:990", 1, expected_clip)
         assert exc_info.value.code == "segment_changed"
 
 

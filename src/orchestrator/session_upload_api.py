@@ -66,27 +66,6 @@ class Choice(DTO):
     category_id: int | None = Field(default=None,ge=1,le=65535)
 
 
-def review_file(row):
-    if (not row["recording_root"] or not row["recording_directory"] or not row["archive_path"]
-            or not row["archive_identity"] or row["session_index"] is None):
-        return None
-    root = FilePath(row["recording_root"])
-    folder = FilePath(row["recording_directory"])
-    if (row["session_root"] != str(root) or folder.parent.parent != root
-            or row["anchor_uid"] != row["session_uid"] or row["room_id"] != row["session_room"]):
-        return None
-    if row["archive_state"] == "review_saved":
-        path = recording_review.destination(folder,row["session_index"])
-    elif row["archive_state"] == "archived":
-        suffix = "-中断" if row["status"] == "aborted" else ""
-        path = folder / f"{row['session_index']:03d}{suffix}.mp4"
-    else:
-        return None
-    if (str(path) == row["archive_path"] and all(recording_archive.stable(p) for p in (root,folder,path))
-            and recording_archive.identity(path) == json.loads(row["archive_identity"])):
-        return path
-
-
 def _origin_review_file(row):
     if not row["file_path"] or not row["file_identity"] or row["state"] != "published":
         return None
@@ -119,7 +98,7 @@ def selection(uploads, key, *, view_only=False):
                 raise
             locked = session["problem"] or exc.message
             sim_ev, _ = session_ledger.gather_evidence(db, session, selection=True)
-            sim_ev = [c for c in sim_ev if c["session_index"]]
+            sim_ev = [c for c in sim_ev if c.get("volume_index")]
             orig_ev, _ = session_ledger.gather_origin_evidence(db, session, selection=True)
             evidence = [*sim_ev, *orig_ev]
         version = session_ledger.check_version(db, key)
@@ -148,23 +127,35 @@ def selection(uploads, key, *, view_only=False):
                 ))
                 snap_rows.append(["origin_stream", clip["volume_index"], clip["file_identity"], reason])
                 continue
-            row = segment_checks.get(db, (clip["job_id"], clip["segment_index"]))
-            info = json.loads(row["decoded"] or "{}")
             try:
-                path = review_file(row)
-            except (OSError, ValueError, RuntimeError):
+                path = uploads.playable_simulator_volume_path(
+                    clip["target_id"], clip["session_key"], clip["volume_index"]
+                )
+            except (BridgeError, OSError, ValueError, RuntimeError):
                 path = None
-            reason = clip["blocked"] or (None if path else "登记文件已变化、缺失或暂不可读")
-            if reason:
-                reason = reason.replace(f"任务 {clip['job_id']} 第 {clip['segment_index']} 片 ", "")
-            if not reason and not (info.get("has_video") and info.get("format") == "mp4"):
-                reason = "缺少与当前文件对应的后台媒体校验"
-            items.append(dict(number=clip["session_index"], path=str(path) if path else None,
-                has_audio=info.get("has_audio"), identity_resolved=bool(not reason and segment_checks.risk(row)),
-                reason=reason, selectable=not reason and not locked, interrupted=clip["status"] == "aborted",
-                quality_flags=quality_flags(quality_decisions.effective(row), duration=row["duration_sec"]),
-                notes=list(filter(None, [info.get("audio_action"), *info.get("warnings", [])]))))
-            snap_rows.append(["simulator", clip["job_id"], clip["segment_index"], clip["archive_identity"], clip["session_index"], reason])
+            reason = clip["blocked"] or (None if path else "模拟器成片文件已变化、缺失或暂不可读")
+            notes = []
+            if clip.get("contains_interrupted") and clip.get("status") != "aborted":
+                notes.append("含中断续接")
+            if clip.get("degraded_from_merge"):
+                notes.append("合卷降级直发")
+            items.append(dict(
+                number=clip["volume_index"],
+                path=str(path) if path else None,
+                size_bytes=clip.get("size_bytes"),
+                duration_sec=clip.get("duration_sec"),
+                source_count=clip.get("source_count"),
+                has_audio=clip.get("has_audio"),
+                identity_resolved=False,
+                reason=reason,
+                selectable=not reason and not locked and clip.get("archive_state") == "published",
+                interrupted=clip["status"] == "aborted",
+                contains_interrupted=bool(clip.get("contains_interrupted")),
+                degraded_from_merge=bool(clip.get("degraded_from_merge")),
+                quality_flags=clip.get("quality_flags") or [],
+                notes=notes,
+            ))
+            snap_rows.append(["simulator", clip["volume_index"], clip["archive_identity"], reason])
         snapshot = encode(snap_rows)
         view = dict(items=items, origin_items=origin_items, version=version, snapshot=snapshot,
                     session_key=key[1], name=name, name_source=source, locked=locked)
@@ -190,7 +181,7 @@ def confirm_selection(uploads, key, body, binding):
             excluded.append(dict(asset_kind="simulator", number=item["number"], reason=item["reason"] or
                                  ("人工未选" if binding else "仅保留录像")))
         else:
-            clips.append(uploads.session_clip(clip["job_id"], clip["segment_index"]))
+            clips.append(uploads.session_simulator_volume(clip["target_id"], clip["session_key"], clip["volume_index"]))
     for item, clip in zip(view["origin_items"], orig_ev):
         if item["number"] not in chosen_origin:
             excluded.append(dict(asset_kind="origin_stream", number=item["number"], reason=item["reason"] or
@@ -314,15 +305,7 @@ def install_session_uploads(router, uploads, baidu):
         if kind == "origin_stream":
             path = uploads.playable_origin_volume_path(target_id, session_key, number)
             return FileResponse(path, media_type="video/mp4")
-        with uploads.store.ledger.read_snapshot() as db:
-            key = db.execute("""SELECT s.job_id,s.segment_index FROM segments s JOIN jobs j ON j.id=s.job_id
-                WHERE j.target_id=? AND j.session_key=? AND s.session_index=?""", (target_id, session_key, number)).fetchone()
-            try:
-                path = review_file(segment_checks.get(db, tuple(key))) if key else None
-            except (OSError, ValueError, RuntimeError):
-                path = None
-            if not path:
-                raise BridgeError("segment_changed", "原录像缺失或身份已变化，不能打开")
+        path = uploads.playable_simulator_volume_path(target_id, session_key, number)
         return FileResponse(path, media_type="video/mp4")
 
     def previous_choice(key, data):

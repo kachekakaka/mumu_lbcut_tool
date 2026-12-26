@@ -13,6 +13,7 @@ from .segments import KEY, PART, fault, folder, source_guard, verified_raw
 from .space import (
     FLOOR,
     WORK_CLEANUP_PENDING_PREFIX,
+    admit_volume,
     available,
     available_from_free,
     disk_free,
@@ -23,6 +24,7 @@ from .space import (
     retry,
     sanitize_error_detail,
     used_bytes,
+    wake_deferred_volumes,
 )
 from .finalizer_process import ProcessFailure, run_process
 
@@ -51,12 +53,8 @@ def _volume(store, pk):
 
 
 def _admission(db, root, peak, free_bytes):
-    """在同一个短写事务内仅依据事务外测得的磁盘余量与最新库内预留决定是否预留，避免持写锁执行 disk_usage。"""
-    if db.execute("SELECT 1 FROM origin_stream_volumes WHERE state='preparing' LIMIT 1").fetchone():
-        return "deferred_space", time.time(), None
-    if available_from_free(db, root, free_bytes) - peak < FLOOR:
-        return "deferred_space", time.time() + 300, "disk_full"
-    return "preparing", None, None
+    """在同一个短写事务内跨原始流与模拟器两表统一执行单卷 preparing 空间准入。"""
+    return admit_volume(db, root, peak, free_bytes)
 
 
 def _destination(row, create=False):
@@ -167,6 +165,7 @@ def _clean_published(store, pk, row):
         db.execute(f"""UPDATE origin_stream_volumes SET sources_cleaned=1,work_dir_used_bytes=0,
             work_owner=NULL,retry_at=NULL,error_code=NULL,error_detail=NULL
             WHERE {VOL} AND state='published'""", pk)
+        wake_deferred_volumes(db, row["recording_root"], time.time())
         _notify_session_closed(db, pk[:2], store)
 
 

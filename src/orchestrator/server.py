@@ -192,21 +192,27 @@ def create_app(config, runtime=None, *, platform=None, companion_transport=None)
         deliveries = None
         companion = None
         origin = None
+        sim_volumes = None
         stop_deliveries = asyncio.Event()
         stop_companion = asyncio.Event()
         stop_origin = asyncio.Event()
+        stop_sim_volumes = asyncio.Event()
         try:
             await asyncio.to_thread(runtime.start)
+            from src.orchestrator.simulator_volumes import SimulatorVolumeManager
+            app.state.simulator_volume_manager = SimulatorVolumeManager(runtime.store)
             deliveries = asyncio.create_task(app.state.session_deliveries.run(stop_deliveries))
             companion = asyncio.create_task(app.state.companion_manager.run(stop_companion))
             origin = asyncio.create_task(app.state.origin_manager.run(stop_origin))
+            sim_volumes = asyncio.create_task(app.state.simulator_volume_manager.run(stop_sim_volumes))
             yield
         finally:
             stop_deliveries.set()
             stop_companion.set()
             stop_origin.set()
+            stop_sim_volumes.set()
             try:
-                tasks = [t for t in (deliveries, companion, origin) if t is not None]
+                tasks = [t for t in (deliveries, companion, origin, sim_volumes) if t is not None]
                 if tasks:
                     await asyncio.gather(*tasks, return_exceptions=True)
                 if hasattr(app.state, "upload_platform"):

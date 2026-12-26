@@ -58,8 +58,8 @@ TARGET_VIEW = f"""WITH base AS ({TARGET_SQL}), targets_view AS (SELECT base.*,
  SELECT * FROM targets_view"""
 JOB_BASE_SQL = """SELECT j.*,t.nickname,t.raw target_raw
  FROM jobs j LEFT JOIN targets t ON t.id=j.target_id"""
-SEGMENT_SQL = """SELECT s.*,q.ignored,q.effective_count,q.last_effective,j.target_id,j.recording_root,t.nickname,t.raw target_raw,f.detail archive_error,
- (s.status='finished' AND s.is_final=1 AND s.archive_state='archived' AND j.stop_reason='anchor_offline'
+SEGMENT_SQL = """SELECT s.*,q.ignored,q.effective_count,q.last_effective,j.target_id,j.session_key,j.recording_root,t.nickname,t.raw target_raw,f.detail archive_error,
+ (s.status='finished' AND s.is_final=1 AND s.archive_state IN ('staged','published','archived') AND j.stop_reason='anchor_offline'
   AND tc.confirmed_at>=tc.first_ended) saved_offline_tail,
  terminal.payload terminal_event,measurement.payload measured_event,
  EXISTS(SELECT 1 FROM events other WHERE json_type(measurement.payload,'$.decoded_file')='array'
@@ -295,14 +295,20 @@ def segment_object(row, db=None, *, verify_disk=True, check=None, preloaded_chec
     data["is_final"] = bool(data["is_final"])
     data["saved_offline_tail"] = bool(row["saved_offline_tail"])
     data["reason"] = reason_object(data["reason"])
-    review = (row['archive_state'] or '').startswith('review')
+    review = (row['archive_state'] or '').startswith('review') or row['archive_state'] == 'staged_review'
     if review and data["status"] == "finished":
         data.update(status="aborted", is_final=False)
     if row['status'] == 'tail_pending' and row['retry_failure']:
         data['retry_failure'] = reason_object(row['retry_failure'])
     if row["status"] in ("started", "tail_pending"):
         data["file_path"] = row["file_path"] or row["raw_path"]
-    if row["status"] in ("aborted", "finished") and not data["file_path"]:
+    if row["archive_state"] == "staged":
+        data["file_path"] = row["file_path"] or row["raw_path"]
+        data["file_hint"] = "已暂存待合卷"
+    elif row["archive_state"] == "staged_review":
+        data["file_path"] = row["file_path"] or row["raw_path"] or row["terminal_path"]
+        data["file_hint"] = "暂存待核对（停录合卷后落盘）"
+    elif row["status"] in ("aborted", "finished") and not data["file_path"]:
         if row["raw_path"] or row["terminal_path"]:
             data["file_hint"] = "待归档" if row["archive_state"] in ("preparing", "pending", "published") else "待核对"
     if row["archive_state"] in recording_review.SAVED_STATES:
@@ -329,7 +335,8 @@ def segment_object(row, db=None, *, verify_disk=True, check=None, preloaded_chec
                 r.get('flag') in ('identity_unconfirmed','identity_mismatch') for r in risks):
             risks.append({'flag': 'identity_mismatch' if terminal['room_identity_status']=='mismatch' else 'identity_unconfirmed'})
     data["quality_flags"] = quality_flags(risks, origin, data.get('playable_duration_sec') or row['duration_sec'], approximate)
-    if (row['resumed_index'] and row['status'] == 'aborted' and not review
+    if (row['resumed_index'] and row['status'] == 'aborted'
+            and not (row['archive_state'] or '').startswith('review')
             and not any(r['flag'] in ('identity_unconfirmed','identity_mismatch') for r in data['quality_flags'])):
         data['resumed_index'] = row['resumed_index']
     if db is not None:
@@ -355,16 +362,19 @@ def segment_object(row, db=None, *, verify_disk=True, check=None, preloaded_chec
                 actions.append("mark-review")
                 if check["origin"] == "automatic":
                     data["file_path"] = check["source"]
-            if phase == "archived":
+            if phase in ("staged", "archived"):
                 if verify_disk:
                     issue = segment_checks.proof_error(db, check, archived=True)
+                info_dec = json.loads(check["decoded"] or "{}")
+                if phase == "staged" and info_dec.get("file_path"):
+                    data["file_path"] = info_dec["file_path"]
                 if row["status"] == "aborted":
-                    terminal = json.loads(check["handoff"])
-                    result = json.loads(check["decoded"])
-                    state, duration = interrupted_playback(row, {},
-                        dict(decoded_file=result["identity"],duration_sec=result["duration"]), verify_disk=verify_disk)
-                    data.update(playback_state=state, playable_duration_sec=duration,
-                                interruption_reason=reason_object(terminal.get("interruption_reason")))
+                    terminal = json.loads(check["handoff"] or "{}")
+                    if info_dec.get("identity") and info_dec.get("duration"):
+                        state, duration = interrupted_playback(row, {},
+                            dict(decoded_file=info_dec["identity"], duration_sec=info_dec["duration"]), verify_disk=verify_disk)
+                        data.update(playback_state=state, playable_duration_sec=duration,
+                                    interruption_reason=reason_object(terminal.get("interruption_reason")))
             elif phase and data.get("playback_state") == "failed":
                 data.update(playback_error=None,playback_state="pending")
             if verify_disk and phase in ("ready","running","retry","validated","publishing","review"):
@@ -375,9 +385,12 @@ def segment_object(row, db=None, *, verify_disk=True, check=None, preloaded_chec
                 if not issue:
                     data["file_path"] = check["source"]
             label = {"ready":"等待校验","running":"正在校验","retry":"等待复验",
-                     "validated":"归档失败" if check["last_error"] else "等待归档" if check["verdict"] else "等待尾片判定",
-                     "publishing":"归档失败" if check["last_error"] else "正在归档",
-                     "review":"待核对","reviewing":"待核对","held":"待核对","archived":"已归档"}.get(phase,"待核对")
+                     "validated":"归档失败" if check["last_error"] else "等待暂存" if check["verdict"] else "等待尾片判定",
+                     "publishing":"归档失败" if check["last_error"] else "正在处理",
+                     "staged":"已暂存待合卷",
+                     "review":"待核对","reviewing":"待核对",
+                     "held":"暂存待核对" if row["archive_state"] == "staged_review" else "待核对",
+                     "archived":"已归档"}.get(phase,"待核对")
             data["verification"] = dict(state=phase or "historical", label=label, actions=actions,
                 version=check["version"] or 0, attempt=check["attempt"] or 0, attempted_at=check["attempted_at"],
                 origin=check["origin"], next_at=check["due"] or None, source=check["source"], unavailable=issue,
@@ -386,14 +399,20 @@ def segment_object(row, db=None, *, verify_disk=True, check=None, preloaded_chec
                 detail=check["detail"] or row["reason"], original_reason=check["original_reason"])
             info = json.loads(check["decoded"] or "{}")
             first = data["verification"]["first"] or {}
+            recheck_reason = None
+            if phase == "held" and not actions:
+                if row["archive_state"] == "staged_review":
+                    recheck_reason = "停录合卷落盘待核对原片后开放重新校验"
+                else:
+                    recheck_reason = issue or "缺少可重新校验的原件或仍在清理"
             data["verification"].update(
                 has_audio=info.get("has_audio"),bounds=info.get("bounds"),warnings=info.get("warnings",[]),
                 audio_action=info.get("audio_action"),preserve_reason=check["preserve_reason"],
                 needs_attention=bool(check["last_error"] and first.get("at") and time.time()-first["at"]>=300),
-                session_eligible=phase=="archived" and not issue,
-                single_eligible=phase=="archived" and not issue and row["status"]=="finished",
-                identity_resolved=bool(phase=="archived" and not issue and segment_checks.risk(check)),
-                recheck_reason=(issue or "缺少可重新校验的原件或仍在清理") if phase=="held" and not actions else None)
+                session_eligible=phase in ("staged", "archived") and not issue,
+                single_eligible=False,
+                identity_resolved=bool(phase in ("staged", "archived") and not issue and segment_checks.risk(check)),
+                recheck_reason=recheck_reason)
             if check["first_error"]:
                 previous = db.execute("""SELECT result FROM check_history WHERE job_id=? AND segment_index=?
                     AND json_type(result,'$.cleanup')='object' ORDER BY attempt DESC LIMIT 1""",
@@ -558,6 +577,222 @@ class Queries:
                 ]
                 return dict(items=items, total=total, limit=limit, offset=offset, generated_at=self.clock())
             return page(db, sql + where, values, order, convert, limit, offset, self.clock())
+
+    def simulator_volume_groups(self, filters, limit=50, offset=0):
+        """按场次 (target_id, session_key) 分页列出模拟器合卷成片与录中暂存分段。"""
+        from . import segment_checks
+        from .task_queries import simulator_volume_object
+
+        with self.store.read_snapshot() as db:
+            conds, values = [], []
+            if filters.get("target_id"):
+                conds.append("s.target_id=?")
+                values.append(filters["target_id"])
+            if filters.get("session_key"):
+                conds.append("s.session_key=?")
+                values.append(filters["session_key"])
+            if filters.get("job_id"):
+                conds.append("EXISTS (SELECT 1 FROM jobs j WHERE j.target_id=s.target_id AND j.session_key=s.session_key AND j.id=?)")
+                values.append(filters["job_id"])
+            if filters.get("from_time") is not None:
+                conds.append("s.started_at>=?")
+                values.append(filters["from_time"])
+            if filters.get("to_time") is not None:
+                conds.append("s.started_at<?")
+                values.append(filters["to_time"])
+
+            state_filter = filters.get("state")
+            if state_filter == "recording":
+                conds.append(f"""(
+                    EXISTS (SELECT 1 FROM jobs j WHERE j.target_id=s.target_id AND j.session_key=s.session_key AND j.status IN {ACTIVE_SQL})
+                    OR COALESCE(rs.status,'recording')='recording'
+                )""")
+            elif state_filter == "waiting_merge":
+                conds.append("rs.status='waiting_merge'")
+            elif state_filter == "merging":
+                conds.append("""(
+                    rs.status='merging'
+                    OR EXISTS (SELECT 1 FROM simulator_volumes v WHERE v.target_id=s.target_id AND v.session_key=s.session_key
+                               AND (v.state IN ('planned','preparing','deferred_space','retry_io','degraded')
+                                    OR (v.state='published' AND v.sources_cleaned=0)))
+                )""")
+            elif state_filter == "completed":
+                conds.append(f"""(
+                    NOT EXISTS (SELECT 1 FROM jobs j WHERE j.target_id=s.target_id AND j.session_key=s.session_key AND j.status IN {ACTIVE_SQL})
+                    AND COALESCE(rs.status,'') NOT IN ('recording','waiting_merge','merging')
+                    AND NOT EXISTS (SELECT 1 FROM simulator_volumes v WHERE v.target_id=s.target_id AND v.session_key=s.session_key
+                                    AND (v.state IN ('planned','preparing','deferred_space','retry_io','degraded')
+                                         OR (v.state='published' AND v.sources_cleaned=0)))
+                )""")
+            elif state_filter == "degraded":
+                conds.append("""EXISTS (SELECT 1 FROM simulator_volumes v WHERE v.target_id=s.target_id AND v.session_key=s.session_key
+                    AND (v.degraded_from_merge=1 OR v.state='degraded'))""")
+            elif state_filter:
+                conds.append("""EXISTS (SELECT 1 FROM simulator_volumes v WHERE v.target_id=s.target_id AND v.session_key=s.session_key
+                    AND v.state=?)""")
+                values.append(state_filter)
+
+            if filters.get("has_quality_flags") is not None:
+                hq_expr = """(
+                    EXISTS (SELECT 1 FROM simulator_volumes v WHERE v.target_id=s.target_id AND v.session_key=s.session_key
+                            AND COALESCE(v.quality_flags_json,'[]')<>'[]')
+                    OR EXISTS (SELECT 1 FROM segments seg JOIN jobs j ON j.id=seg.job_id
+                               LEFT JOIN segment_quality q ON q.job_id=seg.job_id AND q.segment_index=seg.segment_index
+                               WHERE j.target_id=s.target_id AND j.session_key=s.session_key AND seg.volume_index IS NULL
+                                 AND COALESCE(q.effective_count, COALESCE(seg.risk_json,'[]')<>'[]')>0)
+                )"""
+                conds.append(hq_expr if filters["has_quality_flags"] else f"NOT {hq_expr}")
+
+            where = (" WHERE " + " AND ".join(conds)) if conds else ""
+            sessions_cte = """WITH sim_sessions AS (
+                SELECT target_id, session_key, MIN(started_at) AS started_at, MAX(updated_at) AS updated_at FROM (
+                    SELECT j.target_id, j.session_key,
+                           COALESCE(seg.started_at, seg.created_at, j.started_at, j.created_at) AS started_at,
+                           COALESCE(seg.updated_at, j.ended_at, j.created_at) AS updated_at
+                    FROM segments seg JOIN jobs j ON j.id=seg.job_id
+                    UNION ALL
+                    SELECT v.target_id, v.session_key,
+                           COALESCE(v.published_at, 0) AS started_at,
+                           COALESCE(v.published_at, 0) AS updated_at
+                    FROM simulator_volumes v
+                )
+                GROUP BY target_id, session_key
+            )"""
+            base = """ FROM sim_sessions s
+                LEFT JOIN recording_sessions rs ON rs.target_id=s.target_id AND rs.session_key=s.session_key
+                LEFT JOIN session_merge_windows mw ON mw.target_id=s.target_id AND mw.session_key=s.session_key
+                LEFT JOIN targets t ON t.id=s.target_id"""
+            total = db.execute(f"{sessions_cte} SELECT COUNT(*) {base}{where}", values).fetchone()[0]
+            group_rows = db.execute(
+                f"""{sessions_cte}
+                SELECT s.target_id, s.session_key,
+                       COALESCE(rs.room_id, (SELECT j.room_id FROM jobs j WHERE j.target_id=s.target_id AND j.session_key=s.session_key ORDER BY j.created_at DESC LIMIT 1)) AS room_id,
+                       COALESCE(t.nickname, rs.nickname) AS nickname, t.raw AS target_raw,
+                       COALESCE(rs.started_at, NULLIF(s.started_at, 0), s.updated_at) AS started_at,
+                       MAX(COALESCE(rs.started_at, 0), s.updated_at) AS updated_at,
+                       rs.status AS rs_status, mw.grace_until AS merge_due_at
+                {base}{where}
+                ORDER BY COALESCE(rs.started_at, NULLIF(s.started_at, 0), s.updated_at) DESC, s.session_key DESC
+                LIMIT ? OFFSET ?""",
+                (*values, limit, offset),
+            ).fetchall()
+
+            keys = [(r["target_id"], r["session_key"]) for r in group_rows]
+            vols_by_key: dict[tuple[str, str], list[dict]] = {k: [] for k in keys}
+            jobs_by_key: dict[tuple[str, str], list[dict]] = {k: [] for k in keys}
+            staged_by_key: dict[tuple[str, str], list[dict]] = {k: [] for k in keys}
+            review_seg_keys: list[tuple[str, int]] = []
+            staged_seg_rows: list = []
+
+            if keys:
+                ph = ",".join("(?,?)" for _ in keys)
+                flat = [x for pair in keys for x in pair]
+                vol_conds = [f"(v.target_id, v.session_key) IN (VALUES {ph})"]
+                vol_vals = list(flat)
+                if state_filter == "degraded":
+                    vol_conds.append("(v.degraded_from_merge=1 OR v.state='degraded')")
+                elif state_filter and state_filter not in ("recording", "waiting_merge", "merging", "completed"):
+                    vol_conds.append("v.state=?")
+                    vol_vals.append(state_filter)
+                for v in db.execute(
+                    f"""SELECT v.* FROM simulator_volumes v
+                        WHERE {' AND '.join(vol_conds)}
+                        ORDER BY v.target_id, v.session_key, v.volume_index ASC""",
+                    vol_vals,
+                ):
+                    vd = dict(v)
+                    vols_by_key[(vd["target_id"], vd["session_key"])].append(vd)
+                    if vd["state"] == "review_saved":
+                        manifest = json.loads(vd["source_manifest"] or "[]")
+                        if manifest:
+                            review_seg_keys.append((manifest[0]["job_id"], int(manifest[0]["segment_index"])))
+                for j in db.execute(
+                    f"""SELECT j.id, j.target_id, j.session_key, j.status
+                        FROM jobs j
+                        WHERE (j.target_id, j.session_key) IN (VALUES {ph})
+                        ORDER BY j.created_at DESC, j.id DESC""",
+                    flat,
+                ):
+                    jobs_by_key[(j["target_id"], j["session_key"])].append(dict(j))
+                staged_seg_rows = list(db.execute(
+                    SEGMENT_SQL + f" WHERE (j.target_id, j.session_key) IN (VALUES {ph}) AND s.volume_index IS NULL"
+                    " ORDER BY COALESCE(p.started_at, s.started_at, s.created_at) ASC, s.job_id ASC, s.segment_index ASC",
+                    flat,
+                ))
+
+            check_keys = list(dict.fromkeys([
+                *review_seg_keys,
+                *[(r["job_id"], r["segment_index"]) for r in staged_seg_rows],
+            ]))
+            checks = segment_checks.get_many(db, check_keys) if check_keys else {}
+            staged_counts: dict[tuple[str, str], list[int]] = {k: [0, 0] for k in keys}
+            for r in staged_seg_rows:
+                pair = (r["target_id"], r["session_key"])
+                if pair not in staged_by_key:
+                    continue
+                if r["archive_state"] == "staged":
+                    staged_counts[pair][0] += 1
+                elif r["archive_state"] == "staged_review":
+                    staged_counts[pair][1] += 1
+                seg_obj = segment_object(r, db, verify_disk=False, check=checks.get((r["job_id"], r["segment_index"])), preloaded_check=True)
+                staged_by_key[pair].append(seg_obj)
+
+            items = []
+            for g in group_rows:
+                key = (g["target_id"], g["session_key"])
+                raw_vols = vols_by_key[key]
+                sess_jobs = jobs_by_key[key]
+                staged = staged_by_key[key]
+                volumes = [simulator_volume_object(db, v, checks=checks) for v in raw_vols]
+                has_active_job = any(j["status"] in ACTIVE for j in sess_jobs)
+                pending_vols = sum(
+                    1 for v in raw_vols
+                    if v["state"] in ("planned", "preparing", "deferred_space", "retry_io", "degraded")
+                    or (v["state"] == "published" and not v["sources_cleaned"])
+                )
+                rs_status = g["rs_status"]
+                if has_active_job:
+                    merge_state = "recording"
+                elif rs_status == "waiting_merge":
+                    merge_state = "waiting_merge"
+                elif rs_status == "merging" or pending_vols > 0:
+                    merge_state = "merging"
+                elif rs_status == "recording" and staged:
+                    merge_state = "recording"
+                else:
+                    merge_state = "completed"
+                staged_ok, staged_rev = staged_counts[key]
+                active_seg = max(0, len(staged) - staged_ok - staged_rev)
+                has_qf = (
+                    any(bool(v["quality_flags"]) for v in volumes)
+                    or any(bool(seg["quality_flags"]) for seg in staged)
+                )
+                items.append(dict(
+                    target_id=g["target_id"],
+                    session_key=g["session_key"],
+                    room_id=g["room_id"],
+                    nickname=g["nickname"],
+                    target_raw=g["target_raw"],
+                    started_at=g["started_at"],
+                    updated_at=g["updated_at"],
+                    merge_state=merge_state,
+                    merge_due_at=g["merge_due_at"] if merge_state == "waiting_merge" else None,
+                    job_ids=[j["id"] for j in sess_jobs],
+                    latest_job_id=sess_jobs[0]["id"] if sess_jobs else None,
+                    latest_job_status=sess_jobs[0]["status"] if sess_jobs else None,
+                    volume_count=len(volumes),
+                    published_count=sum(1 for v in raw_vols if v["state"] == "published"),
+                    review_count=sum(1 for v in raw_vols if v["state"] == "review_saved"),
+                    degraded_count=sum(1 for v in raw_vols if v["degraded_from_merge"]),
+                    pending_volume_count=pending_vols,
+                    staged_count=staged_ok,
+                    staged_review_count=staged_rev,
+                    active_segment_count=active_seg,
+                    has_quality_flags=has_qf,
+                    volumes=volumes,
+                    staged_segments=staged,
+                ))
+            return dict(items=items, total=total, limit=limit, offset=offset, generated_at=self.clock())
 
     def origin_volume_groups(self, filters, limit=50, offset=0):
         """按场次分页列出原始流分卷，供「切片」页「原始流分卷」页签只读展示与操作。"""
@@ -777,8 +1012,8 @@ class Queries:
             instances.update({r[0]: r[1] for r in db.execute(
                 "SELECT status,count(*) FROM instances WHERE enabled=1 OR status='reconcile' GROUP BY status")})
             jobs.update({r[0]: r[1] for r in db.execute("SELECT status,count(*) FROM jobs GROUP BY status")})
-            today = db.execute("""SELECT count(*) FROM segments WHERE status='finished'
-                AND COALESCE(archive_state,'') NOT GLOB 'review*' AND ended_at>=? AND ended_at<?""",
+            today = db.execute("""SELECT count(*) FROM simulator_volumes WHERE state='published'
+                AND published_at>=? AND published_at<?""",
                                (midnight, midnight + 86400)).fetchone()[0]
             # 告警先形成全部匹配项再统一分页，时间只取持久记录；使用专用轻查询避免全量复用重视图。
             alerts = []
@@ -939,6 +1174,48 @@ class Queries:
                     attempts=v["io_attempts"] if v["state"] == "retry_io" else None,
                     retry_at=v["retry_at"] if v["state"] == "retry_io" else None,
                     timestamp=v["published_at"] or v["session_updated_at"] or now,
+                ))
+            for sv in db.execute("""SELECT v.target_id, v.session_key, v.volume_index, v.state,
+                    v.degraded_from_merge, v.error_code, v.error_detail, v.io_attempts, v.retry_at, v.published_at,
+                    t.nickname, t.raw target_raw, COALESCE(v.updated_at, rs.started_at) session_ts
+                    FROM simulator_volumes v
+                    LEFT JOIN targets t ON t.id=v.target_id
+                    LEFT JOIN recording_sessions rs ON rs.target_id=v.target_id AND rs.session_key=v.session_key
+                    WHERE (v.degraded_from_merge=1 AND COALESCE(v.published_at,0)>=?)
+                       OR (v.state='review_saved' AND COALESCE(v.published_at,0)>=?)
+                       OR v.state='deferred_space'
+                       OR v.error_code IN ('sources_cleanup_anomaly','sources_cleanup_retry')
+                       OR COALESCE(v.error_detail,'') LIKE '%work_cleanup_pending%'""", (now - 86400, now - 86400)):
+                has_cleanup = (
+                    sv["error_code"] in ("sources_cleanup_anomaly", "sources_cleanup_retry")
+                    or "work_cleanup_pending" in (sv["error_detail"] or "")
+                )
+                if sv["state"] == "deferred_space":
+                    alert_type = "simulator_volume_deferred_space"
+                    code_text = sv["error_code"] or "disk_full"
+                elif has_cleanup:
+                    alert_type = "simulator_volume_cleanup"
+                    code_text = sv["error_code"] or "work_cleanup_pending"
+                elif sv["state"] == "review_saved":
+                    alert_type = "simulator_volume_review"
+                    code_text = sv["error_code"] or "validation_failed"
+                else:
+                    alert_type = "simulator_volume_degraded"
+                    code_text = sv["error_code"] or "degraded_from_merge"
+                err_text = f"{code_text}: {sv['error_detail']}" if sv["error_detail"] else code_text
+                alerts.append(dict(
+                    type=alert_type,
+                    object_type="simulator_volume",
+                    target_id=sv["target_id"],
+                    session_key=sv["session_key"],
+                    nickname=sv["nickname"],
+                    target_raw=sv["target_raw"],
+                    job_id=None,
+                    segment_index=sv["volume_index"],
+                    reason=reason_object(err_text, alert_type),
+                    attempts=sv["io_attempts"] if sv["state"] in ("retry_io", "deferred_space") else None,
+                    retry_at=sv["retry_at"] if sv["state"] in ("retry_io", "deferred_space") else None,
+                    timestamp=sv["published_at"] or sv["session_ts"] or now,
                 ))
             if system_alerts:
                 alerts.extend(system_alerts)

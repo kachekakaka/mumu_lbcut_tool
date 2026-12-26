@@ -42,6 +42,10 @@ class SegmentOperation(StrictModel):
     version: int = Field(ge=0, strict=True)
 
 
+class VolumeRecheckRequest(StrictModel):
+    version: int | None = Field(default=None, ge=0, strict=True)
+
+
 class Add(StrictModel):
     targets: list[Annotated[str, Field(max_length=2048)]] = Field(min_length=1, max_length=100)
     manual_only: StrictBool = False
@@ -193,6 +197,17 @@ class Segments(Timed):
 
 class SegmentGroups(Segments):
     include_segments: bool = True
+
+
+class SimulatorVolumesQuery(Timed):
+    target_id: str | None = Field(default=None, max_length=128)
+    job_id: str | None = Field(default=None, max_length=128)
+    session_key: str | None = Field(default=None, max_length=200)
+    state: Literal[
+        "recording", "waiting_merge", "merging", "completed",
+        "planned", "preparing", "deferred_space", "retry_io", "published", "review_saved", "degraded",
+    ] | None = None
+    has_quality_flags: bool | None = None
 
 
 class OriginVolumesQuery(Timed):
@@ -417,6 +432,11 @@ class QualityResponse(StrictModel):
     offset_sec: float | None
 
 
+class VolumeQualityResponse(QualityResponse):
+    source_job_id: str | None = None
+    source_segment_index: int | None = None
+
+
 class SegmentResponse(StrictModel):
     verification: dict | None = None
     interruption_reason: ReasonResponse | None = None
@@ -467,6 +487,15 @@ class TaskSimulatorSummary(StrictModel):
     has_archive_problem: bool = False
     has_failed_attempt: bool = False
     account_expired: bool = False
+    merge_state: str | None = None
+    merge_due_at: float | None = None
+    staged_segment_count: int = 0
+    staged_review_count: int = 0
+    published_volumes: int = 0
+    pending_volumes: int = 0
+    review_volumes: int = 0
+    degraded_volumes: int = 0
+    cleanup_warning_volumes: int = 0
 
 
 class TaskOriginSummary(StrictModel):
@@ -518,6 +547,79 @@ class TaskResponse(StrictModel):
     simulator: TaskSimulatorSummary | None
     origin: TaskOriginSummary | None
     companion: TaskCompanionSummary | None
+
+
+class SimulatorVolumeSourceResponse(StrictModel):
+    job_id: str
+    segment_index: int
+    status: str
+    started_at: float | None
+    ended_at: float | None
+    duration_sec: float | None
+    media_offset: float
+    is_standard_mp4: bool = False
+    preserve_reason: str | None = None
+    audio_action: str | None = None
+    warnings: list[str] = []
+    reason: str | None = None
+
+
+class SimulatorVolumeResponse(StrictModel):
+    volume_index: int
+    batch_seq: int
+    kind: str
+    state: str
+    file_name: str
+    file_path: str
+    size_bytes: int | None
+    duration_sec: float | None
+    has_audio: bool | None
+    contains_interrupted: bool = False
+    degraded_from_merge: bool = False
+    source_count: int
+    sources_cleaned: bool
+    io_attempts: int
+    retry_at: float | None
+    error_code: str | None
+    error_detail: str | None
+    error: ReasonResponse | None
+    published_at: float | None
+    cleanup_warning: bool
+    quality_flags: list[VolumeQualityResponse] = []
+    source_segments: list[SimulatorVolumeSourceResponse] = []
+    can_upload: bool = False
+    can_play: bool = False
+    can_recheck: bool = False
+    recheck_job_id: str | None = None
+    recheck_segment_index: int | None = None
+    recheck_version: int | None = None
+    recheck_reason: str | None = None
+
+
+class SimulatorVolumeGroupResponse(StrictModel):
+    target_id: str
+    session_key: str
+    room_id: str | None
+    nickname: str | None
+    target_raw: str | None
+    started_at: float | None
+    updated_at: float
+    merge_state: str
+    merge_due_at: float | None = None
+    job_ids: list[str] = []
+    latest_job_id: str | None = None
+    latest_job_status: str | None = None
+    volume_count: int
+    published_count: int
+    review_count: int
+    degraded_count: int
+    pending_volume_count: int
+    staged_count: int
+    staged_review_count: int
+    active_segment_count: int
+    has_quality_flags: bool
+    volumes: list[SimulatorVolumeResponse]
+    staged_segments: list[SegmentResponse] = []
 
 
 class OriginVolumeResponse(StrictModel):
@@ -603,6 +705,7 @@ class TaskCompanionDetail(TaskCompanionSummary):
 class TaskDetailResponse(TaskResponse):
     focus_job_id: str | None = None
     simulator_jobs: list[JobResponse]
+    simulator_volumes: list[SimulatorVolumeResponse] = []
     origin_detail: TaskOriginDetail | None
     companion_detail: TaskCompanionDetail | None
 
@@ -826,6 +929,102 @@ def install_api(app: FastAPI, runtime):
     for kind, model, response in (("targets", Targets, TargetResponse), ("instances", Instances, InstanceResponse), ("jobs", Jobs, JobResponse), ("segments", Segments, SegmentResponse)):
         list_route(kind, model, response)
     list_route("segment-groups", SegmentGroups, SegmentGroupResponse)
+
+    @router.get("/simulator-volumes", response_model=PageResponse[SimulatorVolumeGroupResponse])
+    def simulator_volumes(request: Request):
+        params = parameters(request, SimulatorVolumesQuery)
+        limit, offset = params.pop("limit"), params.pop("offset")
+        return query().simulator_volume_groups(params, limit=limit, offset=offset)
+
+    @router.post("/simulator-volumes/{target_id}/{session_key}/{volume_index}/open-folder", response_model=OpenFolderResponse)
+    def open_simulator_volume_folder(
+        target_id: Annotated[str, Path(pattern=r"^[0-9a-f]{32}$")],
+        session_key: Annotated[str, Path(min_length=1, max_length=200)],
+        volume_index: Annotated[int, Path(ge=1)],
+        request: Request,
+        body: Empty | None = Body(default=None),
+    ):
+        import json as _json
+
+        parameters(request, Empty)
+        if not is_local_console_request(request):
+            raise ControlError("local_only", "请在录制机打开 http://127.0.0.1:8000", 403)
+        if runtime.store is None:
+            raise ControlError("service_unavailable", "服务尚未就绪", 503)
+        row = runtime.store.row(
+            """SELECT v.*, r.recording_directory, r.recording_root AS session_root
+               FROM simulator_volumes v
+               JOIN recording_sessions r ON r.target_id=v.target_id AND r.session_key=v.session_key
+               WHERE v.target_id=? AND v.session_key=? AND v.volume_index=?""",
+            (target_id, session_key, volume_index),
+        )
+        if not row:
+            raise ControlError("segment_not_found", "模拟器成片记录不存在", 404)
+        if row["state"] not in ("published", "review_saved") or not row["file_path"] or not row["recording_root"] or not row["recording_directory"]:
+            raise ControlError("segment_file_not_ready", "模拟器成片文件尚不可用", 404)
+        root = FilePath(row["recording_root"])
+        directory = FilePath(row["recording_directory"])
+        file_path = FilePath(row["file_path"])
+        if row["kind"] == "review" or row["state"] == "review_saved":
+            expected = recording_review.destination(directory, int(volume_index))
+        else:
+            suffix = "-中断" if row["kind"] == "aborted" else ""
+            expected = directory / f"{int(volume_index):03d}{suffix}.mp4"
+        if not root.is_dir():
+            raise ControlError("folder_not_found", f"原录像根不可用：{root}", 404)
+        if (row["session_root"] != row["recording_root"]
+                or directory.parent.parent != root or file_path != expected
+                or not recording_archive.stable(root) or not recording_archive.stable(directory)
+                or not recording_archive.stable(file_path)):
+            raise ControlError("path_forbidden", "模拟器成片路径与场次登记不符", 403)
+        if not file_path.is_file():
+            raise ControlError("folder_not_found", f"模拟器成片文件不可用：{file_path}", 404)
+        if row["file_identity"]:
+            try:
+                if recording_archive.identity(file_path) != _json.loads(row["file_identity"]):
+                    raise ValueError()
+            except (OSError, ValueError):
+                raise ControlError("segment_file_not_ready", "模拟器成片文件已变化，无法核对原文件", 409) from None
+        try:
+            reveal_in_file_manager(file_path, is_file=True)
+        except Exception as exc:
+            logger.warning("拉起宿主机文件管理器失败: %s", exc, exc_info=True)
+            raise ControlError("desktop_open_failed", "无法启动录制机文件管理器，请查看服务日志", 500) from exc
+        return OpenFolderResponse(status="succeeded", file_path=str(file_path), folder_path=str(file_path.parent), revealed=True)
+
+    @router.post("/simulator-volumes/{target_id}/{session_key}/{volume_index}/recheck")
+    def recheck_simulator_volume(
+        target_id: Annotated[str, Path(pattern=r"^[0-9a-f]{32}$")],
+        session_key: Annotated[str, Path(min_length=1, max_length=200)],
+        volume_index: Annotated[int, Path(ge=1)],
+        request: Request,
+        body: VolumeRecheckRequest | None = Body(default=None),
+        idempotency_key: str | None = Header(default=None),
+    ):
+        import json as _json
+        from . import segment_checks
+
+        parameters(request, Empty)
+        if runtime.store is None:
+            raise ControlError("service_unavailable", "服务尚未就绪", 503)
+        row = runtime.store.row(
+            "SELECT state, source_manifest FROM simulator_volumes WHERE target_id=? AND session_key=? AND volume_index=?",
+            (target_id, session_key, volume_index),
+        )
+        if not row:
+            raise ControlError("segment_not_found", "模拟器成片或待核对原片记录不存在", 404)
+        if row["state"] != "review_saved":
+            raise ControlError("segment_changed", "只有已落盘的待核对原片可发起重新校验", 409)
+        manifest = _json.loads(row["source_manifest"] or "[]")
+        if not manifest:
+            raise ControlError("segment_changed", "待核对原片缺少来源分段信息", 409)
+        job_id = manifest[0]["job_id"]
+        segment_index = int(manifest[0]["segment_index"])
+        check = runtime.store.row(segment_checks.ROW, (job_id, segment_index))
+        if not check:
+            raise ControlError("segment_changed", "待核对原片缺少核验台账记录", 409)
+        version = body.version if (body is not None and body.version is not None) else int(check["version"] or 0)
+        return submit("recheck", job_id, dict(segment_index=segment_index, version=version), idempotency_key)
 
     @router.get("/origin-volumes", response_model=PageResponse[OriginVolumeGroupResponse])
     def origin_volumes(request: Request):
@@ -1123,11 +1322,36 @@ def install_api(app: FastAPI, runtime):
             if issue:
                 raise ControlError("segment_file_not_ready",issue)
             return FilePath(check["source"])
+        if check and check["phase"] == "staged" and location["archive_state"] == "staged":
+            import json as _json
+            dec = _json.loads(check["decoded"] or "{}")
+            cand = dec.get("file_path") or location["raw_path"]
+            if cand and FilePath(cand).is_file():
+                out_root = FilePath(location["recording_root"] or runtime.config.output_dir)
+                p = FilePath(cand)
+                if out_root.is_dir() and recording_archive.stable(p) and p.is_relative_to(out_root):
+                    return p
+            raise ControlError("folder_not_found", "暂存分段文件不可用或已合并清理", 404)
+        if location["archive_state"] == "staged_review":
+            cand = (check["source"] if check and check["source"] else None) or location["raw_path"] or location["terminal_path"]
+            if cand and FilePath(cand).is_file():
+                out_root = FilePath(location["recording_root"] or runtime.config.output_dir)
+                p = FilePath(cand)
+                if out_root.is_dir() and recording_archive.stable(p) and p.is_relative_to(out_root):
+                    return p
+            raise ControlError("folder_not_found", "暂存待核对原片不可用", 404)
         review = location["archive_state"] in recording_review.SAVED_STATES
         raw = not review and (location["status"] in ("started", "tail_pending", "handed_off") or
             location["status"] == "finished" and (location["archive_state"] or "").startswith("review") or
             location["status"] == "aborted" and location["archive_state"] not in ("published", "archived"))
         file_path_raw = location["archive_path"] if review else location["file_path"]
+        if location["archive_state"] == "published" and location["volume_index"]:
+            vol = runtime.store.row(
+                "SELECT file_path, file_identity FROM simulator_volumes WHERE target_id=? AND session_key=? AND volume_index=?",
+                (location["target_id"], location["session_key"], int(location["volume_index"])),
+            )
+            if vol and vol["file_path"]:
+                file_path_raw = vol["file_path"]
         if raw and not file_path_raw:
             file_path_raw = location["raw_path"] or location["terminal_path"]
         if not file_path_raw:
@@ -1149,12 +1373,13 @@ def install_api(app: FastAPI, runtime):
                 except (OSError, ValueError, KeyError, TypeError) as exc:
                     raise ControlError("path_forbidden", "切片路径不在已登记的暂存目录内", 403) from exc
             elif review:
+                review_idx = location["volume_index"] if location["volume_index"] is not None else location["session_index"]
                 if (not location["recording_directory"] or location["session_root"] != str(output_root)
-                        or not location["archive_identity"] or location["session_index"] is None
+                        or not location["archive_identity"] or review_idx is None
                         or file_path != recording_review.destination(FilePath(location["recording_directory"]),
-                                                                    location["session_index"])):
+                                                                    review_idx)):
                     raise ControlError("path_forbidden", "待核对原片与场次登记不符", 403)
-            elif (location["archive_path"] != file_path_raw or not location["recording_directory"]
+            elif (not location["recording_directory"]
                   or file_path.parent != FilePath(location["recording_directory"])
                   or location["session_root"] != str(output_root)
                   or location["archive_state"] not in ("published", "archived")):

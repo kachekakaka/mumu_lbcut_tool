@@ -216,10 +216,8 @@ class Scheduler:
         self._handles, self._closing, self._verifying = {}, {}, {}
         self._replays = {}
         self._media_repairs = {}
-        self._archive_future = None
         from .media_queue import MediaQueue
         self._checks = MediaQueue(store, clock)
-        self._archive_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="archive")
         self._media_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="interrupted-mp4")
         self._replay_contexts = {}
         self._scan_requested = []
@@ -297,7 +295,6 @@ class Scheduler:
                 self._stoppers.shutdown(wait=False, cancel_futures=True)
                 self._media_pool.shutdown(wait=False, cancel_futures=True)
                 self._checks.close(time.monotonic())
-                self._archive_pool.shutdown(wait=False, cancel_futures=True)
                 self._lease.close()
             raise
 
@@ -1872,32 +1869,15 @@ class Scheduler:
         if self._shutdown:
             return
         self._checks.tick(self._handles.keys() - self._replays.keys())
-        if self._archive_future is not None:
-            if not self._archive_future.done():
-                return
-            future = self._archive_future
-            self._archive_future = None
-            try:
-                missing = future.result()
-            except Exception:
-                logger.exception("后台切片归档任务异常（已局部隔离，下轮重试）")
-                missing = ()
-            for job_id in missing:
-                job = self.store.row("SELECT status,stop_reason FROM jobs WHERE id=?", (job_id,))
-                if job and job["status"] in ("starting", "running") and not job["stop_reason"]:
-                    self._stop_job(job_id, "recording_root_unavailable")
-        if self.store.row("""SELECT 1 FROM segments s JOIN jobs j ON j.id=s.job_id
-            LEFT JOIN archive_file_errors f USING(job_id,segment_index)
-            WHERE s.archive_state IN ('preparing','pending','published','review_preparing','review_pending','review_published')
-            AND (f.retry_at IS NULL OR f.retry_at<=?)
-            AND (s.archive_state IN ('preparing','review_preparing') OR
-                 EXISTS (SELECT 1 FROM segment_checks c WHERE c.job_id=s.job_id
-                     AND c.segment_index=s.segment_index AND c.phase='reviewing') OR
-                 (s.status<>'aborted' AND s.archive_state IN ('pending','published')) OR j.status IN
-            ('finished','finished_with_warnings','failed','cancelled')) LIMIT 1""", (time.time(),)):
-            self._archive_future = self._archive_pool.submit(
-                recording_archive.publish, self.store, scheduled=True, clock=self.clock
-            )
+        now_ts = self.clock()
+        grace_sec = self.store.merge_grace_sec()
+        if self.store.row("SELECT 1 FROM recording_sessions WHERE status='waiting_archive' LIMIT 1"):
+            with self.store.transaction() as db:
+                for row in list(db.execute("SELECT target_id,session_key FROM recording_sessions WHERE status='waiting_archive'")):
+                    session_ledger.close_session(
+                        db, row["target_id"], row["session_key"],
+                        now=now_ts, merge_grace_sec=grace_sec, bypass_only=self.store.bypass_only,
+                    )
 
     def tick(self):
         self._tick_procs_active = True
@@ -2006,12 +1986,6 @@ class Scheduler:
                                               "shutdown_incomplete", hold_instance=True)
                     except Exception:
                         pass
-            if not preserve_ledger:
-                try:
-                    if self._archive_future is not None:
-                        self._archive_future.result(timeout=max(0, deadline-time.monotonic()))
-                except Exception as exc:
-                    shutdown_errors.append(str(exc))
         finally:
             try:
                 query_closed.result(timeout=max(0, min(6, deadline-time.monotonic())))
@@ -2060,7 +2034,6 @@ class Scheduler:
             self.store.is_shutting_down = lambda _vm: False
             self._queries.shutdown(wait=False, cancel_futures=True)
             self._checks.close(deadline)
-            self._archive_pool.shutdown(wait=False, cancel_futures=True)
             self._media_pool.shutdown(wait=False, cancel_futures=True)
             self._stoppers.shutdown(wait=False, cancel_futures=True)
             self._lease.close()

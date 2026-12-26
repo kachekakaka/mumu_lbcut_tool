@@ -57,16 +57,18 @@ def _write_summary(store, job, session_dir):
     if (not binding or binding["directory"] != str(session_dir) or not stable(session_dir)
             or not session_dir.is_relative_to(Path(key[0]))):
         raise OSError("待核对说明的场次目录归属有误")
-    rows = store.rows("""SELECT s.*,p.started_at playback_origin,a.anchor_uid,a.room_id,j.recording_root
+    rows = store.rows("""SELECT s.*,p.started_at playback_origin,a.anchor_uid,a.room_id,j.recording_root,
+        COALESCE(s.volume_index, s.session_index) AS display_index
         FROM jobs j JOIN segments s ON s.job_id=j.id
         LEFT JOIN segment_playback p USING(job_id,segment_index)
         JOIN recording_sessions r ON r.target_id=j.target_id AND r.session_key=j.session_key
         LEFT JOIN recording_admissions a ON a.job_id=j.id
         WHERE r.recording_directory=? AND s.archive_state IN ('review_published','review_saved')
-        ORDER BY s.session_index""", (str(session_dir),))
+        ORDER BY display_index""", (str(session_dir),))
     seen = set()
     for row in rows:
-        idx = row["session_index"]
+        idx = row["display_index"]
+        row["session_index"] = idx
         path = destination(session_dir, idx)
         if (idx in seen or (row["recording_root"], row["anchor_uid"], row["room_id"]) != key
                 or str(path) != row["archive_path"] or not stable(path)):
@@ -75,7 +77,7 @@ def _write_summary(store, job, session_dir):
             matches = identity(path) == json.loads(row["archive_identity"])
         except FileNotFoundError:
             if (row["archive_state"] != "review_saved" or not session_dir.is_dir()
-                    or (row["job_id"], idx) == (job.get("job_id"), job.get("session_index"))):
+                    or (row["job_id"], row["segment_index"]) == (job.get("job_id"), job.get("segment_index"))):
                 raise
             row["reason"] = "原文件不存在或已移动，保留原登记。" + (row["reason"] or "")
         else:
@@ -91,15 +93,15 @@ def _write_summary(store, job, session_dir):
     if notice.resolve() != notice:
         raise OSError(f"待核对说明路径已变化：{notice}")
     body = header + "\n" + "\n".join(_entry(row) for row in rows)
-    restored = store.rows("""SELECT s.session_index,c.source FROM segment_checks c
+    restored = store.rows("""SELECT COALESCE(s.volume_index, s.session_index) AS display_index,c.source FROM segment_checks c
         JOIN segments s USING(job_id,segment_index) JOIN jobs j ON j.id=s.job_id
         JOIN recording_sessions r ON r.target_id=j.target_id AND r.session_key=j.session_key
         WHERE r.recording_directory=? AND c.phase='archived' AND c.origin='manual'
-        ORDER BY s.session_index""", (str(session_dir),))
+        ORDER BY display_index""", (str(session_dir),))
     if restored:
         if not rows:
             body += "已无待核对片。\n"
-        body += "\n".join(f"第 {r['session_index']:03d} 片复验通过，保留原件　{r['source']}" for r in restored) + "\n"
+        body += "\n".join(f"第 {r['display_index']:03d} 片复验通过，保留原件　{r['source']}" for r in restored) + "\n"
     try:
         previous = notice.read_bytes()
     except FileNotFoundError:

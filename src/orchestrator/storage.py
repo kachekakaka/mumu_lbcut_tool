@@ -51,7 +51,7 @@ ACTIVE = ("pending", "starting", "running", "stopping", "needs_reconcile")
 NEEDS_FIX = "needs_fix: "          # 目标无效，直到显式 record 查询确认 LIVE 后解除
 RETRY_BASE_SEC, RETRY_MAX_SEC = 5, 300
 BOOT_RETRY_BASE_SEC, BOOT_RETRY_MAX_SEC = 30, 300
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 INSTANCE_FAULT_REASONS = (
     "launch_failed",
     "device_offline",
@@ -124,7 +124,7 @@ CREATE TABLE IF NOT EXISTS segments (
  raw_path TEXT, file_path TEXT, duration_sec REAL, file_size_mb REAL,
  is_final INTEGER NOT NULL DEFAULT 0, reason TEXT, risk_json TEXT,
  created_at REAL NOT NULL, started_at REAL, ended_at REAL, updated_at REAL NOT NULL,
- session_index INTEGER, terminal_path TEXT, archive_path TEXT, archive_identity TEXT, archive_state TEXT,
+ session_index INTEGER, volume_index INTEGER, terminal_path TEXT, archive_path TEXT, archive_identity TEXT, archive_state TEXT,
  PRIMARY KEY(job_id, segment_index)
 );
 CREATE TABLE IF NOT EXISTS commands (
@@ -295,6 +295,7 @@ class Store:
         from src.companion.manager import SCHEMA as COMPANION_SCHEMA
         from src.origin_stream.segments import SCHEMA as ORIGIN_SCHEMA
         from src.origin_stream.volumes import SCHEMA as VOLUME_SCHEMA
+        from .simulator_volumes import SCHEMA as SIM_VOLUME_SCHEMA
         from .room_scanner import OriginCache
         self.origin_cache = OriginCache()
         self.recording_root = self.path.parent.parent / "recordings"
@@ -302,7 +303,7 @@ class Store:
         self.bypass_only = False
         self.db.executescript(
             SCHEMA + session_ledger.SCHEMA + DELIVERY_SCHEMA + recording_archive.SCHEMA + recording_tail.SCHEMA + COMPANION_SCHEMA + CHECK_SCHEMA + PRIORITY_SCHEMA
-            + ORIGIN_SCHEMA + VOLUME_SCHEMA
+            + ORIGIN_SCHEMA + VOLUME_SCHEMA + SIM_VOLUME_SCHEMA
         )
         self.db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
@@ -586,19 +587,35 @@ class Store:
                 binding=COALESCE(excluded.binding,posting_settings.binding)""",
                        (target_id, int(enabled), effective_source, json.dumps(binding) if binding else None))
             if not enabled:
+                from . import simulator_volumes
                 db.execute("""UPDATE deliveries SET stopped=1,problem='原单已取消，未发出，请人工核对',
                     problem_code='posting_stopped' WHERE auto_target=? AND sent=0 AND task_id IS NULL""", (target_id,))
-                db.execute("DELETE FROM session_merge_windows WHERE target_id=?", (target_id,))
+                # 若某场仍待模拟器收尾合卷，保留合场静默期与合卷流程，仅置 stopped=1/binding=NULL，合卷结束后再落 only_record。
+                for sess_row in list(db.execute(
+                    "SELECT target_id, session_key, status FROM recording_sessions WHERE target_id=? AND status='waiting_merge' AND arrangement_id IS NULL",
+                    (target_id,),
+                )):
+                    skey = (sess_row["target_id"], sess_row["session_key"])
+                    if simulator_volumes.has_pending_work(db, skey):
+                        db.execute("UPDATE recording_sessions SET stopped=1, binding=NULL WHERE target_id=? AND session_key=?", skey)
+                    else:
+                        db.execute("DELETE FROM session_merge_windows WHERE target_id=? AND session_key=?", skey)
+                        db.execute("UPDATE recording_sessions SET stopped=1, binding=NULL, status='only_record' WHERE target_id=? AND session_key=?", skey)
                 db.execute("""UPDATE recording_sessions SET stopped=1,
-                    status=CASE WHEN status IN ('waiting_merge','checking','pending') AND arrangement_id IS NULL
+                    binding=CASE WHEN status IN ('merging','waiting_merge') THEN NULL ELSE binding END,
+                    status=CASE WHEN status IN ('checking','pending') AND arrangement_id IS NULL
                         THEN 'only_record' ELSE status END
                     WHERE target_id=? AND status NOT IN ('delivered','only_record')""", (target_id,))
                 db.execute("""UPDATE recording_sessions SET status='review',problem='原单已取消，未发出，请人工核对'
                     WHERE arrangement_id IN (SELECT id FROM deliveries WHERE auto_target=? AND stopped=1 AND sent=0)""",
                     (target_id,))
             elif key[1] and not current["frozen"]:
-                db.execute("""UPDATE recording_sessions SET stopped=0,status='recording',binding=NULL,evidence=NULL,retry_at=0
-                    WHERE target_id=? AND session_key=? AND arrangement_id IS NULL""", key)
+                db.execute("""UPDATE recording_sessions SET stopped=0,
+                    status=CASE WHEN status IN ('waiting_merge','merging') THEN status ELSE 'recording' END,
+                    binding=CASE WHEN status IN ('waiting_merge','merging') THEN ? ELSE NULL END,
+                    evidence=NULL,retry_at=0
+                    WHERE target_id=? AND session_key=? AND arrangement_id IS NULL""",
+                    (json.dumps(binding) if binding else None, *key))
                 session_ledger.close_session(db, *key, now=now, merge_grace_sec=self.merge_grace_sec(),
                                              bypass_only=self.bypass_only)
 
@@ -1219,7 +1236,7 @@ class Store:
         if ((kind == "room_identity_check" and event.get("accepted") and event.get("action") != "discarded"
                 and event.get("sample_status") == "mismatch" and event.get("continuous"))
                 or (kind == "segment_quality_warning" and event.get("flag") in
-                    ("identity_mismatch","identity_unconfirmed") and old and old["archive_state"] == "archived")):
+                    ("identity_mismatch","identity_unconfirmed") and old and old["archive_state"] in ("staged", "published", "archived"))):
             self._late_identity(db,job_id,event)
         if kind == "account_expired":
             job_vm = db.execute("SELECT vmindex FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -1298,10 +1315,6 @@ class Store:
             risks.append(warning)
         db.execute("UPDATE segments SET risk_json=? WHERE job_id=? AND segment_index=?",
                    (json.dumps(risks, sort_keys=True, ensure_ascii=False), job_id, idx))
-        # 已保存原片的回看位置可能在事件重放时修正，重新生成同一份场次说明。
-        if old and old["archive_state"] == "review_saved":
-            db.execute("UPDATE segments SET archive_state='review_published' WHERE job_id=? AND segment_index=?",
-                       (job_id, idx))
         job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
         if job["status"] not in ("finished", "finished_with_warnings", "failed", "cancelled"):
             return None

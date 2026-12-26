@@ -46,11 +46,13 @@ def round_clips(c, valid_media, stamp, kinds, length=60):
     for i, kind in enumerate(kinds, 1):
         step(c.store, job, i, ended+2)
         step(c.store, job, i, ended+3)
-        if kind == "bad":
-            recording_archive.publish(c.store, now=ended+4)
         row = step(c.store, job, i, ended+5)
-        assert row["phase"] == ("held" if kind == "bad" else "archived")
-    c.folder = Path(row["recording_directory"])
+        assert row["phase"] == ("held" if kind == "bad" else "staged")
+    from src.orchestrator import simulator_volumes
+    mgr = simulator_volumes.SimulatorVolumeManager(c.store, clock=lambda: ended+6)
+    while mgr.step_once():
+        pass
+    c.folder = Path(c.store.row("SELECT recording_directory FROM recording_sessions WHERE target_id=? AND session_key=?", c.key)["recording_directory"])
     c.now = ended+10
     return job
 

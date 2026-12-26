@@ -8,7 +8,7 @@ import { fmtDuration, fmtFps, fmtTime, shortId } from '../format'
 import { endText, heartbeatAge, STALE_HEARTBEAT_SEC } from '../jobs'
 import {
   companionStateLabel, companionStateType, jobStatusLabel, jobStatusType,
-  originStateLabel, originStateType, taskStatusLabel, taskStatusType,
+  originStateLabel, originStateType, simMergeStateLabel, simMergeStateType, taskStatusLabel, taskStatusType,
 } from '../labels'
 import { useMobile } from '../mobile'
 import { ops } from '../operations'
@@ -191,6 +191,14 @@ async function stopSession(task: SessionTask) {
               <el-tag :type="jobStatusType(row.simulator.latest_job.status)" size="small">
                 {{ jobStatusLabel(row.simulator.latest_job.status) }}
               </el-tag>
+              <el-tag
+                v-if="row.simulator.merge_state === 'waiting_merge' || row.simulator.merge_state === 'merging'"
+                :type="simMergeStateType(row.simulator.merge_state)"
+                size="small"
+                effect="plain"
+              >
+                {{ simMergeStateLabel(row.simulator.merge_state) }}
+              </el-tag>
               <el-tag v-if="row.simulator.attempt_count > 1" size="small" type="info" effect="plain">
                 ×{{ row.simulator.attempt_count }} 次
               </el-tag>
@@ -199,7 +207,13 @@ async function stopSession(task: SessionTask) {
             <div class="muted">
               {{ fmtDuration(row.simulator.latest_job.elapsed_sec) }}
               <span v-if="row.simulator.latest_job.fps !== null"> · {{ fmtFps(row.simulator.latest_job.fps) }}</span>
-              · {{ row.simulator.finished_segment_count }}/{{ row.simulator.aborted_segment_count }} 片
+              <span v-if="(row.simulator.published_volumes ?? 0) > 0 || (row.simulator.pending_volumes ?? 0) > 0">
+                · 成片 {{ row.simulator.published_volumes ?? 0 }} 卷<template v-if="(row.simulator.pending_volumes ?? 0) > 0">（合卷中 {{ row.simulator.pending_volumes }}）</template>
+              </span>
+              <span v-else-if="(row.simulator.staged_segment_count ?? 0) > 0">
+                · 暂存 {{ row.simulator.staged_segment_count }} 段
+              </span>
+              <span v-else> · {{ row.simulator.finished_segment_count }}/{{ row.simulator.aborted_segment_count }} 片</span>
             </div>
             <div v-if="staleSeconds(row.simulator.latest_job) !== null" class="warn-text">
               心跳 {{ staleSeconds(row.simulator.latest_job) }} 秒前

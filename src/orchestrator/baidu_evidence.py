@@ -126,14 +126,22 @@ def gate(db, row, now):
     require(not db.execute("""SELECT 1 FROM jobs j JOIN segment_checks c ON j.id=c.job_id
         WHERE j.target_id=? AND j.session_key=? AND c.phase='held' AND c.publish_path IS NOT NULL LIMIT 1""",
         key).fetchone(), "待核对原件存在发布冲突")
+    if session["status"] in ("waiting_merge", "merging"):
+        waiting("等待合场静默期或模拟器合卷收尾")
     if session_ledger.unresolved(db, key) or db.execute("""SELECT 1 FROM jobs j JOIN segment_checks c
             ON j.id=c.job_id WHERE j.target_id=? AND j.session_key=? AND (c.phase='reviewing'
-            OR c.process IS NOT NULL OR c.work IS NOT NULL OR c.cleanup_error IS NOT NULL) LIMIT 1""", key).fetchone():
-        waiting("等待切片归档或复验")
-    summary = db.execute("""SELECT COUNT(*) n,COUNT(a.completed) archived,MAX(a.completed) latest
+            OR c.process IS NOT NULL OR c.cleanup_error IS NOT NULL) LIMIT 1""", key).fetchone():
+        waiting("等待切片核验或模拟器合卷收尾")
+    summary = db.execute("""SELECT COUNT(*) n,
+        SUM(CASE WHEN s.archive_state IN ('published','review_saved') THEN 1 ELSE 0 END) settled,
+        MAX(a.completed) latest
         FROM jobs j JOIN segments s ON s.job_id=j.id LEFT JOIN archive_times a
         ON a.job_id=s.job_id AND a.segment_index=s.segment_index
         WHERE j.target_id=? AND j.session_key=?""", key).fetchone()
+    sim_vol_published = db.execute(
+        "SELECT MAX(published_at) FROM simulator_volumes WHERE target_id=? AND session_key=? AND state='published'",
+        key,
+    ).fetchone()[0]
     has_jobs = db.execute(f"""SELECT 1 FROM jobs j WHERE target_id=? AND session_key=?
         AND NOT {baidu_ledger.EMPTY_CANCEL} LIMIT 1""", key).fetchone()
     origin_manual_disabled = bool(origin and origin.get("manual_disabled"))
@@ -143,9 +151,8 @@ def gate(db, row, now):
         and not origin_manual_disabled
         and origin.get("clean")
     )
-    has_sim_disabled = bool(db.execute(f"""SELECT 1 FROM jobs j WHERE target_id=? AND session_key=?
+    has_sim_disabled = bool(db.execute(f"""SELECT 1 FROM jobs j WHERE target_id=? AND target_id=j.target_id AND j.session_key=?
         AND j.stop_reason='simulator_disabled' AND NOT {baidu_ledger.EMPTY_CANCEL} LIMIT 1""", key).fetchone())
-    # T164：与 B 站双源口径对齐——双开中途仅手动关闭其中一路、另一路正常录至自然下播且关前产物全部合格时放行。
     allow_sim_disable = bool(has_sim_disabled and origin_clean_natural)
     sim_disabled_empty = bool(
         allow_sim_disable
@@ -158,15 +165,31 @@ def gate(db, row, now):
     )
     pure = not (session["first_job_id"] or has_jobs or summary["n"])
     clips = []
+    round_segments = []
     if not pure and not sim_disabled_empty:
-        require(0 < summary["n"] == summary["archived"], "没有正式成片或归档时间不全")
+        require(0 < summary["n"] == summary["settled"], "没有正式成片或合卷发布不全")
         clips, issue = session_ledger.gather_evidence(
             db, session, posting=False, allow_manual_disable=allow_sim_disable
         )
-        require(not issue and len(clips) == summary["n"] and clips[0]["job_id"] == session["first_job_id"] and all(
-            c["session_index"] == i for i, c in enumerate(clips, 1)), issue or "本场片号或归档不完整")
+        require(not issue and bool(clips) and all(
+            c["volume_index"] == i for i, c in enumerate(clips, 1)), issue or "本场卷号或合卷归档不完整")
         if has_sim_disabled:
             require(all(c["phase"] == "archived" for c in clips), "模拟器关闭前存在未通过核验的坏片，请人工核对")
+        round_segments = [
+            dict(
+                job_id=r["job_id"],
+                segment_index=r["segment_index"],
+                started_at=r["started_at"],
+                phase="held" if r["archive_state"] == "review_saved" else "archived",
+            )
+            for r in db.execute(
+                """SELECT s.job_id, s.segment_index, s.started_at, s.archive_state
+                   FROM segments s JOIN jobs j ON j.id=s.job_id
+                   WHERE j.target_id=? AND j.session_key=?
+                   ORDER BY s.started_at, j.rowid, s.segment_index""",
+                key,
+            )
+        ]
     if origin_manual_disabled:
         require(
             not pure
@@ -177,8 +200,9 @@ def gate(db, row, now):
             "原始流已在本场中途手动关闭，请人工核对",
         )
     require(published or any(c["phase"] == "archived" for c in clips), "本场没有选中的合格视频（no_media）")
+    # 有模拟器合卷时，前置 5 分钟合场静默期已在 session_ledger 统一等完，合卷发布后零额外等待直接放行。
     deadline = max(summary["latest"] or 0, published or 0, session["ended_at"]) + session["grace_sec"]
-    if now < deadline:
+    if sim_vol_published is None and now < deadline:
         exc = BridgeError("baidu_wait", "等待下播静默期", 503)
         exc.retry_at = deadline
         raise exc
@@ -195,11 +219,11 @@ def gate(db, row, now):
     with_companion = baidu_ledger.includes_companion(row)
     companion = _companion(db, key, session) if with_companion else None
     rounds, history = baidu_rounds.collect(
-        db, key, session, clips, origin, include_companion=with_companion, allow_sim_disable=allow_sim_disable
+        db, key, session, round_segments, origin, include_companion=with_companion, allow_sim_disable=allow_sim_disable
     )
     return dict(root=session["recording_directory"], recording_root=session["recording_root"], started=session["started_at"],
                 uid=session["anchor_uid"], room=session["room_id"], ended=session["ended_at"], deadline=deadline,
-                latest=summary["latest"], count=summary["n"], check=session_ledger.check_version(db, key),
+                latest=sim_vol_published or summary["latest"], count=len(clips), check=session_ledger.check_version(db, key),
                 companion=companion, origin=origin, pure=pure, clips=clips, rounds=rounds, history=history)
 
 
@@ -211,11 +235,12 @@ def _check_playlist(db, key, info, meta):
     require(isinstance(listed, list) and len(listed) == len(clips) == len(expected), "伴随片单数量或场次不符")
     for entry, actual, clip in zip(listed, expected, clips):
         kind = "review" if clip["phase"] == "held" else "aborted" if clip["status"] == "aborted" else "normal"
-        require(isinstance(entry, dict) and entry.get("session_index") == clip["session_index"]
+        require(isinstance(entry, dict) and entry.get("session_index") == clip["volume_index"]
                 and entry.get("segment_kind") == kind and entry.get("file_name") == Path(clip["archive_path"]).name
                 and all(k in entry and entry[k] == actual[k] for k in
-                        ("session_index", "segment_kind", "file_name", "started_at", "duration_sec", "ended_at")),
-                "伴随片单编号、名称或时段与本场不符")
+                        ("session_index", "segment_kind", "file_name", "started_at", "duration_sec", "ended_at"))
+                and entry.get("spans", actual["spans"]) == actual["spans"],
+                "伴随片单编号、名称、时段或空档映射与本场不符")
         if kind != "review":
             require(entry.get("position_unavailable_reason", True) is None and not actual["position_unavailable_reason"]
                     and positive(entry["started_at"]) and positive(entry["duration_sec"]), "入选录像缺少伴随定位")
@@ -351,24 +376,28 @@ def companion_files(db, key, info, root, *, include_raw=True):
 def _videos(root, clips, warnings):
     videos = {}
     for clip in clips:
-        index = clip["session_index"]
+        index = clip["volume_index"]
         review = clip["phase"] == "held"
         suffix = "-中断" if clip["status"] == "aborted" else ""
         path = recording_review.destination(root, index) if review else root / f"{index:03d}{suffix}.mp4"
-        require(clip["archive_path"] == str(path), "片号与登记归档路径不符")
+        require(clip["archive_path"] == str(path), "卷号与登记归档路径不符")
         if review:
             checked(path.parent, directory=True)
             require(not any(source_id(root / f"{index:03d}{end}.mp4") for end in ("", "-中断")),
-                    "排除片的正式位置有异物")
+                    "排除卷的正式位置有异物")
         checked(path)
         snap = file_snapshot(path, root)
         recorded = json.loads(clip["archive_identity"])
         require(recorded == [snap[k] for k in ("device", "file_id", "size", "mtime_ns")], "录像归档身份已变化")
         if review:
-            warnings.append(f"模拟器缺 {index:03d}，媒体不合格，已保留原片（{clip['media_step']}）")
+            warnings.append(f"模拟器缺 {index:03d}，媒体不合格，已保留原片（{clip['media_step'] or 'review'}）")
             continue
         if suffix:
             warnings.append(f"模拟器 {index:03d} 为已核实的中断片")
+        elif clip.get("contains_interrupted"):
+            warnings.append(f"模拟器 {index:03d} 含中断续接分段")
+        if clip.get("degraded_from_merge"):
+            warnings.append(f"模拟器 {index:03d} 合卷失败已降级按原分段直发")
         if not clip["audio"]:
             warnings.append(f"模拟器 {index:03d} 缺音轨")
         videos[path.name] = recorded

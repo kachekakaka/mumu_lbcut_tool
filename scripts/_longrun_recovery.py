@@ -48,8 +48,16 @@ def verified_normal(db, segment):
             or finish.get('tail') or check['status'] != 'finished'):
         return False
     error = segment_checks.proof_error(db, check, archived=True)
-    if error or recording_archive.identity(Path(check['archive_path'])) != json.loads(check['archive_identity']):
-        raise ValueError(error or '正式录像与后台校验文件身份不匹配')
+    if error:
+        raise ValueError(error)
+    if check['archive_state'] == 'staged':
+        decoded = json.loads(check['decoded'] or '{}')
+        path = decoded.get('file_path') or check['source']
+        expected_id = decoded.get('identity')
+        if not path or not expected_id or recording_archive.identity(Path(path)) != expected_id:
+            raise ValueError('暂存录像与后台校验文件身份不匹配')
+    elif recording_archive.identity(Path(check['archive_path'])) != json.loads(check['archive_identity']):
+        raise ValueError('正式录像与后台校验文件身份不匹配')
     return True
 
 
@@ -88,7 +96,7 @@ def continued_clip(origin, clips):
     if not all(origin.get(key) for key in fields):
         return None
     for clip in clips:
-        if not (clip['status'] == 'finished' and clip['state'] == 'archived' and not clip['final']
+        if not (clip['status'] == 'finished' and clip['state'] in ('staged', 'published', 'archived') and not clip['final']
                 and clip.get('verified') and clip['fully_decoded']
                 and all(clip.get(key) == origin[key] for key in fields)):
             continue

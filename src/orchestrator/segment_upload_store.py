@@ -1,4 +1,4 @@
-"""与录制台账共用 SQLite 写事务的交付关联和素材归属（v12 统一支持模拟器切片与原始流分卷）。"""
+"""与录制台账共用 SQLite 写事务的交付关联和素材归属（v13 统一按场次卷号定位模拟器成片与原始流分卷）。"""
 
 import json
 from uuid import uuid4
@@ -33,22 +33,13 @@ CREATE TABLE IF NOT EXISTS delivery_assets (
  delivery_id TEXT NOT NULL REFERENCES deliveries(id),
  position INTEGER NOT NULL,
  asset_kind TEXT NOT NULL CHECK(asset_kind IN ('simulator','origin_stream')),
- job_id TEXT NOT NULL DEFAULT '',
- segment_index INTEGER NOT NULL DEFAULT 0,
- target_id TEXT NOT NULL DEFAULT '',
- session_key TEXT NOT NULL DEFAULT '',
- volume_index INTEGER NOT NULL DEFAULT 0,
- PRIMARY KEY(delivery_id, position),
- CHECK(
-   (asset_kind='simulator' AND job_id<>'' AND segment_index>=1 AND target_id='' AND session_key='' AND volume_index=0)
-   OR
-   (asset_kind='origin_stream' AND job_id='' AND segment_index=0 AND target_id<>'' AND session_key<>'' AND volume_index>=1)
- )
+ target_id TEXT NOT NULL,
+ session_key TEXT NOT NULL,
+ volume_index INTEGER NOT NULL CHECK(volume_index>=1),
+ PRIMARY KEY(delivery_id, position)
 );
-CREATE INDEX IF NOT EXISTS delivery_assets_simulator
- ON delivery_assets(job_id, segment_index) WHERE asset_kind='simulator';
-CREATE INDEX IF NOT EXISTS delivery_assets_origin
- ON delivery_assets(target_id, session_key, volume_index) WHERE asset_kind='origin_stream';
+CREATE INDEX IF NOT EXISTS delivery_assets_asset
+ ON delivery_assets(asset_kind, target_id, session_key, volume_index);
 CREATE TABLE IF NOT EXISTS upload_drafts (
  asset_kind TEXT NOT NULL CHECK(asset_kind IN ('simulator','origin_stream')),
  asset_key TEXT NOT NULL,
@@ -66,34 +57,29 @@ def encode(value):
 
 
 def draft_asset_key(asset_kind: str, part) -> str:
-    if asset_kind == "origin_stream":
-        target_id, session_key, volume_index = part
-        return f"{target_id}|{session_key}|{int(volume_index)}"
-    job_id, segment_index = part
-    return f"{job_id}:{int(segment_index)}"
+    target_id, session_key, volume_index = part
+    return f"{target_id}|{session_key}|{int(volume_index)}"
 
 
 def asset_ref(clip: dict) -> tuple:
     kind = clip.get("asset_kind", "simulator")
-    if kind == "origin_stream":
-        return ("origin_stream", clip["target_id"], clip["session_key"], int(clip["volume_index"]))
-    return ("simulator", clip["job_id"], int(clip["segment_index"]))
+    return (kind, clip["target_id"], clip["session_key"], int(clip["volume_index"]))
 
 
 def asset_label(row) -> str:
     if row["asset_kind"] == "origin_stream":
         return f"原始流第 {row['volume_index']} 卷"
-    return f"任务 {row['job_id']} 第 {row['segment_index']} 片"
+    return f"模拟器第 {row['volume_index']} 卷"
 
 
 def same_intent(first, second):
     def clip_key(clip):
         kind = clip.get("asset_kind", "simulator")
-        if kind == "origin_stream":
-            return dict(asset_kind="origin_stream", target_id=clip["target_id"],
-                        session_key=clip["session_key"], volume_index=clip["volume_index"], file=clip["file"])
-        return dict(asset_kind="simulator", job_id=clip["job_id"], segment_index=clip["segment_index"],
-                    file=clip["file"], quality_flags=clip.get("quality_flags", []))
+        base = dict(asset_kind=kind, target_id=clip["target_id"],
+                    session_key=clip["session_key"], volume_index=int(clip["volume_index"]), file=clip["file"])
+        if kind == "simulator":
+            base["quality_flags"] = clip.get("quality_flags", [])
+        return base
 
     def intent(frozen):
         return (
@@ -104,38 +90,33 @@ def same_intent(first, second):
     return intent(first) == intent(second)
 
 
-def for_segments(db, parts):
-    if not parts:
-        return []
-    values = ",".join("(?,?)" for _ in parts)
-    return db.execute(f"""SELECT d.*, a.asset_kind, a.job_id, a.segment_index,
-        a.target_id, a.session_key, a.volume_index,
-        EXISTS (SELECT 1 FROM recording_sessions r WHERE r.arrangement_id=d.id AND d.rejected=0) AS session_attached
-        FROM delivery_assets a
-        JOIN deliveries d ON d.id=a.delivery_id
-        WHERE a.asset_kind='simulator' AND (a.job_id,a.segment_index) IN (VALUES {values})
-        ORDER BY a.job_id,a.segment_index,d.id""", [v for part in parts for v in part])
-
-
-def for_origin_volumes(db, parts):
+def _for_kind_volumes(db, asset_kind: str, parts):
     if not parts:
         return []
     values = ",".join("(?,?,?)" for _ in parts)
-    return db.execute(f"""SELECT d.*, a.asset_kind, a.job_id, a.segment_index,
-        a.target_id, a.session_key, a.volume_index,
+    return db.execute(f"""SELECT d.*, a.asset_kind, a.target_id, a.session_key, a.volume_index,
         EXISTS (SELECT 1 FROM recording_sessions r WHERE r.arrangement_id=d.id AND d.rejected=0) AS session_attached
         FROM delivery_assets a
         JOIN deliveries d ON d.id=a.delivery_id
-        WHERE a.asset_kind='origin_stream' AND (a.target_id,a.session_key,a.volume_index) IN (VALUES {values})
-        ORDER BY a.target_id,a.session_key,a.volume_index,d.id""", [v for part in parts for v in part])
+        WHERE a.asset_kind=? AND (a.target_id,a.session_key,a.volume_index) IN (VALUES {values})
+        ORDER BY a.target_id,a.session_key,a.volume_index,d.id""",
+        [asset_kind, *(v for part in parts for v in part)])
+
+
+def for_simulator_volumes(db, parts):
+    return _for_kind_volumes(db, "simulator", parts)
+
+
+def for_origin_volumes(db, parts):
+    return _for_kind_volumes(db, "origin_stream", parts)
 
 
 def for_assets(db, refs):
-    sim_parts = list(dict.fromkeys((r[1], r[2]) for r in refs if r[0] == "simulator"))
+    sim_parts = list(dict.fromkeys((r[1], r[2], r[3]) for r in refs if r[0] == "simulator"))
     origin_parts = list(dict.fromkeys((r[1], r[2], r[3]) for r in refs if r[0] == "origin_stream"))
     rows = []
     if sim_parts:
-        rows.extend(for_segments(db, sim_parts))
+        rows.extend(for_simulator_volumes(db, sim_parts))
     if origin_parts:
         rows.extend(for_origin_volumes(db, origin_parts))
     return rows
@@ -164,8 +145,8 @@ def selection_evidence(db, session):
         if clips and session["close_reason"] == "live_session_changed" and not session_ledger.clear_boundary(db, session):
             clips[-1]["blocked"] = clips[-1]["blocked"] or "换场边界无法核实"
         for clip in clips:
-            if clip["archive_state"] not in ("archived", "review_saved", "review") or not clip["session_index"]:
-                raise BridgeError("segment_changed", "本场还有归属或归档待处理的录像")
+            if clip["archive_state"] not in ("published", "review_saved") or not clip["volume_index"]:
+                raise BridgeError("segment_changed", "本场还有合卷或待核对归档尚未完成")
         sim_clips = clips
     origin_vols = []
     if has_origin:
@@ -188,7 +169,7 @@ def check_session(db, key, evidence, frozen=None, *, bypass_only: bool = False):
         sel_sim = body.get("selected", [])
         sel_origin = body.get("selected_origin", [])
         expected_refs = [asset_ref(c) for c in evidence if (
-            (c.get("asset_kind", "simulator") == "simulator" and c["session_index"] in sel_sim and not c["blocked"])
+            (c.get("asset_kind", "simulator") == "simulator" and c["volume_index"] in sel_sim and not c["blocked"])
             or (c.get("asset_kind") == "origin_stream" and c["volume_index"] in sel_origin and not c["blocked"])
         )]
         if (not decision or decision["arrangement_id"] != session["arrangement_id"]
@@ -201,8 +182,11 @@ def check_session(db, key, evidence, frozen=None, *, bypass_only: bool = False):
     clips, problem = gather_posting_evidence(db, session, media_source, bypass_only=bypass_only)
     active = want_sim and db.execute("""SELECT 1 FROM jobs WHERE target_id=? AND session_key=?
         AND status IN ('pending','starting','running','stopping','needs_reconcile','archive_failed')""", key).fetchone()
-    unfinished_sim = want_sim and db.execute("""SELECT 1 FROM segments s JOIN jobs j ON j.id=s.job_id
-        WHERE j.target_id=? AND j.session_key=? AND s.archive_state IS NOT 'archived'""", key).fetchone()
+    unfinished_sim = want_sim and (
+        unresolved(db, key, "simulator", bypass_only=bypass_only)
+        or db.execute("""SELECT 1 FROM segments s JOIN jobs j ON j.id=s.job_id
+            WHERE j.target_id=? AND j.session_key=? AND s.archive_state IS NOT 'published'""", key).fetchone()
+    )
     unfinished_origin = want_origin and origin_unresolved(db, key)
     if active or unfinished_sim or unfinished_origin or problem or clips != evidence:
         raise BridgeError("segment_changed", problem or "本场素材台账发生变化")
@@ -225,9 +209,9 @@ class DeliveryStore:
             raise BridgeError("arrangement_not_found", "找不到本机安排记录", 404)
         return row
 
-    def for_segments(self, parts):
+    def for_simulator_volumes(self, parts):
         with self.ledger.read_snapshot() as db:
-            return [dict(row) for row in for_segments(db, parts)]
+            return [dict(row) for row in for_simulator_volumes(db, parts)]
 
     def for_origin_volumes(self, parts):
         with self.ledger.read_snapshot() as db:
@@ -253,11 +237,8 @@ class DeliveryStore:
         rows = []
         for pos, clip in enumerate(frozen["clips"], 1):
             kind = clip.get("asset_kind", "simulator")
-            if kind == "origin_stream":
-                rows.append((record_id, pos, "origin_stream", "", 0, clip["target_id"], clip["session_key"], int(clip["volume_index"])))
-            else:
-                rows.append((record_id, pos, "simulator", clip["job_id"], int(clip["segment_index"]), "", "", 0))
-        db.executemany("INSERT INTO delivery_assets VALUES (?,?,?,?,?,?,?,?)", rows)
+            rows.append((record_id, pos, kind, clip["target_id"], clip["session_key"], int(clip["volume_index"])))
+        db.executemany("INSERT INTO delivery_assets VALUES (?,?,?,?,?,?)", rows)
         return record_id
 
     def freeze_session(self, key, deployment, frozen, checked):
@@ -352,42 +333,36 @@ class DeliveryStore:
             raise BridgeError("version_conflict", "投稿草稿已变化，请重新预览")
 
     @staticmethod
-    def assert_clip_unchanged_in_db(db, job, index, expected_clip):
-        """在写事务内单次轻量核对模拟器切片归档身份、segment_checks 核验证据与质量标记。"""
-        from . import quality_decisions, queries, segment_checks
-        row = segment_checks.get(db, (job, index))
+    def assert_simulator_unchanged_in_db(db, target_id, session_key, volume_index, expected_clip):
+        """在写事务内轻量核对模拟器合卷发布状态、清源状态、文件身份与质量标记。"""
+        row = db.execute(
+            """SELECT v.*, r.recording_root AS session_root, r.recording_directory
+               FROM simulator_volumes v
+               JOIN recording_sessions r ON r.target_id=v.target_id AND r.session_key=v.session_key
+               WHERE v.target_id=? AND v.session_key=? AND v.volume_index=?""",
+            (target_id, session_key, volume_index),
+        ).fetchone()
         if (
             not row
-            or row["status"] != "finished"
-            or row["started_at"] is None
-            or row["archive_state"] != "archived"
-            or row["session_root"] != expected_clip["recording_root"]
+            or row["state"] != "published"
+            or not row["sources_cleaned"]
+            or (row["error_code"] and row["error_code"] != "degraded_from_merge")
+            or row["kind"] != "normal"
+            or row["recording_root"] != expected_clip["recording_root"]
             or row["recording_directory"] != expected_clip["asset_root"]
-            or row["session_index"] != expected_clip["session_index"]
-            or row["archive_path"] != expected_clip["file"]["path"]
             or row["file_path"] != expected_clip["file"]["path"]
         ):
-            raise BridgeError("segment_changed", "录像或质量提示已变化，请重新预览")
+            raise BridgeError("segment_changed", "模拟器成片状态或文件已变化，请重新预览")
         expected_identity = [
             expected_clip["file"]["device"],
             expected_clip["file"]["file_id"],
             expected_clip["file"]["size"],
             expected_clip["file"]["mtime_ns"],
         ]
-        if not row["archive_identity"] or json.loads(row["archive_identity"]) != expected_identity:
-            raise BridgeError("segment_changed", "录像或质量提示已变化，请重新预览")
-        if row["phase"]:
-            if row["phase"] != "archived" or segment_checks.proof_error(db, row, archived=True):
-                raise BridgeError("segment_changed", "录像或质量提示已变化，请重新预览")
-        pb = db.execute("SELECT started_at FROM segment_playback WHERE job_id=? AND segment_index=?", (job, index)).fetchone()
-        origin = pb["started_at"] if pb else None
-        approximate = pb is None
-        if (approximate and row["started_at"] and row["ended_at"]
-                and row["duration_sec"] and abs(row["ended_at"] - row["started_at"] - row["duration_sec"]) <= 3):
-            origin = row["started_at"]
-        flags = queries.quality_flags(quality_decisions.effective(row), origin, row["duration_sec"], approximate)
-        if flags != expected_clip["quality_flags"]:
-            raise BridgeError("segment_changed", "录像或质量提示已变化，请重新预览")
+        if not row["file_identity"] or json.loads(row["file_identity"]) != expected_identity:
+            raise BridgeError("segment_changed", "模拟器成片文件已变化，请重新预览")
+        if json.loads(row["quality_flags_json"] or "[]") != expected_clip.get("quality_flags", []):
+            raise BridgeError("segment_changed", "录像质量提示已变化，请重新预览")
 
     @staticmethod
     def assert_origin_unchanged_in_db(db, target_id, session_key, volume_index, expected_clip):
@@ -420,7 +395,7 @@ class DeliveryStore:
         if clip.get("asset_kind", "simulator") == "origin_stream":
             self.assert_origin_unchanged_in_db(db, clip["target_id"], clip["session_key"], clip["volume_index"], clip)
         else:
-            self.assert_clip_unchanged_in_db(db, clip["job_id"], clip["segment_index"], clip)
+            self.assert_simulator_unchanged_in_db(db, clip["target_id"], clip["session_key"], clip["volume_index"], clip)
 
     def confirm(self, preview, current_asset, check_version, require_current):
         frozen = preview["frozen"]
@@ -463,7 +438,7 @@ class DeliveryStore:
         if not row["auto_target"]:
             clip = frozen["clips"][0]
             kind = clip.get("asset_kind", "simulator")
-            part = (clip["target_id"], clip["session_key"], clip["volume_index"]) if kind == "origin_stream" else (clip["job_id"], clip["segment_index"])
+            part = (clip["target_id"], clip["session_key"], clip["volume_index"])
             if current_asset(kind, part) != clip:
                 raise BridgeError("segment_changed", "录像或质量提示已变化，请重新预览")
         with self.ledger.transaction() as db:

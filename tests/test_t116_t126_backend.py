@@ -636,10 +636,14 @@ def test_t126_manual_upload_contexts_prefill_description_with_room_title(tmp_pat
         store.request_stop(job, "anchor_offline")
         finish_worker(store, job, STARTED + 66)
         origin_mgr._finish(key, 1)
+        from src.orchestrator import simulator_volumes
+        mgr = simulator_volumes.SimulatorVolumeManager(store, clock=lambda: STARTED + 70)
+        while mgr.step_once():
+            pass
 
         app = create_app(runtime.config, runtime, platform=platform.client)
         with TestClient(app, client=("127.0.0.1", 50000)) as client:
-            sim_ctx = client.get(f"/api/uploads/segment-uploads/context/{job}/1", headers=LOCAL)
+            sim_ctx = client.get(f"/api/uploads/simulator-volumes/context/{target}/{key[1]}/1", headers=LOCAL)
             assert sim_ctx.status_code == 200, sim_ctx.text
             assert sim_ctx.json()["defaults"]["description"] == "少爷 少奶奶终于开播了"
 
@@ -647,8 +651,8 @@ def test_t126_manual_upload_contexts_prefill_description_with_room_title(tmp_pat
             assert org_ctx.status_code == 200, org_ctx.text
             assert org_ctx.json()["defaults"]["description"] == "少爷 少奶奶终于开播了"
 
-            # T125：本机可只读回放已归档模拟器切片与已发布原始流分卷
-            sim_media = client.get(f"/api/uploads/segment-uploads/media/{job}/1", headers=LOCAL)
+            # T125：本机可只读回放已发布模拟器成片与已发布原始流分卷
+            sim_media = client.get(f"/api/uploads/simulator-volumes/media/{target}/{key[1]}/1", headers=LOCAL)
             assert sim_media.status_code == 200
             assert sim_media.headers.get("content-type", "").startswith("video/mp4")
             assert len(sim_media.content) > 0

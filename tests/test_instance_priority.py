@@ -150,10 +150,11 @@ def test_three_races_then_one_real_archive(system, monkeypatch, valid_media):
         deadline=time.monotonic()+12
         while time.monotonic()<deadline:
             e.scheduler.tick()
-            if e.store.row("SELECT 1 FROM segments WHERE archive_state='archived'"):
+            if e.store.row("SELECT 1 FROM segments WHERE archive_state='staged'"):
                 break
             time.sleep(.04)
-        assert Path(e.store.row("SELECT file_path FROM segments")["file_path"]).is_file()
+        decoded = json.loads(e.store.row("SELECT decoded FROM segment_checks")["decoded"])
+        assert Path(decoded["file_path"]).is_file()
         attempts=e.store.rows("SELECT * FROM launch_attempts ORDER BY attempt")
         assert [r["outcome"] for r in attempts]==["busy"]*3+["acquired"]
         assert len({r["journal"] for r in attempts}) == 4

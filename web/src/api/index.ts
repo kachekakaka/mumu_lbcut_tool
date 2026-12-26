@@ -2,7 +2,7 @@ import { request, type Query } from './client'
 import type { CompanionItems } from './companion'
 import type { DiagnosticState } from './types'
 import { newRequestId } from '../ids'
-import type { CaptureQualitySettings, CaptureQualityUpdate, Command, IdleShutdownSettings, Instance, Job, JobDetail, JobLog, OpenFolderResponse, OpenOriginFolderResponse, OriginVolumeGroup, Overview, Page, Receipt, Segment, SegmentGroup, SessionTask, SessionTaskDetail, SystemInfo, Target, TargetCaptureOverridePatch } from './types'
+import type { CaptureQualitySettings, CaptureQualityUpdate, Command, IdleShutdownSettings, Instance, Job, JobDetail, JobLog, OpenFolderResponse, OpenOriginFolderResponse, OriginVolumeGroup, Overview, Page, Receipt, Segment, SegmentGroup, SessionTask, SessionTaskDetail, SimulatorVolumeGroup, SystemInfo, Target, TargetCaptureOverridePatch } from './types'
 
 const get = <T>(path: string, query?: Query) => request<T>('GET', path, { query }).then((r) => r.data)
 const id = (value: string) => encodeURIComponent(value)
@@ -72,6 +72,11 @@ export const api = {
   jobLog: (jobId: string, lines: number) => get<JobLog>(`/api/jobs/${id(jobId)}/log`, { lines }),
   segments: (q: Query) => get<Page<Segment>>('/api/segments', q),
   segmentGroups: (q: Query) => get<Page<SegmentGroup>>('/api/segment-groups', q),
+  simulatorVolumes: (q: Query) => get<Page<SimulatorVolumeGroup>>('/api/simulator-volumes', q),
+  openSimulatorVolumeFolder: (targetId: string, sessionKey: string, volumeIndex: number) =>
+    request<OpenFolderResponse>('POST', `/api/simulator-volumes/${id(targetId)}/${id(sessionKey)}/${volumeIndex}/open-folder`, { timeoutMs: 10000 }).then((r) => r.data),
+  recheckSimulatorVolume: (targetId: string, sessionKey: string, volumeIndex: number, version: number | null, requestId: string) =>
+    write('POST', `/api/simulator-volumes/${id(targetId)}/${id(sessionKey)}/${volumeIndex}/recheck`, requestId, version === null ? {} : { version }),
   originVolumes: (q: Query) => get<Page<OriginVolumeGroup>>('/api/origin-volumes', q),
   openOriginVolumeFolder: (targetId: string, sessionKey: string, volumeIndex: number) =>
     request<OpenFolderResponse>('POST', `/api/origin-volumes/${id(targetId)}/${id(sessionKey)}/${volumeIndex}/open-folder`, { timeoutMs: 10000 }).then((r) => r.data),

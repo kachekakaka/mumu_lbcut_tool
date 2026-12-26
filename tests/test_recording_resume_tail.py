@@ -14,7 +14,7 @@ from src.orchestrator.storage import Store
 from src.orchestrator.queries import Queries, quality_flags
 from src.worker.continuous_pipeline import RecoveryTimeout
 from src.worker.continuous_session import ContinuousSession
-from test_session_deliveries import STARTED, add_job, capture, emit, finish_worker, room, start_clip
+from test_session_deliveries import STARTED, add_job, capture, emit, finish_worker, publish_volumes, room, start_clip
 from test_scheduler_integration import observe, pump, system
 from worker_harness import build_worker
 
@@ -332,9 +332,9 @@ def test_review_clip_needs_same_file_decoded_evidence_after_restart(tmp_path, be
         clip = query.segment(job, 1)
         assert clip['playable_duration_sec'] == 12.5 and clip['playback_state'] == 'verified'
         assert clip['interruption_reason']['code'] == 'capture_device_disconnected'
-        assert clip['file_hint'] == '待核对' and clip['file_path'] is None
+        assert clip['file_hint'] == '暂存待核对（停录合卷后落盘）' and clip['file_path'] == str(path)
         assert [r['flag'] for r in clip['quality_flags']] == ['identity_unconfirmed']
-        assert store.row('select archive_state from segments where job_id=?', (job,))['archive_state'] == 'review_preparing'
+        assert store.row('select archive_state from segments where job_id=?', (job,))['archive_state'] == 'staged_review'
         path.write_bytes(b'different recording')
         assert query.segment(job, 1)['playback_state'] == 'changed'
         measurement(decoded_file=recording_archive.identity(path))
@@ -496,11 +496,11 @@ def test_file_and_confirmation_order(tmp_path, valid_media, newer, query_first):
         store.record_event(job, e, STARTED+90, replay=True)
         finish_worker(store, job, STARTED+91)
         store.finish_worker(job, STARTED+92, 0)
-        recording_archive.publish(store)
+        publish_volumes(store, now=STARTED+93)
         rows = store.rows('SELECT * FROM segments ORDER BY segment_index')
         finals = [r['segment_index'] for r in rows if r['is_final']]
         assert finals == {'空文件': [1], '可用': [2], '损坏': [], '尚未核实': [], '迟到首帧': [], '手动停止': [], '采集编号缺失': []}[newer]
-        assert Path(rows[0]['file_path']).read_bytes() == valid_media.read_bytes()
+        assert Path(rows[0]['file_path'] or rows[0]['archive_path']).read_bytes() == valid_media.read_bytes()
         if newer in ('损坏', '尚未核实', '迟到首帧'):
             assert '末尾覆盖待核对' in rows[0]['reason']
     finally:

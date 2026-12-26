@@ -2,7 +2,7 @@
 import { computed, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import type { QualityFlag } from '../api/types'
-import { arrangementStatus, isOriginVolumeTarget, originVolumeUploads, segmentUploads } from '../api/segmentUploads'
+import { arrangementStatus, isOriginVolumeTarget, originVolumeUploads, segmentUploads, simulatorVolumeUploads } from '../api/segmentUploads'
 import type { Arrangement, Parameters, Preview, UploadAssetTarget, UploadContext } from '../api/segmentUploads'
 import { qualityFlagLabel } from '../labels'
 import { formatBiliCategory } from '../bilibiliCategories'
@@ -63,7 +63,7 @@ function show(row: UploadAssetTarget, existing?: Arrangement, edit?: string) {
     } else {
       const data = await (isOriginVolumeTarget(row)
         ? originVolumeUploads.context(row, edit)
-        : segmentUploads.context(row, edit))
+        : simulatorVolumeUploads.context(row, edit))
       if (current !== generation) return
       context.value = data
       params.value = { ...data.defaults }
@@ -96,7 +96,7 @@ function makePreview() {
     }
     const data = await (isOriginVolumeTarget(row)
       ? originVolumeUploads.preview(row, deployment, account, cleanParams, revise.value)
-      : segmentUploads.preview(row, deployment, account, cleanParams, revise.value))
+      : simulatorVolumeUploads.preview(row, deployment, account, cleanParams, revise.value))
     if (current === generation) {
       preview.value = data
       quality.value = false

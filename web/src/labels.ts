@@ -108,6 +108,8 @@ export const ALERT_TYPE: Record<string, string> = {
   instance_login_expired: '模拟器账号掉线',
   companion_credential_invalid: '伴随凭据失效', companion_rate_limited: '伴随采集限流', companion_disconnected: '伴随弹幕断连',
   origin_volume_failed: '原始流合卷失败', origin_volume_cleanup: '原始流清理告警',
+  simulator_volume_degraded: '模拟器合卷降级', simulator_volume_review: '模拟器待核对原片',
+  simulator_volume_cleanup: '模拟器清源告警', simulator_volume_deferred_space: '模拟器空间不足等待',
   query_pool_throttled: '查房池滞留限流',
 }
 const ALERT_TAG: Record<string, TagType> = {
@@ -115,6 +117,8 @@ const ALERT_TAG: Record<string, TagType> = {
   instance_login_expired: 'warning',
   companion_credential_invalid: 'danger', companion_rate_limited: 'warning', companion_disconnected: 'warning',
   origin_volume_failed: 'danger', origin_volume_cleanup: 'warning',
+  simulator_volume_degraded: 'warning', simulator_volume_review: 'danger',
+  simulator_volume_cleanup: 'warning', simulator_volume_deferred_space: 'warning',
   query_pool_throttled: 'danger',
 }
 
@@ -362,6 +366,7 @@ export const WORKER_REASON: Record<string, string> = {
   no_media: '本场未录到有效原始流',
   media_invalid: '原始流媒体校验未通过',
   io_retry_exhausted: '原始流磁盘读写重试耗尽',
+  degraded_from_merge: '合卷封装重试耗尽，已逐片转标准 MP4 降级直发',
   unspecified: '其他原因',
 }
 
@@ -399,6 +404,42 @@ const ORIGIN_VOLUME_TAG: Record<string, TagType> = {
 }
 export const originVolumeStateLabel = (v: unknown) => pick(ORIGIN_VOLUME_STATE, v)
 export const originVolumeStateType = (v: unknown) => tag(ORIGIN_VOLUME_TAG, v)
+
+export const SIM_MERGE_STATE: Record<string, string> = {
+  recording: '录制中',
+  waiting_merge: '等待合场',
+  merging: '正在合卷',
+  completed: '已合卷完成',
+}
+const SIM_MERGE_TAG: Record<string, TagType> = {
+  recording: 'primary',
+  waiting_merge: 'warning',
+  merging: 'warning',
+  completed: 'success',
+}
+export const simMergeStateLabel = (v: unknown) => pick(SIM_MERGE_STATE, v)
+export const simMergeStateType = (v: unknown) => tag(SIM_MERGE_TAG, v)
+
+export const SIM_VOLUME_STATE: Record<string, string> = {
+  planned: '等待合卷',
+  preparing: '合卷中',
+  deferred_space: '等待磁盘空间',
+  retry_io: '读写重试中',
+  published: '已发布',
+  review_saved: '待核对原片',
+  degraded: '合卷降级直发',
+}
+const SIM_VOLUME_TAG: Record<string, TagType> = {
+  planned: 'info',
+  preparing: 'primary',
+  deferred_space: 'warning',
+  retry_io: 'warning',
+  published: 'success',
+  review_saved: 'danger',
+  degraded: 'warning',
+}
+export const simVolumeStateLabel = (v: unknown) => pick(SIM_VOLUME_STATE, v)
+export const simVolumeStateType = (v: unknown) => tag(SIM_VOLUME_TAG, v)
 
 export const TASK_OVERALL_STATUS: Record<string, string> = {
   running: '进行中',

@@ -72,10 +72,21 @@ def test_actual_audio_damage_preserves_original(tmp_path,media_tools,count,actio
         result=json.loads(row["decoded"])
         assert result["audio_action"].startswith(action),result
         assert row["preserve_reason"] and result["has_audio"]==(count==1)
-        assert step(store,job,1,time.time())["phase"]=="archived"
+        assert step(store,job,1,time.time())["phase"]=="staged"
         row=step(store,job,1,time.time())
-        assert original.read_bytes()==saved and not row["work"]
-        output=Path(row["archive_path"])
+        assert original.read_bytes()==saved and row["work"] and Path(row["work"]).is_file()
+        from src.orchestrator import session_ledger, simulator_volumes
+        key = (row["target_id"], row["session_key"])
+        with store.transaction() as db:
+            db.execute("UPDATE jobs SET status='finished',stop_reason='manual_stop',ended_at=? WHERE id=?", (time.time(), job))
+            session_ledger.close_session(db, *key, "manual_stop", now=time.time(), merge_grace_sec=0)
+        mgr = simulator_volumes.SimulatorVolumeManager(store, clock=time.time)
+        while mgr.step_once():
+            pass
+        vol = store.row("SELECT * FROM simulator_volumes WHERE target_id=? AND session_key=? AND volume_index=1", key)
+        assert vol and vol["state"] == "published" and vol["sources_cleaned"] == 1
+        assert original.read_bytes()==saved
+        output=Path(vol["file_path"])
         assert media.verify_playable_mp4(output,media_tools.ffprobe,allow_video_only=True).has_audio==(count==1)
         assert not original.samefile(output)
 
@@ -102,7 +113,7 @@ def test_probe_timeout_resumes_same_complete_copy(tmp_path,media_tools,monkeypat
     with closing(Store(tmp_path/"db")) as store:
         _,job,_=sample(store,tmp_path,path)
         row=step(store,job,1,time.time())
-        assert row["phase"]=="retry" and row["checkpoint"]
+        assert row["phase"]=="retry"
     with closing(Store(tmp_path/"db")) as store:
         row=step(store,job,1,time.time()+60)
         assert row["phase"]=="validated" and calls[0]==calls[1]

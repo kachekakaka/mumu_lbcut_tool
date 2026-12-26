@@ -40,33 +40,41 @@ def test_failed_worker_backoff_then_same_session_archives_009(system, valid_medi
             fields['room_identity_status'] = 'unconfirmed'
             emit(store,job,'segment_aborted',e.clock(),reason='runtime_left_live_page',**fields)
             finish_worker(store,job,e.clock(),30)
-        else:
-            emit(store,job,'segment_handed_off',e.clock(),is_final=False,closed=True,
-                 source_identity=recording_archive.identity(raw),start_identity={'room_identity_status':'verified'},**fields)
-            pending = store.row("""SELECT s.*,j.worker_run_id FROM segments s JOIN jobs j ON j.id=s.job_id
+            row = store.row("""SELECT s.*, j.worker_run_id FROM segments s JOIN jobs j ON j.id=s.job_id
                 WHERE s.job_id=? AND s.segment_index=?""", (job,index))
-            with store.read_snapshot() as db:
-                assert not verified_normal(db,pending)
-            assert step(store,job,index,e.clock())['phase'] == 'validated'
-            assert step(store,job,index,e.clock())['phase'] == 'archived'
-        recording_archive.publish(store)
+            file = Path(row['raw_path'])
+            if decode:
+                subprocess.run([media_tools.ffmpeg, '-nostdin', '-v','error','-xerror','-i',file,'-map','0:v:0',
+                                '-map','0:a:0','-abort_on','empty_output_stream','-f','null','-'],check=True,timeout=15)
+            return dict(owner,job=job,index=index,number=row['session_index'],captured_at=row['started_at'],
+                        status=row['status'],state=row['archive_state'],final=bool(row['is_final']),fully_decoded=True,
+                        verified=False, file=file)
+        emit(store,job,'segment_handed_off',e.clock(),is_final=False,closed=True,
+             source_identity=recording_archive.identity(raw),start_identity={'room_identity_status':'verified'},**fields)
+        pending = store.row("""SELECT s.*,j.worker_run_id FROM segments s JOIN jobs j ON j.id=s.job_id
+            WHERE s.job_id=? AND s.segment_index=?""", (job,index))
+        with store.read_snapshot() as db:
+            assert not verified_normal(db,pending)
+        assert step(store,job,index,e.clock())['phase'] == 'validated'
+        staged = step(store,job,index,e.clock())
+        assert staged['phase'] == 'staged'
         row = store.row("""SELECT s.*, j.worker_run_id FROM segments s JOIN jobs j ON j.id=s.job_id
             WHERE s.job_id=? AND s.segment_index=?""", (job,index))
-        file = Path(row['archive_path'])
-        assert json.loads(row['archive_identity']) == list(recording_archive.identity(file))
+        decoded = json.loads(staged['decoded'])
+        file = Path(decoded['file_path'])
+        assert decoded['identity'] == list(recording_archive.identity(file))
         if decode:
             subprocess.run([media_tools.ffmpeg, '-nostdin', '-v','error','-xerror','-i',file,'-map','0:v:0',
                             '-map','0:a:0','-abort_on','empty_output_stream','-f','null','-'],check=True,timeout=15)
         with store.read_snapshot() as db:
-            verified = not review and verified_normal(db,row)
+            verified = verified_normal(db,row)
         return dict(owner,job=job,index=index,number=row['session_index'],captured_at=row['started_at'],
                     status=row['status'],state=row['archive_state'],final=bool(row['is_final']),fully_decoded=True,
                     verified=verified, file=file)
 
     clips = [record(first,directory,i,review=i==8,decode=i==8) for i in range(1,9)]
     review = clips[-1]
-    assert review['state'] == 'review_saved' and review['file'].name == '008-待核对.mp4'
-    assert '第 008 片' in (review['file'].parent.parent / '待核对说明.txt').read_text('utf8')
+    assert review['status'] == 'aborted' and review['file'].is_file()
     failed = dict(owner,job=first,ended_at=e.clock())
     one = lambda sql,*args: store.row(sql,args)
     notices = []
@@ -83,13 +91,13 @@ def test_failed_worker_backoff_then_same_session_archives_009(system, valid_medi
     assert host.jobs == {first,successor} and notices == [dict(previous=first,job=successor)]
     assert one('SELECT status FROM jobs WHERE id=?',successor)['status'] == 'pending'
     assert continued_clip(review,clips) is None
-    # 模拟后继 Worker 获准，仍通过实际场次台账分配片号、发布归档、完整解码。
+    # 模拟后继 Worker 获准，仍通过实际场次台账分配片号、就地暂存核验、完整解码。
     assert add_job(store,target,room(),e.clock()) == successor
     with store.transaction() as db:
         db.execute("UPDATE jobs SET vmindex=1, status='running' WHERE id=?", (successor,))
     directory = capture(store,successor,root,first_media=e.clock())
     following = record(successor,directory,1,decode=True)
-    assert following['file'] == review['file'].parent.parent / '009.mp4'
+    assert following['state'] == 'staged' and following['file'].is_file()
     assert following['index'] == 1 and following['number'] == 9
     assert continued_clip(review,[*clips,following]) == continued_clip(failed,[*clips,following]) == following
 

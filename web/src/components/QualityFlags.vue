@@ -4,7 +4,8 @@ import type { QualityFlag } from '../api/types'
 import { fmtTime } from '../format'
 import { qualityFlagLabel } from '../labels'
 
-const props = defineProps<{ flags: QualityFlag[]; savedOfflineTail?: boolean; resolved?: boolean }>()
+const props = defineProps<{ flags: QualityFlag[]; savedOfflineTail?: boolean; resolved?: boolean; seekable?: boolean }>()
+const emit = defineEmits<{ seek: [offsetSec: number] }>()
 
 interface GroupedFlag {
   flag: string | null
@@ -13,6 +14,7 @@ interface GroupedFlag {
   lastTime: number | null
   tooltip: string
   position: string
+  seekOffset: number | null
 }
 
 function position(f: QualityFlag) {
@@ -77,6 +79,10 @@ const groupedFlags = computed<GroupedFlag[]>(() => {
       item.events.some(e => !e.position_kind || e.position_kind === 'trigger' || e.position_kind === 'unknown'))
       summary += '，另有起点未知的区间'
 
+    const seekOffset = (typeof earliest.offset_sec === 'number' && Number.isFinite(earliest.offset_sec) && earliest.offset_sec >= 0)
+      ? earliest.offset_sec
+      : (earliest.position_kind === 'continued' ? 0 : null)
+
     return {
       flag: item.flag,
       count: item.count,
@@ -84,6 +90,7 @@ const groupedFlags = computed<GroupedFlag[]>(() => {
       lastTime,
       tooltip,
       position: summary,
+      seekOffset,
     }
   })
 })
@@ -98,9 +105,23 @@ const groupedFlags = computed<GroupedFlag[]>(() => {
       :content="g.tooltip"
       placement="top"
     >
-      <el-tag type="warning" size="small" :class="{ 'wrap-tag': g.flag === 'terminal_stall' }">
+      <el-tag
+        type="warning"
+        size="small"
+        :class="{ 'wrap-tag': g.flag === 'terminal_stall', 'seek-tag': seekable && g.seekOffset !== null }"
+        @click.stop="seekable && g.seekOffset !== null && emit('seek', g.seekOffset)"
+      >
         {{ resolved && g.flag === 'identity_unconfirmed' ? '身份短暂未确认，已核实' : qualityFlagLabel(g.flag, savedOfflineTail) }}{{ g.count > 1 ? ` · ${g.count} 条` : '' }} · {{ g.position }}
       </el-tag>
     </el-tooltip>
   </span>
 </template>
+
+<style scoped>
+.seek-tag {
+  cursor: pointer;
+}
+.seek-tag:hover {
+  text-decoration: underline;
+}
+</style>

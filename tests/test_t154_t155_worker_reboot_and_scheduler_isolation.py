@@ -735,17 +735,32 @@ def test_t155_media_queue_archive_origin_finalize_and_deliveries_survive_transie
         assert ("job-x", 1) not in mq.active
         mq.close(time.monotonic() + 5)
 
-        # 2) Scheduler._archive_tick 捕获后台归档异常不崩主循环
-        env = make_env(tmp_path / "sched", vms={0: True})
-        try:
-            arch_fut = Future()
-            arch_fut.set_exception(sqlite3.OperationalError("database is locked"))
-            env.scheduler._archive_future = arch_fut
-            env.scheduler._archive_tick()  # 绝不向外抛出
-            assert env.scheduler._archive_future is None
-        finally:
-            env.scheduler.close()
-            env.store.close()
+        # 2) SimulatorVolumeManager.run 遇瞬时 sqlite3.OperationalError 退避存活不崩后台协程
+        async def check_sim_volume_manager():
+            from src.orchestrator.simulator_volumes import SimulatorVolumeManager
+            smgr = SimulatorVolumeManager(store)
+            calls = [0]
+            recovered = asyncio.Event()
+            stop = asyncio.Event()
+
+            def flaky_step():
+                calls[0] += 1
+                if calls[0] == 1:
+                    raise sqlite3.OperationalError("database is locked")
+                recovered.set()
+                stop.set()
+                return False
+
+            smgr.step_once = flaky_step
+            task = asyncio.create_task(smgr.run(stop))
+            try:
+                await asyncio.wait_for(recovered.wait(), timeout=6.0)
+            finally:
+                stop.set()
+                await task
+            assert calls[0] >= 2
+
+        asyncio.run(check_sim_volume_manager())
 
         # 3) OriginStreamManager._finalize 遇 _pending_finalize 锁库异常不退出常驻协程，下轮恢复
         async def check_origin_and_deliveries():

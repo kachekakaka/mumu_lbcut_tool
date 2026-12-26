@@ -212,16 +212,33 @@ def _locate_origin_volume(ts, origin_volumes):
 def _locate_segment(ts, segments, origin_volumes=None):
     if ts is None:
         return None, "消息时刻不明"
-    matches = [s for s in segments if s["started_at"] is not None and s["started_at"] <= ts < s["ended_at"]]
-    if len(matches) > 1:
+    hits = []
+    valid_segs = []
+    for seg in segments:
+        if seg.get("position_unavailable_reason"):
+            continue
+        spans = seg.get("spans")
+        if spans:
+            valid_segs.append(seg)
+            for wall_start, wall_end, media_offset in spans:
+                if wall_start <= ts < wall_end:
+                    offset = media_offset + (ts - wall_start)
+                    if seg.get("duration_sec") is not None and 0 <= offset < seg["duration_sec"]:
+                        hits.append((seg, offset))
+                    break
+        elif seg.get("started_at") is not None and seg.get("ended_at") is not None:
+            valid_segs.append(seg)
+            if seg["started_at"] <= ts < seg["ended_at"]:
+                offset = ts - seg["started_at"]
+                if seg.get("duration_sec") is not None and 0 <= offset < seg["duration_sec"]:
+                    hits.append((seg, offset))
+    if len(hits) > 1:
         return None, "多片时间重叠"
-    if matches:
-        seg = matches[0]
-        offset = ts - seg["started_at"]
-        if not 0 <= offset < seg["duration_sec"]:
-            return None, "超出可播范围"
+    if len(hits) == 1:
+        seg, offset = hits[0]
         return {
             **{k: seg[k] for k in ("session_index", "file_name", "segment_kind")},
+            "volume_index": seg.get("volume_index", seg["session_index"]),
             "media_source": "simulator",
             "offset_sec": offset,
         }, None
@@ -230,13 +247,13 @@ def _locate_segment(ts, segments, origin_volumes=None):
         ref, origin_reason = _locate_origin_volume(ts, origin_volumes)
         if ref is not None:
             return ref, None
-        if not segments:
+        if not valid_segs:
             return None, origin_reason
-    if not segments or any(s["started_at"] is None for s in segments):
+    if not valid_segs:
         return None, "没有可核实的录像位置"
-    if ts < min(s["started_at"] for s in segments):
+    if ts < min(s["started_at"] for s in valid_segs if s.get("started_at") is not None):
         return None, "录像开始前"
-    if ts >= max(s["ended_at"] for s in segments):
+    if ts >= max(s["ended_at"] for s in valid_segs if s.get("ended_at") is not None):
         return None, "已验画面结束后"
     return None, "片间空档"
 
@@ -2286,7 +2303,7 @@ class CompanionRoomReader:
             LEFT JOIN archive_file_errors f ON f.job_id=j.id AND f.segment_index=s.segment_index
             WHERE j.target_id=? AND j.room_id=? AND (j.status IN
             ('pending','starting','running','stopping','needs_reconcile','archive_failed') OR
-            s.archive_state IN ('pending','preparing','published','review_pending','review_preparing','review_published'))
+            s.archive_state IN ('pending','preparing','staged','staged_review','review_pending','review_preparing','review_published'))
             ORDER BY f.detail IS NOT NULL DESC,j.status='archive_failed' DESC LIMIT 1""", (target_id, room_id)).fetchone()
         unfinished = db.execute("""SELECT s.session_index,s.reason,c.phase,c.detail,f.detail archive_error,
             json_extract(c.last_error,'$.detail') media_error
@@ -2295,34 +2312,51 @@ class CompanionRoomReader:
             LEFT JOIN segment_checks c ON c.job_id=j.id AND c.segment_index=s.segment_index
             LEFT JOIN archive_file_errors f ON f.job_id=j.id AND f.segment_index=s.segment_index
             WHERE j.target_id=? AND j.room_id=? AND (a.anchor_uid IS NULL OR a.anchor_uid=?)
-            AND (s.archive_state IN ('pending','preparing','published','review_pending','review_preparing',
+            AND (s.archive_state IN ('pending','preparing','staged','staged_review','review_pending','review_preparing',
             'review_published','checking','checked') OR c.phase IN ('ready','running','retry','validated','publishing','review'))
             ORDER BY c.phase='retry' DESC,s.session_index""", (target_id,room_id,anchor_uid)).fetchall()
-        finalizing = not is_live and (state in LIVE_STATES or state == "closing" or bool(tail) or bool(unfinished))
+        sim_vol_pending = db.execute(
+            """SELECT 1 FROM simulator_volumes
+               WHERE target_id=? AND room_id=? AND (? IS NULL OR anchor_uid=?)
+                 AND (state IN ('planned','preparing','deferred_space') OR (state='published' AND sources_cleaned=0))
+               LIMIT 1""",
+            (target_id, room_id, anchor_uid, anchor_uid),
+        ).fetchone()
+        finalizing = not is_live and (
+            state in LIVE_STATES or state == "closing" or bool(tail) or bool(unfinished) or bool(sim_vol_pending)
+        )
         pending_reason = None
         if unfinished:
             item = unfinished[0]
             pending_reason = (item["archive_error"] or item["detail"] if item["phase"]=="retry" else
                               item["archive_error"] or item["media_error"] or item["detail"])
-            pending_reason = pending_reason or item["reason"] or "等待录像归档"
+            pending_reason = pending_reason or item["reason"] or "等待录像合卷"
+        elif sim_vol_pending:
+            pending_reason = "等待模拟器合卷发布"
         else:
-            review = db.execute("""SELECT s.session_index,COALESCE(c.detail,s.reason) reason
+            review = db.execute("""SELECT COALESCE(s.volume_index, s.session_index) AS session_index,COALESCE(c.detail,s.reason) reason
                 FROM segments s JOIN jobs j ON j.id=s.job_id JOIN recording_admissions a ON a.job_id=j.id
                 LEFT JOIN segment_checks c ON c.job_id=j.id AND c.segment_index=s.segment_index
-                WHERE j.target_id=? AND j.room_id=? AND a.anchor_uid=? AND s.archive_state IN ('review_saved','review')
-                ORDER BY s.session_index LIMIT 1""",(target_id,room_id,anchor_uid)).fetchone()
+                WHERE j.target_id=? AND j.room_id=? AND a.anchor_uid=? AND s.archive_state IN ('review_saved','review','staged_review')
+                ORDER BY session_index LIMIT 1""",(target_id,room_id,anchor_uid)).fetchone()
             if review:
                 pending_reason = f"第 {review['session_index']} 片待核对，{review['reason'] or '请检查原片'}"
         last_error = _combine_error(latest["last_error_code"], latest["last_error_detail"])
         if tail and (tail["detail"] or tail["status"] in ("archive_failed", "needs_reconcile")):
             last_error = _combine_error("archive_failed", "尾片归档待重试，请在任务详情核对原片")
         seg_count_row = db.execute(
-            f"""SELECT count(*) AS cnt, min(s.started_at) AS min_start, max(s.ended_at) AS max_end
+            f"""SELECT min(s.started_at) AS min_start, max(s.ended_at) AS max_end
                FROM segments s JOIN jobs j ON j.id=s.job_id LEFT JOIN recording_admissions a ON a.job_id=j.id
                WHERE j.target_id=? AND j.room_id=? AND (a.anchor_uid IS NULL OR a.anchor_uid=?) AND {playback.SAVED}""",
             (target_id, room_id, anchor_uid),
         ).fetchone()
-        segment_count = int(seg_count_row["cnt"])
+        vol_count_row = db.execute(
+            """SELECT count(*) AS cnt FROM simulator_volumes
+               WHERE target_id=? AND room_id=? AND (? IS NULL OR anchor_uid=?)
+                 AND state IN ('published','review_saved')""",
+            (target_id, room_id, anchor_uid, anchor_uid),
+        ).fetchone()
+        segment_count = int(vol_count_row["cnt"])
 
         meta_started = meta.get("started_at") if meta and isinstance(meta.get("started_at"), (int, float)) else None
         meta_ended = meta.get("ended_at") if meta and isinstance(meta.get("ended_at"), (int, float)) else None
@@ -4235,17 +4269,24 @@ class CompanionRoomReader:
                 f"""WITH keys(target_id, room_id, anchor_uid) AS (VALUES {placeholders})
                     SELECT k.target_id, k.room_id,
                            count(*), max(j.rowid), max(j.ended_at), max(s.updated_at),
-                           sum(s.archive_state='archived'),
+                           sum(s.archive_state IN ('published','archived')),
                            sum(s.archive_state IN ('review_saved','review_published')),
                            sum(j.status IN ('pending','starting','running','stopping','archive_failed','needs_reconcile')),
-                           sum(s.archive_state IN ('pending','preparing','published','review_pending','review_preparing',
+                           sum(s.archive_state IN ('pending','preparing','staged','staged_review','review_pending','review_preparing',
                                'review_published','checking','checked')
-                               OR c.phase IN ('ready','running','retry','validated','publishing','review')),
-                           count(c.job_id), sum(c.version), sum(c.attempt), sum(c.phase IN ('held','archived')),
-                           sum(CASE WHEN {saved_cond} THEN 1 ELSE 0 END),
+                               OR c.phase IN ('ready','running','retry','validated','publishing','review'))
+                           + (SELECT count(*) FROM simulator_volumes sv
+                              WHERE sv.target_id=k.target_id AND sv.room_id=k.room_id
+                                AND (k.anchor_uid IS NULL OR sv.anchor_uid=k.anchor_uid)
+                                AND (sv.state IN ('planned','preparing','deferred_space') OR (sv.state='published' AND sv.sources_cleaned=0))),
+                           count(c.job_id), sum(c.version), sum(c.attempt), sum(c.phase IN ('staged','held','archived')),
+                           (SELECT count(*) FROM simulator_volumes sv
+                            WHERE sv.target_id=k.target_id AND sv.room_id=k.room_id
+                              AND (k.anchor_uid IS NULL OR sv.anchor_uid=k.anchor_uid)
+                              AND sv.state IN ('published','review_saved')),
                            min(CASE WHEN {saved_cond} THEN s.started_at END),
                            max(CASE WHEN {saved_cond} THEN s.ended_at END),
-                           sum(CASE WHEN a.anchor_uid=k.anchor_uid AND s.archive_state IN ('review_saved','review') THEN 1 ELSE 0 END),
+                           sum(CASE WHEN a.anchor_uid=k.anchor_uid AND s.archive_state IN ('review_saved','review','staged_review') THEN 1 ELSE 0 END),
                            max(j.recording_root)
                     FROM keys k
                     JOIN jobs j ON j.target_id=k.target_id AND j.room_id=k.room_id

@@ -60,11 +60,16 @@ def finish(store,target,job,reason="manual_stop"):
 def archive(store,job,index):
     for i in range(6):
         row = step(store,job,index,STARTED+200+i)
-        if row["phase"] == "reviewing":
-            recording_archive.publish(store)
-        if row["phase"] in ("archived","held"):
+        if row["phase"] in ("staged","archived","held"):
             return step(store,job,index,STARTED+210)
     pytest.fail(str(row))
+
+
+def consolidate(store, now=STARTED+215):
+    from src.orchestrator import simulator_volumes
+    mgr = simulator_volumes.SimulatorVolumeManager(store, clock=lambda: now)
+    while mgr.step_once():
+        pass
 
 
 @pytest.mark.parametrize("delay,variant,allowed", [
@@ -124,11 +129,13 @@ def test_crossing_handoff_waits_only_for_identity_and_posts_once(delivery,valid_
     finish(store,target,job)
     for index in (1,2,3):
         result = archive(store,job,index)
-        assert result["phase"]=="archived" and result["attempt"]==1,result
+        assert result["phase"]=="staged" and result["attempt"]==1,result
         if index==1:
             assert result["reason"]=="file_progress_stalled"
+    consolidate(store)
     with store.read_snapshot() as db:
-        assert len(playback.room_segments(db,target,"1200","9001"))==3
+        segs = playback.room_segments(db,target,"1200","9001")
+        assert len(segs)==1 and segs[0]["source_count"]==3 and segs[0]["contains_interrupted"] is True
     uploads,service = services()
     service.verify_media = lambda _: pytest.fail("已验输出不应重新探测")
     asyncio.run(service.deliver(current(store,target)))
@@ -137,7 +144,7 @@ def test_crossing_handoff_waits_only_for_identity_and_posts_once(delivery,valid_
     asyncio.run(service.deliver(current(store,target)))
     assert len(platform.tasks)==1,current(store,target)
     manifest=yaml.safe_load(Path(store.row("SELECT manifest_path FROM deliveries")["manifest_path"]).read_bytes())
-    assert [Path(x["path"]).name for x in manifest["assets"]["videos"]]==["001-中断.mp4","002.mp4","003.mp4"]
+    assert [Path(x["path"]).name for x in manifest["assets"]["videos"]]==["001.mp4"]
     warn(store,job,1,"identity_mismatch")
     assert "仅查询原单" in current(store,target)["problem"]
     assert len(platform.tasks)==1
@@ -150,17 +157,11 @@ def test_risk_during_hardlink_requires_fresh_evidence(delivery, valid_media, mon
     f=start(store,job,capture(store,job,root),valid_media,1)
     handoff(store,job,f)
     assert step(store,job,1,STARTED+4)["phase"]=="validated"
-    original=Path.hardlink_to
-    def link(path, work):
-        original(path,work)
-        observe(store,job,"suspect",2,1,"unconfirmed")
-        warn(store,job,1)
-    with monkeypatch.context() as mp:
-        mp.setattr(Path,"hardlink_to",link)
-        row=step(store,job,1,STARTED+5)
-    assert row["phase"]=="publishing" and row["detail"]==segment_checks.AWAIT_IDENTITY, row
-    target_path=Path(row["publish_path"])
-    assert target_path.samefile(row["work"]) and not platform.tasks
+    observe(store,job,"suspect",2,1,"unconfirmed")
+    warn(store,job,1)
+    row=step(store,job,1,STARTED+5)
+    assert row["phase"]=="validated" and row["detail"]==segment_checks.AWAIT_IDENTITY, row
+    assert not platform.tasks
     if recover:
         observe(store,job,"sample",6,2)
         observe(store,job,"recovered",7,3)
@@ -170,9 +171,12 @@ def test_risk_during_hardlink_requires_fresh_evidence(delivery, valid_media, mon
     finish(store,target,job)
     with closing(Store(store.path)) as restarted:
         final=archive(restarted,job,1)
-        assert final["phase"]==("archived" if recover else "held"), final
-        assert final["attempt"]==1 and target_path.exists()==recover
-        assert Path(final["archive_path"]).is_file()
+        assert final["phase"]==("staged" if recover else "held"), final
+        assert final["attempt"]==1
+        consolidate(restarted)
+        vol = restarted.row("SELECT * FROM simulator_volumes WHERE target_id=? AND volume_index=1", (target,))
+        assert vol and vol["state"] == ("published" if recover else "review_saved")
+        assert Path(vol["file_path"]).is_file()
 
 
 @pytest.mark.parametrize("seconds,complete",[(17.6,True),(60,True),(60.01,False),(65,False),(300,False)])
@@ -189,8 +193,9 @@ def test_offline_identity_independent_of_tail_cover(delivery,valid_media,seconds
                    (job,STARTED+2,STARTED+4,STARTED+3+seconds,103+seconds))
     finish(store,target,job,"anchor_offline")
     row=archive(store,job,1)
-    assert row["phase"]=="archived" and (row["status"]=="finished")==complete,row
+    assert row["phase"]=="staged" and (row["status"]=="finished")==complete,row
     assert complete or "末尾可能漏录" in row["reason"]
+    consolidate(store)
     _,service=services()
     for _ in range(2):
         asyncio.run(service.deliver(current(store,target)))
@@ -210,7 +215,8 @@ def choice_scene(delivery,media,n=3,bad=None):
     finish(store,target,job)
     for index in range(1,n+1):
         row=archive(store,job,index)
-        assert row["phase"]==("held" if index==bad else "archived"),row
+        assert row["phase"]==("held" if index==bad else "staged"),row
+    consolidate(store)
     key=target,current(store,target)["session_key"]
     uploads,_=services()
     view,_,_=selection(uploads,key)
@@ -237,7 +243,8 @@ def test_switch_requires_old_capture_stopped_before_new_room(delivery, valid_med
     with store.transaction() as db:
         db.execute("UPDATE recording_sessions SET title_step='done' WHERE first_job_id=?",(old,))
     next_job=add_job(store,target,new,STARTED+8)
-    assert archive(store,old,1)["phase"]=="archived"
+    assert archive(store,old,1)["phase"]=="staged"
+    consolidate(store)
     session=current(store,target)
     assert session["status"]==("checking" if allowed else "review"),session
     if allowed:
@@ -255,11 +262,12 @@ def test_nine_of_ten_manual_choice_restart(delivery,valid_media):
     store,target,_,platform,services=delivery
     uploads,key,body,job=choice_scene(delivery,valid_media,10,4)
     assert not platform.tasks and not store.rows("SELECT * FROM deliveries")
-    assert body["selected"]==[1,2,3,5,6,7,8,9,10]
+    # T169：第 4 片录错房触发坏片切卷，1..3 合为 001.mp4，4 占位 002-待核对，5..10 合为 003.mp4
+    assert body["selected"]==[1,3]
     with pytest.raises(BridgeError):
-        confirm_selection(uploads,key,dict(body,selected=list(range(1,11))),BINDING)
+        confirm_selection(uploads,key,dict(body,selected=[1,2,3]),BINDING)
     result=confirm_selection(uploads,key,body,BINDING)
-    assert result["excluded"][0]["number"]==4 and "录错房" in result["excluded"][0]["reason"]
+    assert result["excluded"][0]["number"]==2 and "录错房" in result["excluded"][0]["reason"]
     with closing(Store(store.path)) as ledger:
         restored,service=services(ledger=ledger)
         with ledger.read_snapshot() as db:
@@ -272,8 +280,8 @@ def test_nine_of_ten_manual_choice_restart(delivery,valid_media):
         assert not ledger.row("SELECT enabled FROM posting_settings")["enabled"]
         row=ledger.row("SELECT * FROM deliveries")
         manifest=yaml.safe_load(Path(row["manifest_path"]).read_bytes())
-        assert [Path(i["path"]).stem for i in manifest["assets"]["videos"]]==[f"{n:03d}" for n in body["selected"]]
-        assert len(ledger.rows("SELECT * FROM delivery_assets"))==9
+        assert [Path(i["path"]).stem for i in manifest["assets"]["videos"]]==["001","003"]
+        assert len(ledger.rows("SELECT * FROM delivery_assets"))==2
 
 
 @pytest.mark.parametrize("change",["仅保留","停投","换文件","旧页面","迟到冲突","普通提示"])
@@ -299,7 +307,7 @@ def test_choice_keeps_latest_decision(delivery,valid_media,change):
     if change=="停投":
         store.save_posting_settings(target,False)
     if change=="换文件":
-        path=Path(store.row("SELECT archive_path FROM segments WHERE segment_index=2")["archive_path"])
+        path=Path(store.row("SELECT file_path FROM simulator_volumes WHERE volume_index=1")["file_path"])
         path.rename(path.with_suffix(".saved"))
         shutil.copyfile(valid_media,path)
     if change=="迟到冲突":

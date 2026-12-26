@@ -92,6 +92,11 @@ def signature(container):
             ac.channels if a else 0, str(v.time_base), str(a.time_base) if a else "")
 
 
+def simulator_signature(container):
+    """提取与主控 ffprobe 完全同构的 10 元模拟器编码签名（不含源流 time_base，由 90kHz 封装统一重算）。"""
+    return signature(container)[:10]
+
+
 class Recent:
     def __init__(self):
         self.entries = OrderedDict()
@@ -1021,3 +1026,162 @@ def finalize(av, tools, paths, work, pulse):
         diagnostics["decode"] += decode(tools, candidate, t, strict=False, audio=first[5])
     return dict(duration_sec=offset / 90000, has_audio=first[5], resolution=f"{first[1]}x{first[2]}",
                 kept_counts=dict(total), parts=records, diagnostics=dict(+diagnostics))
+
+
+def _to_ticks(value, time_base):
+    if value is None or time_base is None:
+        return None
+    return round(Fraction(int(value)) * time_base / TB)
+
+
+def _mux_simulator_single_pass(av, paths, candidate, pulse, *, faststart=False, moov_size=None):
+    """单趟顺序读取各已核验模拟器分段，直接以 90kHz 统一时间基单调顺延写入标准 MP4。"""
+    options = {"movie_timescale": "90000", "use_editlist": "1"}
+    use_moov_size = bool(moov_size) and not faststart
+    if use_moov_size:
+        options["moov_size"] = str(int(moov_size))
+    elif faststart:
+        options["movflags"] = "+faststart"
+    written = Counter()
+    records = []
+    seeks = [0.0]
+    offset = 0
+    with av.open(str(paths[0])) as first_src:
+        dest = av.open(str(candidate), "w", options=options)
+        closed = False
+        try:
+            targets = {s.type: dest.add_stream(template=s) for s in first_src.streams if s.type in ("video", "audio")}
+            if len(paths) > 1:
+                targets["video"].codec_context.codec_tag = "avc3"
+            for idx, path in enumerate(paths):
+                if idx > 0:
+                    seeks.append(max(0.0, offset / 90000 - 0.5))
+                seg_offset = offset
+                seg_counts = Counter()
+                base_ts = None
+                last_dts = {}
+                last_dur = {}
+                max_end = 0
+                last_pts_by_kind = {}
+                with av.open(str(path)) as src:
+                    stream_map = {s.type: s for s in src.streams if s.type in targets}
+                    check(set(stream_map) == set(targets), "分段轨道数量不一致")
+                    for pkt in src.demux(*stream_map.values()):
+                        if not pkt.size or pkt.dts is None:
+                            continue
+                        pulse()
+                        kind = pkt.stream.type
+                        tb = pkt.time_base or pkt.stream.time_base
+                        raw_dts = _to_ticks(pkt.dts, tb)
+                        raw_pts = _to_ticks(pkt.pts, tb) if pkt.pts is not None else raw_dts
+                        raw_dur = _to_ticks(pkt.duration, tb) if pkt.duration else 0
+                        check(raw_dts is not None and raw_pts is not None, "分段媒体包缺少时间戳")
+                        if base_ts is None:
+                            base_ts = min(raw_dts, raw_pts)
+                        rel_dts = max(0, raw_dts - base_ts)
+                        rel_pts = max(rel_dts, raw_pts - base_ts)
+                        prev = last_dts.get(kind)
+                        if prev is not None and rel_dts <= prev:
+                            rel_dts = prev + 1
+                            if rel_pts < rel_dts:
+                                rel_pts = rel_dts
+                        dur = raw_dur if raw_dur and raw_dur > 0 else last_dur.get(kind, 1920 if kind == "audio" else 3000)
+                        last_dts[kind] = rel_dts
+                        last_dur[kind] = dur
+                        last_pts_by_kind[kind] = rel_pts
+                        if rel_pts + dur > max_end:
+                            max_end = rel_pts + dur
+                        if rel_dts + dur > max_end:
+                            max_end = rel_dts + dur
+                        pkt.stream = targets[kind]
+                        pkt.time_base = TB
+                        pkt.dts = seg_offset + rel_dts
+                        pkt.pts = seg_offset + rel_pts
+                        pkt.duration = dur
+                        dest.mux(pkt)
+                        written[kind] += 1
+                        seg_counts[kind] += 1
+                check(seg_counts["video"] > 0, "分段缺少有效视频包")
+                if "audio" in targets:
+                    check(seg_counts["audio"] > 0, "分段缺少有效音频包")
+                seg_written_ticks = max(max_end, 1)
+                last_common = min(last_pts_by_kind.values())
+                seeks.append(max(0.0, (seg_offset + min(seg_written_ticks - 90000, last_common - 9000)) / 90000))
+                offset = seg_offset + seg_written_ticks
+                records.append(dict(
+                    media_offset_sec=round(seg_offset / 90000, 6),
+                    written_duration_sec=round(seg_written_ticks / 90000, 6),
+                    kept_counts=dict(seg_counts),
+                ))
+            if faststart:
+                pulse("faststart")
+                with _faststart_io_heartbeat(pulse):
+                    dest.close()
+                closed = True
+            elif use_moov_size:
+                try:
+                    dest.close()
+                except ValueError as exc:
+                    if isinstance(exc, MediaInvalid):
+                        raise
+                    raise _MoovReservationOverflow(str(exc)) from exc
+                finally:
+                    closed = True
+            else:
+                dest.close()
+                closed = True
+        finally:
+            if not closed:
+                try:
+                    dest.close()
+                except Exception:
+                    pass
+    return written, records, offset, seeks
+
+
+def finalize_simulator(av, tools, paths, work, pulse):
+    """模拟器收尾单趟流式无损封装：只读头部校验同构签名，跳过 FLV 预扫，单趟直出标准 MP4。"""
+    check(0 < len(paths) <= MAX_PARTS, "源段数量超过预算")
+    check(len(paths) == 1 or sum(p.stat().st_size for p in paths) <= VOLUME_MAX_BYTES, "合卷超过预算")
+    candidate = work / "candidate.mp4"
+    first = None
+    est_duration_sec = 0.0
+    for path in paths:
+        pulse("header")
+        with av.open(str(path)) as container:
+            sig = simulator_signature(container)
+            if container.duration and container.duration > 0:
+                est_duration_sec += container.duration / 1_000_000.0
+            else:
+                est_duration_sec += 1800.0
+        if first is None:
+            first = sig
+        check(sig == first, "卷内编码签名不一致")
+    # 典型 30fps 视频 + 47fps AAC 约 77 包/秒，按 120 包/秒估算 moov 预留；极高帧率溢出时自动回退 +faststart。
+    est_packets = max(2048, int(est_duration_sec * 120) + len(paths) * 256)
+    pulse("remux" if len(paths) == 1 else "join")
+    try:
+        written, records, offset, seeks = _mux_simulator_single_pass(
+            av, paths, candidate, pulse, faststart=False, moov_size=reserved_moov_size(est_packets),
+        )
+    except _MoovReservationOverflow:
+        candidate.unlink(missing_ok=True)
+        written, records, offset, seeks = _mux_simulator_single_pass(
+            av, paths, candidate, pulse, faststart=True, moov_size=None,
+        )
+    pulse("verify")
+    check_mp4_index(candidate)
+    _check_moov_counts(av, candidate, written)
+    diagnostics = Counter()
+    for t in sorted(set(seeks)):
+        pulse("decode")
+        diagnostics["decode"] += decode(tools, candidate, t, strict=False, audio=first[5])
+    return dict(
+        duration_sec=offset / 90000,
+        has_audio=first[5],
+        resolution=f"{first[1]}x{first[2]}",
+        signature=list(first),
+        kept_counts=dict(written),
+        parts=records,
+        diagnostics=dict(+diagnostics),
+    )

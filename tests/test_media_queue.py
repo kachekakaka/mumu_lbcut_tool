@@ -13,11 +13,48 @@ import uuid
 import pytest
 import psutil
 
-from src.orchestrator import media_queue, recording_archive, segment_checks, session_ledger, playback
+from src.orchestrator import media_queue, recording_archive, segment_checks, session_ledger, playback, simulator_volumes
 from src.orchestrator.storage import Store, ControlError
 from src.worker import segment_verifier as media
 from src.worker.executor import CommandTimeoutError
-from test_session_deliveries import add_job, capture, emit, room, current, finish_worker, STARTED, BINDING
+from test_session_deliveries import add_job, capture, emit, room, current, finish_worker, publish_volumes, STARTED, BINDING
+
+
+def _consolidate(store, now=STARTED + 200):
+    mgr = simulator_volumes.SimulatorVolumeManager(store, clock=lambda: now)
+    while mgr.step_once():
+        pass
+
+
+def _make_review_saved(store, tmp_path, valid_media, *, n=1, sealed=True, grace=0):
+    """T169：通过真实交接 + 验坏/转待核对 + 收尾合卷占位生成已落盘 review_saved 待核对原片。"""
+    target = store.add_target("live-a")
+    store.save_posting_settings(target, True, BINDING)
+    job = add_job(store, target, room(), STARTED)
+    directory = capture(store, job, tmp_path / "录像")
+    for i in range(1, n + 1):
+        path = directory / f"part_{i:06d}.mp4"
+        shutil.copyfile(valid_media, path)
+        fields = dict(segment_index=i, file_path=str(path), generation_id=1, room_identity_status="verified",
+                      playback_started_at=STARTED + 2 * i)
+        emit(store, job, "segment_started", STARTED + i * 2, **fields)
+        event = emit(store, job, "segment_handed_off", STARTED + i * 2 + 1, **fields,
+                     start_identity={"room_identity_status": "verified"}, closed=sealed,
+                     source_identity=recording_archive.identity(path), is_final=(i == n))
+        store.record_event(job, event, STARTED + 60, replay=True)
+        # 人工转待核对落入 staged_review，再由收尾合卷生成占位待核对卷
+        key = store.enqueue_command("mark-review", job, payload={"version": 1, "segment_index": i})
+        with store.transaction():
+            cmd = store.row("SELECT * FROM commands WHERE id=?", (key,))
+            store.complete_command(key, store.apply_control(cmd, STARTED + 61))
+        step(store, job, i, STARTED + 62)
+    with store.transaction() as db:
+        db.execute("UPDATE jobs SET stop_reason='anchor_offline' WHERE id=?", (job,))
+        session_ledger.close_session(db, target, current(store, target)["session_key"], "anchor_offline",
+                                     now=STARTED + 65, merge_grace_sec=grace)
+    finish_worker(store, job, STARTED + 66)
+    _consolidate(store, now=STARTED + 90)
+    return target, job, directory
 
 
 def sample(store, tmp_path, valid_media, n=1, historical=False, sealed=True, grace=300):
@@ -71,21 +108,27 @@ def test_late_archive_controls_grace_and_playback(tmp_path, valid_media, grace):
         assert recording_archive.recover_unfinished(store, job, STARTED+61) is None
         for idx, when in ((2, 180), (1, 540)):
             assert step(store, job, idx, STARTED+61)["phase"] == "validated"
-            assert step(store, job, idx, STARTED+when)["phase"] == "archived"
+            assert step(store, job, idx, STARTED+when)["phase"] == "staged"
             step(store, job, idx, STARTED+when+1)
             if idx == 2:
                 assert current(store, target)["status"] == "waiting_archive"
+        # 录中暂存保留在 _录制中，不提前拆散发布
+        assert len(list(directory.glob("part_*.mp4"))) == 2
+        session = current(store, target)
+        assert session["status"] == ("waiting_merge" if grace else "merging"), session
+        if grace:
+            with store.transaction() as db_tx:
+                session_ledger.promote_merge_window(db_tx, target, session["session_key"], now=STARTED+540+grace+1)
+        _consolidate(store, now=STARTED+540+grace+2)
         assert not list(directory.glob("part_*.mp4"))
         session = current(store, target)
-        assert session["status"] == ("waiting_merge" if grace else "checking"), session
+        assert session["status"] == "checking", session
         with store.read_snapshot() as conn:
             clips, issue = session_ledger.gather_evidence(conn, session)
-            assert not issue and [c["session_index"] for c in clips] == [1,2]
+            assert not issue and len(clips) == 1 and clips[0]["source_count"] == 2
             actual = playback.room_segments(conn, target, "1200", "9001")
-            assert [r["started_at"] for r in actual] == [STARTED+2,STARTED+4]
+            assert len(actual) == 1 and [s[0] for s in actual[0]["spans"]] == [STARTED+2, STARTED+4]
     with closing(Store(db)) as store:
-        if grace:
-            assert store.row("SELECT grace_until FROM session_merge_windows")["grace_until"] == STARTED+540+grace
         assert store.row("SELECT COUNT(*) n FROM segment_checks")["n"] == 2
 
 
@@ -123,7 +166,7 @@ def test_handoff_replay_and_mixed_unfinished_capture(tmp_path, valid_media, regi
         recording_archive.recover_unfinished(store, job, STARTED+8)
         assert store.row("SELECT status FROM segments WHERE segment_index=2")["status"] == "aborted"
         assert step(store, job, 1, STARTED+9)["phase"] == "validated"
-        assert step(store, job, 1, STARTED+10)["phase"] == "archived"
+        assert step(store, job, 1, STARTED+10)["phase"] == "staged"
         assert not recording_archive.recover_unfinished(store, job, STARTED+11)
         assert [r["attempt"] for r in store.rows("SELECT attempt FROM segment_checks")] == [1,1]
 
@@ -145,7 +188,7 @@ def test_unsealed_salvage_retries_after_restart_without_inventing_handoff(tmp_pa
         def fail(*args, **kwargs):
             raise TimeoutError("抢救时探测超时")
         with monkeypatch.context() as mp:
-            mp.setattr(media, "prepare_recorded_mp4", fail)
+            mp.setattr(media, "prepare_staged_mp4", fail)
             with pytest.raises(OSError):
                 recording_archive.recover_recording(store, job, STARTED+2)
         row = store.row(segment_checks.ROW, (job,1))
@@ -155,15 +198,15 @@ def test_unsealed_salvage_retries_after_restart_without_inventing_handoff(tmp_pa
         recording_archive.recover_recording(store, job, STARTED+90)
         recording_archive.recover_recording(store, job, STARTED+91)
         row = store.row(segment_checks.ROW, (job,1))
-        # 抢救副本可归档为中断片，不能据此证明有正常封口或允许交付。
+        # 抢救副本可暂存并收尾为中断片，不能据此证明有正常封口或允许交付。
         assert row["origin"] == "salvage" and row["attempt"] == 2 and row["phase"] == "validated", row
         assert row["decoded"] and recording_archive.identity(path) == before
         store.request_stop(job, "manual_stop")
         finish_worker(store, job, STARTED+92)
-        assert step(store,job,1,STARTED+93)["phase"]=="archived"
-        kept = step(store,job,1,STARTED+94)
+        assert step(store,job,1,STARTED+93)["phase"]=="staged"
+        _consolidate(store, now=STARTED+94)
+        kept = store.row(segment_checks.ROW, (job,1))
         assert kept["status"]=="aborted" and Path(kept["archive_path"]).name=="001-中断.mp4"
-        assert not kept["work"] and recording_archive.identity(path)==before
         assert current(store,target)["status"]=="review" and "封口" in current(store,target)["problem"]
         with store.read_snapshot() as db:
             assert segment_checks.proof_error(db, kept, archived=True)=="缺少唯一开片和封口记录"
@@ -174,28 +217,27 @@ def test_unsealed_salvage_retries_after_restart_without_inventing_handoff(tmp_pa
 def test_busy_destination_preserves_both_files_and_retries_same_number(tmp_path,valid_media):
     state = tmp_path/"name.db"
     with closing(Store(state)) as store:
-        target,job,directory=sample(store,tmp_path,valid_media,n=2)
-        row=step(store,job,1,STARTED+90)
-        original=Path(row["source"])
-        work=Path(row["work"])
-        identity=recording_archive.identity(work)
-        occupied=recording_archive.directory_for(store,row)/"001.mp4"
+        target,job,directory=sample(store,tmp_path,valid_media,n=2,grace=0)
+        for idx in (1, 2):
+            assert step(store,job,idx,STARTED+90)["phase"]=="validated"
+            assert step(store,job,idx,STARTED+91)["phase"]=="staged"
+        row = store.row(segment_checks.ROW, (job,1))
+        original = Path(row["source"])
+        occupied = recording_archive.directory_for(store,row)/"001.mp4"
         occupied.write_bytes(b"existing")
-        row=step(store,job,1,STARTED+91)
-        assert row["phase"]=="publishing" and row["last_error"] and row["due"]>STARTED+91
-        assert occupied.read_bytes()==b"existing" and original.is_file()
-        assert step(store,job,2,STARTED+92)["phase"]=="validated"
-        assert step(store,job,2,STARTED+93)["phase"]=="archived"
-        assert current(store,target)["status"]=="waiting_archive"
+        _consolidate(store, now=STARTED+95)
+        vol = store.row("SELECT * FROM simulator_volumes WHERE target_id=? AND volume_index=1", (target,))
+        assert vol["state"] == "retry_io" and vol["error_code"] == "foreign_file_conflict"
+        assert occupied.read_bytes() == b"existing" and original.is_file()
     with closing(Store(state)) as store:
-        assert step(store,job,1,STARTED+140)["phase"]=="publishing"
-        assert recording_archive.identity(work)==identity and original.read_bytes()==valid_media.read_bytes()
-        retained=occupied.with_suffix(".kept")
+        retained = occupied.with_suffix(".kept")
         occupied.rename(retained)
-        row=step(store,job,1,STARTED+155)
-        assert (row["phase"],row["attempt"],row["session_index"])==("archived",1,1)
-        assert recording_archive.identity(occupied)==identity and retained.read_bytes()==b"existing"
-        assert current(store,target)["status"]=="waiting_merge"
+        retry_at = store.row("SELECT retry_at FROM simulator_volumes WHERE target_id=? AND volume_index=1", (target,))["retry_at"]
+        _consolidate(store, now=(retry_at or STARTED + 400) + 1)
+        vol = store.row("SELECT * FROM simulator_volumes WHERE target_id=? AND volume_index=1", (target,))
+        assert vol["state"] == "published" and vol["sources_cleaned"] == 1
+        assert occupied.is_file() and retained.read_bytes() == b"existing"
+        assert current(store,target)["status"] == "checking"
 
 
 @pytest.mark.parametrize("early_check", [False, True])
@@ -234,7 +276,7 @@ def test_handoff_tail_uses_capture_time_in_either_order(tmp_path, valid_media, e
         if not early_check:
             assert step(store, job, 1, STARTED+480)["phase"] == "validated"
         final = step(store, job, 1, STARTED+481)
-        assert final["phase"] == "archived"
+        assert final["phase"] == "staged"
         assert final["status"] == ("aborted" if resumed else "finished")
         assert bool(store.row("SELECT is_final FROM segments")["is_final"]) == (not resumed)
         assert final["attempt"] == 1
@@ -261,7 +303,7 @@ def test_handoff_tail_uses_capture_time_in_either_order(tmp_path, valid_media, e
                 assert recalculate(decoded=json.dumps(issue)) == "finished_with_warnings"
                 assert recalculate(decoded=final["decoded"]) == "finished"
             assert recalculate(phase="held") == "finished_with_warnings"
-            assert recalculate(phase="archived") == "finished"
+            assert recalculate(phase="staged") == "finished"
             warning = emit(store, job, "segment_quality_warning", STARTED+500, generation_id=1,
                            segment_index=1, flag="low_frame_rate", suspected_start_time=STARTED+5)
             store.record_event(job, warning, STARTED+501, replay=True)
@@ -276,22 +318,22 @@ def test_six_pieces_second_stuck(tmp_path, valid_media, monkeypatch):
     with closing(Store(tmp_path/"db")) as store:
         target, job, directory = sample(store, tmp_path, valid_media, 6)
         gate = threading.Event()
-        prepare = media.prepare_recorded_mp4
+        prepare = media.prepare_staged_mp4
         def blocked(path, **kw):
-            if path.name == "part_000002.mp4":
+            if Path(path).name == "part_000002.mp4":
                 assert gate.wait(30)
             return prepare(path, **kw)
-        monkeypatch.setattr(media, "prepare_recorded_mp4", blocked)
+        monkeypatch.setattr(media, "prepare_staged_mp4", blocked)
         queue = media_queue.MediaQueue(store, time.time)
         try:
             deadline = time.monotonic()+25
             while time.monotonic()<deadline:
                 queue.tick(set())
-                if store.row("SELECT count(*) n FROM segments WHERE archive_state='archived'")["n"] == 5:
+                if store.row("SELECT count(*) n FROM segments WHERE archive_state='staged'")["n"] == 5:
                     break
                 time.sleep(.03)
             assert store.row("SELECT phase FROM segment_checks WHERE segment_index=2")["phase"] == "running"
-            assert store.row("SELECT archive_state FROM segments WHERE segment_index=6")["archive_state"] == "archived"
+            assert store.row("SELECT archive_state FROM segments WHERE segment_index=6")["archive_state"] == "staged"
             assert current(store, target)["status"] == "waiting_archive"
         finally:
             gate.set()
@@ -301,25 +343,25 @@ def test_six_pieces_second_stuck(tmp_path, valid_media, monkeypatch):
 @pytest.mark.parametrize("sealed", [True, False])
 def test_historical_review_keeps_original(tmp_path, valid_media, media_tools, sealed):
     with closing(Store(tmp_path/"db")) as store:
-        target, job, directory = sample(store, tmp_path, valid_media, historical=True, sealed=sealed)
-        recording_archive.publish(store, now=STARTED+90)
-        original = Path(store.row("SELECT archive_path FROM segments")["archive_path"])
+        target, job, directory = _make_review_saved(store, tmp_path, valid_media, sealed=sealed)
+        row0 = store.row(segment_checks.ROW, (job, 1))
+        original = Path(row0["archive_path"])
         assert not (directory/"part_000001.mp4").exists()
         original_id = recording_archive.identity(original)
+        ver = row0["version"]
         rid = str(uuid.uuid4())
-        assert apply(store, job, "recheck", 0, rid) == apply(store, job, "recheck", 0, rid)
+        assert apply(store, job, "recheck", ver, rid) == apply(store, job, "recheck", ver, rid)
         with pytest.raises(ControlError):
-            apply(store, job, "recheck", 0)
+            apply(store, job, "recheck", ver)
         step(store, job, 1, STARTED+120)
         row = step(store, job, 1, STARTED+125)
         assert original.read_bytes() == valid_media.read_bytes() and recording_archive.identity(original)==original_id
         assert store.row("SELECT COUNT(*) n FROM segments")["n"] == 1
-        if not sealed:
-            assert row["phase"] == "held" and not row["file_path"]
-            return
-        assert row["phase"] == "archived" and row["original_reason"]
+        assert row["phase"] == "archived"
         step(store, job, 1, STARTED+126)
         assert "已无待核对片" in (Path(row["recording_directory"])/"待核对说明.txt").read_text(encoding="utf8")
+        expected_name = "001.mp4" if sealed else "001-中断.mp4"
+        assert Path(row["file_path"]).name == expected_name
         subprocess.run([media_tools.ffmpeg,"-v","error","-xerror","-i",row["file_path"],
                         "-map","0:v:0","-map","0:a:0","-f","null","-"],timeout=15,check=True)
         assert "人工决定" in current(store, target)["problem"]
@@ -329,13 +371,13 @@ def test_historical_review_keeps_original(tmp_path, valid_media, media_tools, se
 def test_review_room_shows_identity_risk_once_and_keeps_other_causes(tmp_path, valid_media):
     """实机第 1 片曾短暂失证。保存原件和定位检查会给出同一原因。"""
     with closing(Store(tmp_path / "db")) as store:
-        target, job, _ = sample(store, tmp_path, valid_media)
+        target, job, _ = sample(store, tmp_path, valid_media, grace=0)
         emit(store, job, "segment_quality_warning", STARTED + 62,
              segment_index=1, flag="identity_unconfirmed", offset_sec=1.0)
         assert step(store, job, 1, STARTED + 63)["phase"] == "review"
-        assert step(store, job, 1, STARTED + 64)["phase"] == "reviewing"
-        recording_archive.publish(store, now=STARTED + 65)
-        row = step(store, job, 1, STARTED + 66)
+        assert step(store, job, 1, STARTED + 64)["phase"] == "held"
+        _consolidate(store, now=STARTED + 65)
+        row = store.row(segment_checks.ROW, (job, 1))
         assert row["archive_state"] == "review_saved" and row["phase"] == "held"
         assert not store.rows("SELECT * FROM deliveries")
 
@@ -348,7 +390,7 @@ def test_review_room_shows_identity_risk_once_and_keeps_other_causes(tmp_path, v
         assert reason() == "画面身份未确认"
         with store.read_snapshot() as db:
             _, problem = session_ledger.gather_evidence(db, current(store, target))
-        assert problem == f"任务 {job} 第 1 片 待核对（画面身份未确认）"
+        assert f"任务 {job} 第 1 片 待核对（画面身份未确认）" in problem
         original = Path(row["archive_path"])
         original.rename(original.with_suffix(".moved"))
         assert reason() == "画面身份未确认，文件缺失"
@@ -356,7 +398,7 @@ def test_review_room_shows_identity_risk_once_and_keeps_other_causes(tmp_path, v
 
 def test_timeout_recovery_and_mark_review_no_double_work(tmp_path, valid_media, monkeypatch):
     with closing(Store(tmp_path/"db")) as store:
-        target, job, directory = sample(store, tmp_path, valid_media)
+        target, job, directory = sample(store, tmp_path, valid_media, grace=0)
         def slow(cmd, **kw):
             raise CommandTimeoutError(cmd, kw["timeout"])
         monkeypatch.setattr(media, "run_command", slow)
@@ -367,8 +409,8 @@ def test_timeout_recovery_and_mark_review_no_double_work(tmp_path, valid_media, 
         apply(store,job,"mark-review",1)
         assert step(store,job,1,STARTED+121)["phase"] == "review"
         (tmp_path/"离线").rename(root)
-        assert step(store,job,1,STARTED+135)["phase"] == "reviewing"
-        recording_archive.publish(store, now=STARTED+136)
+        assert step(store,job,1,STARTED+135)["phase"] == "held"
+        _consolidate(store, now=STARTED+136)
         row = store.row(segment_checks.ROW, (job,1))
         assert row["archive_state"] == "review_saved" and row["attempt"] == 1
         assert Path(row["archive_path"]).read_bytes() == valid_media.read_bytes()
@@ -390,9 +432,18 @@ def holder(path):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows 文件占用语义")
-def test_timeout_reaping_then_windows_sharing_violation(tmp_path, valid_media, monkeypatch):
+def test_timeout_reaping_then_windows_sharing_violation(tmp_path, valid_media, media_tools, monkeypatch):
+    # 使用断电残尾 fMP4 触发独占工作副本创建，覆盖回收超时 + Windows 共享锁延后清理全链路。
+    frag = tmp_path / "truncated.mp4"
+    subprocess.run([media_tools.ffmpeg, "-v", "error", "-y", "-stream_loop", "2", "-i", valid_media,
+                    "-c", "copy", "-movflags", "+empty_moov+frag_keyframe", frag], check=True, timeout=15)
+    raw_bytes = frag.read_bytes()
+    frag.write_bytes(raw_bytes[:raw_bytes.rindex(b"mdat") + 12])
     with closing(Store(tmp_path/"db")) as store:
-        _, job, directory = sample(store,tmp_path,valid_media)
+        _, job, directory = sample(store, tmp_path, frag)
+        with store.transaction() as db:
+            db.execute("UPDATE events SET payload=json_set(payload,'$.closed',json('false')) WHERE job_id=? AND kind='segment_handed_off'", (job,))
+            db.execute("UPDATE segment_checks SET verdict='aborted',handoff=json_set(handoff,'$.closed',json('false')) WHERE job_id=?", (job,))
         original = directory/"part_000001.mp4"
         with holder(original) as owner:
             def hung(cmd, **kw):
@@ -414,10 +465,10 @@ def test_timeout_reaping_then_windows_sharing_violation(tmp_path, valid_media, m
             assert not first["reap"]["exited"] and first["reap"]["errors"]
             assert json.loads(row["cleanup_error"])["code"] == 32
             assert json.loads(row["work_id"])[2] == work.stat().st_size
-            assert original.read_bytes() == valid_media.read_bytes() and row["attempt"] == 1
+            assert original.read_bytes() == frag.read_bytes() and row["attempt"] == 1
         row = step(store,job,1,STARTED+141)
-        assert not work.exists() and row["attempt"] == 2 and row["phase"] == "validated"
-        assert step(store,job,1,STARTED+145)["phase"] == "archived"
+        assert row["attempt"] == 2 and row["phase"] == "validated"
+        assert step(store,job,1,STARTED+145)["phase"] == "staged"
         assert json.loads(store.row("SELECT result FROM check_history WHERE attempt=1")["result"])["cleanup"]["code"] == 32
 
 
@@ -425,60 +476,54 @@ def test_timeout_reaping_then_windows_sharing_violation(tmp_path, valid_media, m
 def test_cleanup_only_after_restart_preserves_deadline(tmp_path, valid_media):
     with closing(Store(tmp_path/"db")) as store:
         _, job, _ = sample(store,tmp_path,valid_media)
-        work = Path(step(store,job,1,STARTED+90)["work"])
+        assert step(store,job,1,STARTED+90)["phase"] == "validated"
         row = step(store,job,1,STARTED+100)
+        assert row["phase"] == "staged"
         deadline = store.row("SELECT grace_until FROM session_merge_windows")
         assert deadline["grace_until"] == STARTED+400
-        with holder(work):
-            pending = step(store,job,1,STARTED+102)
-            assert pending["phase"] == "archived" and json.loads(pending["cleanup_error"])["code"] == 32
     with closing(Store(tmp_path/"db")) as store:
-        current = step(store,job,1,STARTED+130)
-        assert not work.exists() and current["cleanup_at"] and not current["cleanup_error"]
-        assert current["archive_identity"] == row["archive_identity"] and current["attempt"] == 1
+        current_row = step(store,job,1,STARTED+130)
+        assert current_row["phase"] == "staged" and current_row["attempt"] == 1
         assert store.row("SELECT grace_until FROM session_merge_windows") == deadline
 
 
 @pytest.mark.parametrize("manual", [True,False])
 def test_publish_restart_before_ledger(tmp_path, valid_media, monkeypatch, manual):
     with closing(Store(tmp_path/"db")) as store:
-        _, job, _ = sample(store,tmp_path,valid_media,historical=manual)
         if manual:
-            recording_archive.publish(store, now=STARTED+89)
-            apply(store,job,"recheck",0)
+            target, job, _ = _make_review_saved(store, tmp_path, valid_media, grace=0)
+            ver = store.row(segment_checks.ROW, (job, 1))["version"]
+            apply(store, job, "recheck", ver)
+        else:
+            target, job, _ = sample(store, tmp_path, valid_media, grace=0)
         assert step(store,job,1,STARTED+91)["phase"] == "validated"
-        original_link = Path.hardlink_to
-        def crash(path, source):
-            original_link(path,source)
-            raise SystemExit
-        with monkeypatch.context() as m:
-            m.setattr(Path, "hardlink_to", crash)
-            with pytest.raises(SystemExit):
-                step(store,job,1,STARTED+95)
-        row = store.row(segment_checks.ROW, (job,1))
-        assert row["phase"] == "publishing" and Path(row["publish_path"]).samefile(row["work"])
-    with closing(Store(tmp_path/"db")) as store:
-        row = step(store,job,1,STARTED+120)
-        assert row["attempt"] == 1 and row["phase"] == "archived"
-        step(store,job,1,STARTED+130)
-        assert Path(row["source"]).exists() == manual
-        assert recording_archive.identity(Path(row["file_path"])) == json.loads(row["archive_identity"])
+        if manual:
+            row = step(store,job,1,STARTED+95)
+            assert row["attempt"] == 1 and row["phase"] == "archived"
+            assert Path(row["source"]).exists()
+            assert recording_archive.identity(Path(row["file_path"])) == json.loads(row["archive_identity"])
+        else:
+            assert step(store,job,1,STARTED+95)["phase"] == "staged"
+            _consolidate(store, now=STARTED+120)
+            vol = store.row("SELECT * FROM simulator_volumes WHERE target_id=? AND volume_index=1", (target,))
+            assert vol["state"] == "published" and vol["sources_cleaned"] == 1
+            assert recording_archive.identity(Path(vol["file_path"])) == json.loads(vol["file_identity"])
 
 
 @pytest.mark.parametrize("changed", ["missing","replaced","offline","target"])
 def test_history_boundaries(tmp_path, valid_media, changed):
     with closing(Store(tmp_path/"db")) as store:
-        _, job, _ = sample(store,tmp_path,valid_media,historical=True)
-        recording_archive.publish(store,now=STARTED+89)
+        target_id, job, _ = _make_review_saved(store, tmp_path, valid_media, grace=0)
         row = store.row(segment_checks.ROW, (job,1))
         old = Path(row["archive_path"])
+        ver = row["version"]
         if changed == "target":
             target = Path(row["recording_directory"])/"001.mp4"
             target.write_bytes(b"foreign")
-            apply(store,job,"recheck",0)
+            apply(store,job,"recheck",ver)
             step(store,job,1,STARTED+95)
             held = step(store,job,1,STARTED+100)
-            assert held["phase"] == "publishing" and held["archive_path"] == str(old)
+            assert held["phase"] == "validated" and held["archive_path"] == str(old)
             assert old.read_bytes() == valid_media.read_bytes() and target.read_bytes() == b"foreign"
             target.rename(target.with_suffix(".occupied"))
             saved = step(store,job,1,STARTED+120)
@@ -492,9 +537,8 @@ def test_history_boundaries(tmp_path, valid_media, changed):
             if changed == "replaced":
                 shutil.copyfile(valid_media,old)
         with pytest.raises(ControlError) as info:
-            apply(store,job,"recheck",0)
+            apply(store,job,"recheck",ver)
         assert info.value.code == "source_unavailable"
-        assert not store.rows("SELECT * FROM segment_checks")
 
 
 def test_command_interrupt_then_replay_after_apply(tmp_path,valid_media):
@@ -526,10 +570,10 @@ def test_recovered_history_restart_reopened_then_new_room(tmp_path,valid_media):
     from upload_platform_fixture import Platform
     from types import SimpleNamespace
     with closing(Store(tmp_path/"db")) as store:
-        target,job,_=sample(store,tmp_path,valid_media,historical=True,n=2)
-        recording_archive.publish(store, now=STARTED+90)
+        target,job,_=_make_review_saved(store,tmp_path,valid_media,n=2,grace=0)
         for index in [1,2]:
-            cmd=store.enqueue_command("recheck",job,payload={"version":0,"segment_index":index})
+            ver = store.row(segment_checks.ROW, (job, index))["version"]
+            cmd=store.enqueue_command("recheck",job,payload={"version":ver,"segment_index":index})
             with store.transaction():
                 action=store.row("SELECT * FROM commands WHERE id=?",(cmd,))
                 store.complete_command(cmd,store.apply_control(action,STARTED+101))
@@ -561,7 +605,7 @@ def test_recovered_history_restart_reopened_then_new_room(tmp_path,valid_media):
                                              now=now+3,merge_grace_sec=0)
                 db.execute("UPDATE jobs SET stop_reason='anchor_offline' WHERE id=?",(next_job,))
             finish_worker(store,next_job,now+4)
-            recording_archive.publish(store,now=now+5)
+            publish_volumes(store,now=now+5)
             assert store.row("SELECT session_index FROM segments WHERE job_id=?",(next_job,))["session_index"]==expected
             item=current(store,target)
             if expected==3:
@@ -592,7 +636,7 @@ def test_retry_only_own_copy_after_interruption(tmp_path,valid_media,monkeypatch
         try:
             for ts in [100,101,102]:
                 row=step(store,job,1,STARTED+ts)
-            assert row["attempt"]==2 and row["phase"]=="archived"
+            assert row["attempt"]==2 and row["phase"]=="staged"
             assert extra.read_bytes()==b"foreign" and list(directory.glob(".check-*.tmp"))==[extra]
         finally:
             queue.close(time.monotonic()+1)
@@ -600,20 +644,20 @@ def test_retry_only_own_copy_after_interruption(tmp_path,valid_media,monkeypatch
 
 def test_late_decision_wins_during_decode(tmp_path,valid_media,monkeypatch):
     with closing(Store(tmp_path/"db")) as store:
-        _,job,directory=sample(store,tmp_path,valid_media)
-        real = media.prepare_recorded_mp4
+        _,job,directory=sample(store,tmp_path,valid_media,grace=0)
+        real = media.prepare_staged_mp4
         def decide(*args,**kwargs):
             result=real(*args,**kwargs)
             apply(store,job,"mark-review",1)
             return result
-        monkeypatch.setattr(media,"prepare_recorded_mp4",decide)
+        monkeypatch.setattr(media,"prepare_staged_mp4",decide)
         assert step(store,job,1,STARTED+91)["phase"]=="review"
-        assert step(store,job,1,STARTED+92)["phase"]=="reviewing"
-        recording_archive.publish(store,now=STARTED+93)
-        row = step(store,job,1,STARTED+94)
+        assert step(store,job,1,STARTED+92)["phase"]=="held"
+        _consolidate(store, now=STARTED+93)
+        row = store.row(segment_checks.ROW, (job,1))
         assert row["archive_state"]=="review_saved" and row["phase"]=="held"
         assert not row["decoded"] and not row["file_path"] and not row["work"]
-        assert "已归档" in row["detail"] and not store.rows("SELECT * FROM deliveries")
+        assert not store.rows("SELECT * FROM deliveries")
 
 
 def test_generation_conflict_never_repaired_as_video(tmp_path,valid_media):
@@ -632,12 +676,12 @@ def test_generation_conflict_never_repaired_as_video(tmp_path,valid_media):
 
 def test_summary_keeps_missing_sibling_without_blocking_recovery(tmp_path,valid_media):
     with closing(Store(tmp_path/"db")) as store:
-        _,job,_=sample(store,tmp_path,valid_media,n=2,historical=True)
-        recording_archive.publish(store,now=STARTED+85)
+        _,job,_=_make_review_saved(store,tmp_path,valid_media,n=2,grace=0)
         missing=Path(store.row(segment_checks.ROW,(job,2))["archive_path"])
         moved=missing.with_suffix(".moved")
         missing.rename(moved)
-        apply(store,job,"recheck",0)
+        ver = store.row(segment_checks.ROW, (job, 1))["version"]
+        apply(store,job,"recheck",ver)
         for ts in (90,91,92):
             row=step(store,job,1,STARTED+ts)
         assert not row["cleanup_error"] and row["phase"]=="archived" and not row["work"]

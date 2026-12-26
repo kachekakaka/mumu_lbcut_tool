@@ -157,9 +157,21 @@ def record(c, valid_media, *, include=False, capture_data=False, grace=0, b=Fals
         session_ledger.close_session(db, *c.key, "anchor_offline", now=STARTED+60, merge_grace_sec=grace)
     finish_worker(store, job, STARTED+61)
     assert step(store, job, 1, STARTED+62)["phase"] == "validated"
-    assert step(store, job, 1, STARTED+65)["phase"] == "archived"
+    assert step(store, job, 1, STARTED+65)["phase"] == "staged"
     assert step(store, job, 1, STARTED+66)["cleanup_at"]
-    c.folder = Path(current(store, target)["recording_directory"])
+    if grace == 0:
+        from src.orchestrator import simulator_volumes
+        mgr = simulator_volumes.SimulatorVolumeManager(store, clock=lambda: STARTED+66)
+        while mgr.step_once():
+            pass
+    sess_cur = current(store, target)
+    if sess_cur["recording_directory"]:
+        c.folder = Path(sess_cur["recording_directory"])
+    else:
+        c.folder = recording_archive.resolve_room_directory(
+            store, c.root, sess_cur["anchor_uid"], sess_cur["room_id"],
+            sess_cur["nickname"], sess_cur["started_at"], sess_cur["session_key"],
+        )
     c.job = job
     if early:
         c.runner.manager._refresh_archives(set())
@@ -184,6 +196,13 @@ def seal_archive(c, empty):
 
 
 async def advance(c, phase):
+    from src.orchestrator import simulator_volumes
+    mgr = simulator_volumes.SimulatorVolumeManager(c.store, clock=lambda: c.now)
+    merged = False
+    while mgr.step_once():
+        merged = True
+    if merged and getattr(c, "runner", None) is not None:
+        c.runner.manager._refresh_archives(set())
     await c.cloud.step(c.stop)
     row = c.row()
     assert row["phase"] == phase, (row["phase"], row["reason"], row["notice"])
@@ -200,8 +219,8 @@ async def test_real_archive_to_full_receipt_and_cleanup(case, valid_media, inclu
     await advance(c, "waiting")
     assert not c.sim.calls and c.store.db.total_changes == before
     c.now += 25
-    originals = {p: p.read_bytes() for p in c.folder.rglob("*") if p.is_file()}
     row = await advance(c, "prepared")
+    originals = {p: p.read_bytes() for p in c.folder.rglob("*") if p.is_file() and "网盘交付" not in p.parts}
     path = Path(json.loads(row["request"])["manifest_path"])
     manifest = yaml.safe_load(path.read_bytes())
     assert manifest["version"] == 2 and manifest["work"]["ready"]
@@ -471,6 +490,10 @@ async def test_two_natural_reopens_and_missing_or_late_evidence(case, valid_medi
         finish_worker(c.store, job, stamp+61)
         for when in (62, 65, 66):
             step(c.store, job, 1, stamp+when)
+        from src.orchestrator import simulator_volumes
+        mgr = simulator_volumes.SimulatorVolumeManager(c.store, clock=lambda: stamp+66)
+        while mgr.step_once():
+            pass
         manager.clock = lambda: stamp+66
         runner.state = "finished"
         runner.natural_end = True

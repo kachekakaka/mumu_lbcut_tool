@@ -97,14 +97,15 @@ def _seed_archived_and_held(tmp_path: Path):
                VALUES('job1',1,'run1',1,'automatic',?,'[1,2,3,4]',?,'archived','finished',?,?,?,1,1)""",
             (str(raw1), json.dumps(h1), str(arch1), json.dumps({"identity": [1, 2, 3, 4], "duration": 400.0, "has_audio": True}), now - 500),
         )
-        # 切片 2：held 历史待核对（原片 raw2 不存在，用于验证列表不扫盘、详情和点击重验才查盘）
+        # 切片 2：held 历史待核对（原片 rev2 不存在，用于验证列表不扫盘、详情和点击重验才查盘）
+        rev2 = s_dir / "待核对" / "002-待核对.mp4"
         h2 = dict(h1, event_id="e-h2", event_seq=20, segment_index=2, file_path=str(raw2), source_identity=[1, 9, 9, 9])
         db.execute(
-            """INSERT INTO segments(job_id,segment_index,session_index,started,status,file_path,raw_path,terminal_path,
+            """INSERT INTO segments(job_id,segment_index,session_index,volume_index,started,status,file_path,raw_path,terminal_path,
                archive_state,archive_path,archive_identity,started_at,ended_at,duration_sec,file_size_mb,is_final,
                risk_json,created_at,updated_at)
-               VALUES('job1',2,2,1,'aborted',NULL,?,?,'review',NULL,'[1,9,9,9]',?,?,100.0,20.0,1,'[]',?,?)""",
-            (str(raw2), str(raw2), now - 400, now - 300, now - 400, now - 300),
+               VALUES('job1',2,2,2,1,'aborted',NULL,?,?,'review_saved',?,'[1,9,9,9]',?,?,100.0,20.0,1,'[]',?,?)""",
+            (str(raw2), str(raw2), str(rev2), now - 400, now - 300, now - 400, now - 300),
         )
         db.execute(
             """INSERT INTO segment_checks(job_id,segment_index,run_id,generation,origin,source,source_id,handoff,

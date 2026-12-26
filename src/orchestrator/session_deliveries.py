@@ -137,16 +137,18 @@ class SessionDeliveries:
                     # 原始流分卷发布时已由独立 PyAV 子进程完成核验，仅核对印记避免重复全片解码 3 GiB。
                     clips.append(current)
                 else:
-                    current = self.uploads.session_clip(clip["job_id"], clip["segment_index"])
+                    current = self.uploads.session_simulator_volume(
+                        clip["target_id"], clip["session_key"], clip["volume_index"]
+                    )
                     info = current["file"]
                     path = Path(info["path"])
                     if current["recording_root"] != root or current["asset_root"] != asset_root or (
-                        info["path"], current["session_index"]) != (clip["file_path"], clip["session_index"]):
-                        raise BridgeError("invalid_path", "文件与本场归档记录不符")
+                        info["path"], current["volume_index"]) != (clip["file_path"], clip["volume_index"]):
+                        raise BridgeError("invalid_path", "模拟器成片与本场归档记录不符")
                     if path in seen:
                         raise BridgeError("invalid_path", "同一录像被多次引用")
                     seen.add(path)
-                    self.verify(clip, path)
+                    # T169：模拟器成片发布时已由独立收尾子进程完成首尾与接缝解码核验，仅核对印记避免重复全片解码。
                     clips.append(current)
             except (TimeoutError, OSError) as exc:
                 self.retry(session, "投稿前媒体核对", exc)
@@ -156,7 +158,7 @@ class SessionDeliveries:
                     self.retry(session, "读取归档文件", exc)
                     return
                 label = (f"原始流第 {clip['volume_index']} 卷" if kind == "origin_stream"
-                         else f"任务 {clip['job_id']} 第 {clip['segment_index']} 片")
+                         else f"模拟器第 {clip['volume_index']} 卷")
                 problems.append(f"{label}：{exc.message}")
         if problems:
             self.update(session, "review", problem="；".join(problems))

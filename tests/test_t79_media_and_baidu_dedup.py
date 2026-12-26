@@ -56,38 +56,51 @@ def test_media_queue_publish_and_cleanup_deduplicate_checks_and_keep_identity_gu
         monkeypatch.setattr(checks, "proof_error", counted_proof)
         monkeypatch.setattr(media_queue, "work_identity", counted_work_id)
 
-        # 1) publish(): source_path=1, publication_error=1, work_identity=1
-        archived = step(store, job, 1, STARTED + 65)
-        assert archived["phase"] == "archived"
+        # 1) publish() -> staged：健康文件就地零拷贝核验，source_path=1, publication_error=1, work_identity=0
+        staged = step(store, job, 1, STARTED + 65)
+        assert staged["phase"] == "staged"
         assert counts["source_path"] == 1
         assert counts["publication_error"] == 1
-        assert counts["work_identity"] == 1
+        assert counts["work_identity"] == 0
 
-        # 2) cleanup(archived): 不再调用 proof_error，且 work_identity 仅查 1 次
+        # 2) cleanup(staged): 不再调用 proof_error，且保留暂存源片待收尾合卷
         counts.update(source_path=0, publication_error=0, proof_error=0, work_identity=0)
         cleaned = step(store, job, 1, STARTED + 66)
-        assert cleaned["cleanup_at"] is not None
+        assert cleaned["phase"] == "staged"
+        assert Path(cleaned["source"]).is_file()
         assert counts["proof_error"] == 0
-        assert counts["work_identity"] == 1
+        assert counts["work_identity"] == 0
 
-    # 3) cleanup(archived) 若已归档正式文件身份被篡改，仍拒绝删除来源并记录清理错误
+    # 3) simulator_volumes._clean_published() 若已发布正式文件身份被篡改，仍拒绝删除来源并记录异常
+    from src.orchestrator import session_ledger, simulator_volumes
     case2_dir = tmp_path / "case2"
     case2_dir.mkdir(parents=True, exist_ok=True)
     with closing(Store(tmp_path / "ledger2.db")) as store2:
         _, job2, _ = sample(store2, case2_dir, valid_media, n=1, grace=0)
         assert step(store2, job2, 1, STARTED + 62)["phase"] == "validated"
-        archived2 = step(store2, job2, 1, STARTED + 65)
-        assert archived2["phase"] == "archived"
-        archive_file = Path(archived2["archive_path"])
-        src_file = Path(archived2["source"])
-        archive_file.write_bytes(b"tampered")
-        failed_clean = step(store2, job2, 1, STARTED + 66)
-        assert failed_clean["cleanup_at"] is None
-        assert failed_clean["cleanup_error"] is not None
+        staged2 = step(store2, job2, 1, STARTED + 65)
+        assert staged2["phase"] == "staged"
+        src_file = Path(staged2["source"])
+        key2 = (staged2["target_id"], staged2["session_key"])
+        with store2.transaction() as db:
+            db.execute("UPDATE jobs SET status='finished',stop_reason='manual_stop',ended_at=? WHERE id=?", (STARTED + 66, job2))
+            session_ledger.close_session(db, *key2, "manual_stop", now=STARTED + 66, merge_grace_sec=0)
+        # 先发布但暂不执行清源，篡改正式成片后再执行 _try_cleanup 验证保护
+        orig_clean = simulator_volumes._try_cleanup
+        with monkeypatch.context() as mp:
+            mp.setattr(simulator_volumes, "_try_cleanup", lambda *a, **k: None)
+            mgr2 = simulator_volumes.SimulatorVolumeManager(store2, clock=lambda: STARTED + 67)
+            mgr2.step_once()
+        vol = store2.row("SELECT * FROM simulator_volumes WHERE target_id=? AND session_key=? AND volume_index=1", key2)
+        assert vol and vol["state"] == "published" and vol["sources_cleaned"] == 0
+        Path(vol["file_path"]).write_bytes(b"tampered")
+        orig_clean(store2, (*key2, 1), vol, STARTED + 68)
+        vol_after = store2.row("SELECT * FROM simulator_volumes WHERE target_id=? AND session_key=? AND volume_index=1", key2)
+        assert vol_after["sources_cleaned"] == 0
+        assert vol_after["error_code"] == "sources_cleanup_anomaly"
         assert src_file.is_file()
 
-
-    # 4) publish() 遇到 AWAIT_IDENTITY 时，不得提前建硬链到正式目录，且保持 phase='validated' 允许 mark-review
+    # 4) publish() 遇到 AWAIT_IDENTITY 时，不得提前进入 staged 或写正式目录，且保持 phase='validated' 允许 mark-review
     case3_dir = tmp_path / "case3"
     case3_dir.mkdir(parents=True, exist_ok=True)
     with closing(Store(tmp_path / "ledger3.db")) as store3:
@@ -98,7 +111,7 @@ def test_media_queue_publish_and_cleanup_deduplicate_checks_and_keep_identity_gu
             held_await = step(store3, job3, 1, STARTED + 65)
         assert held_await["phase"] == "validated"
         assert held_await["publish_path"] is None
-        assert not (Path(held_await["recording_directory"]) / "001.mp4").exists()
+        assert not list(case3_dir.rglob("001.mp4"))
 
 
 @pytest.mark.asyncio

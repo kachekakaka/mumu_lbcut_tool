@@ -13,10 +13,13 @@ from src.orchestrator.storage import ACTIVE, ControlError
 
 ORIGIN_ACTIVE_SESSION_SQL = "('queued','recording','finalizing')"
 ORIGIN_ACTIVE_VOLUME_SQL = "('preparing','deferred_space','retry_io')"
+SIM_ACTIVE_SESSION_SQL = "('waiting_merge','merging')"
+SIM_ACTIVE_VOLUME_SQL = "('planned','preparing','deferred_space','retry_io','degraded')"
 COMPANION_ACTIVE_SQL = "('connecting','collecting','collecting_guest','reconnecting','rate_limited','credential_invalid','closing')"
 
 ORIGIN_ACTIVE_SESSION_SET = frozenset(("queued", "recording", "finalizing"))
 ORIGIN_ACTIVE_VOLUME_SET = frozenset(("preparing", "deferred_space", "retry_io"))
+SIM_ACTIVE_VOLUME_SET = frozenset(("planned", "preparing", "deferred_space", "retry_io", "degraded"))
 COMPANION_ACTIVE_SET = frozenset(("connecting", "collecting", "collecting_guest", "reconnecting", "rate_limited", "credential_invalid", "closing"))
 COMPANION_ISSUE_SET = frozenset(("collecting_guest", "reconnecting", "rate_limited", "credential_invalid"))
 ORIGIN_NON_ISSUE_ERRORS = frozenset(("stopped_by_user",))
@@ -48,6 +51,107 @@ def _is_volume_permanent_cleanup_warning(vol: dict) -> bool:
     code = vol.get("error_code") or ""
     detail = vol.get("error_detail") or ""
     return code == "sources_cleanup_anomaly" or "work_cleanup_pending" in detail
+
+
+def simulator_volume_object(db, vol: dict, *, checks: dict | None = None) -> dict:
+    from . import segment_checks
+
+    cleanup_warning = _is_volume_cleanup_warning(vol)
+    manifest = json.loads(vol.get("source_manifest") or "[]")
+    source_segments = [
+        dict(
+            job_id=p.get("job_id") or "",
+            segment_index=int(p.get("segment_index") or 0),
+            status=p.get("status") or "",
+            started_at=p.get("started_at"),
+            ended_at=p.get("ended_at"),
+            duration_sec=p.get("duration_sec"),
+            media_offset=float(p.get("media_offset") or 0.0),
+            is_standard_mp4=bool(p.get("is_standard_mp4")),
+            preserve_reason=p.get("preserve_reason"),
+            audio_action=p.get("audio_action") or None,
+            warnings=list(p.get("warnings") or []),
+            reason=p.get("reason") or None,
+        )
+        for p in manifest
+    ]
+    raw_flags = json.loads(vol.get("quality_flags_json") or "[]")
+    q_flags = [
+        dict(
+            flag=f.get("flag"),
+            suspected_start_time=f.get("suspected_start_time"),
+            triggered_at=f.get("triggered_at"),
+            position_kind=f.get("position_kind") or "unknown",
+            offset_sec=f.get("offset_sec"),
+            source_job_id=f.get("source_job_id"),
+            source_segment_index=f.get("source_segment_index"),
+        )
+        for f in raw_flags
+    ]
+    state = vol["state"]
+    kind = vol["kind"]
+    can_upload = bool(
+        state == "published"
+        and vol["sources_cleaned"]
+        and kind == "normal"
+        and vol["error_code"] in (None, "degraded_from_merge")
+    )
+    can_play = bool(state in ("published", "review_saved") and vol.get("file_path"))
+    can_recheck = False
+    recheck_job_id = None
+    recheck_segment_index = None
+    recheck_version = None
+    recheck_reason = None
+    if state == "review_saved" and source_segments:
+        recheck_job_id = source_segments[0]["job_id"]
+        recheck_segment_index = source_segments[0]["segment_index"]
+        seg_key = (recheck_job_id, recheck_segment_index)
+        chk = checks.get(seg_key) if checks is not None else segment_checks.get(db, seg_key)
+        if chk is not None:
+            recheck_version = int(chk["version"] or 0)
+            if chk["phase"] in ("ready", "running", "retry", "validated", "publishing"):
+                recheck_reason = "正在重新校验中"
+            elif segment_checks.history(db, chk):
+                can_recheck = True
+            else:
+                recheck_reason = "原片缺少可重新校验的归属证据或仍在清理"
+        else:
+            recheck_reason = "缺少核验台账记录"
+
+    err_code = vol["error_code"]
+    err_detail = vol["error_detail"]
+    error_obj = _compose_error(err_code, err_detail, "simulator_volume_error") if (err_code or err_detail) else None
+    return dict(
+        volume_index=int(vol["volume_index"]),
+        batch_seq=int(vol.get("batch_seq") or 1),
+        kind=kind,
+        state=state,
+        file_name=vol["file_name"],
+        file_path=vol["file_path"],
+        size_bytes=vol["size_bytes"],
+        duration_sec=vol["duration_sec"],
+        has_audio=bool(vol["has_audio"]) if vol["has_audio"] is not None else None,
+        contains_interrupted=bool(vol["contains_interrupted"]),
+        degraded_from_merge=bool(vol["degraded_from_merge"]),
+        source_count=int(vol["source_count"] or 0),
+        sources_cleaned=bool(vol["sources_cleaned"]),
+        io_attempts=int(vol["io_attempts"] or 0),
+        retry_at=vol["retry_at"],
+        error_code=err_code,
+        error_detail=err_detail,
+        error=error_obj,
+        published_at=vol["published_at"],
+        cleanup_warning=cleanup_warning,
+        quality_flags=q_flags,
+        source_segments=source_segments,
+        can_upload=can_upload,
+        can_play=can_play,
+        can_recheck=can_recheck,
+        recheck_job_id=recheck_job_id,
+        recheck_segment_index=recheck_segment_index,
+        recheck_version=recheck_version,
+        recheck_reason=recheck_reason,
+    )
 
 
 def _volume_object(vol: dict) -> dict:
@@ -113,6 +217,10 @@ def _overall_status(
             return "running"
         if (
             sim_status == "stopping"
+            or (sim_summary and (
+                sim_summary.get("merge_state") in ("waiting_merge", "merging")
+                or sim_summary.get("pending_volumes", 0) > 0
+            ))
             or orig_state == "finalizing"
             or (origin_summary and (origin_summary["pending_volumes"] > 0 or origin_summary["cleanup_retry_volumes"] > 0))
             or comp_state == "closing"
@@ -159,6 +267,12 @@ def _issue_summary(sim_summary: dict | None, origin_summary: dict | None, comp_s
             parts.append(f"模拟器曾发生失败重试（共 {sim_summary['attempt_count']} 次尝试）")
         elif sim_summary["account_expired"]:
             parts.append("模拟器账号登录失效")
+        if sim_summary.get("degraded_volumes", 0) > 0:
+            parts.append(f"模拟器 {sim_summary['degraded_volumes']} 卷合卷降级直发")
+        if sim_summary.get("review_volumes", 0) > 0:
+            parts.append(f"模拟器 {sim_summary['review_volumes']} 卷待核对原片")
+        if sim_summary.get("cleanup_warning_volumes", 0) > 0:
+            parts.append(f"模拟器 {sim_summary['cleanup_warning_volumes']} 卷清源告警")
     if origin_summary:
         if origin_summary["failed_volumes"] > 0:
             parts.append(f"原始流 {origin_summary['failed_volumes']} 卷失败")
@@ -225,13 +339,16 @@ def _hydrate_tasks(db, keys: list[tuple[str, str]], *, include_detail: bool = Fa
         ):
             targets_map[row["id"]] = dict(row)
 
-    # 批量加载所选场次的 jobs、origin_stream_sessions、origin_stream_volumes、companion_sessions、recording_sessions
+    # 批量加载所选场次的 jobs、origin_stream_sessions、origin_stream_volumes、simulator_volumes、companion_sessions、recording_sessions
     jobs_by_key: dict[tuple[str, str], list[dict]] = {k: [] for k in keys}
     origin_by_key: dict[tuple[str, str], dict] = {}
     volumes_by_key: dict[tuple[str, str], list[dict]] = {k: [] for k in keys}
+    sim_volumes_by_key: dict[tuple[str, str], list[dict]] = {k: [] for k in keys}
+    staged_counts_by_key: dict[tuple[str, str], tuple[int, int]] = {}
     comp_by_key: dict[tuple[str, str], dict] = {}
     comp_enabled_map: dict[str, bool] = {}
     rec_sess_by_key: dict[tuple[str, str], dict] = {}
+    merge_due_by_key: dict[tuple[str, str], float] = {}
     all_raw_jobs: list[dict] = []
 
     for start in range(0, len(keys), 100):
@@ -246,6 +363,23 @@ def _hydrate_tasks(db, keys: list[tuple[str, str]], *, include_detail: bool = Fa
             flat,
         ):
             all_raw_jobs.append(dict(row))
+        for row in db.execute(
+            f"""SELECT * FROM simulator_volumes
+                WHERE (target_id, session_key) IN (VALUES {values_sql})
+                ORDER BY volume_index ASC""",
+            flat,
+        ):
+            sim_volumes_by_key[(row["target_id"], row["session_key"])].append(dict(row))
+        for row in db.execute(
+            f"""SELECT j.target_id, j.session_key,
+                       SUM(CASE WHEN s.archive_state='staged' THEN 1 ELSE 0 END) AS staged_ok,
+                       SUM(CASE WHEN s.archive_state='staged_review' THEN 1 ELSE 0 END) AS staged_rev
+                FROM segments s JOIN jobs j ON j.id=s.job_id
+                WHERE (j.target_id, j.session_key) IN (VALUES {values_sql}) AND s.volume_index IS NULL
+                GROUP BY j.target_id, j.session_key""",
+            flat,
+        ):
+            staged_counts_by_key[(row["target_id"], row["session_key"])] = (int(row["staged_ok"] or 0), int(row["staged_rev"] or 0))
         for row in db.execute(
             f"""SELECT * FROM origin_stream_sessions
                 WHERE (target_id, session_key) IN (VALUES {values_sql})""",
@@ -266,11 +400,17 @@ def _hydrate_tasks(db, keys: list[tuple[str, str]], *, include_detail: bool = Fa
         ):
             comp_by_key[(row["target_id"], row["session_key"])] = dict(row)
         for row in db.execute(
-            f"""SELECT target_id, session_key, started_at, room_id FROM recording_sessions
+            f"""SELECT target_id, session_key, started_at, room_id, status FROM recording_sessions
                 WHERE (target_id, session_key) IN (VALUES {values_sql})""",
             flat,
         ):
             rec_sess_by_key[(row["target_id"], row["session_key"])] = dict(row)
+        for row in db.execute(
+            f"""SELECT target_id, session_key, grace_until FROM session_merge_windows
+                WHERE (target_id, session_key) IN (VALUES {values_sql})""",
+            flat,
+        ):
+            merge_due_by_key[(row["target_id"], row["session_key"])] = float(row["grace_until"])
 
     for start in range(0, len(target_ids), 200):
         chunk = target_ids[start:start + 200]
@@ -332,7 +472,20 @@ def _hydrate_tasks(db, keys: list[tuple[str, str]], *, include_detail: bool = Fa
         rs = rec_sess_by_key.get(key)
 
         # 模拟器汇总
-        sim_active = any(j["status"] in ACTIVE for j in sess_jobs)
+        sim_vols = sim_volumes_by_key.get(key, [])
+        staged_ok, staged_rev = staged_counts_by_key.get(key, (0, 0))
+        rs_status = rs["status"] if rs else None
+        sim_pending_vols = sum(1 for v in sim_vols if v["state"] in SIM_ACTIVE_VOLUME_SET)
+        sim_cleanup_retry_vols = sum(
+            1 for v in sim_vols
+            if v["state"] == "published" and not v["sources_cleaned"] and v["error_code"] == "sources_cleanup_retry"
+        )
+        sim_active = (
+            any(j["status"] in ACTIVE for j in sess_jobs)
+            or (rs_status in ("waiting_merge", "merging") and bool(sess_jobs))
+            or sim_pending_vols > 0
+            or sim_cleanup_retry_vols > 0
+        )
         sim_summary = None
         sim_issue = False
         if sess_jobs:
@@ -341,10 +494,26 @@ def _hydrate_tasks(db, keys: list[tuple[str, str]], *, include_detail: bool = Fa
             has_archive_problem = any(bool(j.get("archive_problem")) or j["status"] == "archive_failed" for j in sess_jobs)
             has_failed_attempt = any(j["status"] == "failed" for j in sess_jobs)
             acct_expired = any(j["id"] in expired_job_ids for j in sess_jobs)
+            sim_published_vols = sum(1 for v in sim_vols if v["state"] == "published")
+            sim_review_vols = sum(1 for v in sim_vols if v["state"] == "review_saved")
+            sim_degraded_vols = sum(1 for v in sim_vols if v["degraded_from_merge"])
+            sim_cleanup_warn_vols = sum(1 for v in sim_vols if _is_volume_cleanup_warning(v))
+            sim_perm_cleanup_warn_vols = sum(1 for v in sim_vols if _is_volume_permanent_cleanup_warning(v))
+            if any(j["status"] in ACTIVE for j in sess_jobs):
+                sim_merge_state = "recording"
+            elif rs_status == "waiting_merge":
+                sim_merge_state = "waiting_merge"
+            elif rs_status == "merging" or sim_pending_vols > 0 or sim_cleanup_retry_vols > 0:
+                sim_merge_state = "merging"
+            else:
+                sim_merge_state = "completed"
             sim_issue = (
                 any(j["status"] in ("failed", "finished_with_warnings", "needs_reconcile", "archive_failed") for j in sess_jobs)
                 or has_archive_problem
                 or acct_expired
+                or sim_degraded_vols > 0
+                or sim_review_vols > 0
+                or sim_perm_cleanup_warn_vols > 0
             )
             sim_summary = dict(
                 latest_job=latest,
@@ -354,6 +523,15 @@ def _hydrate_tasks(db, keys: list[tuple[str, str]], *, include_detail: bool = Fa
                 has_archive_problem=has_archive_problem,
                 has_failed_attempt=has_failed_attempt,
                 account_expired=acct_expired,
+                merge_state=sim_merge_state,
+                merge_due_at=merge_due_by_key.get(key) if sim_merge_state == "waiting_merge" else None,
+                staged_segment_count=staged_ok,
+                staged_review_count=staged_rev,
+                published_volumes=sim_published_vols,
+                pending_volumes=sim_pending_vols,
+                review_volumes=sim_review_vols,
+                degraded_volumes=sim_degraded_vols,
+                cleanup_warning_volumes=sim_cleanup_warn_vols,
             )
 
         # 原始流汇总
@@ -508,7 +686,16 @@ def _hydrate_tasks(db, keys: list[tuple[str, str]], *, include_detail: bool = Fa
                 if orig and origin_summary
                 else []
             )
+            from . import segment_checks
+            review_seg_keys = []
+            for v in sim_vols:
+                if v["state"] == "review_saved":
+                    m = json.loads(v.get("source_manifest") or "[]")
+                    if m:
+                        review_seg_keys.append((m[0]["job_id"], int(m[0]["segment_index"])))
+            sim_checks = segment_checks.get_many(db, review_seg_keys) if review_seg_keys else {}
             item["simulator_jobs"] = sess_jobs
+            item["simulator_volumes"] = [simulator_volume_object(db, v, checks=sim_checks) for v in sim_vols]
             item["origin_detail"] = (
                 dict(
                     **origin_summary,
@@ -560,6 +747,12 @@ def list_tasks(db, filters: dict, limit: int = 50, offset: int = 0, now: float |
     # 活跃场次键集合（全部走状态部分/组合索引）
     active_cte = f"""active_keys AS (
         SELECT target_id, session_key FROM jobs WHERE status IN {ACTIVE_SQL}
+        UNION
+        SELECT target_id, session_key FROM recording_sessions WHERE status IN {SIM_ACTIVE_SESSION_SQL}
+        UNION
+        SELECT target_id, session_key FROM simulator_volumes
+         WHERE state IN {SIM_ACTIVE_VOLUME_SQL}
+            OR (state='published' AND sources_cleaned=0 AND error_code='sources_cleanup_retry')
         UNION
         SELECT target_id, session_key FROM origin_stream_sessions WHERE state IN {ORIGIN_ACTIVE_SESSION_SQL}
         UNION
@@ -632,6 +825,16 @@ def list_tasks(db, filters: dict, limit: int = 50, offset: int = 0, now: float |
                       j.status IN ('failed','finished_with_warnings','needs_reconcile','archive_failed')
                       OR EXISTS (SELECT 1 FROM archive_file_errors f WHERE f.job_id=j.id)
                       OR EXISTS (SELECT 1 FROM events e WHERE e.job_id=j.id AND e.kind='account_expired')
+                  )
+            )
+            OR EXISTS (
+                SELECT 1 FROM simulator_volumes sv
+                WHERE sv.target_id=c.target_id AND sv.session_key=c.session_key
+                  AND (
+                      sv.degraded_from_merge=1
+                      OR sv.state='review_saved'
+                      OR sv.error_code='sources_cleanup_anomaly'
+                      OR COALESCE(sv.error_detail,'') LIKE '%work_cleanup_pending%'
                   )
             )
             OR EXISTS (

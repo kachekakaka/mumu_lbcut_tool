@@ -66,14 +66,29 @@ def test_list_rooms_skips_disk_stat_for_finished_rooms_and_aggregates_locally(tm
                     (t_hist, f"room:{rid}", rid, "u1", "111", "finished", str(w.directory), 1, 2, 1, 0, 1005.0 + i * 10),
                 )
                 db.execute(
+                    """INSERT OR IGNORE INTO recording_sessions
+                       (target_id,session_key,room_id,anchor_uid,nickname,web_rid,started_at,status,recording_root)
+                       VALUES(?,?,?,?,?,?,?,'only_record',?)""",
+                    (t_hist, f"room:{rid}", rid, "u1", "历史主播", "111", 1000.0 + i, str(media_dir)),
+                )
+                db.execute(
                     "INSERT INTO jobs(id,target_id,session_key,room_id,status,recording_root,created_at,ended_at) VALUES(?,?,?,?,?,?,?,?)",
                     (f"job-{rid}", t_hist, f"room:{rid}", rid, "finished", str(media_dir), 1000.0 + i, 1005.0 + i),
                 )
                 db.execute(
-                    """INSERT INTO segments(job_id,segment_index,session_index,status,archive_state,
+                    """INSERT INTO segments(job_id,segment_index,session_index,volume_index,status,archive_state,
                        started_at,ended_at,duration_sec,created_at,updated_at)
-                       VALUES(?,1,1,'finished','archived',?,?,10.0,?,?)""",
+                       VALUES(?,1,1,1,'finished','published',?,?,10.0,?,?)""",
                     (f"job-{rid}", 1000.0 + i, 1010.0 + i, 1000.0 + i, 1010.0 + i),
+                )
+                db.execute(
+                    """INSERT INTO simulator_volumes
+                       (target_id,session_key,volume_index,recording_root,anchor_uid,room_id,kind,
+                        file_name,file_path,size_bytes,duration_sec,has_audio,source_manifest,source_count,
+                        state,sources_cleaned,published_at,created_at,updated_at)
+                       VALUES(?,?,1,?,?,?,'normal','001.mp4',?,1024,10.0,1,'[]',1,'published',1,?,?,?)""",
+                    (t_hist, f"room:{rid}", str(media_dir), "u1", rid, str(fdir / "001.mp4"),
+                     1010.0 + i, 1000.0 + i, 1010.0 + i),
                 )
 
         # 构造 1 个正在直播的活动房间（使用 targets.session_key 确保被识别为在播场次）

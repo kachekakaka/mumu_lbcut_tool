@@ -55,6 +55,7 @@ function objectName(a: Alert): string {
   if (a.object_type === 'companion') return a.nickname ? `网页采集账号 · ${a.nickname}` : '网页采集凭据'
   const name = a.nickname || a.target_raw || (a.target_id ? `主播 ${shortId(a.target_id)}` : '')
   if (a.object_type === 'segment') return `${name} · 任务 ${shortId(a.job_id)} 第 ${a.segment_index} 片`
+  if (a.object_type === 'simulator_volume') return `${name} · 模拟器第 ${a.segment_index} 卷`
   if (a.object_type === 'origin_volume') return `${name} · 原始流第 ${a.segment_index} 卷`
   if (a.object_type === 'job') return `${name} · 任务 ${shortId(a.job_id)}`
   return name || '—'
@@ -71,6 +72,8 @@ function detail(a: Alert): string {
 function open(a: Alert) {
   if (a.object_type === 'companion' || a.type === 'companion_credential_invalid') {
     if (onLocalConsole()) companionSettingsOpen.value = true
+  } else if (a.object_type === 'simulator_volume' && a.target_id && a.session_key) {
+    router.push({ path: '/segments', query: { target_id: a.target_id, session_key: a.session_key } })
   } else if (a.object_type === 'origin_volume' && a.target_id && a.session_key) {
     router.push({ path: '/jobs', query: { target_id: a.target_id, session_key: a.session_key } })
   } else if (a.type.startsWith('companion_') && a.target_id && a.session_key) {
@@ -117,7 +120,7 @@ function open(a: Alert) {
         <div v-if="counts.reconcile" class="warn-text">待对账 {{ counts.reconcile }}</div>
       </el-card>
       <el-card shadow="never">
-        <div class="metric-label">今日完成切片</div>
+        <div class="metric-label">今日完成成片</div>
         <div class="metric">{{ overview?.today_finished_segments ?? '—' }}</div>
         <div class="muted">按北京时间当日计（{{ overview?.statistics_timezone ?? 'Asia/Shanghai' }}）</div>
       </el-card>

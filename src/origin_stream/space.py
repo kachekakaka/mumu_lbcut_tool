@@ -55,10 +55,18 @@ def _remaining_origin_db(db, root):
                if same_disk(row["recording_root"], root))
 
 
+def _remaining_sim_volumes_db(db, root):
+    rows = db.execute("""SELECT recording_root,planned_peak_bytes,work_dir_used_bytes
+        FROM simulator_volumes WHERE state='preparing'""").fetchall()
+    return sum(max(0, row["planned_peak_bytes"] - row["work_dir_used_bytes"]) for row in rows
+               if same_disk(row["recording_root"], root))
+
+
 def _remaining_sim_db(db, root):
+    # 1A 就地核验健康 fMP4 零全片重拷，仅统计已进入修复/转拷副本（work 非空）的核验预留。
     rows = db.execute("""SELECT c.source_id,j.recording_root FROM segment_checks c JOIN jobs j ON j.id=c.job_id
-        WHERE c.phase IN ('ready','running','retry') AND c.source_id IS NOT NULL""").fetchall()
-    return sum(json.loads(row["source_id"])[2] * 2 + 64 * MIB for row in rows
+        WHERE c.phase IN ('ready','running','retry') AND c.work IS NOT NULL AND c.source_id IS NOT NULL""").fetchall()
+    return sum(json.loads(row["source_id"])[2] + 64 * MIB for row in rows
                if same_disk(row["recording_root"], root))
 
 
@@ -67,17 +75,61 @@ def remaining_origin(store, root):
         return _remaining_origin_db(db, root)
 
 
+def remaining_sim_volumes(store, root):
+    with store.read_snapshot() as db:
+        return _remaining_sim_volumes_db(db, root)
+
+
 def remaining_sim(store, root):
     with store.read_snapshot() as db:
-        return _remaining_sim_db(db, root)
+        return _remaining_sim_db(db, root) + _remaining_sim_volumes_db(db, root)
 
 
 def available_from_free(db, root, free_bytes):
-    return free_bytes - _remaining_sim_db(db, root) - _remaining_origin_db(db, root)
+    return free_bytes - _remaining_sim_db(db, root) - _remaining_sim_volumes_db(db, root) - _remaining_origin_db(db, root)
 
 
 def available(store, root):
-    return disk_free(root) - remaining_sim(store, root) - remaining_origin(store, root)
+    with store.read_snapshot() as db:
+        return available_from_free(db, root, disk_free(root))
+
+
+def has_preparing_volume(db) -> bool:
+    """跨原始流与模拟器两表检查是否已有在途 preparing 合卷，保证全机单卷临时空间封顶。"""
+    return bool(
+        db.execute("SELECT 1 FROM origin_stream_volumes WHERE state='preparing' LIMIT 1").fetchone()
+        or db.execute("SELECT 1 FROM simulator_volumes WHERE state='preparing' LIMIT 1").fetchone()
+    )
+
+
+def admit_volume(db, root, peak, free_bytes, *, now=None):
+    """在短写事务内跨表判定单卷是否可获准进入 preparing。"""
+    import time as _time
+    ts = _time.time() if now is None else now
+    if has_preparing_volume(db):
+        return "deferred_space", ts, None
+    if available_from_free(db, root, free_bytes) - peak < FLOOR:
+        return "deferred_space", ts + 300, "disk_full"
+    return "preparing", None, None
+
+
+def wake_deferred_volumes(db, root, now):
+    """清源释放磁盘空间后，立即唤醒同盘等待空间的原始流与模拟器合卷。"""
+    root_path = Path(root)
+    for table in ("origin_stream_volumes", "simulator_volumes"):
+        rows = db.execute(
+            f"""SELECT target_id, session_key, volume_index, recording_root
+                FROM {table}
+                WHERE state='deferred_space' AND COALESCE(retry_at, 0)>?""",
+            (now,),
+        ).fetchall()
+        for r in rows:
+            if same_disk(r["recording_root"], root_path):
+                db.execute(
+                    f"""UPDATE {table} SET retry_at=?
+                        WHERE target_id=? AND session_key=? AND volume_index=? AND state='deferred_space'""",
+                    (now, r["target_id"], r["session_key"], r["volume_index"]),
+                )
 
 
 async def can_record(store, root, defer):

@@ -119,21 +119,61 @@ def _make_env(tmp_path, *, bypass_only=False):
     return store, root, platform, runtime, uploads, deliveries, origin_mgr
 
 
+def _publish_sim_volumes(store, key, job_id, paths, now):
+    """T169 测试辅助：将合成模拟切片按独立卷发布至 simulator_volumes，不依赖已删除的旧直发归档。"""
+    session = store.row("SELECT * FROM recording_sessions WHERE target_id=? AND session_key=?", key)
+    root = Path(session["recording_root"])
+    directory = recording_archive.resolve_room_directory(
+        store, root, session["anchor_uid"], session["room_id"],
+        session["nickname"], session["started_at"], session["session_key"],
+    )
+    with store.transaction() as db:
+        db.execute("UPDATE recording_sessions SET recording_directory=? WHERE target_id=? AND session_key=?",
+                   (str(directory), *key))
+        for idx, raw_path in enumerate(paths, 1):
+            dest = directory / f"{idx:03d}.mp4"
+            dest.write_bytes(raw_path.read_bytes())
+            ident = recording_archive.identity(dest)
+            db.execute(
+                """UPDATE segments SET session_index=?, volume_index=?, archive_state='published',
+                   file_path=?, archive_path=?, archive_identity=?
+                   WHERE job_id=? AND segment_index=?""",
+                (idx, idx, str(dest), str(dest), json.dumps(ident), job_id, idx),
+            )
+            db.execute("INSERT OR IGNORE INTO archive_times VALUES(?,?,?)", (job_id, idx, now))
+            db.execute(
+                """INSERT INTO simulator_volumes(
+                    target_id,session_key,volume_index,recording_root,anchor_uid,room_id,batch_seq,kind,
+                    file_name,file_path,file_identity,size_bytes,duration_sec,has_audio,
+                    source_manifest,source_count,quality_flags_json,state,sources_cleaned,published_at,created_at,updated_at)
+                   VALUES(?,?,?,?,?,?,1,'normal',?,?,?,?,10.0,1,?,1,'[]','published',1,?,?,?)""",
+                (*key, idx, str(root), session["anchor_uid"], session["room_id"],
+                 dest.name, str(dest), json.dumps(ident), dest.stat().st_size,
+                 json.dumps([{"job_id": job_id, "segment_index": idx, "status": "finished", "media_offset": 0.0, "duration_sec": 10.0}]),
+                 now, now, now),
+            )
+            try:
+                raw_path.unlink()
+            except OSError:
+                pass
+
+
 def test_schema_v12_tables_and_rejects_v11(tmp_path):
-    assert SCHEMA_VERSION == 12
-    v11_path = tmp_path / "v11.sqlite3"
-    conn = sqlite3.connect(v11_path)
+    assert SCHEMA_VERSION == 13
+    v12_path = tmp_path / "v12.sqlite3"
+    conn = sqlite3.connect(v12_path)
     conn.execute("CREATE TABLE targets (id TEXT PRIMARY KEY)")
-    conn.execute("PRAGMA user_version=11")
+    conn.execute("PRAGMA user_version=12")
     conn.commit()
     conn.close()
     with pytest.raises(ValueError, match="数据库不是当前调度器格式"):
-        Store(v11_path)
+        Store(v12_path)
 
-    store = Store(tmp_path / "v12.sqlite3")
+    store = Store(tmp_path / "v13.sqlite3")
     try:
         tables = {r["name"] for r in store.rows("SELECT name FROM sqlite_master WHERE type='table'")}
         assert "delivery_assets" in tables
+        assert "simulator_volumes" in tables
         assert "delivery_segments" not in tables
         assert "upload_drafts" in tables
         posting_cols = {r["name"] for r in store.rows("PRAGMA table_info(posting_settings)")}
@@ -217,8 +257,7 @@ def test_dual_source_both_orders_simulator_first_then_origin_with_prefixed_title
         finish_clip(store, job, 1, p1, STARTED + 10)
         start_clip(store, job, 2, p2, STARTED + 11)
         finish_clip(store, job, 2, p2, STARTED + 20)
-        recording_archive.prepare(store, now=STARTED + 25)
-        recording_archive.publish(store, now=STARTED + 26)
+        _publish_sim_volumes(store, key, job, [p1, p2], STARTED + 26)
         with store.transaction() as db:
             db.execute("UPDATE recording_sessions SET title='双源同场', title_step='done' WHERE target_id=? AND session_key=?", key)
 
@@ -250,11 +289,11 @@ def test_dual_source_both_orders_simulator_first_then_origin_with_prefixed_title
             {"id": "p4", "path": "原始流/002.mp4", "metadata": {"title": "原始流-002"}},
         ]
         assets = store.rows("SELECT * FROM delivery_assets ORDER BY position")
-        assert [(a["asset_kind"], a["segment_index"], a["volume_index"]) for a in assets] == [
-            ("simulator", 1, 0),
-            ("simulator", 2, 0),
-            ("origin_stream", 0, 1),
-            ("origin_stream", 0, 2),
+        assert [(a["asset_kind"], a["volume_index"]) for a in assets] == [
+            ("simulator", 1),
+            ("simulator", 2),
+            ("origin_stream", 1),
+            ("origin_stream", 2),
         ]
     finally:
         store.close()
@@ -306,8 +345,7 @@ def test_both_mode_bypass_only_midstream_disable_and_bad_volume_gates(tmp_path):
         p1.write_bytes(b"sim-1" * 32)
         start_clip(store, job, 1, p1, STARTED + 3)
         finish_clip(store, job, 1, p1, STARTED + 15)
-        recording_archive.prepare(store, now=STARTED + 20)
-        recording_archive.publish(store, now=STARTED + 21)
+        _publish_sim_volumes(store, key, job, [p1], STARTED + 21)
         with store.transaction() as db:
             db.execute("UPDATE recording_sessions SET title='中途关原始流', title_step='done' WHERE target_id=? AND session_key=?", key)
         _seed_origin_volume(store, key, 1, published_at=STARTED + 25)
@@ -379,6 +417,10 @@ def test_mid_session_media_source_switch_and_recent_sessions_dual_choice_and_sin
         store.request_stop(job, "anchor_offline")
         finish_worker(store, job, STARTED + 66)
         origin_mgr._finish(key, 1)
+        from src.orchestrator import simulator_volumes
+        mgr = simulator_volumes.SimulatorVolumeManager(store, clock=lambda: STARTED + 70)
+        while mgr.step_once():
+            pass
 
         app = create_app(runtime.config, runtime, platform=platform.client)
         with TestClient(app, client=("127.0.0.1", 50000)) as client:
@@ -564,8 +606,7 @@ def test_mid_session_media_source_switch_and_cross_channel_auto_dedup(tmp_path):
         p1.write_bytes(b"sim-dedup" * 32)
         start_clip(store, job, 1, p1, STARTED + 3)
         finish_clip(store, job, 1, p1, STARTED + 15)
-        recording_archive.prepare(store, now=STARTED + 20)
-        recording_archive.publish(store, now=STARTED + 21)
+        _publish_sim_volumes(store, key, job, [p1], STARTED + 21)
         _seed_origin_volume(store, key, 1, published_at=STARTED + 25)
         with store.transaction() as db:
             db.execute("UPDATE recording_sessions SET title='跨路不挡路', title_step='done' WHERE target_id=? AND session_key=?", key)
@@ -649,8 +690,7 @@ def test_review_regression_guards(tmp_path):
         p1.write_bytes(b"sim-off" * 32)
         start_clip(store, job, 1, p1, STARTED + 3)
         finish_clip(store, job, 1, p1, STARTED + 15)
-        recording_archive.prepare(store, now=STARTED + 20)
-        recording_archive.publish(store, now=STARTED + 21)
+        _publish_sim_volumes(store, key, job, [p1], STARTED + 21)
         _seed_origin_volume(store, key, 1, published_at=STARTED + 22)
         with store.transaction() as db:
             db.execute("UPDATE recording_sessions SET title='双关转核对', title_step='done' WHERE target_id=? AND session_key=?", key)

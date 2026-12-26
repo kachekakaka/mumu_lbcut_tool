@@ -195,11 +195,21 @@ class Finalization:
         return True
 
     def _defer_preparing(self, root):
-        # 启动对账后待派发的旧卷仍计入预留，也要一起退让。
+        # 启动对账后待派发的旧卷仍计入预留，跨原始流与模拟器两表一起退让。
         for row in self.store.rows("""SELECT target_id,session_key,volume_index,recording_root
                 FROM origin_stream_volumes WHERE state='preparing' AND work_owner IS NULL"""):
             if same_disk(row["recording_root"], root):
                 _mark(self.store, (row["target_id"], row["session_key"], row["volume_index"]), "disk_full")
+        now = time.time()
+        with self.store.transaction() as db:
+            for row in db.execute("""SELECT target_id,session_key,volume_index,recording_root
+                    FROM simulator_volumes WHERE state='preparing' AND work_owner IS NULL""").fetchall():
+                if same_disk(row["recording_root"], root):
+                    db.execute("""UPDATE simulator_volumes
+                        SET state='deferred_space',retry_at=?,error_code='disk_full',
+                            work_dir_used_bytes=0,updated_at=?
+                        WHERE target_id=? AND session_key=? AND volume_index=? AND state='preparing'""",
+                        (now + 300, now, row["target_id"], row["session_key"], row["volume_index"]))
 
     async def defer(self, root):
         if self.active and same_disk(self.active[1], root):

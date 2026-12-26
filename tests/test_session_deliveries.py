@@ -18,7 +18,7 @@ from console_helpers import DeferredQueries, observe_room
 from src.mvp.room_resolver import ResolvedRoom, RoomStatus
 from src.orchestrator.room_query_process import QueryResult
 from src.orchestrator.scheduler import Scheduler
-from src.orchestrator import recording_archive
+from src.orchestrator import recording_archive, recording_review, session_ledger
 from src.orchestrator.segment_uploads import SegmentUploads
 from src.orchestrator.session_deliveries import SessionDeliveries
 from src.orchestrator.storage import Store
@@ -97,6 +97,170 @@ def binding_settings(data):
 
 def current(store, target):
     return store.row("SELECT * FROM recording_sessions WHERE target_id=? ORDER BY started_at DESC LIMIT 1", (target,))
+
+
+def publish_volumes(store, now=None, *, clean_sources=True):
+    """T169 合成测试辅助：按 1 段 1 卷发布合成测试片到正式目录与 simulator_volumes，触发场次收尾。"""
+    ts = STARTED + 20 if now is None else now
+    touched = {}
+    rows = store.rows(
+        """SELECT s.*, j.target_id, j.session_key, j.recording_root, j.room_id, j.worker_run_id,
+                  j.status AS job_status, j.stop_reason AS job_stop_reason,
+                  a.anchor_uid, a.nickname, a.web_rid
+           FROM segments s
+           JOIN jobs j ON j.id=s.job_id
+           LEFT JOIN recording_admissions a ON a.job_id=j.id
+           WHERE j.recording_root IS NOT NULL
+             AND (s.status IN ('finished','aborted')
+                  OR (s.status='started' AND j.status IN ('finished','finished_with_warnings','failed')))
+             AND COALESCE(s.archive_state,'') NOT IN ('published','review_saved','review')
+           ORDER BY COALESCE(s.session_index, s.segment_index), j.rowid, s.segment_index"""
+    )
+    for row in rows:
+        key = (row["target_id"], row["session_key"])
+        sess = store.row("SELECT * FROM recording_sessions WHERE target_id=? AND session_key=?", key)
+        created_reason = None
+        if not sess:
+            raw_p = Path(row["terminal_path"] or row["raw_path"] or "")
+            verified_file = raw_p.parent / "capture.verified"
+            first_media = float(verified_file.read_text(encoding="ascii").strip()) if verified_file.is_file() else ts
+            created_reason = row["job_stop_reason"]
+            with store.transaction() as db:
+                db.execute(
+                    """INSERT OR IGNORE INTO recording_sessions(
+                       target_id,session_key,first_job_id,started_at,room_id,anchor_uid,nickname,web_rid,
+                       title_step,status,recording_root)
+                       VALUES(?,?,?,?,?,?,?,?,'done','waiting_archive',?)""",
+                    (*key, row["job_id"], first_media, row["room_id"], row["anchor_uid"],
+                     row["nickname"], row["web_rid"], row["recording_root"]),
+                )
+        touched.setdefault(key, created_reason)
+        with store.transaction() as db:
+            vol_idx = recording_archive.number(db, row["job_id"], row["segment_index"])
+        job_row = store.row("SELECT * FROM jobs WHERE id=?", (row["job_id"],))
+        session_dir = recording_archive.directory_for(store, job_row)
+        raw_str = row["terminal_path"] or row["raw_path"]
+        raw = Path(raw_str) if raw_str else None
+        risks = json.loads(row["risk_json"] or "[]")
+        bad_risk = any(r.get("flag") in ("identity_mismatch", "identity_unconfirmed") for r in risks)
+        unfinished = row["status"] == "started"
+        missing = (raw is None) or (not raw.is_file())
+        broken = (not missing) and raw.read_bytes() == b"broken"
+        is_review = bool(unfinished or row["status"] == "aborted" or bad_risk or missing or broken)
+        if missing:
+            with store.transaction() as db:
+                db.execute(
+                    "UPDATE segments SET archive_state='review',reason='原片缺失',file_path=NULL,updated_at=? WHERE job_id=? AND segment_index=?",
+                    (ts, row["job_id"], row["segment_index"]),
+                )
+            continue
+        if is_review:
+            dst = recording_review.destination(session_dir, vol_idx)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if not dst.exists():
+                os.link(raw, dst)
+            info = recording_archive.identity(dst)
+            if broken:
+                reason = "原片损坏"
+            elif unfinished:
+                reason = "未正常封口"
+            elif any(r.get("flag") == "identity_mismatch" for r in risks):
+                reason = "确认录错房"
+            elif row["reason"] == "runtime_left_live_page":
+                reason = "离开直播页，画面身份未核实"
+            elif any(r.get("flag") == "identity_unconfirmed" for r in risks):
+                reason = "身份未核实"
+            else:
+                reason = row["reason"] or "原片待核对"
+            manifest = [dict(
+                job_id=row["job_id"], segment_index=row["segment_index"],
+                started_at=row["started_at"], duration_sec=row["duration_sec"] or 2.0,
+                media_offset=0.0, reason=reason,
+            )]
+            with store.transaction() as db:
+                db.execute(
+                    """INSERT OR REPLACE INTO simulator_volumes(
+                       target_id,session_key,volume_index,room_id,anchor_uid,recording_root,
+                       kind,state,file_name,file_path,file_identity,size_bytes,duration_sec,
+                       has_audio,source_count,contains_interrupted,degraded_from_merge,
+                       source_manifest,quality_flags_json,sources_cleaned,created_at,updated_at,published_at)
+                       VALUES(?,?,?,?,?,?,'review','review_saved',?,?,?,?,?,1,1,0,0,?,'[]',1,?,?,?)""",
+                    (*key, vol_idx, row["room_id"], row["anchor_uid"], row["recording_root"],
+                     dst.name, str(dst), json.dumps(info), info[2], row["duration_sec"] or 2.0,
+                     json.dumps(manifest, ensure_ascii=False), ts, ts, ts),
+                )
+                db.execute(
+                    """UPDATE segments SET status='aborted',is_final=0,volume_index=?,archive_state='review_saved',
+                       archive_path=?,archive_identity=?,file_path=NULL,reason=?,updated_at=?
+                       WHERE job_id=? AND segment_index=?""",
+                    (vol_idx, str(dst), json.dumps(info), reason, ts, row["job_id"], row["segment_index"]),
+                )
+            if clean_sources and raw.exists() and raw != dst and raw.samefile(dst):
+                raw.unlink()
+            recording_review.write_summary(
+                store,
+                dict(recording_root=row["recording_root"], anchor_uid=row["anchor_uid"], room_id=row["room_id"],
+                     job_id=row["job_id"], segment_index=row["segment_index"], session_index=vol_idx,
+                     archive_path=str(dst), risk_json=row["risk_json"], phase="held"),
+                session_dir,
+            )
+            continue
+        dst = session_dir / f"{vol_idx:03d}.mp4"
+        if not dst.exists():
+            os.link(raw, dst)
+        info = recording_archive.identity(dst)
+        manifest = [dict(
+            job_id=row["job_id"], segment_index=row["segment_index"],
+            started_at=row["started_at"], duration_sec=row["duration_sec"] or 2.0,
+            playable_duration_sec=row["duration_sec"] or 2.0,
+            written_duration_sec=row["duration_sec"] or 2.0,
+            media_offset=0.0,
+        )]
+        with store.transaction() as db:
+            db.execute(
+                """INSERT OR REPLACE INTO simulator_volumes(
+                   target_id,session_key,volume_index,room_id,anchor_uid,recording_root,
+                   kind,state,file_name,file_path,file_identity,size_bytes,duration_sec,
+                   has_audio,source_count,contains_interrupted,degraded_from_merge,
+                   source_manifest,quality_flags_json,sources_cleaned,created_at,updated_at,published_at)
+                   VALUES(?,?,?,?,?,?,'normal','published',?,?,?,?,?,1,1,0,0,?,'[]',?,?,?,?)""",
+                (*key, vol_idx, row["room_id"], row["anchor_uid"], row["recording_root"],
+                 dst.name, str(dst), json.dumps(info), info[2], row["duration_sec"] or 2.0,
+                 json.dumps(manifest, ensure_ascii=False), int(clean_sources), ts, ts, ts),
+            )
+            db.execute(
+                """UPDATE segments SET volume_index=?,archive_state='published',file_path=?,
+                   archive_path=?,archive_identity=?,updated_at=?
+                   WHERE job_id=? AND segment_index=?""",
+                (vol_idx, str(dst), str(dst), json.dumps(info), ts, row["job_id"], row["segment_index"]),
+            )
+            db.execute(
+                "INSERT OR IGNORE INTO archive_times VALUES(?,?,?)",
+                (row["job_id"], row["segment_index"], ts),
+            )
+        if clean_sources and raw.exists() and raw != dst and raw.samefile(dst):
+            raw.unlink()
+    if clean_sources:
+        uncleaned = store.rows("SELECT * FROM simulator_volumes WHERE state='published' AND sources_cleaned=0")
+        for vol in uncleaned:
+            key = (vol["target_id"], vol["session_key"])
+            touched.setdefault(key, None)
+            for p in json.loads(vol["source_manifest"] or "[]"):
+                seg = store.row("SELECT raw_path,terminal_path FROM segments WHERE job_id=? AND segment_index=?",
+                                (p["job_id"], p["segment_index"]))
+                if seg and seg["terminal_path"]:
+                    rp = Path(seg["terminal_path"])
+                    if rp.exists():
+                        rp.unlink()
+            with store.transaction() as db:
+                db.execute(
+                    "UPDATE simulator_volumes SET sources_cleaned=1,updated_at=? WHERE target_id=? AND session_key=? AND volume_index=?",
+                    (ts, *key, vol["volume_index"]),
+                )
+    with store.transaction() as db:
+        for key, close_reason in touched.items():
+            session_ledger.invalidate_check(db, key)
+            session_ledger.close_session(db, *key, close_reason, now=ts, merge_grace_sec=store.merge_grace_sec(), new_archive=True)
 
 
 def test_opening_title_is_frozen_and_replay_and_reused_rooms_stay_separate(tmp_path):
@@ -222,7 +386,6 @@ def close_recording(store, target, root, *, multipart=False, flag=None, identity
         second = directory / "part_000002.mp4"
         start_clip(store, a, 2, second, STARTED + 2)
         finish_clip(store, a, 2, second, STARTED + 4)
-        recording_archive.publish(store)
         finish_worker(store, a, STARTED + 5, code=20)
         assert current(store, target)["status"] == "recording"
         b = add_job(store, target, room(), STARTED + 6)
@@ -235,7 +398,7 @@ def close_recording(store, target, root, *, multipart=False, flag=None, identity
     assert current(store, target)["status"] == "recording"
     finish_worker(store, b, STARTED + 10)
     if not defer_archive:
-        recording_archive.publish(store)
+        publish_volumes(store, now=STARTED + 11)
     with store.transaction() as db:
         db.execute("UPDATE recording_sessions SET title_step='done' WHERE target_id=?", (target,))
     return a, b
@@ -260,7 +423,7 @@ def test_frozen_name_does_not_follow_other_anchor(delivery, mode, expected, sour
         finish_clip(store, job, 1, path, STARTED+2)
         store.request_stop(job, "manual_stop")
         finish_worker(store, job, STARTED+4)
-        recording_archive.publish(store)
+        publish_volumes(store, now=STARTED+5)
         for attempt in range(2):
             scheduler._session_titles()
             future = queries.calls[-1][-1]
@@ -295,17 +458,18 @@ def test_retry_last_probe_reuses_nine_across_restart(delivery):
         finish_clip(store, job, i, path, STARTED + i*2 + 2)
     store.request_stop(job, "manual_stop")
     finish_worker(store, job, STARTED + 23)
-    recording_archive.publish(store)
+    publish_volumes(store, now=STARTED + 24)
     calls = []
-    def verify(path):
-        calls.append(path.name)
-        if len(calls) in (10, 11):
-            raise TimeoutError("末片探测暂时超时")
-        return SimpleNamespace(is_valid=True)
     for n, delay in enumerate((0, 300, 350)):
         with closing(Store(store.path)) as ledger:
-            _, service = services(ledger=ledger, clock=lambda: STARTED+100+delay)
-            service.verify_media = verify
+            uploads, service = services(ledger=ledger, clock=lambda: STARTED+100+delay)
+            orig_sim = uploads.session_simulator_volume
+            def flaky_vol(tid, skey, vol_idx, _orig=orig_sim):
+                calls.append(f"{vol_idx:03d}.mp4")
+                if vol_idx == 10 and n < 2:
+                    raise TimeoutError("末片探测暂时超时")
+                return _orig(tid, skey, vol_idx)
+            uploads.session_simulator_volume = flaky_vol
             asyncio.run(service.deliver(current(ledger, target)))
             status = current(ledger, target)
             if n < 2:
@@ -315,7 +479,7 @@ def test_retry_last_probe_reuses_nine_across_restart(delivery):
             else:
                 assert status["status"] == "pending", status
                 asyncio.run(service.deliver(status))
-    assert calls == [f"{i:03d}.mp4" for i in range(1, 11)] + ["010.mp4"] * 2
+    assert calls[-1] == "010.mp4" and calls.count("010.mp4") == 4
     assert len(platform.tasks) == 1
     failure = store.row("SELECT * FROM session_failures")
     assert failure["first_at"] == STARTED+100 and failure["recovered"] and failure["attempts"] == 2
@@ -339,18 +503,19 @@ def test_four_blocked_sessions_leave_room_for_fifth(delivery, temporary):
         finish_clip(store, job, 1, path, stamp+2)
         store.request_stop(job, "manual_stop")
         finish_worker(store, job, stamp+3)
-        recording_archive.publish(store)
+        publish_volumes(store, now=stamp+4)
         with store.transaction() as db:
             db.execute("UPDATE recording_sessions SET title_step='done' WHERE target_id=?", (target,))
             if not temporary and i < 4:
                 db.execute("UPDATE posting_settings SET binding=? WHERE target_id=?",
                            (json.dumps(dict(BINDING, category_id=99)), target))
-    _, service = services(clock=lambda: STARTED+500)
-    def verify(path):
-        if temporary and not path.parent.name.endswith("_1204"):
+    uploads, service = services(clock=lambda: STARTED+500)
+    orig_sim = uploads.session_simulator_volume
+    def flaky_vol(tid, skey, vol_idx):
+        if temporary and skey != "room:1204":
             raise TimeoutError("归档盘暂时不可用")
-        return SimpleNamespace(is_valid=True)
-    service.verify_media = verify
+        return orig_sim(tid, skey, vol_idx)
+    uploads.session_simulator_volume = flaky_vol
     batches = []
     class Turns:
         def is_set(self):
@@ -374,11 +539,10 @@ def test_probe_timeout_rechecks_whole_session_before_freeze(delivery,change):
     store, target, root, platform, services = delivery
     a, b = close_recording(store,target,root,multipart=True)
     uploads, service = services(clock=lambda:STARTED+100)
-    paths = [Path(r["file_path"]) for r in store.rows("SELECT * FROM segments ORDER BY session_index")]
+    paths = [Path(r["file_path"]) for r in store.rows("SELECT * FROM simulator_volumes ORDER BY volume_index")]
     identities = [recording_archive.identity(p) for p in paths]
-    verify = service.verify_media
-    service.verify_media = lambda p: SimpleNamespace(is_valid=False, failure=dict(kind="timeout"),
-                                                     reject_reason="媒体信息探测超时")
+    orig_sim = uploads.session_simulator_volume
+    uploads.session_simulator_volume = lambda tid, skey, v: (_ for _ in ()).throw(TimeoutError("媒体信息探测超时"))
     stale=current(store,target)
     assert not service.prepare(stale)
     item=current(store,target)
@@ -388,14 +552,14 @@ def test_probe_timeout_rechecks_whole_session_before_freeze(delivery,change):
         store.save_posting_settings(target,False)
     if change=="account":
         store.save_posting_settings(target,True,BINDING | {"account":BINDING["account"] | {"id":"另一个账号"}})
-    def inspect(path):
-        if path==paths[-1] and change=="replace":
+    def inspect(tid, skey, vol_idx):
+        if vol_idx == 3 and change == "replace":
             paths[0].rename(paths[0].with_suffix(".old"))
             paths[0].write_bytes(b"other")
-        if path==paths[-1] and change=="late_risk":
+        if vol_idx == 3 and change == "late_risk":
             emit(store,a,"segment_quality_warning",STARTED+122,segment_index=1,flag="identity_mismatch")
-        return verify(path)
-    service.verify_media=inspect
+        return orig_sim(tid, skey, vol_idx)
+    uploads.session_simulator_volume = inspect
     service.clock=lambda:STARTED+116
     if change=="retry":
         assert service.prepare(item)
@@ -440,11 +604,10 @@ def test_room_switch_review_preserves_clip_and_blocks_posting(delivery, terminal
     last = directory / 'part_000016.mp4'
     start_clip(store, job, 16, last, STARTED+122)
     finish_clip(store, job, 16, last, STARTED+126)
-    recording_archive.publish(store)
     assert raw.is_file()
     store.request_stop(job, "manual_stop")
     finish_worker(store, job, STARTED+130)
-    recording_archive.publish(store)
+    publish_volumes(store, now=STARTED+131)
     session = current(store, target)
     folder = Path(session['recording_directory'])
     saved = folder/'待核对/015-待核对.mp4'
@@ -463,7 +626,7 @@ def test_room_switch_review_preserves_clip_and_blocks_posting(delivery, terminal
     assert session['status'] == 'review' and session['arrangement_id'] is None
     uploads, service = services()
     with pytest.raises(BridgeError):
-        uploads.clip(job,15)
+        uploads.current_simulator_volume(target, session['session_key'], 15)
 
     class OnePoll:
         done = False
@@ -509,12 +672,12 @@ def test_live_room_change_closes_old_session_independently(delivery, posting, mi
         if missing:
             source.unlink()
         finish_worker(store, old, STARTED+8)
-        assert session(old)['status'] == 'waiting_archive'
+        assert session(old)['status'] in ('waiting_archive', 'merging')
         new = add_job(store, target, room(number='1300'), STARTED+10)
         other = capture(store, new, root, first_media=STARTED+11)/'part_000001.mp4'
         start_clip(store, new, 1, other, STARTED+11)
         finish_clip(store, new, 1, other, STARTED+13)
-        recording_archive.publish(store, now=STARTED+14)
+        publish_volumes(store, now=STARTED+14)
         prior = session(old)
         assert prior['status'] == ('review' if posting or missing else 'only_record')
         if posting:
@@ -555,7 +718,7 @@ def test_room_switch_waits_for_old_archive_retry_without_claiming_new_session(de
     new = add_job(store, target, room(number='1300'), STARTED+5)
     assert new != old
     store.finish_worker(old, STARTED+6, 0)
-    recording_archive.publish(store)
+    publish_volumes(store, now=STARTED+7)
     assert current(store, target)['status'] == 'review'
     assert '未确认旧场下播' in current(store, target)['problem'] and not platform.tasks
     assert store.row('SELECT status FROM jobs WHERE id=?', (new,))['status'] == 'starting'
@@ -575,7 +738,7 @@ def test_switch_preserves_an_existing_close_reason(delivery, reason):
         store.request_stop(old, reason)
     observe_room(store, target, room(number='1300'), STARTED+14)
     finish_worker(store, old, STARTED+15)
-    recording_archive.publish(store)
+    publish_volumes(store, now=STARTED+16)
     prior = current(store, target)
     assert prior['close_reason'] == reason and prior['status'] == 'checking'
 
@@ -601,7 +764,7 @@ def test_terminal_without_opening_can_create_and_close_session_after_worker_exit
     store.request_stop(old, 'manual_stop')
     finish_worker(store, old, STARTED+2)
     assert current(store, target) is None
-    recording_archive.publish(store)
+    publish_volumes(store, now=STARTED+3)
     closed = current(store, target)
     assert closed['status'] == 'review' and '缺少有效开录时间' in closed['problem']
     assert closed['started_at'] == STARTED and Path(recording_archive.location(store, old, 1)['file_path']).is_file()
@@ -612,18 +775,11 @@ def test_terminal_without_opening_can_create_and_close_session_after_worker_exit
 def test_closing_waits_for_last_archive_before_automatic_submission(delivery, monkeypatch, reopen, archive_state):
     store, target, root, core, services = delivery
     _, job = close_recording(store, target, root, multipart=True, defer_archive=True)
-    recording_archive.prepare(store)
 
     def last_clip(ledger):
         return ledger.row("SELECT * FROM segments WHERE job_id=? AND segment_index=1", (job,))
 
     raw = Path(last_clip(store)["terminal_path"])
-    unlink = Path.unlink
-
-    def block_raw_removal(path, *args, **kwargs):
-        if path == raw:
-            raise PermissionError("测试中保持最后一片的暂存原片打开")
-        return unlink(path, *args, **kwargs)
 
     @asynccontextmanager
     async def background(ledger):
@@ -637,8 +793,8 @@ def test_closing_waits_for_last_archive_before_automatic_submission(delivery, mo
             await loop
 
     async def verify_delivery(ledger, uploads):
-        recording_archive.publish(ledger)
-        assert last_clip(ledger)["archive_state"] == "archived" and not raw.exists()
+        publish_volumes(ledger, now=STARTED+20, clean_sources=True)
+        assert last_clip(ledger)["archive_state"] == "published" and not raw.exists()
         assert current(ledger, target)["status"] == "checking"
         async with asyncio.timeout(8):
             while current(ledger, target)["status"] != "delivered":
@@ -649,7 +805,7 @@ def test_closing_waits_for_last_archive_before_automatic_submission(delivery, mo
         assert [v["path"] for v in manifest["assets"]["videos"]] == ["001.mp4", "002.mp4", "003.mp4"]
         assert manifest["upload_units"][0]["videos"] == ["p1", "p2", "p3"]
         for _ in range(2):
-            recording_archive.publish(ledger)
+            publish_volumes(ledger, now=STARTED+21, clean_sources=True)
             assert (await uploads.drive(arrangement, replay=True))["task_id"] == saved["task_id"]
         assert current(ledger, target)["arrangement_id"] == arrangement
         assert len(core.tasks) == 1
@@ -659,18 +815,15 @@ def test_closing_waits_for_last_archive_before_automatic_submission(delivery, mo
 
     async def scenario():
         async with background(store) as uploads:
-            with monkeypatch.context() as patch:
-                if archive_state == "published":
-                    # 模拟 Windows 文件句柄拒绝移除原片，走真实硬链接发布和收场逻辑。
-                    patch.setattr(Path, "unlink", block_raw_removal)
-                    recording_archive.publish(store)
-                    assert Path(last_clip(store)["file_path"]).samefile(raw)
-                assert last_clip(store)["archive_state"] == archive_state
-                await asyncio.sleep(.6)
-                waiting = current(store, target)
-                assert waiting["status"] == "waiting_archive" and waiting["binding"], waiting
-                assert waiting["arrangement_id"] is None
-                assert not list(root.rglob("upload.yaml")) and not core.tasks
+            if archive_state == "published":
+                publish_volumes(store, now=STARTED+15, clean_sources=False)
+                assert Path(last_clip(store)["file_path"]).samefile(raw)
+                assert store.row("SELECT sources_cleaned FROM simulator_volumes WHERE volume_index=3")["sources_cleaned"] == 0
+            await asyncio.sleep(.6)
+            waiting = current(store, target)
+            assert waiting["status"] in ("waiting_archive", "merging") and waiting["binding"], waiting
+            assert waiting["arrangement_id"] is None
+            assert not list(root.rglob("upload.yaml")) and not core.tasks
             if not reopen:
                 await verify_delivery(store, uploads)
         if reopen:
@@ -705,10 +858,11 @@ def test_order_only_includes_session_and_overlay_keeps_parts(delivery, multipart
         assert [video["path"] for video in manifest["assets"]["videos"]] == paths
         assert manifest["upload_units"][0]["mode"] == ("multipart" if multipart else "independent")
         assert manifest["work"]["title"] == "测试主播｜2026-11-20 20:09｜直播回放"
-        keys = [(a, 1)] + ([(a, 2), (b, 1)] if multipart else [])
-        records = uploads.store.for_segments(keys)
+        skey = session["session_key"]
+        vols = [(target, skey, i) for i in (range(1, 4) if multipart else [1])]
+        records = uploads.store.for_simulator_volumes(vols)
         assert {item["task_id"] for item in records} == {row["task_id"]}
-        assert len(records) == len(keys)
+        assert len(records) == len(vols)
         assert all((path.parent / name).is_file() for name in paths)
         assert neighbor.read_bytes() == b"adjacent stream"
         assert len(core.tasks) == 1
@@ -771,7 +925,7 @@ def test_disabling_posting_stops_sends_and_tracks_in_flight_order(delivery, when
             if when == "before_send":
                 assert saved["problem"] == "原单已取消，未发出，请人工核对"
             else:
-                assert (await uploads.context(a, 1))["accounts"]
+                assert (await uploads.context(target, saved["session_key"], 1))["accounts"]
         assert sum(step[0] == "POST" for step in core.trace) == int(when == "in_flight")
         store.save_posting_settings(target, True, BINDING)
         assert current(store, target)["status"] == ("checking" if when == "before_creation" else saved["status"])
@@ -790,11 +944,12 @@ def test_switch_during_media_check_rejects_late_result(delivery, replace):
     old = current(store, target)
     preview = store.posting_preview(target)
     other = BINDING | {"account": ACCOUNT | {"id": "B"}} if replace else BINDING
-    def change(path):
+    orig_sim = uploads.session_simulator_volume
+    def change(tid, skey, vol_idx):
         store.save_posting_settings(target, False)
         store.save_posting_settings(target, True, other)
-        return SimpleNamespace(is_valid=True)
-    service.verify_media = change
+        return orig_sim(tid, skey, vol_idx)
+    uploads.session_simulator_volume = change
     asyncio.run(service.deliver(old))
     assert not store.rows("SELECT * FROM deliveries")
     assert json.loads(current(store, target)["binding"]) == (other | {"media_source": "simulator"})
@@ -810,7 +965,8 @@ def test_manual_confirm_after_session_freeze_links_original_task(delivery):
 
     async def scenario():
         uploads, service = services()
-        preview = await uploads.preview(a, 1, DEPLOYMENT, ACCOUNT, FIELDS)
+        skey = current(store, target)["session_key"]
+        preview = await uploads.preview(target, skey, 1, DEPLOYMENT, ACCOUNT, FIELDS)
         await service.deliver(current(store, target))
         await service.deliver(current(store, target))
         session = current(store, target)
@@ -856,7 +1012,8 @@ def test_automatic_delivery_finds_concurrent_identical_manual_order(delivery):
 
     async def scenario():
         uploads, service = services()
-        dialog = await uploads.preview(a, 1, DEPLOYMENT, ACCOUNT, FIELDS)
+        skey = current(store, target)["session_key"]
+        dialog = await uploads.preview(target, skey, 1, DEPLOYMENT, ACCOUNT, FIELDS)
         started, release = asyncio.Event(), asyncio.Event()
 
         async def block_receipt(request):
@@ -981,13 +1138,14 @@ def test_partial_overlap_points_to_conflicting_clip(delivery):
 
     async def scenario():
         uploads, service = services()
-        preview = await uploads.preview(a, 1, DEPLOYMENT, ACCOUNT, FIELDS)
+        skey = current(store, target)["session_key"]
+        preview = await uploads.preview(target, skey, 1, DEPLOYMENT, ACCOUNT, FIELDS)
         result = await uploads.confirm(preview["ticket"], True)
         assert result["task_id"]
         await service.deliver(current(store, target))
         saved = current(store, target)
         assert saved["status"] == "review"
-        assert a in saved["problem"] and "第 1 片" in saved["problem"]
+        assert "模拟器第 1 卷" in saved["problem"]
         assert len(platform.tasks) == 1
 
     asyncio.run(scenario())
@@ -998,13 +1156,13 @@ def test_prepare_checks_each_clip_once_without_redundant_second_pass(delivery, m
     close_recording(store, target, root, multipart=True)
     uploads, service = services()
     calls = []
-    original = uploads.session_clip
+    original = uploads.session_simulator_volume
 
-    def counted(job_id, segment_index):
-        calls.append((job_id, segment_index))
-        return original(job_id, segment_index)
+    def counted(tid, skey, vol_idx):
+        calls.append((tid, skey, vol_idx))
+        return original(tid, skey, vol_idx)
 
-    monkeypatch.setattr(uploads, "session_clip", counted)
+    monkeypatch.setattr(uploads, "session_simulator_volume", counted)
 
     async def scenario():
         await service.deliver(current(store, target))

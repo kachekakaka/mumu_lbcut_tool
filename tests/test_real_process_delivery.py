@@ -340,9 +340,9 @@ def test_restart_holds_pidless_worker_through_replay_and_settlement(tmp_path, mo
         result = snapshot('SELECT status,exit_code,error_reason,collection_complete FROM jobs WHERE id=?', old['id'])
         assert result == dict(status='finished_with_warnings', exit_code=0, error_reason='completed', collection_complete=1)
         assert seen == [old['id']]
-        clip = wait_for(lambda: snapshot("SELECT * FROM segments WHERE job_id=? AND archive_state='archived'",
+        clip = wait_for(lambda: snapshot("SELECT * FROM segments WHERE job_id=? AND status='finished'",
                                          old['id']), scheduler.tick)
-        assert clip['is_final'] == 1 and Path(clip['file_path']).read_bytes() == valid_media.read_bytes()
+        assert clip['is_final'] == 1 and Path(clip['terminal_path']).read_bytes() == valid_media.read_bytes()
         assert json.loads(clip['risk_json'])[0]['flag'] == 'low_frame_rate'
         scheduler.reconcile(old['id'])
         assert snapshot("SELECT job_id FROM instances WHERE vmindex=?", old['vmindex'])['job_id'] == b['id']
@@ -417,9 +417,8 @@ def test_runtime_owns_shutdown_and_replays_after_write_failure(tmp_path, monkeyp
             observe_room(runtime.store, target, resolver.resolve(raw), time.time())
         def both_recording():
             clips = runtime.store.rows("""SELECT s.job_id FROM segments s JOIN jobs j ON j.id=s.job_id
-                WHERE j.status='running' AND s.status='started' AND s.session_index=1 AND s.archive_state IS NULL""")
-            preparation = runtime.scheduler._archive_future
-            return len(clips) == 2 and (preparation is None or preparation.done())
+                WHERE j.status='running' AND s.status='started' AND s.session_index=1""")
+            return len(clips) == 2
 
         until(both_recording)  # 起片归档准备完成后，专门向封口记账注入数据库故障。
         handles = list(runtime.scheduler._handles.values())
@@ -591,12 +590,12 @@ def test_two_real_children_fifo_and_cli_stop(tmp_path, monkeypatch, valid_media)
         scheduler = Scheduler(store, tmp_path / 'recordings', [], pool=pool,
                               query_executor=ImmediateQueries(Resolver()), auto_scan=False)
         try:
-            pump(lambda: len(store.rows("SELECT * FROM segments WHERE archive_state='archived'")) == 3)
+            pump(lambda: len(store.rows("SELECT * FROM segments WHERE status='finished'")) == 3)
         finally:
             scheduler.close()
         segments = store.rows('SELECT * FROM segments')
         assert len(segments) == 3
-        assert all(segment['status'] == 'finished' and Path(segment['file_path']).exists() for segment in segments)
+        assert all(segment['status'] == 'finished' and Path(segment['terminal_path']).exists() for segment in segments)
         assert not store.rows("SELECT * FROM instances WHERE job_id IS NOT NULL")
         store.close()
 

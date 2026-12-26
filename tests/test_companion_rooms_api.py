@@ -189,23 +189,62 @@ def _msg(event_type: str, ts: float, *, uid: str | None = None, nick: str | None
 
 def _attach_evidence(db, job, directory, uid, rid):
     from src.orchestrator.recording_archive import identity
+    jrow = db.execute("SELECT target_id, session_key, recording_root FROM jobs WHERE id=?", (job,)).fetchone()
+    tid = jrow["target_id"]
+    skey = jrow["session_key"] or ("room:" + rid)
+    rec_root = jrow["recording_root"] or str(directory.parent.parent)
     db.execute("UPDATE jobs SET worker_run_id=? WHERE id=?", (job, job))
-    db.execute("INSERT INTO recording_admissions VALUES(?,?,?,?,?,?)", (job, rid, uid, "主播", "111", 1))
-    db.execute("INSERT INTO session_room_bindings VALUES(?,?,?,?,?,?,?)",
-               (str(directory.parent.parent), uid, rid, str(directory), "room:"+rid, 1, 1))
-    for row in db.execute("SELECT * FROM segments WHERE job_id=?", (job,)).fetchall():
+    db.execute("INSERT OR IGNORE INTO recording_admissions VALUES(?,?,?,?,?,?)", (job, rid, uid, "主播", "111", 1))
+    db.execute(
+        """INSERT OR IGNORE INTO recording_sessions(target_id,session_key,first_job_id,started_at,room_id,anchor_uid,
+           nickname,web_rid,title_step,status,recording_root,recording_directory)
+           VALUES(?,?,?,1,?,?,'主播','111','done','only_record',?,?)""",
+        (tid, skey, job, rid, uid, rec_root, str(directory)),
+    )
+    db.execute("INSERT OR IGNORE INTO session_room_bindings VALUES(?,?,?,?,?,?,?)",
+               (rec_root, uid, rid, str(directory), skey, 1, 1))
+    for row in db.execute("SELECT * FROM segments WHERE job_id=? ORDER BY segment_index", (job,)).fetchall():
         i = row["segment_index"]
+        vol_idx = row["session_index"] or i
         path = Path(row["archive_path"] or row["file_path"])
         path.parent.mkdir(exist_ok=True, parents=True)
         path.write_bytes(b"clip")
-        raw = str(directory.parent.parent/"_录制中"/job/f"part_{i:06d}.mp4")
+        raw = str(Path(rec_root)/"_录制中"/job/f"part_{i:06d}.mp4")
         proof = identity(path)
-        db.execute("UPDATE segments SET started=1,raw_path=?,terminal_path=?,archive_identity=? WHERE job_id=? AND segment_index=?",
-                   (raw, raw, json.dumps(proof), job, i))
-        db.execute("INSERT INTO segment_playback VALUES(?,?,?)", (job, i, row["started_at"]))
+        is_review = "review" in (row["archive_state"] or "")
+        vol_kind = "review" if is_review else ("aborted" if row["status"] == "aborted" else "normal")
+        vol_state = "review_saved" if is_review else "published"
+        seg_archive = "review_saved" if is_review else "published"
+        db.execute(
+            "UPDATE segments SET started=1,volume_index=?,raw_path=?,terminal_path=?,archive_state=?,archive_path=?,archive_identity=? WHERE job_id=? AND segment_index=?",
+            (vol_idx, raw, raw, seg_archive, str(path), json.dumps(proof), job, i),
+        )
+        db.execute("INSERT OR REPLACE INTO segment_playback VALUES(?,?,?)", (job, i, row["started_at"]))
+        manifest = [dict(
+            job_id=job,
+            segment_index=i,
+            started_at=row["started_at"],
+            ended_at=(row["started_at"] + row["duration_sec"]) if (row["started_at"] and row["duration_sec"]) else None,
+            duration_sec=row["duration_sec"],
+            playable_duration_sec=row["duration_sec"],
+            written_duration_sec=row["duration_sec"],
+            media_offset=0.0,
+            reason="画面身份未确认" if is_review else None,
+        )]
+        db.execute(
+            """INSERT OR REPLACE INTO simulator_volumes(
+               target_id,session_key,volume_index,room_id,anchor_uid,recording_root,
+               kind,state,file_name,file_path,file_identity,size_bytes,duration_sec,
+               has_audio,source_count,contains_interrupted,degraded_from_merge,
+               source_manifest,quality_flags_json,sources_cleaned,created_at,updated_at,published_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,1,1,?,0,?,'[]',1,1,1,1)""",
+            (tid, skey, vol_idx, rid, uid, rec_root, vol_kind, vol_state, path.name, str(path),
+             json.dumps(proof), proof[2], row["duration_sec"], int(vol_kind == "aborted"),
+             json.dumps(manifest, ensure_ascii=False)),
+        )
         for kind in ("segment_started", "segment_"+row["status"]):
             event = dict(event=kind, run_id=job, job_id=job, segment_index=i, file_path=raw,
-                         room_identity_status="verified" if "review" not in row["archive_state"] else "unconfirmed",
+                         room_identity_status="verified" if not is_review else "unconfirmed",
                          decoded_file=proof, duration_sec=row["duration_sec"], generation_id=1)
             db.execute("INSERT INTO events(job_id,event_id,kind,payload,received_at) VALUES(?,?,?,?,?)", (job, f"{kind}:{i}", kind, json.dumps(event), 1))
 
@@ -252,13 +291,15 @@ def test_room_all_saved_files_and_strict_position_evidence(tmp_path):
             out.write(b'bad\n' + json.dumps(_msg("chat", 235)).encode() + b'\n{"truncated"')
         with store.transaction() as db:
             db.execute("UPDATE companion_sessions SET state='collecting' WHERE target_id=? AND room_id='7100'", (tid,))
-            db.execute("UPDATE segments SET archive_state='pending' WHERE segment_index=13")
+            db.execute("UPDATE segments SET archive_state='staged' WHERE segment_index=13")
+            db.execute("UPDATE simulator_volumes SET state='planned' WHERE target_id=? AND volume_index=13", (tid,))
         assert json.loads(meta.read_text(encoding="utf8"))["segments"] == []
         asyncio.run(manager.sync_once())
         corrected = json.loads(meta.read_text(encoding="utf8"))
         assert corrected["message_count"] == 8 and len(corrected["segments"]) == 12
         with store.transaction() as db:
-            db.execute("UPDATE segments SET archive_state='archived' WHERE segment_index=13")
+            db.execute("UPDATE segments SET archive_state='published' WHERE segment_index=13")
+            db.execute("UPDATE simulator_volumes SET state='published' WHERE target_id=? AND volume_index=13", (tid,))
         asyncio.run(manager.sync_once())
         assert json.loads(meta.read_text(encoding="utf8"))["segments"] == parts
         assert store.row("SELECT message_count FROM companion_sessions")["message_count"] == 8
@@ -269,18 +310,20 @@ def test_room_all_saved_files_and_strict_position_evidence(tmp_path):
         assert r[0]["offset_sec"] == 0 and 7 < r[1]["offset_sec"] < 8
         assert r[2:4] == [None, None] and r[4]["session_index"] == 2 and r[5] is None
         with store.transaction() as db:
-            db.execute("UPDATE segment_playback SET started_at=108 WHERE segment_index=2")
-            db.execute("UPDATE segment_playback SET started_at=109 WHERE segment_index=3")
-            db.execute("UPDATE segment_playback SET started_at=NULL WHERE segment_index=4")
-            db.execute("UPDATE events SET payload=json_set(payload,'$.validation_error','decode') WHERE job_id='j' AND event_id='segment_aborted:5'")
-            db.execute("""INSERT INTO events(job_id,event_id,kind,payload,received_at) SELECT job_id,'conflict','segment_measured',
-                json_set(payload,'$.duration_sec',9,'$.event','segment_measured'),received_at
-                FROM events WHERE job_id='j' AND event_id='segment_aborted:6'""")
+            def _set_manifest_start(vol_idx, started_val):
+                m = json.loads(db.execute("SELECT source_manifest FROM simulator_volumes WHERE target_id=? AND volume_index=?", (tid, vol_idx)).fetchone()[0])
+                m[0]["started_at"] = started_val
+                db.execute("UPDATE simulator_volumes SET source_manifest=? WHERE target_id=? AND volume_index=?", (json.dumps(m), tid, vol_idx))
+            _set_manifest_start(2, 108)
+            _set_manifest_start(3, 109)
+            _set_manifest_start(4, None)
+            db.execute("UPDATE simulator_volumes SET duration_sec=0 WHERE target_id=? AND volume_index=5", (tid,))
+            db.execute("UPDATE simulator_volumes SET file_path=? WHERE target_id=? AND volume_index=6", (str(directory / "missing.mp4"), tid))
         assert refs()[2]["session_index"] == 2 and refs()[3] is None
         (directory/"007-中断.mp4").write_bytes(b"changed")
         parts = segments()
         assert [p["position_unavailable_reason"] for p in parts[3:7]] == [
-            "媒体起点缺失", "解码失败", "时长冲突", "文件已变化"]
+            "缺少可核对的媒体起点或时长", "可播时长无效", "文件缺失", "文件已变化"]
         assert all(p["started_at"] is None for p in parts[3:12])
     finally:
         store.close()
@@ -384,9 +427,29 @@ def test_room_summary_aggregates_metrics_combo_diamonds_buckets_and_segments(tmp
                 ("a" * 32, tid, "room:7100", "7100", "finished", str(media_dir), t0, t0, t0 + 120),
             )
             db.execute(
-                """INSERT INTO segments(job_id, segment_index, session_index, status, archive_state, file_path, duration_sec, started_at, ended_at, created_at, updated_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-                ("a" * 32, 1, 1, "finished", "archived", str(formal_dir / "001.mp4"), 90.0, t0, t0 + 90, t0, t0 + 90),
+                """INSERT INTO segments(job_id, segment_index, session_index, volume_index, status, archive_state, file_path, duration_sec, started_at, ended_at, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ("a" * 32, 1, 1, 1, "finished", "published", str(formal_dir / "001.mp4"), 90.0, t0, t0 + 90, t0, t0 + 90),
+            )
+            db.execute(
+                """INSERT OR IGNORE INTO recording_sessions(target_id,session_key,first_job_id,started_at,room_id,anchor_uid,
+                   nickname,web_rid,title_step,status,recording_root,recording_directory)
+                   VALUES(?,'room:7100',?,?,'7100','u3','汇总主播','333','done','only_record',?,?)""",
+                (tid, "a" * 32, t0, str(media_dir), str(formal_dir)),
+            )
+            db.execute(
+                "INSERT OR IGNORE INTO session_room_bindings VALUES(?,'u3','7100',?,'room:7100',1,1)",
+                (str(media_dir), str(formal_dir)),
+            )
+            db.execute(
+                """INSERT INTO simulator_volumes(
+                   target_id,session_key,volume_index,room_id,anchor_uid,recording_root,
+                   kind,state,file_name,file_path,duration_sec,has_audio,source_count,
+                   source_manifest,quality_flags_json,sources_cleaned,created_at,updated_at,published_at)
+                   VALUES(?,'room:7100',1,'7100','u3',?,'normal','published','001.mp4',?,90.0,1,1,?,'[]',1,?,?,?)""",
+                (tid, str(media_dir), str(formal_dir / "001.mp4"),
+                 json.dumps([dict(job_id="a"*32, segment_index=1, started_at=t0, duration_sec=90.0, media_offset=0.0)]),
+                 t0, t0 + 90, t0 + 90),
             )
             db.execute(
                 """INSERT INTO companion_sessions

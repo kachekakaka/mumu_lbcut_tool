@@ -26,6 +26,7 @@ from test_session_deliveries import (
     current,
     finish_clip,
     finish_worker,
+    publish_volumes,
     room,
     start_clip,
 )
@@ -66,8 +67,8 @@ def test_scheduler_two_recordings_and_one_platform_receipt(system, monkeypatch, 
     def end():
         observe(e, {"A": RoomStatus.ENDED})
         observe(e, {"A": RoomStatus.ENDED})
-        pump(e, lambda: not e.store.active_job(target)
-             and current(e.store, target)["status"] != "waiting_archive")
+        pump(e, lambda: not e.store.active_job(target))
+        publish_volumes(e.store, now=e.clock())
         with e.store.transaction() as db:
             db.execute("UPDATE recording_sessions SET title_step='done' WHERE target_id=?", (target,))
     def live():
@@ -201,7 +202,7 @@ def test_restore_uses_original_archive_time(tmp_path, delay, remaining, disable_
         store.save_posting_settings(target, False)
     finish_clip(store, job, 1, path, STARTED + delay - 1)
     finish_worker(store, job, STARTED + delay)
-    archive.publish(store, now=STARTED + delay)
+    publish_volumes(store, now=STARTED + delay)
     store.save_posting_settings(target, False)
     _confirm_offline(store, target, "1200", STARTED + 220, STARTED + 260)
     store.close()
@@ -243,7 +244,7 @@ def _record_one_clip(store, target, root, observed, start_at, end_at, *, stop_re
     if stop_reason == "manual_stop":
         store.request_stop(job, "manual_stop")
     finish_worker(store, job, end_at)
-    archive.publish(store, now=end_at)
+    publish_volumes(store, now=end_at)
     return job
 
 
@@ -294,7 +295,7 @@ def test_current_database_reopens_and_preserves_legacy_directory(tmp_path):
 
     # 同版库重新打开后自动补表并保留旧目录不改名。
     raw_db = sqlite3.connect(db_path)
-    assert raw_db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 12
+    assert raw_db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 13
     raw_db.close()
 
     reopened = Store(db_path)

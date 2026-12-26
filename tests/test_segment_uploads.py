@@ -31,6 +31,7 @@ from upload_platform_fixture import DEPLOYMENT, Platform
 ORIGIN = "http://127.0.0.1:8000"
 UPLOADS = "/api/uploads"
 BASE = UPLOADS + "/segment-uploads"
+SIM_BASE = UPLOADS + "/simulator-volumes"
 STREAM_HEADERS = {"Content-Type":"application/x-ndjson", api.DEPLOYMENT_HEADER:DEPLOYMENT}
 RESULT = {"preview_id":str(uuid4()), "work_id":str(uuid4()), "config_version":"a"*64,
           "expires_at":"2026-12-14T12:00:00Z", "manifest":{}, "warnings":["示例"]}
@@ -44,11 +45,36 @@ def host(tmp_path):
     store = Store(data / "orchestrator.sqlite3")
     target = store.add_target("live-a")
     job = add_job(store, target, room("测试"), STARTED - 1)
-    clip = capture(store, job, root) / "part_000001.mp4"
-    start_clip(store, job, 1, clip, STARTED)
-    finish_clip(store, job, 1, clip, STARTED + 2)
-    recording_archive.publish(store)
-    clip = Path(recording_archive.location(store, job, 1)["file_path"])
+    raw_clip = capture(store, job, root) / "part_000001.mp4"
+    start_clip(store, job, 1, raw_clip, STARTED)
+    finish_clip(store, job, 1, raw_clip, STARTED + 2)
+    sess = store.row("SELECT * FROM recording_sessions WHERE target_id=?", (target,))
+    skey = sess["session_key"]
+    sdir = recording_archive.resolve_room_directory(
+        store, root, sess["anchor_uid"], sess["room_id"], sess["nickname"], sess["started_at"], skey
+    )
+    clip = sdir / "001.mp4"
+    clip.write_bytes(raw_clip.read_bytes())
+    ident = recording_archive.identity(clip)
+    with store.transaction() as db:
+        db.execute("UPDATE recording_sessions SET recording_directory=? WHERE target_id=? AND session_key=?", (str(sdir), target, skey))
+        db.execute(
+            """UPDATE segments SET session_index=1, volume_index=1, archive_state='published',
+               file_path=?, archive_path=?, archive_identity=? WHERE job_id=? AND segment_index=1""",
+            (str(clip), str(clip), json.dumps(ident), job),
+        )
+        db.execute(
+            """INSERT INTO simulator_volumes(
+                target_id,session_key,volume_index,recording_root,anchor_uid,room_id,batch_seq,kind,
+                file_name,file_path,file_identity,size_bytes,duration_sec,has_audio,
+                source_manifest,source_count,quality_flags_json,state,sources_cleaned,published_at,created_at,updated_at)
+               VALUES(?,?,1,?,?,?,1,'normal','001.mp4',?,?,?,2.0,1,?,1,'[]','published',1,?,?,?)""",
+            (target, skey, str(root), sess["anchor_uid"], sess["room_id"],
+             str(clip), json.dumps(ident), clip.stat().st_size,
+             json.dumps([{"job_id": job, "segment_index": 1, "status": "finished", "media_offset": 0.0, "duration_sec": 2.0}]),
+             STARTED + 3, STARTED + 2, STARTED + 3),
+        )
+    vol_ref = f"{target}/{skey}"
     binding_settings(data)
     platform = Platform()
 
@@ -60,12 +86,12 @@ def host(tmp_path):
     def client():
         return TestClient(app(), base_url=ORIGIN, client=("127.0.0.1", 50000))
 
-    yield client, platform, store, job, clip
+    yield client, platform, store, vol_ref, clip
     store.close()
 
 
-def preview(client, platform, job, fields=FIELDS, **extra):
-    response = client.post(f"{BASE}/preview/{job}/1", json={
+def preview(client, platform, vol_ref, fields=FIELDS, **extra):
+    response = client.post(f"{SIM_BASE}/preview/{vol_ref}/1", json={
         "deployment": platform.deployment, "account_id": platform.account["id"],
         "remote_user_id": platform.account["remote_user_id"], "parameters": fields, **extra,
     })
@@ -87,7 +113,7 @@ def test_edit_account_before_confirmation_and_freeze_one_delivery(host, reopen):
     client, platform, store, job, clip = host
     b = second_account(platform)
     def choose_b(browser, first):
-        context = browser.get(f"{BASE}/context/{job}/1").json()
+        context = browser.get(f"{SIM_BASE}/context/{job}/1").json()
         assert len(context['accounts']) == 2
         current = preview(browser, platform, job, **b).raise_for_status().json()
         assert current['work']['id'] == first['work']['id']
@@ -104,8 +130,9 @@ def test_edit_account_before_confirmation_and_freeze_one_delivery(host, reopen):
             choose_b(browser, first)
         elif reopen == '重开窗口':
             # 另一个未确认过的账号曾因旧清单冲突留下空版本。
+            akey = job.replace('/', '|') + '|1'
             with store.transaction() as db:
-                db.execute('INSERT INTO upload_drafts VALUES(?,?,?,?,?,NULL)', ('simulator', f'{job}:1', platform.deployment,
+                db.execute('INSERT INTO upload_drafts VALUES(?,?,?,?,?,NULL)', ('simulator', akey, platform.deployment,
                                                                                b['account_id'], str(uuid4())))
             choose_b(browser, first)
     if reopen == '重启服务':
@@ -166,7 +193,7 @@ def test_preview_recovers_after_file_written_before_version_commit(host):
 def test_preview_only_writes_yaml_and_repeat_confirmation_links_one_task(host):
     client, platform, store, job, clip = host
     with client() as browser:
-        data = browser.get(f"{BASE}/context/{job}/1").json()
+        data = browser.get(f"{SIM_BASE}/context/{job}/1").json()
         assert data["filename"] == clip.name
         first = preview(browser, platform, job).json()
         second = preview(browser, platform, job, FIELDS | {"description": "同一安排重新预览"}).json()
@@ -189,7 +216,8 @@ def test_preview_only_writes_yaml_and_repeat_confirmation_links_one_task(host):
         result = browser.get(UPLOADS + "/panel", params={"page": "tasks", "task_id": accepted["task_id"]})
         assert result.status_code == 200
     with client() as restarted:
-        records = restarted.get(BASE, params={"keys": job + ":1"}).json()["items"]
+        vol_key = job.replace("/", "|") + "|1"
+        records = restarted.get(SIM_BASE, params={"keys": vol_key}).json()["items"]
         assert [item["task_id"] for item in records] == [accepted["task_id"]]
         assert restarted.get(UPLOADS + "/tasks/" + accepted["task_id"]).json()["observed"] == "QUEUED"
     assert len(platform.tasks) == 1
@@ -197,31 +225,27 @@ def test_preview_only_writes_yaml_and_repeat_confirmation_links_one_task(host):
 
 def test_upload_form_reads_current_saved_tail_without_changing_quality_flags(host):
     client, _, store, job, _ = host
+    tid, skey = job.split("/", 1)
     with client() as browser:
-        url = f"{BASE}/context/{job}/1"
+        url = f"{SIM_BASE}/context/{job}/1"
+        flag_payload = [{"flag": "overlay_live_panel_window", "suspected_start_time": STARTED + 1.0,
+                         "triggered_at": STARTED + 1.5, "position_kind": "media", "offset_sec": 1.0}]
         with store.transaction() as db:
-            db.execute("UPDATE segments SET is_final=1,risk_json=? WHERE job_id=? AND segment_index=1",
-                       (json.dumps([{"flag": "terminal_stall"}]), job))
-        before = browser.get(url).json()
-        assert before["saved_offline_tail"] is False
-        with store.transaction() as db:
-            db.execute("UPDATE jobs SET stop_reason='anchor_offline' WHERE id=?", (job,))
-            db.execute("INSERT INTO tail_room_checks(job_id,first_ended,confirmed_at) VALUES(?,?,?)",
-                       (job, STARTED + 2, STARTED + 25))
+            db.execute("UPDATE simulator_volumes SET quality_flags_json=? WHERE target_id=? AND session_key=? AND volume_index=1",
+                       (json.dumps(flag_payload), tid, skey))
         after = browser.get(url).json()
-        assert after["saved_offline_tail"] is True
-        assert after["quality_flags"] == before["quality_flags"]
-        assert after["quality_flags"][0]["flag"] == "terminal_stall"
+        assert after["saved_offline_tail"] is False
+        assert after["quality_flags"] == flag_payload
 
 
 def test_loopback_gate_and_offline_panel(host):
     client, platform, _, job, _ = host
     with client() as browser:
-        path = f"{BASE}/context/{job}/1"
+        path = f"{SIM_BASE}/context/{job}/1"
         for headers in ({"Host": "localhost:8000"}, {"Host": "127.0.0.1:8001"}, {"Origin": "http://example.test"},
                         {"X-Forwarded-For": "127.0.0.1"}, {"Sec-Fetch-Site": "cross-site"}):
             assert browser.get(path, headers=headers).status_code == 403
-        assert browser.post(f"{BASE}/preview/{job}/1", data={"category": "171"}).status_code == 415
+        assert browser.post(f"{SIM_BASE}/preview/{job}/1", data={"category": "171"}).status_code == 415
         platform.available = False
         assert browser.get(UPLOADS + "/panel?page=accounts").json()["code"] == "platform_offline"
 
@@ -675,7 +699,7 @@ def test_expired_unaccepted_manual_request_reuses_work_and_requires_confirmation
         assert [item[0] for item in platform.trace[-3:]] == ["GET", "POST", "GET"]
         assert platform.trace[-2] == ("POST", row["request_key"], json.loads(row["request"]))
         assert not platform.tasks
-        fields = browser.get(f"{BASE}/context/{job}/1", params={"revise": original["id"]}).json()["defaults"]
+        fields = browser.get(f"{SIM_BASE}/context/{job}/1", params={"revise": original["id"]}).json()["defaults"]
         assert fields == FIELDS
         assert preview(browser, platform, job, fields, revise=original['id'],
                        **second_account(platform)).json()['code'] == 'invalid_account'
@@ -691,7 +715,8 @@ def test_expired_unaccepted_manual_request_reuses_work_and_requires_confirmation
         assert confirm(browser, updated).json()["task_id"] == accepted["task_id"]
         assert confirm(browser, first).json()["task_id"] == accepted["task_id"]
     with client() as restarted:
-        current = restarted.get(BASE, params={"keys": f"{job}:1"}).json()["items"]
+        vol_key = job.replace("/", "|") + "|1"
+        current = restarted.get(SIM_BASE, params={"keys": vol_key}).json()["items"]
         assert [item["task_id"] for item in current] == [accepted["task_id"]]
     new = store.row("SELECT * FROM deliveries WHERE task_id IS NOT NULL")
     assert new["manifest_path"] == row["manifest_path"]

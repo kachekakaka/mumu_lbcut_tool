@@ -20,6 +20,7 @@ const mocks = vi.hoisted(() => ({
   captureQuality: vi.fn(),
   record: vi.fn(),
   segmentGroups: vi.fn(),
+  simulatorVolumes: vi.fn(),
   originVolumes: vi.fn(),
   openOriginVolumeFolder: vi.fn(),
   uploadRequest: vi.fn(),
@@ -39,6 +40,7 @@ vi.mock('../src/api', () => ({
     captureQuality: mocks.captureQuality,
     record: mocks.record,
     segmentGroups: mocks.segmentGroups,
+    simulatorVolumes: mocks.simulatorVolumes,
     originVolumes: mocks.originVolumes,
     openOriginVolumeFolder: mocks.openOriginVolumeFolder,
   },
@@ -360,7 +362,7 @@ describe('T112 多源 B 站投稿与原始流分卷双页签', () => {
       }],
     }
     mocks.targets.mockResolvedValue({ items: [] })
-    mocks.segmentGroups.mockResolvedValue({ items: [], total: 0, limit: 50, offset: 0, generated_at: 1000 })
+    mocks.simulatorVolumes.mockResolvedValue({ items: [], total: 0, limit: 50, offset: 0, generated_at: 1000 })
     mocks.originVolumes.mockResolvedValue({ items: [group], total: 1, limit: 50, offset: 0, generated_at: 1000 })
     mocks.originList.mockResolvedValue({ items: [] })
     mocks.openOriginVolumeFolder.mockResolvedValue({ status: 'succeeded', file_path: group.volumes[0]!.file_path, folder_path: 'D:/recordings', revealed: true })

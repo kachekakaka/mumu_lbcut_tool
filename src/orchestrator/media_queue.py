@@ -25,23 +25,29 @@ def source_path(row):
     if (not root.is_absolute() or str(root) != row["session_root"] or not row["source_id"]
             or row["worker_run_id"] != row["run_id"] or row["anchor_uid"] != row["session_uid"]
             or row["room_id"] != row["session_room"] or raw.name != f"part_{row['segment_index']:06d}.mp4"
-            or row["terminal_path"] != str(raw) or not archive.stable(raw)
+            or row["terminal_path"] != str(raw)
             or not source.is_relative_to(root) or not archive.stable(source)):
         raise ValueError("原片路径或归属不明")
-    record = archive.capture_record(row, raw.parent)
-    if (record["generation"] != row["generation"] or row["segment_index"] < record["start_index"]):
-        raise ValueError("原片与采集代次不符")
     expected = json.loads(row["source_id"])
     if source != raw:
-        if (row["origin"] != "manual" or not row["recording_directory"] or
-                source != recording_review.destination(Path(row["recording_directory"]), row["session_index"])):
-            raise ValueError("待核对位置与场内片号不符")
+        review_idx = row.get("volume_index") or row.get("session_index")
+        if (row["origin"] != "manual" or not row["recording_directory"] or not review_idx or
+                source != recording_review.destination(Path(row["recording_directory"]), int(review_idx))):
+            raise ValueError("待核对位置与场内卷号不符")
         if raw.exists() and archive.identity(raw) != expected:
             raise ValueError("暂存原件与待核对文件冲突")
-    elif row["origin"] == "manual" and row["recording_directory"]:
-        saved = recording_review.destination(Path(row["recording_directory"]), row["session_index"])
-        if saved.exists() and archive.identity(saved) != expected:
-            raise ValueError("暂存原件与待核对文件冲突")
+    else:
+        if not archive.stable(raw):
+            raise ValueError("原片路径或归属不明")
+        record = archive.capture_record(row, raw.parent)
+        if record["generation"] != row["generation"] or row["segment_index"] < record["start_index"]:
+            raise ValueError("原片与采集代次不符")
+        if row["origin"] == "manual" and row["recording_directory"]:
+            review_idx = row.get("volume_index") or row.get("session_index")
+            if review_idx:
+                saved = recording_review.destination(Path(row["recording_directory"]), int(review_idx))
+                if saved.exists() and archive.identity(saved) != expected:
+                    raise ValueError("暂存原件与待核对文件冲突")
     if archive.identity(source) != expected:
         raise ValueError("原文件已被替换")
     return source
@@ -89,32 +95,28 @@ def key_of(row):
 
 
 def cleanup(store, row, now):
-    """仅清除本次登记的副本。成功归档后才允许释放自动交接的原片。"""
+    """仅清除无需保留的临时工作副本。暂存源片由收尾合卷发布后统一清源。"""
     key = key_of(row)
     try:
-        if row["phase"] == "archived":
-            if archive.identity(Path(row["archive_path"])) != json.loads(row["archive_identity"]):
-                raise ValueError("已归档文件已变化，保留来源")
-            if row["origin"] == "automatic" and not row["preserve_reason"]:
-                try:
-                    source_path(row).unlink()
-                except FileNotFoundError as exc:
-                    if exc.filename != row["source"]:
-                        raise
-            elif row["origin"] == "manual" and not recording_review.write_summary(store, row, Path(row["recording_directory"])):
-                raise OSError("等待更新待核对说明")
         if row["work"]:
-            try:
-                actual = work_identity(row)
-                if len(json.loads(row["work_id"])) == 2:
-                    # 已确认本次写入者退出。首次清理前封存失败副本的完整身份，重试不能只比文件号。
-                    with store.transaction() as db:
-                        db.execute("UPDATE segment_checks SET work_id=? WHERE job_id=? AND segment_index=?",
-                                   (json.dumps(actual), *key))
-                    row["work_id"] = json.dumps(actual)
-                Path(row["work"]).unlink()
-            except FileNotFoundError:
-                pass
+            # 若本段已进入 staged 且 decoded 指向该修复副本，则不能删除它（供收尾合卷使用）。
+            keep_work = False
+            if row["phase"] == "staged" and row["decoded"]:
+                try:
+                    keep_work = json.loads(row["decoded"]).get("file_path") == row["work"]
+                except ValueError:
+                    keep_work = False
+            if not keep_work:
+                try:
+                    actual = work_identity(row)
+                    if len(json.loads(row["work_id"])) == 2:
+                        with store.transaction() as db:
+                            db.execute("UPDATE segment_checks SET work_id=? WHERE job_id=? AND segment_index=?",
+                                       (json.dumps(actual), *key))
+                        row["work_id"] = json.dumps(actual)
+                    Path(row["work"]).unlink()
+                except FileNotFoundError:
+                    pass
     except (OSError, ValueError, RuntimeError) as exc:
         with store.transaction() as db:
             failure = json.dumps(media.problem(exc, "清理副本"))
@@ -126,10 +128,14 @@ def cleanup(store, row, now):
         return False
     with store.transaction() as db:
         db.execute("UPDATE media_progress SET checkpoint=NULL WHERE job_id=? AND segment_index=?", key)
-        db.execute("""UPDATE segment_checks SET work=NULL,work_id=NULL,process=NULL,cleanup_at=?,
-            cleanup_error=NULL,
-            due=CASE WHEN phase IN ('archived','held','reviewing') THEN NULL ELSE due END
-            WHERE job_id=? AND segment_index=? AND attempt=?""", (now, *key, row["attempt"]))
+        if row["phase"] == "staged" and row["work"] and row["decoded"] and json.loads(row["decoded"]).get("file_path") == row["work"]:
+            db.execute("""UPDATE segment_checks SET process=NULL,cleanup_at=?,cleanup_error=NULL,due=NULL
+                WHERE job_id=? AND segment_index=? AND attempt=?""", (now, *key, row["attempt"]))
+        else:
+            db.execute("""UPDATE segment_checks SET work=NULL,work_id=NULL,process=NULL,cleanup_at=?,
+                cleanup_error=NULL,
+                due=CASE WHEN phase IN ('staged','archived','held','reviewing') THEN NULL ELSE due END
+                WHERE job_id=? AND segment_index=? AND attempt=?""", (now, *key, row["attempt"]))
     return True
 
 
@@ -175,10 +181,10 @@ def check(store, row, clock, cancel):
         with store.transaction() as db:
             db.execute("UPDATE segment_checks SET free_bytes=? WHERE job_id=? AND segment_index=?", (free, *key))
         resume = json.loads(row["checkpoint"] or "null") if row["work"] else None
-        if not resume and free < json.loads(row["source_id"])[2] * 2 + 64*1024**2:
-            raise OSError(28, "剩余空间不足，暂停生成副本")
         if cancel.is_set():
             raise InterruptedError("主控关停")
+        work = None
+        info = None
         if resume:
             work = Path(row["work"])
             try:
@@ -186,7 +192,15 @@ def check(store, row, clock, cancel):
             except FileNotFoundError:
                 source_path(row)
                 resume = None
-        if not resume:
+                work = None
+
+        def ensure_work():
+            nonlocal work, info
+            if work is not None:
+                return work
+            cur_free = shutil.disk_usage(src.parent).free
+            if cur_free < json.loads(row["source_id"])[2] + 64 * 1024 ** 2:
+                raise OSError(28, "剩余空间不足，暂停生成修复副本")
             with tempfile.NamedTemporaryFile(prefix=".check-", suffix=".tmp", dir=src.parent, delete=False) as out:
                 work = Path(out.name)
             info = media.media_file_identity(work)
@@ -194,8 +208,12 @@ def check(store, row, clock, cancel):
                 db.execute("UPDATE media_progress SET checkpoint=NULL WHERE job_id=? AND segment_index=?", key)
                 db.execute("""UPDATE segment_checks SET work=?,work_id=?,cleanup_at=NULL
                     WHERE job_id=? AND segment_index=? AND attempt=?""", (str(work), json.dumps(info[:2]), *key, row["attempt"]))
+            return work
+
         def checkpoint(state):
             source_path(row)
+            if work is None or info is None:
+                raise ValueError("缺少修复副本路径")
             output = media.media_file_identity(work)
             if output[:2] != info[:2] or not output[2] and state["stage"] not in ("repair","remove_audio"):
                 raise ValueError("整理副本为空或已被替换")
@@ -213,16 +231,41 @@ def check(store, row, clock, cancel):
                 raise OSError(28, "剩余空间不足，暂停音轨修复")
         if store.row("SELECT phase FROM segment_checks WHERE job_id=? AND segment_index=?", key)["phase"] != "running":
             return
-        verified = media.prepare_recorded_mp4(src, work_path=work, salvage=not json.loads(row["handoff"]).get("closed", True),
-                                              resume=resume, save=checkpoint)
+        verified = media.prepare_staged_mp4(
+            src,
+            salvage=not json.loads(row["handoff"]).get("closed", True),
+            work_factory=ensure_work,
+            work_path=work,
+            resume=resume,
+            save=checkpoint,
+        )
         source_path(row)
-        if (not verified.is_valid or not verified.decoded_file or verified.decoded_file[:2] != info[:2]
-                or media.media_file_identity(work) != verified.decoded_file):
-            raise ValueError("已解码副本身份冲突")
+        verified_path = Path(verified.verified_path or src)
+        if not verified.is_valid or not verified.decoded_file:
+            raise ValueError("核验结论缺少已解码文件身份")
+        if work is not None and verified_path == work:
+            if verified.decoded_file[:2] != info[:2] or media.media_file_identity(work) != verified.decoded_file:
+                raise ValueError("已解码副本身份冲突")
+        elif verified_path == src:
+            if list(verified.decoded_file) != json.loads(row["source_id"]) or media.media_file_identity(src) != verified.decoded_file:
+                raise ValueError("就地核验期间原片身份冲突")
+        else:
+            raise ValueError("核验文件路径异常")
         now = clock()
-        result = dict(identity=verified.decoded_file, duration=verified.duration, size=verified.size_mb,
-                      has_audio=verified.has_audio, has_video=verified.has_video, bounds=verified.track_bounds,
-                      warnings=verified.warnings, audio_action=verified.audio_action, format="mp4")
+        result = dict(
+            identity=list(verified.decoded_file),
+            file_path=str(verified_path),
+            is_standard_mp4=bool(verified.is_standard_mp4),
+            signature=list(verified.signature) if verified.signature is not None else None,
+            duration=verified.duration,
+            size=verified.size_mb,
+            has_audio=verified.has_audio,
+            has_video=verified.has_video,
+            bounds=verified.track_bounds,
+            warnings=verified.warnings,
+            audio_action=verified.audio_action,
+            format="mp4",
+        )
         summary = "，".join(filter(None,[verified.audio_action,*verified.warnings])) or "双轨校验通过"
         with store.transaction() as db:
             current = checks.get(db, key)
@@ -233,10 +276,11 @@ def check(store, row, clock, cancel):
             waiting = problem == checks.AWAIT_IDENTITY
             if current["verdict"] == "review":
                 problem = problem or "缺少同轮次正常封口证据"
+            new_work_id = json.dumps(list(verified.decoded_file)) if (work is not None and verified_path == work) else None
             db.execute("""UPDATE segment_checks SET phase=?,work_id=?,decoded=?,result_at=?,trace=?,
                 detail=COALESCE(?,original_reason,?),process=NULL,last_error=NULL,due=?,version=version+?
                 WHERE job_id=? AND segment_index=?""", ("review" if problem and not waiting else "validated",
-                json.dumps(verified.decoded_file), json.dumps(result), now, json.dumps(trace), problem,summary,
+                new_work_id, json.dumps(result), now, json.dumps(trace), problem, summary,
                 now+30 if waiting else 0, int(bool(problem and not waiting)), *key))
             db.execute("INSERT INTO check_history VALUES(?,?,?,?,?)",
                        (*key, row["attempt"], json.dumps(dict(result=result, trace=trace)), now))
@@ -256,29 +300,18 @@ def hold(store, row, reason, now):
                    due=CASE WHEN work IS NOT NULL AND publish_path IS NULL THEN ? ELSE NULL END
                    WHERE job_id=? AND segment_index=?""", (reason, now, *key))
         db.execute("""UPDATE segments SET status='aborted',is_final=0,file_path=NULL,reason=?,
-            archive_state=CASE WHEN archive_state='review_saved' THEN archive_state ELSE 'review' END
+            archive_state=CASE WHEN archive_state='review_saved' THEN archive_state ELSE 'staged_review' END
             WHERE job_id=? AND segment_index=? AND status<>'conflicted'""", (reason, *key))
+        db.execute("INSERT OR IGNORE INTO archive_times VALUES(?,?,?)", (*key, now))
         quality_decisions.recompute(db, *key)
         session_ledger.close_session(db, row["target_id"], row["session_key"], now=now,
                                      merge_grace_sec=store.merge_grace_sec())
 
 
 def review(store, row, now):
+    """录中验坏不提前写进场次 待核对/ 目录，直接暂存为 staged_review 待收尾统一顺排占位。"""
     key = key_of(row)
     source_path(row)
-    if row["publish_path"]:
-        # 建链与记账之间收到了冲突。只撤下仍指向本次副本的未记账链接。
-        target = Path(row["publish_path"])
-        expected = json.loads(row["decoded"])["identity"]
-        if (not archive.stable(target) or target.parent != Path(row["recording_directory"])
-                or work_identity(row) != expected):
-            raise ValueError("未记账的成片归属不能确认")
-        if target.exists():
-            if not target.samefile(row["work"]) or archive.identity(target) != expected:
-                raise ValueError("未记账的成片已被替换，保留现场")
-            target.unlink()
-        with store.transaction() as db:
-            db.execute("UPDATE segment_checks SET publish_path=NULL WHERE job_id=? AND segment_index=?", key)
     reason = row["detail"] or "原片待核对"
     if reason == "已转待核对，原片待归档":
         reason = "人工转为待核对"
@@ -287,118 +320,54 @@ def review(store, row, now):
             reason = "已转待核对，原件已保留"
         hold(store, row, reason, now)
         return
-    with store.transaction() as db:
-        if not db.execute("""UPDATE segment_checks SET phase='reviewing',version=version+1,
-                due=CASE WHEN work IS NOT NULL AND publish_path IS NULL THEN 0 ELSE NULL END
-                WHERE job_id=? AND segment_index=? AND phase='review'""", key).rowcount:
-            return
-        db.execute("UPDATE segments SET status='aborted',is_final=0 WHERE job_id=? AND segment_index=?", key)
-        quality_decisions.recompute(db, *key)
-        archive.queue_terminal(db, *key, json.loads(row["handoff"]), expected=json.loads(row["source_id"]),
-                               review_reason=reason)
+    hold(store, row, reason, now)
 
 
 def publish(store, row, clock):
-    """先登记已验副本和目标，重启后只核实现有目标或续办硬链接。"""
+    """T169：自动单段核验通过后落入 staged 暂存态，由收尾合卷统一封装发布；人工重新校验通过则交补位发布。"""
     key = key_of(row)
     source_path(row)
-    directory = archive.directory_for(store, row)
-    suffix = "-中断" if row["verdict"] == "aborted" else ""
-    target = directory / f"{row['session_index']:03d}{suffix}.mp4"
     result = json.loads(row["decoded"])
     expected = result["identity"]
-    if not archive.stable(target):
-        raise ValueError("归档路径不可信")
-    verified_snap = None
-    if row["phase"] == "validated":
+    verified_file = Path(result.get("file_path") or row["work"] or row["source"])
+    if row["work"] and str(verified_file) == row["work"]:
         if work_identity(row) != expected:
-            raise ValueError("通过解码的文件已变化")
-        with store.transaction() as db:
-            current = checks.get(db, key)
-            if current["phase"] != "validated" or current["version"] != row["version"]:
-                return
-            # 建硬链前校验，防止 AWAIT_IDENTITY 或失败片提前把未确认文件暴露到正式目录并锁死 mark-review。
-            reason = checks.publication_error(db, current)
-            if reason == checks.AWAIT_IDENTITY:
-                db.execute("UPDATE segment_checks SET detail=?,due=? WHERE job_id=? AND segment_index=?",
-                           (reason, clock()+30, *key))
-                return
-            if reason:
-                db.execute("""UPDATE segment_checks SET phase='review',detail=?,version=version+1
-                    WHERE job_id=? AND segment_index=?""", (reason, *key))
-                quality_decisions.recompute(db, *key)
-                return
-            ev_max = db.execute("SELECT COALESCE(MAX(rowid), 0) FROM events WHERE job_id=?", (key[0],)).fetchone()[0]
-            verified_snap = (
-                current["version"] + 1,
-                ev_max,
-                current["job_status"],
-                current["collection_complete"],
-                current["stop_reason"],
-                current["risk_json"],
-                current["verdict"],
-                current["source_id"],
-                current["decoded"],
-            )
-            db.execute("""UPDATE segment_checks SET phase='publishing',version=version+1,publish_path=?
-                        WHERE job_id=? AND segment_index=?""", (str(target), *key))
-    elif str(target) != row["publish_path"] or json.loads(row["work_id"]) != expected:
-        raise ValueError("归档意图与副本不符")
-    elif not target.exists() and work_identity(row) != expected:
-        raise ValueError("副本已被替换")
-    if not target.exists():
-        try:
-            target.hardlink_to(row["work"])
-        except FileExistsError:
-            pass
-    if target.exists() and not target.samefile(row["work"]):
-        raise OSError("正式位置已有其他文件，保留原件与已验副本，等待按原号发布")
-    if archive.identity(target) != expected:
-        raise ValueError("已发布成片身份改变，保留原件与已验副本")
+            raise ValueError("通过解码的修复副本已变化")
+    elif archive.identity(verified_file) != expected:
+        raise ValueError("通过解码的原片已变化")
+
+    # 人工重新校验救活已落盘待核对原片时，交由 simulator_volumes 按原占位号补发。
+    if row["origin"] == "manual" and row["archive_state"] == "review_saved" and row.get("volume_index"):
+        from . import simulator_volumes
+        simulator_volumes.complete_manual_recheck(store, row, result, clock)
+        return
+
     with store.transaction() as db:
         current = checks.get(db, key)
-        if current["phase"] != "publishing" or current["attempt"] != row["attempt"]:
+        if not current or current["phase"] not in ("validated", "publishing") or current["version"] != row["version"]:
             return
-        # 仅当本轮从 validated 进入且建硬链期间 events/任务/切片证据均无任何变化时，跳过第二次重复 publication_error。
-        unchanged = (
-            verified_snap is not None
-            and db.execute("SELECT COALESCE(MAX(rowid), 0) FROM events WHERE job_id=?", (key[0],)).fetchone()[0] == verified_snap[1]
-            and (
-                current["version"],
-                verified_snap[1],
-                current["job_status"],
-                current["collection_complete"],
-                current["stop_reason"],
-                current["risk_json"],
-                current["verdict"],
-                current["source_id"],
-                current["decoded"],
-            ) == verified_snap
-        )
-        problem = None if unchanged else checks.publication_error(db, current)
-        if problem == checks.AWAIT_IDENTITY:
+        reason = checks.publication_error(db, current)
+        if reason == checks.AWAIT_IDENTITY:
             db.execute("UPDATE segment_checks SET detail=?,due=? WHERE job_id=? AND segment_index=?",
-                       (problem,clock()+30,*key))
+                       (reason, clock() + 30, *key))
             return
-        if problem:
+        if reason:
             db.execute("""UPDATE segment_checks SET phase='review',detail=?,version=version+1,due=0
-                WHERE job_id=? AND segment_index=?""", (problem,*key))
+                WHERE job_id=? AND segment_index=?""", (reason, *key))
             quality_decisions.recompute(db, *key)
             return
         now = clock()
-        db.execute("""UPDATE segments SET archive_state='archived',archive_path=?,archive_identity=?,
-            file_path=?,status=?,duration_sec=?,
-            file_size_mb=?,reason=?,updated_at=? WHERE job_id=? AND segment_index=?""",
-            (str(target), json.dumps(expected), str(target), row["verdict"], result["duration"], result["size"],
+        db.execute("""UPDATE segments SET archive_state='staged',archive_path=NULL,archive_identity=NULL,
+            file_path=NULL,status=?,duration_sec=?,file_size_mb=?,reason=?,updated_at=?
+            WHERE job_id=? AND segment_index=?""",
+            (row["verdict"], result["duration"], result["size"],
              (current["original_reason"] or "中断片") if row["verdict"] == "aborted" else None, now, *key))
-        detail = "，".join(filter(None,[result.get("audio_action"),*result.get("warnings",[])])) or "双轨校验通过"
-        db.execute("""UPDATE segment_checks SET phase='archived',due=0,last_error=NULL,
-            detail=? WHERE job_id=? AND segment_index=?""", (detail+"，已归档",*key))
+        detail = "，".join(filter(None, [result.get("audio_action"), *result.get("warnings", [])])) or "双轨校验通过"
+        db.execute("""UPDATE segment_checks SET phase='staged',due=NULL,last_error=NULL,
+            detail=? WHERE job_id=? AND segment_index=?""", (detail + "，已暂存待合卷", *key))
         db.execute("DELETE FROM archive_file_errors WHERE job_id=? AND segment_index=?", key)
-        if row["origin"] == "manual" and row["verdict"] == "finished":
-            checks.decision(db, row, "历史原片手动复验通过", now)
         quality_decisions.recompute(db, *key)
-        session_ledger.archived(db, row, now, store.merge_grace_sec())
+        session_ledger.staged(db, row, now, store.merge_grace_sec())
 
 
 def _defer_after_db_error(store, key, now) -> bool:
@@ -428,7 +397,7 @@ def process(store, key, clock, cancel, *, db_retry_keys: set | None = None):
             with store.transaction() as db:
                 db.execute("UPDATE segment_checks SET due=? WHERE job_id=? AND segment_index=?", (clock()+3, *key))
             return
-        if row["phase"] in ("archived", "reviewing", "held"):
+        if row["phase"] in ("staged", "archived", "reviewing", "held"):
             if row["phase"] == "held" and row["publish_path"]:
                 return
             cleanup(store, row, clock())
@@ -524,7 +493,6 @@ class MediaQueue:
         # 已验副本的发布不与媒体命令争槽位。旧任务未完成进程对账前不领取。
         for files, condition in (
                 (True, """c.phase IN ('publishing','review') OR (c.phase='validated' AND verdict IS NOT NULL)
-                    OR (c.phase='archived' AND cleanup_at IS NULL)
                     OR (c.phase IN ('reviewing','held') AND c.work IS NOT NULL AND publish_path IS NULL)"""),
                 (False, "c.phase IN ('ready','retry')")):
             if (self.file_key is not None if files else len(self.active) - int(self.file_key is not None) >= SLOTS):

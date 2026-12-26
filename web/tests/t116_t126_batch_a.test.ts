@@ -367,16 +367,26 @@ describe('T125 切片与原始流分卷右侧非遮罩竖屏侧边回看', () =>
         { volume_index: 2, state: 'published', file_name: '002.mp4', file_path: 'D:/r/002.mp4', size_bytes: 1000, duration_sec: 60, has_audio: true, actual_label: '原画', source_count: 1, sources_cleaned: true, io_attempts: 0, retry_at: null, error_code: null, error_detail: null, error: null, published_at: 220, cleanup_warning: false },
       ],
     }
+    const simGroup = {
+      target_id: '0123456789abcdef0123456789abcdef', session_key: 'room:1', room_id: '1',
+      nickname: '主播甲', target_raw: 'raw', started_at: 100, updated_at: 220,
+      merge_state: 'completed', merge_due_at: null, job_ids: [seg1.job_id],
+      latest_job_id: seg1.job_id, latest_job_status: 'finished',
+      volume_count: 2, published_count: 2, review_count: 0, degraded_count: 0, pending_volume_count: 0,
+      staged_count: 0, staged_review_count: 0, active_segment_count: 0, has_quality_flags: false,
+      volumes: [
+        { volume_index: 1, batch_seq: 1, kind: 'normal', state: 'published', file_name: '001.mp4', file_path: 'D:/001.mp4', size_bytes: 20971520, duration_sec: 120, has_audio: true, contains_interrupted: false, degraded_from_merge: false, source_count: 1, sources_cleaned: true, io_attempts: 0, retry_at: null, error_code: null, error_detail: null, error: null, published_at: 160, cleanup_warning: false, quality_flags: [], source_segments: [], can_upload: true, can_play: true, can_recheck: false },
+        { volume_index: 2, batch_seq: 1, kind: 'normal', state: 'published', file_name: '002.mp4', file_path: 'D:/002.mp4', size_bytes: 20971520, duration_sec: 120, has_audio: true, contains_interrupted: false, degraded_from_merge: false, source_count: 1, sources_cleaned: true, io_attempts: 0, retry_at: null, error_code: null, error_detail: null, error: null, published_at: 220, cleanup_warning: false, quality_flags: [], source_segments: [], can_upload: true, can_play: true, can_recheck: false },
+      ],
+      staged_segments: [],
+    }
     vi.spyOn(api, 'targets').mockResolvedValue({ items: [], total: 0, limit: 200, offset: 0, generated_at: 10 })
-    vi.spyOn(api, 'segmentGroups').mockResolvedValue({
-      items: [{
-        job_id: seg1.job_id, status: 'running', started_at: 100, target_id: 't1',
-        nickname: '主播甲', target_raw: 'raw', segments: [seg1, seg2],
-      }],
+    vi.spyOn(api, 'simulatorVolumes').mockResolvedValue({
+      items: [simGroup],
       total: 1, limit: 50, offset: 0, generated_at: 10,
     })
     vi.spyOn(api, 'originVolumes').mockResolvedValue({ items: [originGroup], total: 1, limit: 50, offset: 0, generated_at: 10 })
-    vi.spyOn(segmentUploadsMod.segmentUploads, 'list').mockResolvedValue({ items: [] })
+    vi.spyOn(segmentUploadsMod.simulatorVolumeUploads, 'list').mockResolvedValue({ items: [] })
     vi.spyOn(segmentUploadsMod.originVolumeUploads, 'list').mockResolvedValue({ items: [] })
 
     const router = makeRouter()
@@ -388,31 +398,31 @@ describe('T125 切片与原始流分卷右侧非遮罩竖屏侧边回看', () =>
     // 初始无侧边栏
     expect(view.find('aside.segments-player-aside').exists()).toBe(false)
 
-    // 模拟器切片点「回看」展开侧栏，自动精简次要列并支持直接切到第 2 片
+    // 模拟器成片点「回看」展开侧栏，自动精简次要列并支持直接切到第 2 卷
     const playBtns = view.findAll('button').filter((b) => b.text().trim() === '回看')
     expect(playBtns.length).toBeGreaterThanOrEqual(2)
-    expect(view.text()).toContain('开始时间')
+    expect(view.text()).toContain('来源分段')
     await playBtns[0]!.trigger('click')
     await flushPromises()
     expect(view.find('aside.segments-player-aside').exists()).toBe(true)
     expect(view.get('aside.segments-player-aside video').attributes('src')).toBe(
-      `/api/uploads/segment-uploads/media/${seg1.job_id}/1`,
+      `/api/uploads/simulator-volumes/media/${simGroup.target_id}/room%3A1/1`,
     )
-    expect(view.findAll('th').map((th) => th.text().trim())).not.toContain('开始时间')
+    expect(view.findAll('th').map((th) => th.text().trim())).not.toContain('来源分段')
 
-    // 直接切到第 2 片（第 1 片按钮已切换为「关闭回看」，此处点击第 2 片的实时「回看」按钮）
+    // 直接切到第 2 卷
     const nextPlayBtn = view.findAll('button').find((b) => b.text().trim() === '回看')
     expect(nextPlayBtn).toBeDefined()
     await nextPlayBtn!.trigger('click')
     await flushPromises()
     expect(view.get('aside.segments-player-aside video').attributes('src')).toBe(
-      `/api/uploads/segment-uploads/media/${seg1.job_id}/2`,
+      `/api/uploads/simulator-volumes/media/${simGroup.target_id}/room%3A1/2`,
     )
 
     // 点击侧栏关闭按钮后恢复全宽并恢复全部列
     await view.get('aside.segments-player-aside button[aria-label="关闭回看"]').trigger('click')
     await flushPromises()
     expect(view.find('aside.segments-player-aside').exists()).toBe(false)
-    expect(view.findAll('th').map((th) => th.text().trim())).toContain('开始时间')
+    expect(view.findAll('th').map((th) => th.text().trim())).toContain('来源分段')
   })
 })

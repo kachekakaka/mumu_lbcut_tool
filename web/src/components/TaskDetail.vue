@@ -9,12 +9,14 @@ import { fmtDuration, fmtTime, shortId } from '../format'
 import {
   companionChannelModeLabel, companionStateLabel, companionStateType, jobStatusLabel, jobStatusType,
   ORIGIN_TIER_LABELS, originStateLabel, originStateType, originVolumeStateLabel, originVolumeStateType,
-  reasonLabel, taskStatusLabel, taskStatusType,
+  reasonLabel, simMergeStateLabel, simMergeStateType, simVolumeStateLabel, simVolumeStateType,
+  taskStatusLabel, taskStatusType,
 } from '../labels'
 import { ops } from '../operations'
 import { actionTick, canControl, connection, errorText, tick } from '../poller'
 import CopyText from './CopyText.vue'
 import JobDetail from './JobDetail.vue'
+import QualityFlags from './QualityFlags.vue'
 import SessionPostingDialog from './SessionPostingDialog.vue'
 
 const props = defineProps<{
@@ -196,6 +198,16 @@ async function cleanupOriginSegment(runSeq: number, partSeq: number, fileName: s
   }
 }
 
+function recheckSimVolume(volumeIndex: number, fileName: string, version: number | null | undefined, jobId?: string | null, segIndex?: number | null) {
+  const d = detail.value
+  if (!d || !canControl.value) return
+  const subject = jobId && segIndex ? `${jobId}:${segIndex}` : `${d.target_id}|${d.session_key}|${volumeIndex}`
+  if (ops.busy(subject)) return
+  ops.start('recheck', subject, `重新校验 ${fileName}`, (key) =>
+    api.recheckSimulatorVolume(d.target_id, d.session_key, volumeIndex, version ?? null, key),
+  )
+}
+
 async function openCompanionFolder() {
   const d = detail.value
   if (!onLocalConsole() || !d?.companion_detail?.room_id || connection.ok !== true || openingCompanion.value) return
@@ -270,9 +282,71 @@ watch(actionTick, () => {
         <div class="section-head">
           <h4>
             模拟器录制
-            <span class="muted">（共 {{ detail.simulator_jobs.length }} 次尝试，完成 {{ detail.simulator?.finished_segment_count ?? 0 }} 片 / 中止 {{ detail.simulator?.aborted_segment_count ?? 0 }} 片）</span>
+            <el-tag
+              v-if="detail.simulator?.merge_state"
+              :type="simMergeStateType(detail.simulator.merge_state)"
+              size="small"
+              class="gap-left"
+            >
+              {{ simMergeStateLabel(detail.simulator.merge_state) }}
+            </el-tag>
+            <span class="muted">
+              （共 {{ detail.simulator_jobs.length }} 次尝试
+              <template v-if="(detail.simulator?.published_volumes ?? 0) > 0 || (detail.simulator?.pending_volumes ?? 0) > 0 || (detail.simulator?.review_volumes ?? 0) > 0">
+                ，已发布 {{ detail.simulator?.published_volumes ?? 0 }} 卷<template v-if="detail.simulator?.pending_volumes"> / 合卷中 {{ detail.simulator.pending_volumes }}</template><template v-if="detail.simulator?.review_volumes"> / 待核对 {{ detail.simulator.review_volumes }}</template>
+              </template>
+              <template v-if="detail.simulator?.staged_segment_count">
+                ，录中暂存 {{ detail.simulator.staged_segment_count }} 段
+              </template>
+              ）
+            </span>
           </h4>
         </div>
+        <el-table
+          v-if="detail.simulator_volumes && detail.simulator_volumes.length > 0"
+          :data="detail.simulator_volumes"
+          row-key="volume_index"
+          size="small"
+          border
+          class="gap-bottom"
+        >
+          <el-table-column label="成片" min-width="130">
+            <template #default="{ row }">
+              <span>{{ row.file_name }}</span>
+              <el-tag v-if="row.contains_interrupted && row.kind === 'normal'" type="warning" size="small" effect="plain" class="gap-left">含中断续接</el-tag>
+              <el-tag v-if="row.degraded_from_merge" type="warning" size="small" effect="plain" class="gap-left">合卷降级直发</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="状态" width="116">
+            <template #default="{ row }">
+              <el-tag :type="simVolumeStateType(row.state)" size="small">{{ simVolumeStateLabel(row.state) }}</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="时长 / 大小" min-width="126">
+            <template #default="{ row }">
+              {{ fmtDuration(row.duration_sec) }} / {{ fmtSizeBytes(row.size_bytes) }}
+            </template>
+          </el-table-column>
+          <el-table-column label="来源与质量" min-width="160">
+            <template #default="{ row }">
+              <span class="muted">来源 {{ row.source_count }} 段</span>
+              <QualityFlags v-if="row.quality_flags.length" :flags="row.quality_flags" />
+            </template>
+          </el-table-column>
+          <el-table-column label="操作" width="110">
+            <template #default="{ row }">
+              <el-button
+                v-if="row.can_recheck"
+                link
+                type="primary"
+                size="small"
+                :disabled="!canControl"
+                @click="recheckSimVolume(row.volume_index, row.file_name, row.recheck_version, row.recheck_job_id, row.recheck_segment_index)"
+              >重新校验</el-button>
+              <span v-else class="muted">—</span>
+            </template>
+          </el-table-column>
+        </el-table>
         <div v-if="detail.simulator_jobs.length > 1" class="attempt-tabs gap-bottom">
           <el-button
             v-for="(j, idx) in detail.simulator_jobs"

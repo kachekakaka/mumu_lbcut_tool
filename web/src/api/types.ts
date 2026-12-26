@@ -259,6 +259,8 @@ export interface QualityFlag {
   offset_sec?: number | null
   flag: string | null
   suspected_start_time: number | null
+  source_job_id?: string | null
+  source_segment_index?: number | null
 }
 
 export interface MediaProblem {
@@ -349,6 +351,88 @@ export interface TaskSimulatorSummary {
   has_archive_problem?: boolean
   has_failed_attempt?: boolean
   account_expired?: boolean
+  merge_state?: string | null
+  merge_due_at?: number | null
+  staged_segment_count?: number
+  staged_review_count?: number
+  published_volumes?: number
+  pending_volumes?: number
+  review_volumes?: number
+  degraded_volumes?: number
+  cleanup_warning_volumes?: number
+}
+
+export interface SimulatorVolumeSource {
+  job_id: string
+  segment_index: number
+  status: string
+  started_at: number | null
+  ended_at: number | null
+  duration_sec: number | null
+  media_offset: number
+  is_standard_mp4?: boolean
+  preserve_reason?: string | null
+  audio_action?: string | null
+  warnings?: string[]
+  reason?: string | null
+}
+
+export interface SimulatorVolume {
+  volume_index: number
+  batch_seq: number
+  kind: 'normal' | 'aborted' | 'review' | string
+  state: string
+  file_name: string
+  file_path: string
+  size_bytes: number | null
+  duration_sec: number | null
+  has_audio: boolean | null
+  contains_interrupted: boolean
+  degraded_from_merge: boolean
+  source_count: number
+  sources_cleaned: boolean
+  io_attempts: number
+  retry_at: number | null
+  error_code: string | null
+  error_detail: string | null
+  error: Reason | null
+  published_at: number | null
+  cleanup_warning: boolean
+  quality_flags: QualityFlag[]
+  source_segments: SimulatorVolumeSource[]
+  can_upload: boolean
+  can_play: boolean
+  can_recheck: boolean
+  recheck_job_id?: string | null
+  recheck_segment_index?: number | null
+  recheck_version?: number | null
+  recheck_reason?: string | null
+}
+
+export interface SimulatorVolumeGroup {
+  target_id: string
+  session_key: string
+  room_id: string | null
+  nickname: string | null
+  target_raw: string | null
+  started_at: number | null
+  updated_at: number
+  merge_state: string
+  merge_due_at?: number | null
+  job_ids: string[]
+  latest_job_id?: string | null
+  latest_job_status?: string | null
+  volume_count: number
+  published_count: number
+  review_count: number
+  degraded_count: number
+  pending_volume_count: number
+  staged_count: number
+  staged_review_count: number
+  active_segment_count: number
+  has_quality_flags: boolean
+  volumes: SimulatorVolume[]
+  staged_segments: Segment[]
 }
 
 export interface TaskOriginSummary {
@@ -472,6 +556,7 @@ export interface TaskCompanionDetail extends TaskCompanionSummary {
 export interface SessionTaskDetail extends SessionTask {
   focus_job_id?: string | null
   simulator_jobs: Job[]
+  simulator_volumes?: SimulatorVolume[]
   origin_detail: TaskOriginDetail | null
   companion_detail: TaskCompanionDetail | null
 }

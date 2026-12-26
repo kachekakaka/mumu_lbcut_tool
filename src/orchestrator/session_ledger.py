@@ -185,11 +185,27 @@ def effective_channels(db, session, media_source: str, *, bypass_only: bool = Fa
 
 
 def _sim_unresolved(db, key):
-    return db.execute("""SELECT 1 FROM segments s JOIN jobs j ON j.id=s.job_id
+    from . import simulator_volumes
+    if db.execute("""SELECT 1 FROM segments s JOIN jobs j ON j.id=s.job_id
         LEFT JOIN segment_checks c ON c.job_id=s.job_id AND c.segment_index=s.segment_index
-        WHERE j.target_id=? AND j.session_key=? AND (s.archive_state IN
-        ('preparing','pending','published','review_preparing','review_pending','review_published','checking','checked')
-        OR c.phase IN ('ready','running','retry','validated','publishing','review')) LIMIT 1""", key).fetchone()
+        WHERE j.target_id=? AND j.session_key=? AND j.recording_root IS NOT NULL AND (
+            s.archive_state IS NULL
+            OR s.archive_state IN ('preparing','pending','review_preparing','review_pending','review_published','checking','checked')
+            OR c.phase IN ('ready','running','retry','validated','publishing','review')
+        ) LIMIT 1""", key).fetchone():
+        return True
+    return simulator_volumes.has_pending_work(db, key)
+
+
+def _sim_checks_unresolved(db, key):
+    """仅检查录中单段核验是否尚未落定，不把等待合卷算作核验未完。"""
+    return bool(db.execute("""SELECT 1 FROM segments s JOIN jobs j ON j.id=s.job_id
+        LEFT JOIN segment_checks c ON c.job_id=s.job_id AND c.segment_index=s.segment_index
+        WHERE j.target_id=? AND j.session_key=? AND j.recording_root IS NOT NULL AND (
+            s.archive_state IS NULL
+            OR s.archive_state IN ('preparing','pending','review_preparing','review_pending','review_published','checking','checked')
+            OR c.phase IN ('ready','running','retry','validated','publishing','review')
+        ) LIMIT 1""", key).fetchone())
 
 
 def unresolved(db, key, media_source: str = "simulator", *, bypass_only: bool = False):
@@ -208,14 +224,11 @@ def unresolved(db, key, media_source: str = "simulator", *, bypass_only: bool = 
     return False
 
 
-def archived(db, row, now, grace):
+def staged(db, row, now, grace):
+    """单段录中核验通过落入 staged 暂存态后登记完成时刻并推进场次收尾判定。"""
     key = row["target_id"], row["session_key"]
     added = db.execute("INSERT OR IGNORE INTO archive_times VALUES(?,?,?)",
                        (row["job_id"], row["segment_index"], now)).rowcount
-    if not added and db.execute("""SELECT 1 FROM segment_checks WHERE job_id=? AND segment_index=?
-            AND phase='archived' AND origin='manual'""", (row["job_id"], row["segment_index"])).fetchone():
-        added = db.execute("""UPDATE archive_times SET completed=? WHERE job_id=? AND segment_index=?
-            AND completed<?""", (now, row["job_id"], row["segment_index"], now)).rowcount
     if added:
         invalidate_check(db, key)
     close_session(db, *key, now=now, merge_grace_sec=grace, new_archive=bool(added))
@@ -272,7 +285,7 @@ def _backup_clip(db, row, review):
         result["media_step"] = error["media_step"]
     else:
         decoded = json.loads(row["decoded"] or "{}")
-        if (row["phase"] != "archived" or row["status"] not in ("finished", "aborted")
+        if (row["phase"] not in ("staged", "archived") or row["status"] not in ("finished", "aborted")
                 or decoded.get("format") != "mp4" or decoded.get("has_video") is not True
                 or type(decoded.get("has_audio")) is not bool or not decoded.get("duration", 0) > 0):
             return None
@@ -281,14 +294,17 @@ def _backup_clip(db, row, review):
 
 
 def gather_evidence(db, session, *, selection=False, posting=True, allow_manual_disable=False):
-    """按任务首片及台账次序排列，验证完整性和 Worker 记录的身份。"""
+    """核验本场全部模拟器任务与源分段完整性，并按 simulator_volumes 汇总有序成片与占位待核对清单。"""
+    from pathlib import Path
     jobs = list(db.execute("""SELECT j.*,a.anchor_uid,a.room_id AS admitted_room
         FROM jobs j LEFT JOIN recording_admissions a ON a.job_id=j.id
         WHERE j.target_id=? AND j.session_key=?
         ORDER BY (SELECT MIN(s.session_index) FROM segments s WHERE s.job_id=j.id) NULLS LAST,
             (SELECT MIN(s.started_at) FROM segments s WHERE s.job_id=j.id) NULLS LAST, j.rowid""",
                            (session['target_id'], session['session_key'])))
-    issues, clips, paths = [], [], set()
+    issues, seg_records = [], []
+    seg_issues_by_vol: dict[int, list[str]] = {}
+    seg_backup_by_vol: dict[int, list[dict]] = {}
     if posting and not selection and not session["arrangement_id"] and (reason := manual_reason(db, session)):
         issues.append(reason)
     previous = None
@@ -344,56 +360,53 @@ def gather_evidence(db, session, *, selection=False, posting=True, allow_manual_
                 issues.append(f"{label} 缺少有效开录时间或顺序冲突")
             if stamp is not None:
                 previous = stamp
-            issue_start = len(issues)
-            review = (clip['archive_state'] or '').startswith('review')
+            seg_issue_list: list[str] = []
+            review = (clip['archive_state'] or '') in ('review', 'staged_review', 'review_saved')
             if review and posting:
-                issues.append(f"{label} 待核对（{clip['reason'] or '原片需人工回看'}）")
-            elif not review and (not clip['file_path'] or clip['status'] not in ('finished','aborted')):
-                issues.append(f"{label} 未正常封口（{clip['reason'] or clip['status']}）")
+                seg_issue_list.append(f"{label} 待核对（{clip['reason'] or '原片需人工回看'}）")
+            elif not review and (clip['archive_state'] not in ('published', 'archived') or clip['status'] not in ('finished', 'aborted')):
+                seg_issue_list.append(f"{label} 尚未完成合卷发布（{clip['reason'] or clip['archive_state'] or clip['status']}）")
             risks = json.loads(clip['risk_json'] or '[]')
             endings = proof.get((index, 'segment_finished'), [])
+            if not endings and clip['is_final']:
+                endings = [
+                    e for e in proof.get((index, 'segment_tail_candidate'), [])
+                    if e.get('generation_id') == opening.get('generation_id')
+                    and e.get('file_path') == clip['terminal_path']
+                ]
             checked = checked_map.get((job_id, index))
             error = None
             backup = None if posting else _backup_clip(db, checked, review)
             if not posting and not backup:
-                issues.append(f"{label} 缺少正式成片或本场坏片留源凭据")
+                seg_issue_list.append(f"{label} 缺少正式成片或本场坏片留源凭据")
             if checked and checked["phase"]:
-                # 待核对原件已经阻止交单，无需再报缺少正式成片。保留额外的归属或身份冲突。
                 error = segment_checks.proof_error(db, checked, archived=not review)
                 if error and (not posting or not review or error != clip["reason"]):
-                    issues.append(f"{label} {error}")
+                    seg_issue_list.append(f"{label} {error}")
                 endings = [json.loads(checked["handoff"])]
-            if not endings and clip['is_final'] and clip['status'] == 'finished' and clip['archive_state'] == 'archived':
-                # 下播尾片的封口证据是原候选事件。片号相同但来源文件或采集轮次不同不能借用。
-                generation = opening.get('generation_id')
-                path = opening.get('file_path')
-                if type(generation) is int and generation > 0 and path and path == clip['raw_path'] == clip['terminal_path']:
-                    candidates = [e for e in proof.get((index, 'segment_tail_candidate'), [])
-                                  if type(e.get('generation_id')) is int and e['generation_id'] == generation
-                                  and e.get('file_path') == path]
-                    if len(candidates) == 1:
-                        endings = candidates
             states = [e.get('room_identity_status') for group in (openings, endings) for e in group or [{}]]
-            if clip['status'] == 'aborted' and not review and not (checked and checked["phase"] == "archived"):
-                issues.append(f"{label} 未正常封口（{clip['reason'] or clip['status']}）")
+            if clip['status'] == 'aborted' and not review and not (checked and checked["phase"] in ("staged", "archived")):
+                seg_issue_list.append(f"{label} 未正常封口（{clip['reason'] or clip['status']}）")
             if (job['admitted_room'], job['anchor_uid']) != (session['room_id'], session['anchor_uid']) or not (checked and checked["phase"]) and (
                 any(state != 'verified' for state in states)
                 or any(risk.get('flag') in ('identity_unconfirmed', 'identity_mismatch') for risk in risks)
             ):
                 reason = '录错房' if 'mismatch' in states or any(r.get('flag') == 'identity_mismatch' for r in risks) else '身份未核实'
                 if reason == '录错房' or error != '画面身份未确认':
-                    issues.append(f"{label} {reason}")
-            blocked = "；".join(issues[issue_start:]) or None
-            if selection:
-                del issues[issue_start:]
-            if clip['file_path'] and clip['file_path'] in paths:
-                issues.append(f"{label} 与其他切片共用同一个文件")
-            paths.add(clip['file_path'])
-            clips.append({k: clip[k] for k in ('job_id', 'segment_index', 'file_path', 'started_at', 'session_index')}
-                         | {'asset_kind': 'simulator', 'archive_identity': clip['archive_identity'], 'status': clip['status'],
-                            'archive_state':clip['archive_state'], 'blocked':blocked})
-            if backup:
-                clips[-1].update(backup)
+                    seg_issue_list.append(f"{label} {reason}")
+            vol_idx = clip["volume_index"]
+            if vol_idx is None:
+                seg_issue_list.append(f"{label} 尚未分配合卷号")
+            else:
+                if seg_issue_list:
+                    seg_issues_by_vol.setdefault(int(vol_idx), []).extend(seg_issue_list)
+                if backup:
+                    seg_backup_by_vol.setdefault(int(vol_idx), []).append(backup)
+            if not selection:
+                issues.extend(seg_issue_list)
+            seg_records.append(dict(job_id=job_id, segment_index=index, started_at=stamp,
+                                    volume_index=vol_idx, phase="held" if review else "archived"))
+
     reopen_row = db.execute(
         "SELECT unresumed_preempt FROM session_reopens WHERE target_id=? AND session_key=?",
         (session["target_id"], session["session_key"]),
@@ -401,7 +414,7 @@ def gather_evidence(db, session, *, selection=False, posting=True, allow_manual_
     unresumed_prior_round = bool(reopen_row and reopen_row["unresumed_preempt"])
     if posting and not selection and saw_sim_disabled and not allow_manual_disable:
         issues.append("本场中途已手动关闭模拟器录制，请人工核对")
-    if not clips:
+    if not seg_records:
         issues.append('本场没有正式成片')
     elif unresumed_prior_round or (saw_preempt and (
             not effective_jobs
@@ -410,11 +423,72 @@ def gather_evidence(db, session, *, selection=False, posting=True, allow_manual_
             )
     )):
         issues.append("本场因抢占、换机或主控关闭中断后未续录至自然下播，请人工核对")
-    numbers = [c["session_index"] for c in clips]
-    if any(n is not None for n in numbers) and (any(type(n) is not int or n < 1 for n in numbers)
-            or numbers != list(range(numbers[0],numbers[0]+len(numbers)))):
-        issues.append("场内片号缺失、重复或次序冲突")
-    return clips, '；'.join(issues) or None
+
+    # 按 simulator_volumes 汇总本场有序成片与占位待核对清单。
+    vol_rows = list(db.execute(
+        """SELECT * FROM simulator_volumes
+           WHERE target_id=? AND session_key=?
+           ORDER BY volume_index ASC""",
+        (session["target_id"], session["session_key"]),
+    ))
+    clips = []
+    seen_paths = set()
+    for expected_idx, v in enumerate(vol_rows, 1):
+        vol_idx = int(v["volume_index"])
+        vol_issues = list(seg_issues_by_vol.get(vol_idx, ()))
+        if vol_idx != expected_idx:
+            vol_issues.append(f"模拟器卷号中断（预期第 {expected_idx} 卷）")
+        is_review = v["kind"] == "review" or v["state"] == "review_saved"
+        if is_review:
+            if posting:
+                vol_issues.append(f"模拟器第 {vol_idx} 卷待核对")
+        else:
+            if v["state"] != "published":
+                vol_issues.append(f"模拟器第 {vol_idx} 卷尚未发布（{v['state']}）")
+            elif not v["sources_cleaned"] or (v["error_code"] and v["error_code"] != "degraded_from_merge"):
+                vol_issues.append(f"模拟器第 {vol_idx} 卷清源未完成（{v['error_code'] or 'sources_uncleaned'}）")
+        if (v["room_id"], v["anchor_uid"], v["recording_root"]) != (
+            session["room_id"], session["anchor_uid"], session["recording_root"]
+        ):
+            vol_issues.append(f"模拟器第 {vol_idx} 卷归属与场次不符")
+        if v["file_path"] in seen_paths:
+            vol_issues.append(f"模拟器第 {vol_idx} 卷与其他卷共用文件")
+        seen_paths.add(v["file_path"])
+        if not selection:
+            for item in vol_issues:
+                if item not in issues:
+                    issues.append(item)
+        blocked = "；".join(dict.fromkeys(vol_issues)) or None
+        b_list = seg_backup_by_vol.get(vol_idx, ())
+        media_step = next((b["media_step"] for b in b_list if b.get("media_step")), None)
+        clips.append({
+            "asset_kind": "simulator",
+            "target_id": session["target_id"],
+            "session_key": session["session_key"],
+            "volume_index": vol_idx,
+            "session_index": vol_idx,
+            "kind": v["kind"],
+            "status": "aborted" if v["kind"] == "aborted" else "finished",
+            "archive_state": v["state"],
+            "phase": "held" if is_review else "archived",
+            "file_name": v["file_name"],
+            "file_path": v["file_path"],
+            "archive_path": v["file_path"],
+            "archive_identity": v["file_identity"],
+            "size_bytes": v["size_bytes"],
+            "duration_sec": v["duration_sec"],
+            "has_audio": bool(v["has_audio"]) if v["has_audio"] is not None else None,
+            "audio": bool(v["has_audio"]) if v["has_audio"] is not None else False,
+            "contains_interrupted": bool(v["contains_interrupted"]),
+            "degraded_from_merge": bool(v["degraded_from_merge"]),
+            "source_count": int(v["source_count"]),
+            "quality_flags": json.loads(v["quality_flags_json"] or "[]"),
+            "media_step": media_step,
+            "blocked": blocked,
+        })
+    if not clips and seg_records and "本场没有正式成片" not in issues:
+        issues.append("本场尚未生成模拟器成片卷")
+    return clips, '；'.join(dict.fromkeys(issues)) or None
 
 
 def _origin_volume_block_reason(v, stream) -> str | None:
@@ -622,28 +696,70 @@ def reopen(db, key, now, *, scan=30):
         AND EXISTS(SELECT 1 FROM origin_stream_settings WHERE target_id=? AND enabled=1)""", (now, *key, key[0]))
 
 
+def _has_sim_media_or_checks(db, key):
+    return bool(db.execute(
+        """SELECT 1 FROM segments s JOIN jobs j ON j.id=s.job_id
+           WHERE j.target_id=? AND j.session_key=? LIMIT 1""",
+        key,
+    ).fetchone() or db.execute(
+        "SELECT 1 FROM simulator_volumes WHERE target_id=? AND session_key=? LIMIT 1",
+        key,
+    ).fetchone())
+
+
+def _has_active_sim_checks(db, key):
+    return bool(db.execute(
+        """SELECT 1 FROM segment_checks c JOIN jobs j ON j.id=c.job_id
+           WHERE j.target_id=? AND j.session_key=?
+             AND c.phase IN ('ready','running','retry','validated','publishing','review')
+           LIMIT 1""",
+        key,
+    ).fetchone())
+
+
 def promote_merge_window(db, target_id, session_key, *, now=None, bypass_only: bool = False):
-    """合场静默期满或观测到新 room_id 时，复核条件并将 waiting_merge 推进至 checking / review / only_record。"""
+    """合场静默期满或观测到新 room_id 时，先进入 merging 合卷阶段，无待合卷再直接推进至终态。"""
+    from . import simulator_volumes
     key = (target_id, session_key)
+    now_ts = time.time() if now is None else now
     session = db.execute("SELECT * FROM recording_sessions WHERE target_id=? AND session_key=?", key).fetchone()
     if not session or session['status'] != 'waiting_merge':
         db.execute("DELETE FROM session_merge_windows WHERE target_id=? AND session_key=?", key)
         return
-    media_source = media_source_of(session['binding'])
+    media_source = media_source_of(session['binding']) if session['binding'] else (
+        "origin_stream" if session["first_job_id"] is None else "simulator"
+    )
     want_sim, want_origin = effective_channels(db, session, media_source, bypass_only=bypass_only)
-    if want_sim and db.execute("""SELECT 1 FROM jobs WHERE target_id=? AND session_key=?
+    has_sim_media = _has_sim_media_or_checks(db, key)
+    need_sim_gate = want_sim or (has_sim_media and (
+        not session['binding'] or simulator_volumes.has_pending_work(db, key) or _has_active_sim_checks(db, key)
+    ))
+    if need_sim_gate and db.execute("""SELECT 1 FROM jobs WHERE target_id=? AND session_key=?
         AND status IN ('pending','starting','running','stopping','needs_reconcile','archive_failed')""",
                   key).fetchone():
         return
-    if unresolved(db, key, media_source, bypass_only=bypass_only):
+    if need_sim_gate and _sim_checks_unresolved(db, key):
+        return
+    if want_origin and origin_unresolved(db, key):
         return
     db.execute("DELETE FROM session_merge_windows WHERE target_id=? AND session_key=?", key)
+    # 存在未合卷的模拟器分段或待处理合卷时，先推进至 merging，待全部卷发布清源后再走投稿判定。
+    if need_sim_gate and simulator_volumes.has_pending_work(db, key):
+        db.execute(
+            "UPDATE recording_sessions SET status='merging',problem=NULL WHERE target_id=? AND session_key=?",
+            key,
+        )
+        return
     setting = db.execute("SELECT enabled FROM posting_settings WHERE target_id=?", (target_id,)).fetchone()
     if session['stopped'] or not session['binding'] or not (setting and setting['enabled']):
         db.execute("UPDATE recording_sessions SET status='only_record',binding=NULL WHERE target_id=? AND session_key=?",
                    key)
         return
     clips, problem = gather_posting_evidence(db, session, media_source, bypass_only=bypass_only)
+    prior_submitted = prior_order(db, session)
+    if prior_submitted:
+        note = ('同房号原场次已提交投稿' if prior_submitted['task_id'] else '同房号原单已冻结') + '，补录片请人工核对投稿'
+        problem = note + ('。' + problem if problem else '')
     status = 'review' if problem else 'checking'
     db.execute("""UPDATE recording_sessions SET status=?,evidence=?,problem=?
         WHERE target_id=? AND session_key=?""", (status, json.dumps(clips), problem, *key))
@@ -651,6 +767,7 @@ def promote_merge_window(db, target_id, session_key, *, now=None, bypass_only: b
 
 def close_session(db, target_id, session_key, reason=None, *, now=None, merge_grace_sec=300,
                   new_archive=False, bypass_only: bool = False):
+    from . import simulator_volumes
     key = (target_id, session_key)
     if reason in ("anchor_offline", "live_session_changed", "test_yielded", "target_removed", "manual_stop"):
         stopped_origin = db.execute("""UPDATE origin_stream_sessions SET state='finalizing',updated_at=?
@@ -674,7 +791,7 @@ def close_session(db, target_id, session_key, reason=None, *, now=None, merge_gr
     session = db.execute("SELECT * FROM recording_sessions WHERE target_id=? AND session_key=?", key).fetchone()
     if not session:
         return
-    closing = session['status'] in ('recording', 'waiting_archive') and session['close_reason']
+    closing = session['status'] in ('recording', 'waiting_archive', 'merging') and session['close_reason']
     now_ts = time.time() if now is None else now
     if closing and session['close_reason'] == 'anchor_offline':
         db.execute("INSERT OR IGNORE INTO session_end_times VALUES(?,?,?,?)", (*key, now_ts, merge_grace_sec))
@@ -692,27 +809,39 @@ def close_session(db, target_id, session_key, reason=None, *, now=None, merge_gr
         "origin_stream" if session["first_job_id"] is None else "simulator"
     )
     want_sim, want_origin = effective_channels(db, session, media_source, bypass_only=bypass_only)
-    if session["first_job_id"] is None and not want_origin:
+    has_sim_media = _has_sim_media_or_checks(db, key)
+    if media_source == "simulator" and not has_sim_media and session["first_job_id"] is None and not db.execute(
+        f"SELECT 1 FROM jobs j WHERE j.target_id=? AND j.session_key=? AND NOT {baidu_ledger.EMPTY_CANCEL} LIMIT 1",
+        key,
+    ).fetchone():
         db.execute("""UPDATE recording_sessions SET status='only_record',binding=NULL
             WHERE target_id=? AND session_key=?""", key)
         return
-    if want_sim and db.execute("""SELECT 1 FROM jobs WHERE target_id=? AND session_key=?
+    pending_sim_merge = has_sim_media and simulator_volumes.has_pending_work(db, key)
+    need_sim_gate = want_sim or (has_sim_media and (
+        not binding or pending_sim_merge or _has_active_sim_checks(db, key)
+    ))
+    if not need_sim_gate and not want_origin:
+        db.execute("""UPDATE recording_sessions SET status='only_record',binding=NULL
+            WHERE target_id=? AND session_key=?""", key)
+        return
+    if need_sim_gate and db.execute("""SELECT 1 FROM jobs WHERE target_id=? AND session_key=?
         AND status IN ('pending','starting','running','stopping','needs_reconcile')""", key).fetchone():
         return
-    if unresolved(db, key, media_source, bypass_only=bypass_only) or (
-        want_sim and db.execute("""SELECT 1 FROM jobs WHERE target_id=? AND session_key=?
-            AND status='archive_failed'""", key).fetchone()
-    ):
+    if (need_sim_gate and (_sim_checks_unresolved(db, key) or db.execute(
+            "SELECT 1 FROM jobs WHERE target_id=? AND session_key=? AND status='archive_failed'", key).fetchone())
+            or (want_origin and origin_unresolved(db, key))):
         db.execute("""UPDATE recording_sessions SET status='waiting_archive',binding=?
             WHERE target_id=? AND session_key=?""", (binding, *key))
         return
-    switched = session['close_reason'] == 'live_session_changed'
+
+    # 统一前置合场静默等待期：所有自然下播且存在模拟器待合卷（含仅录制主播）或开启 B 站投稿（且同房尚未出单）的自然下播场次均先等待。
     prior_submitted = prior_order(db, session)
     if session['close_reason'] == 'anchor_offline':
         ended_at, merge_grace_sec = db.execute(
             "SELECT ended_at,grace_sec FROM session_end_times WHERE target_id=? AND session_key=?", key).fetchone()
         latest_saved = ended_at
-        if want_sim:
+        if need_sim_gate:
             sim_saved = db.execute("""SELECT MAX(a.completed) FROM archive_times a JOIN jobs j ON j.id=a.job_id
                 WHERE j.target_id=? AND j.session_key=?""", key).fetchone()[0]
             if sim_saved:
@@ -723,6 +852,33 @@ def close_session(db, target_id, session_key, reason=None, *, now=None, merge_gr
             if origin_saved:
                 latest_saved = max(latest_saved, origin_saved)
         grace_until = latest_saved + merge_grace_sec
+        if (pending_sim_merge or (binding and not prior_submitted)) and session['status'] != 'merging' and merge_grace_sec and merge_grace_sec > 0:
+            target = db.execute("SELECT trusted_status, room_id FROM targets WHERE id=?", (target_id,)).fetchone()
+            newer_room_live = bool(
+                target and target['trusted_status'] == 'live'
+                and target['room_id'] and target['room_id'] != session['room_id']
+            )
+            if not newer_room_live and grace_until > now_ts:
+                db.execute("""UPDATE recording_sessions SET status='waiting_merge',binding=?,problem=NULL
+                    WHERE target_id=? AND session_key=?""", (binding, *key))
+                db.execute("""INSERT INTO session_merge_windows(target_id,session_key,room_id,grace_until,reopened_count,updated_at)
+                    VALUES(?,?,?,?,COALESCE((SELECT reopened_count FROM session_reopens WHERE target_id=? AND session_key=?),0),?)
+                    ON CONFLICT(target_id,session_key) DO UPDATE SET
+                        room_id=excluded.room_id,
+                        grace_until=excluded.grace_until,
+                        updated_at=excluded.updated_at""",
+                    (target_id, session_key, session['room_id'], grace_until, *key, now_ts))
+                return
+
+    # 静默期满或非自然结束：只要还有模拟器未合卷／未清源工作，就先进入 merging 等待合卷协程收尾。
+    if pending_sim_merge:
+        db.execute("DELETE FROM session_merge_windows WHERE target_id=? AND session_key=?", key)
+        db.execute("""UPDATE recording_sessions SET status='merging',binding=?,problem=NULL
+            WHERE target_id=? AND session_key=?""", (binding, *key))
+        return
+
+    switched = session['close_reason'] == 'live_session_changed'
+    prior_submitted = prior_order(db, session)
     if binding:
         clips, problem = gather_posting_evidence(db, session, media_source, bypass_only=bypass_only)
     elif session["first_job_id"] is not None and (session['recording_directory'] or switched or prior_submitted):
@@ -737,23 +893,6 @@ def close_session(db, target_id, session_key, reason=None, *, now=None, merge_gr
     if db.execute("SELECT 1 FROM session_choices WHERE target_id=? AND session_key=? AND arrangement_id IS NULL",
                   key).fetchone():
         binding,problem = None,None
-    if not problem and binding and session['close_reason'] == 'anchor_offline' and merge_grace_sec and merge_grace_sec > 0:
-        target = db.execute("SELECT trusted_status, room_id FROM targets WHERE id=?", (target_id,)).fetchone()
-        newer_room_live = bool(
-            target and target['trusted_status'] == 'live'
-            and target['room_id'] and target['room_id'] != session['room_id']
-        )
-        if not newer_room_live and grace_until > now_ts:
-            db.execute("""UPDATE recording_sessions SET status='waiting_merge',binding=?,evidence=?,problem=NULL
-                WHERE target_id=? AND session_key=?""", (binding, json.dumps(clips), *key))
-            db.execute("""INSERT INTO session_merge_windows(target_id,session_key,room_id,grace_until,reopened_count,updated_at)
-                VALUES(?,?,?,?,COALESCE((SELECT reopened_count FROM session_reopens WHERE target_id=? AND session_key=?),0),?)
-                ON CONFLICT(target_id,session_key) DO UPDATE SET
-                    room_id=excluded.room_id,
-                    grace_until=excluded.grace_until,
-                    updated_at=excluded.updated_at""",
-                (target_id, session_key, session['room_id'], grace_until, *key, now_ts))
-            return
     status = 'review' if problem else 'checking' if binding else 'only_record'
     db.execute("DELETE FROM session_merge_windows WHERE target_id=? AND session_key=?", key)
     db.execute("""UPDATE recording_sessions SET status=?,binding=?,evidence=?,problem=?

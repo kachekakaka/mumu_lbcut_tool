@@ -286,8 +286,8 @@ def task_directory(job):
 
 
 def location(store, job, index):
-    return store.row("""SELECT s.archive_state,s.session_index,s.archive_path,s.archive_identity,s.raw_path,s.terminal_path,s.file_path,s.status,
-        j.id,j.recording_root,r.recording_directory,r.recording_root AS session_root
+    return store.row("""SELECT s.archive_state,s.session_index,s.volume_index,s.archive_path,s.archive_identity,s.raw_path,s.terminal_path,s.file_path,s.status,
+        j.id,j.target_id,j.session_key,j.recording_root,r.recording_directory,r.recording_root AS session_root
         FROM segments s JOIN jobs j ON j.id=s.job_id LEFT JOIN recording_sessions r
             ON r.target_id=j.target_id AND r.session_key=j.session_key
         WHERE s.job_id=? AND s.segment_index=?""", (job, index))
@@ -326,7 +326,7 @@ def identity(path):
     return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
 
 
-def hold(db, job_id, index, reason, state="review"):
+def hold(db, job_id, index, reason, state="staged_review"):
     db.execute("""UPDATE segment_checks SET phase='held',detail=?,version=version+1
         WHERE job_id=? AND segment_index=? AND phase='reviewing'""", (reason, job_id, index))
     db.execute("""UPDATE segments SET archive_state=?,file_path=NULL,reason=?
@@ -337,43 +337,17 @@ def hold(db, job_id, index, reason, state="review"):
 
 
 def queue_terminal(db, job_id, index, event, expected=None, tail=False, review_reason=None):
-    proof = {k: event[k] for k in ("run_id", "generation_id", "file_path") if event.get(k) is not None}
-    proof.update(expected=expected if expected is not None else event.get("decoded_file"), tail=tail)
-    db.execute("INSERT OR REPLACE INTO archive_preparations VALUES(?,?,?)", (job_id, index, json.dumps(proof)))
-    state = "review_preparing" if review_reason else "preparing"
-    db.execute("""UPDATE segments SET archive_state=?,file_path=NULL,reason=COALESCE(?,reason)
-        WHERE job_id=? AND segment_index=?""", (state, review_reason, job_id, index))
+    """T169：无 segment_checks 路径的极少数残留事件统一落为暂存待核对，不再走旧直发归档队列。"""
+    reason = review_reason or "缺少切片核验交接记录，原片待核对"
+    hold(db, job_id, index, reason, state="staged_review")
 
 
 def terminal(db, job_id, index, event, stamp, now, *, tail=False):
     job = admitted_job(db, job_id)
-    if not job["recording_root"]:
+    if not job or not job["recording_root"]:
         return
-    source = Path(event.get("file_path") or "")
-    interrupted = event["event"] == "segment_aborted"
-    try:
-        if event.get("run_id") != job["worker_run_id"] or source.name != f"part_{index:06d}.mp4":
-            raise ValueError("切片与采集台账不符")
-        clip = db.execute("SELECT * FROM segments WHERE job_id=? AND segment_index=?", (job_id, index)).fetchone()
-        if clip["raw_path"] and clip["raw_path"] != str(source):
-            raise ValueError("同一切片的开始与终态路径不一致")
-        reason = event.get("reason") or ""
-        issues = []
-        if interrupted and reason.startswith("validation_"):
-            issues.append("媒体校验失败（" + reason + "）")
-        if interrupted and reason == "fragment_terminal_missing":
-            issues.append("缺少切片封口记录")
-        flags = {r.get("flag") for r in json.loads(clip["risk_json"] or "[]")}
-        status = event.get("room_identity_status")
-        if status == "mismatch" or "identity_mismatch" in flags or reason == "runtime_identity_mismatch":
-            issues.append("直播间身份不符")
-        elif status != "verified" or "identity_unconfirmed" in flags or reason.startswith("runtime_identity"):
-            issues.append("直播间身份待核对")
-        if issues and "runtime_left_live_page" in (reason, event.get("interruption_reason")):
-            issues.insert(0, "录制中离开直播页")
-        queue_terminal(db, job_id, index, event, tail=tail, review_reason="，".join(issues) or None)
-    except (ValueError, KeyError, TypeError) as exc:
-        hold(db, job_id, index, f"{exc}：{source}")
+    reason = event.get("reason") or ("中断片待核对" if event.get("event") == "segment_aborted" else "缺少交接核验，待核对")
+    hold(db, job_id, index, reason, state="staged_review")
 
 
 def first_media(directory):
@@ -534,260 +508,3 @@ def retry_file(store, key, state, error):
                    (str(error), time.time() + 2, *key, state))
     log.warning("任务 %s 第 %s 片待归档：%s", *key, error)
 
-
-def check_review_owner(store, job, source, capture, info):
-    session = store.row("""SELECT room_id,anchor_uid FROM recording_sessions
-        WHERE target_id=? AND session_key=?""", (job["target_id"], job["session_key"]))
-    if not session or (session["room_id"], session["anchor_uid"]) != (job["room_id"], job["anchor_uid"]):
-        raise ValueError("采集台账与录制场次不符")
-    changed = store.row("""SELECT 1 FROM events WHERE job_id=? AND kind='segment_measured'
-        AND json_extract(payload,'$.segment_index')=? AND json_extract(payload,'$.run_id')=?
-        AND json_extract(payload,'$.file_path')=? AND json_extract(payload,'$.generation_id')=?
-        AND json_type(payload,'$.decoded_file')='array' AND json_extract(payload,'$.decoded_file')<>json(?)
-        LIMIT 1""", (job["job_id"], job["segment_index"], capture["run_id"], str(source),
-                     capture["generation"], json.dumps(info)))
-    if changed:
-        raise ValueError("已测量的原片与当前文件身份不符")
-
-
-def prepare(store, *, scheduled=False, now=None):
-    missing = set()
-    now_ts = time.time() if now is None else now
-    rows = store.rows("""SELECT s.*,p.proof,j.target_id,j.session_key,j.recording_root,j.worker_run_id,
-        j.id,j.room_id,a.anchor_uid FROM segments s JOIN jobs j ON j.id=s.job_id
-        LEFT JOIN recording_admissions a ON a.job_id=j.id LEFT JOIN archive_preparations p USING(job_id,segment_index)
-        LEFT JOIN archive_file_errors f USING(job_id,segment_index)
-        WHERE s.archive_state IN ('preparing','review_preparing') AND (?=0 OR f.retry_at IS NULL OR f.retry_at<=?)
-        ORDER BY s.created_at,s.segment_index LIMIT ?""", (scheduled, time.time(), 32 if scheduled else -1))
-    for row in rows:
-        key = (row["job_id"], row["segment_index"])
-        state = row["archive_state"]
-        root = Path(row["recording_root"])
-        proof = json.loads(row["proof"]) if row["proof"] else None
-        source = Path(row["terminal_path"]) if proof else None
-        try:
-            if state == "review_preparing" and not proof:
-                raise ValueError("缺少原片归属记录，保留暂存文件")
-            if not root_available(root):
-                missing.add(key[0])
-                raise OSError(f"原录像根不可用：{root}")
-            if proof:
-                try:
-                    capture = capture_record(row, source.parent)
-                    if (proof.get("run_id") != capture["run_id"] or proof["file_path"] != str(source)
-                            or proof.get("generation_id", capture["generation"]) != capture["generation"]
-                            or key[1] < capture["start_index"] or row["raw_path"] not in (None, str(source))):
-                        raise ValueError("切片与采集台账不符")
-                    if source.name != f"part_{key[1]:06d}.mp4":
-                        raise ValueError("切片文件名与片号不符")
-                    info = identity(source)
-                    if proof["expected"] is not None and info != proof["expected"]:
-                        raise ValueError("原片身份已变化")
-                    if proof["expected"] is None or state == "review_preparing" and "generation_id" not in proof:
-                        proof["expected"] = info
-                        proof["generation_id"] = capture["generation"]
-                        saved = json.dumps(proof)
-                        with store.transaction() as db:
-                            if not db.execute("""UPDATE archive_preparations SET proof=?
-                                WHERE job_id=? AND segment_index=? AND proof=?""", (saved, *key, row["proof"])).rowcount:
-                                continue
-                        row["proof"] = saved
-                    if row["session_index"] is None:
-                        first = first_media(source.parent)
-                        with store.transaction() as db:
-                            session_ledger.first_segment(db, key[0], first, now_ts, True)
-                            row["session_index"] = number(db, *key)
-                            session_ledger.close_session(db, row["target_id"], row["session_key"],
-                                                         now=now_ts, merge_grace_sec=store.merge_grace_sec())
-                        if row["session_index"] is None:
-                            raise ValueError("缺少已核实的场次")
-                except FileNotFoundError as exc:
-                    if not root_available(root):
-                        missing.add(key[0])
-                        raise OSError(f"原录像根不可用：{root}") from exc
-                    raise ValueError(f"原片或采集台账缺失：{exc.filename or source}") from exc
-            if state == "review_preparing":
-                check_review_owner(store, row, source, capture, info)
-            directory = directory_for(store, row)
-            with store.transaction() as db:
-                # 访问磁盘期间可能收到封口、风险或冲突事件，只提交原待办的结果。
-                current = db.execute("""SELECT s.status,s.session_index,s.raw_path,s.terminal_path,s.risk_json,p.proof FROM segments s
-                    LEFT JOIN archive_preparations p USING(job_id,segment_index)
-                    WHERE s.job_id=? AND s.segment_index=? AND s.archive_state=?""", (*key, state)).fetchone()
-                if (not current or current["proof"] != row["proof"] or current["status"] != row["status"]
-                        or current["session_index"] != row["session_index"]):
-                    continue
-                if proof and (current["raw_path"] not in (None, str(source)) or current["terminal_path"] != str(source)):
-                    raise ValueError("同一切片的开始与终态路径不一致")
-                if proof and state == "preparing" and any(r.get("flag") in ("identity_mismatch", "identity_unconfirmed")
-                                 for r in json.loads(current["risk_json"] or "[]")):
-                    db.execute("""UPDATE segments SET archive_state='review_preparing',reason='直播间身份待核对'
-                        WHERE job_id=? AND segment_index=?""", key)
-                    continue
-                if proof:
-                    if state == "review_preparing":
-                        target = recording_review.destination(directory, row['session_index'])
-                        next_state = "review_pending"
-                    else:
-                        suffix = "-中断" if row["status"] == "aborted" else ""
-                        target = directory / f"{row['session_index']:03d}{suffix}.mp4"
-                        next_state = "pending"
-                    db.execute("""UPDATE segments SET archive_path=?,archive_identity=?,archive_state=?
-                        WHERE job_id=? AND segment_index=?""", (str(target), json.dumps(info), next_state, *key))
-                    if state == "preparing":
-                        db.execute("DELETE FROM archive_preparations WHERE job_id=? AND segment_index=?", key)
-                else:
-                    db.execute("UPDATE segments SET archive_state=NULL WHERE job_id=? AND segment_index=?", key)
-                db.execute("DELETE FROM archive_file_errors WHERE job_id=? AND segment_index=?", key)
-        except (ValueError, KeyError, TypeError, RuntimeError) as exc:
-            with store.transaction() as db:
-                current = db.execute("""SELECT p.proof FROM segments s LEFT JOIN archive_preparations p
-                    USING(job_id,segment_index) WHERE s.job_id=? AND s.segment_index=?
-                    AND s.archive_state=?""", (*key, state)).fetchone()
-                if current and current["proof"] == row["proof"]:
-                    hold(db, *key, f"{exc}（{source or root}）")
-                    if proof and proof["tail"]:
-                        db.execute("UPDATE segments SET status='aborted',is_final=0 WHERE job_id=? AND segment_index=?", key)
-        except OSError as exc:
-            retry_file(store, key, state, exc)
-    return missing
-
-
-def publish(store, *, scheduled=False, now=None, clock=None):
-    """用已提交的意图发布目标。发布记账后才释放原始名字。"""
-    missing = prepare(store, scheduled=scheduled, now=now)
-    rows = store.rows("""SELECT s.*,j.id,j.target_id,j.session_key,j.recording_root,j.worker_run_id,j.room_id,a.anchor_uid,
-        r.recording_directory,p.proof FROM segments s
-        JOIN jobs j ON j.id=s.job_id LEFT JOIN archive_file_errors f USING(job_id,segment_index)
-        LEFT JOIN recording_admissions a ON a.job_id=j.id LEFT JOIN archive_preparations p ON p.job_id=s.job_id AND p.segment_index=s.segment_index
-        JOIN recording_sessions r ON r.target_id=j.target_id AND r.session_key=j.session_key
-        WHERE s.archive_state IN ('pending','published','review_pending','review_published')
-        AND (?=0 OR f.retry_at IS NULL OR f.retry_at<=?)
-        AND ((s.status<>'aborted' AND s.archive_state IN ('pending','published'))
-             OR EXISTS (SELECT 1 FROM segment_checks c WHERE c.job_id=s.job_id
-                        AND c.segment_index=s.segment_index AND phase='reviewing')
-             OR j.status IN ('finished','finished_with_warnings','failed','cancelled'))
-        ORDER BY s.updated_at,s.segment_index LIMIT ?""", (scheduled, time.time(), 32 if scheduled else -1))
-    for row in rows:
-        key = (row["job_id"], row["segment_index"])
-        review = row["archive_state"].startswith("review_")
-        pending_state = "review_pending" if review else "pending"
-        published_state = "review_published" if review else "published"
-        try:
-            root, source, target = map(Path, (row["recording_root"], row["terminal_path"], row["archive_path"]))
-            if not root_available(root):
-                missing.add(key[0])
-                raise OSError(f"原录像根不可用：{root}")
-            expected = json.loads(row["archive_identity"])
-            if not all(stable(p) and p.is_relative_to(root) for p in (source, target)):
-                raise ValueError("归档路径已变化")
-            session_dir = Path(row["recording_directory"])
-            if review and target != recording_review.destination(session_dir, row["session_index"]):
-                raise ValueError("待核对路径与场次片号不符")
-            pending = row["archive_state"] == pending_state
-            if review and not row["proof"] and (pending or source.exists()):
-                raise ValueError("缺少原片归属记录，保留暂存文件")
-            if review and row["proof"] and source.exists():
-                proof = json.loads(row["proof"])
-                try:
-                    capture = capture_record(row, source.parent)
-                except FileNotFoundError as exc:
-                    raise ValueError("待核对原片缺少已登记的采集台账") from exc
-                if (capture["run_id"] != proof["run_id"] or proof["file_path"] != str(source)
-                        or proof.get("generation_id", capture["generation"]) != capture["generation"]
-                        or row["raw_path"] not in (None, str(source)) or proof["expected"] != expected):
-                    raise ValueError("待核对原片的采集归属已变化")
-                check_review_owner(store, row, source, capture, expected)
-            if pending:
-                if source.exists() and identity(source) != expected:
-                    raise ValueError("原片身份已变化")
-                if review:
-                    if not session_dir.is_dir():
-                        directory_for(store, row)
-                    target.parent.mkdir(exist_ok=True, parents=False)
-                try:
-                    os.link(source, target)
-                except FileExistsError:
-                    if source.exists() and not source.samefile(target) and identity(source) == expected:
-                        raise OSError(f"目标已被占用，等待按原片号发布：{target}")
-                except FileNotFoundError:
-                    if not target.exists():
-                        if not root_available(root):
-                            missing.add(key[0])
-                            raise OSError(f"原录像根不可用：{root}")
-                        if source.exists():
-                            directory_for(store, row)
-                            raise OSError(f"录像目录暂不可写：{target.parent}")
-                        raise ValueError(f"原片缺失：{source}")
-                if identity(target) != expected:
-                    raise ValueError("归档目的地已存在不同文件")
-                with store.transaction() as db:
-                    if not db.execute("""UPDATE segments SET archive_state=?,file_path=?
-                        WHERE job_id=? AND segment_index=? AND archive_state=?""",
-                        (published_state, None if review else str(target), *key, pending_state)).rowcount:
-                        continue
-            if review:
-                if identity(target) != expected:
-                    raise ValueError("待核对原片已变化")
-                if not recording_review.write_summary(store, row, session_dir):
-                    continue
-                # 写说明期间可能收到修正后的风险位置。最后再从已提交的台账核对本次文件和说明。
-                if not store.row("""SELECT 1 FROM segments WHERE job_id=? AND segment_index=? AND archive_state=?
-                    AND archive_path=? AND archive_identity=? AND terminal_path=? AND file_path IS NULL
-                    AND risk_json IS ? AND reason IS ?""", (*key, published_state, str(target), row["archive_identity"],
-                                                           str(source), row["risk_json"], row["reason"])):
-                    continue
-            if source.exists():
-                if identity(source) != expected or identity(target) != expected or not source.samefile(target):
-                    raise ValueError("暂存文件与正式文件不一致")
-                source.unlink()
-            elif identity(target) != expected:
-                raise ValueError("正式文件身份已变化")
-            with store.transaction() as db:
-                updated = db.execute("""UPDATE segments SET archive_state=? WHERE job_id=? AND segment_index=? AND archive_state=?
-                    AND (?=0 OR risk_json IS ?)""", ("review_saved" if review else "archived", *key, published_state,
-                                                     review, row["risk_json"])).rowcount
-                if updated:
-                    db.execute("DELETE FROM archive_file_errors WHERE job_id=? AND segment_index=?", key)
-                    completed = clock() if clock else time.time() if now is None else now
-                    quality_decisions.recompute(db, *key)
-                    session_ledger.archived(db, row, completed, store.merge_grace_sec())
-                    if review:
-                        db.execute("""UPDATE segment_checks SET phase='held',detail=CASE WHEN verdict='review'
-                            AND detail='已转待核对，原片待归档' THEN '已转待核对，原件已归档' ELSE detail END
-                            WHERE job_id=? AND segment_index=? AND phase='reviewing'""", key)
-                        db.execute("DELETE FROM archive_preparations WHERE job_id=? AND segment_index=?", key)
-        except (ValueError, KeyError, TypeError, FileNotFoundError, RuntimeError) as exc:
-            if isinstance(exc, FileNotFoundError):
-                try:
-                    available = root_available(root)
-                except OSError as root_error:
-                    retry_file(store, key, row["archive_state"], root_error)
-                    continue
-                if not available:
-                    missing.add(key[0])
-                    current = store.row("SELECT archive_state FROM segments WHERE job_id=? AND segment_index=?", key)
-                    if current and current["archive_state"] in (pending_state, published_state):
-                        retry_file(store, key, current["archive_state"], f"原录像根不可用：{root}")
-                    continue
-                if row["archive_state"] == published_state:
-                    with store.transaction() as db:
-                        db.execute("""UPDATE segments SET archive_state=?,file_path=NULL WHERE job_id=?
-                            AND segment_index=? AND archive_state=?""", (pending_state, *key, published_state))
-                    retry_file(store, key, pending_state, f"归档文件暂不可用，重新核对原片：{target}")
-                    continue
-            with store.transaction() as db:
-                if db.execute("""SELECT 1 FROM segments WHERE job_id=? AND segment_index=?
-                    AND archive_state IN (?,?)""", (*key, pending_state, published_state)).fetchone():
-                    hold(db, *key, f"{exc}；原片 {row['terminal_path']}；目标 {row['archive_path']}")
-        except OSError as exc:
-            current = store.row("SELECT archive_state FROM segments WHERE job_id=? AND segment_index=?", key)
-            if current and current["archive_state"] in (pending_state, published_state):
-                retry_file(store, key, current["archive_state"], exc)
-    now_ts = clock() if clock else time.time() if now is None else now
-    grace_sec = store.merge_grace_sec()
-    with store.transaction() as db:
-        for session in list(db.execute("""SELECT target_id,session_key FROM recording_sessions
-                                         WHERE status='waiting_archive'""")):
-            session_ledger.close_session(db, *session, now=now_ts, merge_grace_sec=grace_sec)
-    return missing

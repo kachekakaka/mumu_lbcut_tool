@@ -10,8 +10,7 @@ from uuid import UUID, uuid4
 import yaml
 
 from . import recording_archive
-from .queries import Queries
-from .segment_upload_store import DeliveryStore, draft_asset_key, for_assets, for_segments
+from .segment_upload_store import DeliveryStore, draft_asset_key, for_assets, for_simulator_volumes
 from .storage import ControlError
 from .upload_manifest import file_snapshot, manifest_for, manifest_path, read_yaml, save_manifest, version
 from .upload_platform import BridgeError, DEFINITE_REJECTIONS, identifier, protocol
@@ -23,11 +22,9 @@ def public(row):
                 observed=row["observed"],
                 can_continue=not any(row[k] for k in ("auto_target", "task_id", "rejected", "stopped")),
                 can_revise=not row["auto_target"] and bool(row["rejected"]))
-    if row.get("asset_kind") == "origin_stream":
-        data.update(asset_kind="origin_stream", target_id=row["target_id"],
+    if row.get("asset_kind") in ("origin_stream", "simulator") and row.get("target_id"):
+        data.update(asset_kind=row["asset_kind"], target_id=row["target_id"],
                     session_key=row["session_key"], volume_index=row["volume_index"])
-    elif row.get("job_id"):
-        data.update(asset_kind="simulator", job_id=row["job_id"], segment_index=row["segment_index"])
     return data
 
 
@@ -64,51 +61,121 @@ class SegmentUploads:
             raise BridgeError("binding", "此安排属于其他上传部署，请核对原单")
         return deployment
 
-    def current_clip(self, job, index):
-        try:
-            row = Queries(self.store.ledger).segment(job, index)
-        except ControlError as exc:
-            raise BridgeError(exc.code, str(exc), exc.status) from None
-        if row["status"] != "finished" or row["started_at"] is None:
-            raise BridgeError("segment_unfinished", "只有已开录且已封口的正式切片可安排")
-        if (row.get("verification") or {}).get("unavailable"):
-            raise BridgeError("segment_changed", row["verification"]["unavailable"])
-        location = recording_archive.location(self.store.ledger, job, index)
-        if location["archive_state"] != "archived" or location["status"] != "finished":
-            raise BridgeError("segment_unfinished", "切片尚未完成归档")
-        if not location["session_root"] or not location["recording_directory"]:
-            raise BridgeError("invalid_path", "找不到切片登记的录像根和场次目录")
-        root, directory = Path(location["session_root"]), Path(location["recording_directory"])
-        if (location["recording_root"] != str(root) or not root.is_dir()
-                or not recording_archive.stable(root) or not recording_archive.stable(directory)
-                or directory.parent.parent != root):
-            raise BridgeError("invalid_path", f"原录像根或场次目录不可用：{directory}")
-        expected = directory / f"{location['session_index']:03d}.mp4"
-        if location["archive_path"] != str(expected) or row["file_path"] != str(expected):
-            raise BridgeError("invalid_path", "切片路径与场次登记不符")
+    def current_simulator_volume(self, target_id, session_key, volume_index, *, allow_aborted=False):
+        with self.store.ledger.read_snapshot() as db:
+            row = db.execute(
+                """SELECT v.*, r.recording_root AS session_root, r.recording_directory, r.title AS room_title,
+                          r.room_id AS session_room, r.anchor_uid AS session_uid,
+                          t.nickname, t.raw AS target_raw
+                   FROM simulator_volumes v
+                   JOIN recording_sessions r ON r.target_id=v.target_id AND r.session_key=v.session_key
+                   LEFT JOIN targets t ON t.id=v.target_id
+                   WHERE v.target_id=? AND v.session_key=? AND v.volume_index=?""",
+                (target_id, session_key, volume_index),
+            ).fetchone()
+            if not row:
+                raise BridgeError("segment_not_found", "找不到对应的模拟器正式成片", 404)
+            if row["state"] != "published" or not row["sources_cleaned"] or (
+                row["error_code"] and row["error_code"] != "degraded_from_merge"
+            ):
+                raise BridgeError("segment_unfinished", "只有已完成合卷核验并清源的正式成片可安排")
+            if not allow_aborted and row["kind"] != "normal":
+                raise BridgeError("segment_unfinished", "只有正常成片可单独手动安排")
+            if (not row["recording_root"] or not row["recording_directory"]
+                    or row["session_root"] != row["recording_root"]
+                    or row["room_id"] != row["session_room"]
+                    or row["anchor_uid"] != row["session_uid"]):
+                raise BridgeError("invalid_path", "模拟器成片与场次目录登记不符")
+        root, directory = Path(row["recording_root"]), Path(row["recording_directory"])
+        suffix = "-中断" if row["kind"] == "aborted" else ""
+        expected = directory / f"{int(volume_index):03d}{suffix}.mp4"
+        if (directory.parent.parent != root or not recording_archive.stable(root)
+                or not recording_archive.stable(directory)
+                or row["file_name"] != expected.name
+                or row["file_path"] != str(expected)):
+            raise BridgeError("invalid_path", "模拟器成片路径与场次登记不符")
+        if not recording_archive.root_available(root):
+            raise BridgeError("file_busy", "原录像盘暂不可用", 503)
         file = file_snapshot(str(expected), directory)
-        if [file["device"], file["file_id"], file["size"], file["mtime_ns"]] != json.loads(location["archive_identity"]):
-            raise BridgeError("segment_changed", "原安排的录像已变化，请核对")
-        return row, {"asset_kind": "simulator", "job_id": job, "segment_index": index, "file": file,
-                     "quality_flags": row["quality_flags"],
-                     "recording_root": str(root), "asset_root": str(directory), "session_index": location["session_index"]}
+        if not row["file_identity"] or [file["device"], file["file_id"], file["size"], file["mtime_ns"]] != json.loads(row["file_identity"]):
+            raise BridgeError("segment_changed", "模拟器成片文件已被替换或变化，请核对")
+        asset = {
+            "asset_kind": "simulator",
+            "target_id": target_id,
+            "session_key": session_key,
+            "volume_index": int(volume_index),
+            "session_index": int(volume_index),
+            "interrupted": row["kind"] == "aborted",
+            "contains_interrupted": bool(row["contains_interrupted"]),
+            "degraded_from_merge": bool(row["degraded_from_merge"]),
+            "file": file,
+            "quality_flags": json.loads(row["quality_flags_json"] or "[]"),
+            "recording_root": str(root),
+            "asset_root": str(directory),
+        }
+        return dict(row), asset
 
-    def clip(self, job, index):
-        return self.current_clip(job, index)[1]
+    def session_simulator_volume(self, target_id, session_key, volume_index):
+        return self.current_simulator_volume(target_id, session_key, volume_index, allow_aborted=True)[1]
+
+    def playable_simulator_volume_path(self, target_id, session_key, volume_index) -> Path:
+        """核验模拟器正式成片或已落盘待核对原片归属与 4 元身份一致，供只读回看。"""
+        from . import recording_review
+        with self.store.ledger.read_snapshot() as db:
+            row = db.execute(
+                """SELECT v.*, r.recording_root AS session_root, r.recording_directory,
+                          r.room_id AS session_room, r.anchor_uid AS session_uid
+                   FROM simulator_volumes v
+                   JOIN recording_sessions r ON r.target_id=v.target_id AND r.session_key=v.session_key
+                   WHERE v.target_id=? AND v.session_key=? AND v.volume_index=?""",
+                (target_id, session_key, volume_index),
+            ).fetchone()
+        if (not row or row["state"] not in ("published", "review_saved")
+                or not row["recording_root"] or not row["recording_directory"]
+                or row["session_root"] != row["recording_root"]
+                or row["room_id"] != row["session_room"]
+                or row["anchor_uid"] != row["session_uid"]):
+            raise BridgeError("segment_changed", "模拟器成片尚未发布或归属不符，不能打开", 409)
+        root, directory = Path(row["recording_root"]), Path(row["recording_directory"])
+        if row["kind"] == "review" or row["state"] == "review_saved":
+            expected = recording_review.destination(directory, int(volume_index))
+        else:
+            suffix = "-中断" if row["kind"] == "aborted" else ""
+            expected = directory / f"{int(volume_index):03d}{suffix}.mp4"
+        if (directory.parent.parent != root or not recording_archive.stable(root)
+                or not recording_archive.stable(directory)
+                or not recording_archive.stable(expected)
+                or row["file_path"] != str(expected)):
+            raise BridgeError("segment_changed", "模拟器成片路径与场次登记不符，不能打开", 409)
+        if not row["file_identity"] or recording_archive.identity(expected) != json.loads(row["file_identity"]):
+            raise BridgeError("segment_changed", "模拟器成片缺失或身份已变化，不能打开", 409)
+        return expected
 
     def playable_segment_path(self, job, index) -> Path:
-        """核验模拟器切片已归档或已保留待核对且文件印记一致，用于本机只读侧栏回看。"""
-        from . import segment_checks, session_upload_api
+        """核验录中暂存分段（尚未清源）或已发布卷文件，供本机只读侧栏预览。"""
+        from . import segment_checks
         with self.store.ledger.read_snapshot() as db:
             row = segment_checks.get(db, (job, index))
         if not row:
-            raise BridgeError("segment_not_found", "找不到对应的模拟器切片", 404)
+            raise BridgeError("segment_not_found", "找不到对应的模拟器分段", 404)
+        if row["archive_state"] in ("published", "review_saved") and row.get("volume_index"):
+            return self.playable_simulator_volume_path(row["target_id"], row["session_key"], int(row["volume_index"]))
+        root = Path(row["recording_root"] or "")
+        if not root.is_absolute() or not recording_archive.stable(root):
+            raise BridgeError("segment_changed", "录像根目录不可用", 409)
+        decoded = json.loads(row["decoded"] or "{}") if row.get("decoded") else {}
+        cand_path = decoded.get("file_path") or row.get("raw_path")
+        expected_id = decoded.get("identity") or (json.loads(row["source_id"]) if row.get("source_id") else None)
+        if not cand_path:
+            raise BridgeError("segment_changed", "分段文件尚不可用", 409)
+        path = Path(cand_path)
         try:
-            path = session_upload_api.review_file(row)
+            if not path.is_relative_to(root) or not recording_archive.stable(path) or not path.is_file():
+                raise ValueError()
+            if expected_id and recording_archive.identity(path) != expected_id:
+                raise ValueError()
         except (OSError, ValueError, RuntimeError):
-            path = None
-        if not path:
-            raise BridgeError("segment_changed", "切片尚未完成归档或文件已变化，不能打开", 409)
+            raise BridgeError("segment_changed", "录中暂存分段已清理或文件已变化，不能打开", 409) from None
         return path
 
     def current_origin_volume(self, target_id, session_key, volume_index):
@@ -188,45 +255,13 @@ class SegmentUploads:
     def asset_clip(self, asset_kind, part):
         if asset_kind == "origin_stream":
             return self.session_origin_volume(*part)
-        return self.clip(*part)
+        return self.current_simulator_volume(*part)[1]
 
-    def session_clip(self, job, index):
-        """只从本机台账解析整场素材，手动单片仍由 current_clip 单独把关。"""
-        from . import segment_checks
-        with self.store.ledger.read_snapshot() as db:
-            row = segment_checks.get(db,(job,index))
-            if (not row or row["archive_state"] != "archived" or row["status"] not in ("finished","aborted")
-                    or not row["started_at"] or not row["session_index"] or not row["recording_root"]
-                    or not row["recording_directory"] or row["session_root"] != row["recording_root"]
-                    or row["room_id"] != row["session_room"] or row["anchor_uid"] != row["session_uid"]):
-                raise BridgeError("segment_unfinished", "未找到本场可用的已归档切片")
-            if row["phase"]:
-                error = segment_checks.proof_error(db,row,archived=True)
-                if error:
-                    raise BridgeError("segment_changed",error)
-            elif row["status"] != "finished" or segment_checks.risk(row):
-                raise BridgeError("segment_changed","缺少该片的有效核验结论")
-        root, directory = Path(row["recording_root"]),Path(row["recording_directory"])
-        suffix = "-中断" if row["status"] == "aborted" else ""
-        expected = directory / f"{row['session_index']:03d}{suffix}.mp4"
-        if (directory.parent.parent != root or not recording_archive.stable(directory)
-                or not recording_archive.stable(root) or row["archive_path"] != str(expected)
-                or row["file_path"] != str(expected)):
-            raise BridgeError("invalid_path","登记文件与本场目录、片号或类型不符")
-        if not recording_archive.root_available(root):
-            raise BridgeError("file_busy","原录像盘暂不可用",503)
-        file = file_snapshot(str(expected),directory)
-        if [file["device"],file["file_id"],file["size"],file["mtime_ns"]] != json.loads(row["archive_identity"]):
-            raise BridgeError("segment_changed","归档文件已被替换")
-        return dict(asset_kind="simulator", job_id=job, segment_index=index, recording_root=str(root),
-                    asset_root=str(directory), file=file, session_index=row["session_index"],
-                    interrupted=row["status"] == "aborted", quality_flags=[])
-
-    async def context(self, job, index, revise=None):
+    async def context(self, target_id, session_key, volume_index, revise=None):
         self.require_writable()
-        row, clip = await asyncio.to_thread(self.current_clip, job, index)
+        row, clip = await asyncio.to_thread(self.current_simulator_volume, target_id, session_key, volume_index)
         deployment = await asyncio.to_thread(self.expected_deployment)
-        records = await asyncio.to_thread(self.store.for_segments, [(job, index)])
+        records = await asyncio.to_thread(self.store.for_simulator_volumes, [(target_id, session_key, volume_index)])
         original = self.original(records, deployment, revise)
         await self.core.binding(deployment)
         accounts = await self.core.accounts(deployment)
@@ -237,41 +272,27 @@ class SegmentUploads:
             )]
             self.check_revision_source(original, saved, clip)
         filename = Path(clip["file"]["path"]).name
-        room_title = ""
-        if not saved:
-            def _load_clip_defaults():
-                with self.store.ledger.read_snapshot() as db:
-                    rs = db.execute(
-                        """SELECT rs.title FROM jobs j
-                           JOIN recording_sessions rs
-                             ON rs.target_id=j.target_id
-                            AND (rs.session_key=j.session_key OR (j.room_id IS NOT NULL AND rs.room_id=j.room_id))
-                           WHERE j.id=?
-                           ORDER BY CASE WHEN rs.session_key=j.session_key THEN 0 ELSE 1 END, rs.started_at DESC
-                           LIMIT 1""",
-                        (job,),
-                    ).fetchone()
-                    st = db.execute(
-                        "SELECT binding FROM posting_settings WHERE target_id=?", (row["target_id"],)
-                    ).fetchone()
-                return (rs["title"] if rs and rs["title"] else ""), (st["binding"] if st and st["binding"] else None)
-            room_title, binding_raw = await asyncio.to_thread(_load_clip_defaults)
-        else:
-            binding_raw = None
+        room_title = (row.get("room_title") or "").strip()
+        anchor = (row.get("nickname") or "").strip() or row.get("anchor_uid") or ""
+        default_title = f"{anchor}｜{Path(filename).stem}" if anchor else Path(filename).stem
         defaults = saved["parameters"] if saved else {
-            "title": Path(filename).stem, "description": room_title.strip(), "tags": ["直播回放"],
+            "title": default_title, "description": room_title, "tags": [t for t in ("直播回放", anchor) if t],
             "source": "转载", "copyright": 2, "publish_mode": "self_only",
         }
         account_id = original["account_id"] if original else None
-        if not original and binding_raw:
-            saved_binding = json.loads(binding_raw)
-            defaults["category_id"] = saved_binding["category_id"]
-            if saved_binding["deployment"] == deployment and any(a["id"] == saved_binding["account"]["id"]
-                and a["remote_user_id"] == saved_binding["account"]["remote_user_id"] for a in accounts):
-                account_id = saved_binding["account"]["id"]
+        if not original:
+            setting = await asyncio.to_thread(
+                self.store.ledger.row, "SELECT binding FROM posting_settings WHERE target_id=?", (target_id,)
+            )
+            if setting and setting["binding"]:
+                saved_binding = json.loads(setting["binding"])
+                defaults["category_id"] = saved_binding["category_id"]
+                if saved_binding["deployment"] == deployment and any(a["id"] == saved_binding["account"]["id"]
+                    and a["remote_user_id"] == saved_binding["account"]["remote_user_id"] for a in accounts):
+                    account_id = saved_binding["account"]["id"]
         return {"deployment": deployment, "accounts": accounts, "filename": filename,
                 "duration_sec": row["duration_sec"], "quality_flags": clip["quality_flags"],
-                "saved_offline_tail": row["saved_offline_tail"],
+                "saved_offline_tail": False,
                 "defaults": defaults, "account_id": account_id}
 
     @staticmethod
@@ -342,7 +363,7 @@ class SegmentUploads:
         clip = self.asset_clip(asset_kind, part)
         if clip != frozen["clips"][0]:
             raise BridgeError("segment_changed", "录像已变化，请重新打开安排窗口")
-        number = clip["volume_index"] if asset_kind == "origin_stream" else clip["session_index"]
+        number = int(clip["volume_index"])
         with self.store.ledger.read_snapshot() as db:
             snap_drafts = list(db.execute("""SELECT * FROM upload_drafts WHERE asset_kind=? AND asset_key=?
                 AND deployment=? ORDER BY (config_version IS NOT NULL) DESC,rowid""", (asset_kind, akey, deployment)))
@@ -464,7 +485,7 @@ class SegmentUploads:
             or not all(isinstance(w, str) for w in warnings) or not self.matches_preview(data.get("manifest"), manifest)):
             raise protocol()
         ext_ref = (f"origin:{part[0]}:{part[1]}:{part[2]}" if asset_kind == "origin_stream"
-                   else f"{part[0]}:{part[1]}")
+                   else f"sim:{part[0]}:{part[1]}:{part[2]}")
         self.previews[ticket].update({
             "work_id": work_id,
             "path": path, "version": revision, "frozen": frozen, "revise": revise,
@@ -477,8 +498,9 @@ class SegmentUploads:
                 "account": account, "quality_flags": clip["quality_flags"],
                 "media_url": f"/api/uploads/preview/{ticket}/media"}
 
-    async def preview(self, job, index, deployment, account, params, revise=None):
-        return await self._preview_asset("simulator", (job, index), deployment, account, params, revise=revise)
+    async def preview(self, target_id, session_key, volume_index, deployment, account, params, revise=None):
+        return await self._preview_asset("simulator", (target_id, session_key, volume_index),
+                                         deployment, account, params, revise=revise)
 
     async def origin_preview(self, target_id, session_key, volume_index, deployment, account, params, revise=None):
         return await self._preview_asset("origin_stream", (target_id, session_key, volume_index),
@@ -563,17 +585,18 @@ class SegmentUploads:
                         or current["volume_index"] != clip["volume_index"] or current["file"] != clip["file"]):
                     raise BridgeError("segment_changed", f"原始流第 {clip['volume_index']} 卷已变化")
             else:
-                getter = self.session_clip if row["auto_target"] else self.clip
-                current = getter(clip["job_id"], clip["segment_index"])
+                current = (self.session_simulator_volume(clip["target_id"], clip["session_key"], clip["volume_index"])
+                           if row["auto_target"]
+                           else self.current_simulator_volume(clip["target_id"], clip["session_key"], clip["volume_index"])[1])
                 if (current["recording_root"] != frozen["recording_root"] or current["asset_root"] != frozen["asset_root"]
-                        or current["session_index"] != clip["session_index"] or current["file"] != clip["file"]):
-                    raise BridgeError("segment_changed", f"任务 {clip['job_id']} 第 {clip['segment_index']} 片已变化")
+                        or current["volume_index"] != clip["volume_index"] or current["file"] != clip["file"]):
+                    raise BridgeError("segment_changed", f"模拟器第 {clip['volume_index']} 卷已变化")
         if row["auto_target"]:
             expected_manifest = manifest_path(Path(frozen["asset_root"]), None)
         else:
             first = frozen["clips"][0]
             first_kind = first.get("asset_kind", "simulator")
-            number = first["volume_index"] if first_kind == "origin_stream" else first["session_index"]
+            number = int(first["volume_index"])
             expected_manifest = manifest_path(Path(frozen["asset_root"]), number, kind=first_kind)
         if str(expected_manifest) != row["manifest_path"]:
             raise BridgeError("invalid_path", "作品 YAML 路径与场次登记不符")

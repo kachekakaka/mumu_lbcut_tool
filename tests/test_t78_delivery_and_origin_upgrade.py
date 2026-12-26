@@ -54,6 +54,11 @@ def _record_one_clean_clip(c, valid_media, *, stop_reason, stamp, end_room=False
     finish_worker(c.store, job_id, stamp + 21)
     for delta in (22, 24, 25):
         step(c.store, job_id, 1, stamp + delta)
+    if end_room:
+        from src.orchestrator import simulator_volumes
+        mgr = simulator_volumes.SimulatorVolumeManager(c.store, clock=lambda: stamp + 26)
+        while mgr.step_once():
+            pass
     return job_id
 
 
@@ -73,14 +78,14 @@ async def test_preempted_resumed_to_natural_end_auto_delivers(case, valid_media)
     # job2 换机续录 1 片后自然下播
     _record_one_clean_clip(c, valid_media, stop_reason="anchor_offline", stamp=STARTED + 40, end_room=True)
 
-    # B 站自动投稿核对无问题，进入 checking
+    # B 站自动投稿核对无问题，进入 checking；同参数两段自动合卷为 1 卷（source_count=2）
     session = c.store.row("SELECT * FROM recording_sessions WHERE target_id=? AND session_key=?", key)
     assert session["status"] == "checking", session
     with c.store.read_snapshot() as db:
         clips, problem = session_ledger.gather_evidence(db, session, posting=True)
-        assert problem is None and len(clips) == 2
+        assert problem is None and len(clips) == 1 and clips[0]["source_count"] == 2
         b_clips, b_problem = session_ledger.gather_evidence(db, session, posting=False)
-        assert b_problem is None and len(b_clips) == 2
+        assert b_problem is None and len(b_clips) == 1 and b_clips[0]["source_count"] == 2
 
     # 百度网盘也正常自动准备并派发上传
     c.now = (c.row()["due"] or STARTED + 70) + 1
@@ -106,6 +111,10 @@ async def test_preempted_without_resume_goes_to_review(case, valid_media):
     c.store.request_stop(pending_job, "anchor_offline")
     for stamp in (STARTED + 50, STARTED + 60):
         assert observe_room(c.store, c.target, replace(room(), status=RoomStatus.ENDED), stamp)
+    from src.orchestrator import simulator_volumes
+    mgr = simulator_volumes.SimulatorVolumeManager(c.store, clock=lambda: STARTED + 61)
+    while mgr.step_once():
+        pass
 
     session = c.store.row("SELECT * FROM recording_sessions WHERE target_id=? AND session_key=?", key)
     assert session["status"] == "review", session
@@ -379,7 +388,7 @@ async def test_t159_scheduler_shutdown_resumed_to_natural_end_auto_delivers(case
 
     if shape == "with_clip":
         _record_one_clean_clip(c, valid_media, stop_reason="scheduler_shutdown", stamp=STARTED + 1)
-        expected_clips = 2
+        expected_sources = 2
         expect_shutdown_note = True
     elif shape == "zero_clip_started":
         # 已启动进程但未出片即遇主控优雅关闭，退出码 0 正常结束。
@@ -391,7 +400,7 @@ async def test_t159_scheduler_shutdown_resumed_to_natural_end_auto_delivers(case
                    4321,'worker.ndjson',1,?,?,?)""",
                 (c.target, key[1], STARTED + 1, STARTED + 2, STARTED + 15),
             )
-        expected_clips = 1
+        expected_sources = 1
         expect_shutdown_note = True
     else:
         # 启动前即因主控停服取消的空任务（cancelled_before_launch -> EMPTY_CANCEL）。
@@ -403,7 +412,7 @@ async def test_t159_scheduler_shutdown_resumed_to_natural_end_auto_delivers(case
                    'cancelled_before_launch',1,?,?)""",
                 (c.target, key[1], STARTED + 1, STARTED + 2),
             )
-        expected_clips = 1
+        expected_sources = 1
         expect_shutdown_note = False
 
     # 重启后同场续录 1 片并自然下播
@@ -413,9 +422,9 @@ async def test_t159_scheduler_shutdown_resumed_to_natural_end_auto_delivers(case
     assert session["status"] == "checking", session
     with c.store.read_snapshot() as db:
         clips, problem = session_ledger.gather_evidence(db, session, posting=True)
-        assert problem is None and len(clips) == expected_clips
+        assert problem is None and len(clips) == 1 and sum(x["source_count"] for x in clips) == expected_sources
         b_clips, b_problem = session_ledger.gather_evidence(db, session, posting=False)
-        assert b_problem is None and len(b_clips) == expected_clips
+        assert b_problem is None and len(b_clips) == 1 and sum(x["source_count"] for x in b_clips) == expected_sources
 
     # B 站自动投稿完整跑通至 delivered（第 1 步冻结并写清单 -> pending，第 2 步派发平台 -> delivered）
     with c.store.transaction() as db:
@@ -464,6 +473,10 @@ async def test_t159_scheduler_shutdown_without_resume_reopen_and_crash_go_to_rev
     j1 = _record_one_clean_clip(c, valid_media, stop_reason="scheduler_shutdown", stamp=STARTED + 1)
     for stamp in (STARTED + 50, STARTED + 60):
         assert observe_room(c.store, c.target, replace(room(), status=RoomStatus.ENDED), stamp)
+    from src.orchestrator import simulator_volumes
+    mgr = simulator_volumes.SimulatorVolumeManager(c.store, clock=lambda: STARTED + 61)
+    while mgr.step_once():
+        pass
 
     session = c.store.row("SELECT * FROM recording_sessions WHERE target_id=? AND session_key=?", key)
     assert session["status"] == "review", session

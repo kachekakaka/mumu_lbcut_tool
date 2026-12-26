@@ -394,35 +394,68 @@ describe('第 3 批 T89 去冗余轮询、停录精准置灰、切片懒加载�
     expect(stopButtons[3]!.attributes('disabled')).toBeUndefined()
   })
 
-  it('切片页折叠历史分组仅传 include_segments=false 拉摘要，展开时才按需拉明细', async () => {
+  it('切片页按场次展示模拟器成片与来源分段折叠摘要，操作触发 actionTick 时刷新', async () => {
     readySystem()
-    const histGroup: SegmentGroup = {
-      job_id: 'hist-1',
-      status: 'finished',
-      started_at: 1000,
+    const simGroup = {
       target_id: 't1',
+      session_key: 'room:hist-1',
+      room_id: 'hist-1',
       nickname: '历史主播',
       target_raw: '1',
-      segment_count: 3,
-      finished_count: 2,
-      aborted_count: 1,
+      started_at: 1000,
+      updated_at: 2000,
+      merge_state: 'completed',
+      merge_due_at: null,
+      job_ids: ['hist-1'],
+      latest_job_id: 'hist-1',
+      latest_job_status: 'finished',
+      volume_count: 1,
+      published_count: 1,
+      review_count: 0,
+      degraded_count: 0,
+      pending_volume_count: 0,
+      staged_count: 0,
+      staged_review_count: 0,
+      active_segment_count: 0,
       has_quality_flags: true,
-      segments: [],
+      volumes: [{
+        volume_index: 1,
+        batch_seq: 1,
+        kind: 'normal',
+        state: 'published',
+        file_name: '001.mp4',
+        file_path: 'D:/recordings/001.mp4',
+        size_bytes: 52428800,
+        duration_sec: 180,
+        has_audio: true,
+        contains_interrupted: true,
+        degraded_from_merge: false,
+        source_count: 3,
+        sources_cleaned: true,
+        io_attempts: 0,
+        retry_at: null,
+        error_code: null,
+        error_detail: null,
+        error: null,
+        published_at: 2000,
+        cleanup_warning: false,
+        quality_flags: [{ flag: 'overlay_live_panel_window', suspected_start_time: 1060, triggered_at: 1065, position_kind: 'media' as const, offset_sec: 60 }],
+        source_segments: [
+          { job_id: 'hist-1', segment_index: 1, status: 'finished', started_at: 1000, ended_at: 1060, duration_sec: 60, media_offset: 0 },
+          { job_id: 'hist-1', segment_index: 2, status: 'aborted', started_at: 1060, ended_at: 1120, duration_sec: 60, media_offset: 60 },
+          { job_id: 'hist-1', segment_index: 3, status: 'finished', started_at: 1120, ended_at: 1180, duration_sec: 60, media_offset: 120 },
+        ],
+        can_upload: true,
+        can_play: true,
+        can_recheck: false,
+      }],
+      staged_segments: [],
     }
-    const groupsSpy = vi.spyOn(api, 'segmentGroups').mockResolvedValue({
-      items: [histGroup], total: 1, limit: 50, offset: 0, generated_at: 100,
+    const simSpy = vi.spyOn(api, 'simulatorVolumes').mockResolvedValue({
+      items: [simGroup], total: 1, limit: 50, offset: 0, generated_at: 100,
     })
     vi.spyOn(api, 'targets').mockResolvedValue({ items: [], total: 0, limit: 200, offset: 0, generated_at: 100 })
-    vi.spyOn(segmentUploads, 'list').mockResolvedValue({ items: [] })
-    const segSpy = vi.spyOn(api, 'segments').mockResolvedValue({
-      items: [{
-        job_id: 'hist-1', target_id: 't1', nickname: '历史主播', target_raw: '1', segment_index: 1,
-        status: 'finished', file_path: '001.mp4', duration_sec: 60, file_size_mb: 10, is_final: true,
-        saved_offline_tail: false, reason: null, created_at: 1000, started_at: 1000, ended_at: 1060, updated_at: 1060,
-        quality_flags: [],
-      } as Segment],
-      total: 1, limit: 200, offset: 0, generated_at: 100,
-    })
+    const segSpy = vi.spyOn(api, 'segments')
 
     const router = createRouter({
       history: createMemoryHistory(),
@@ -433,21 +466,17 @@ describe('第 3 批 T89 去冗余轮询、停录精准置灰、切片懒加载�
     const wrapper = mount(SegmentsView, { global: { plugins: [ElementPlus, router] } })
     await flushPromises()
 
-    expect(groupsSpy).toHaveBeenCalledWith(expect.objectContaining({ include_segments: false }))
+    expect(simSpy).toHaveBeenCalledTimes(1)
     expect(segSpy).not.toHaveBeenCalled()
-    expect(wrapper.text()).toContain('3 个切片')
-    expect(wrapper.text()).toContain('完成 2 / 中止 1')
+    expect(wrapper.text()).toContain('001.mp4')
+    expect(wrapper.text()).toContain('含中断续接')
+    expect(wrapper.text()).toContain('来源 3 段')
     expect(wrapper.text()).toContain('有质量标记')
 
-    // 点击展开后才按需拉切片明细；后续普通轮询不重拉，但控制操作触发 actionTick 时局部刷新一次
-    await wrapper.get('.group-toggle').trigger('click')
-    await flushPromises()
-    expect(segSpy).toHaveBeenCalledTimes(1)
-    expect(segSpy).toHaveBeenCalledWith(expect.objectContaining({ job_id: 'hist-1' }))
     actionTick.value++
     await nextTick()
     await flushPromises()
-    expect(segSpy).toHaveBeenCalledTimes(2)
+    expect(simSpy).toHaveBeenCalledTimes(2)
   })
 
   it('房间数据页切后台暂停自动轮询，切回前台立即补刷一次', async () => {

@@ -227,12 +227,11 @@ def proof_error(db, row, *, archived=False, complete=None):
         return "原片测量证据冲突"
     if archived:
         result = json.loads(row["decoded"] or "{}")
-        if (row["phase"] != "archived" or row["archive_state"] != "archived"
+        if (row["phase"] not in ("staged", "archived")
+                or row["archive_state"] not in ("staged", "published", "archived")
                 or row["verdict"] != row["status"] or not result.get("identity")
-                or result["identity"] != json.loads(row["archive_identity"] or "null")
-                or result["duration"] != row["duration_sec"] or row["file_path"] != row["archive_path"]
-                or row["publish_path"] != row["archive_path"]):
-            return "缺少对应成片的解码和归档记录"
+                or result["duration"] != row["duration_sec"]):
+            return "缺少对应成片的解码和暂存/归档记录"
     return problem
 
 
@@ -310,49 +309,30 @@ def settle_tails(db, job_id, matching, complete, scan_interval=30):
 
 
 def history(db, row):
-    """历史原件仅认已有失败与登记身份。后续同代开片能证明前一片正常轮转。"""
+    """T169：仅允许对已收尾占位落盘（review_saved）的待核对原片发起人工重新校验；录中暂存坏片禁止重验。"""
     if not row or row["status"] != "aborted" or not row["session_index"]:
         return
-    if row["archive_state"] not in ("review_saved", "review") or row["job_status"] not in (
-            "finished", "failed", "finished_with_warnings"):
+    if row["archive_state"] != "review_saved" or not row.get("volume_index"):
+        return
+    if row["job_status"] not in ("finished", "failed", "finished_with_warnings"):
         return
     key = row["job_id"], row["segment_index"]
-    if row["phase"]:
-        if (row["phase"] != "held" or row["work"] or row["publish_path"] or not row["source_id"]
-                or row["origin"] == "salvage" or (row["archive_state"] == "review_saved" and not row["archive_identity"])
-                or row["archive_identity"] and json.loads(row["source_id"]) != json.loads(row["archive_identity"])):
-            return
-        event = json.loads(row["handoff"])
-        if event.get("event") != "segment_handed_off" or event.get("source_identity") != json.loads(row["source_id"]):
-            return
-        path = row["archive_path"] if row["archive_state"] == "review_saved" else row["raw_path"]
-        if path:
-            verdict = "finished" if event["closed"] and not event.get("interruption_reason") else "aborted"
-            if event.get("tail"):
-                verdict = "finished" if row["verdict"] == "finished" else "aborted"
-            return path,event,verdict
+    if not row["phase"]:
         return
-    if not row["archive_identity"]:
+    if (row["phase"] != "held" or row["work"] or row["publish_path"] or not row["source_id"]
+            or row["origin"] == "salvage" or not row["archive_identity"]
+            or json.loads(row["source_id"]) != json.loads(row["archive_identity"])):
         return
-    ends = [e for e in events(db, key) if e["event"] == "segment_aborted"]
-    if len(ends) != 1 or not str(ends[0].get("reason")).startswith("validation_"):
+    event = json.loads(row["handoff"])
+    if event.get("event") != "segment_handed_off" or event.get("source_identity") != json.loads(row["source_id"]):
         return
-    end = ends[0]
-    if (end.get("run_id") != row["worker_run_id"] or type(end.get("generation_id")) is not int
-            or end.get("file_path") != row["raw_path"] or row["raw_path"] != row["terminal_path"]):
-        return
-    path = row["archive_path"] if row["archive_state"] == "review_saved" else row["raw_path"]
-    if not path:
-        return
-    next_piece = db.execute("""SELECT 1 FROM events WHERE job_id=? AND kind='segment_started'
-        AND json_extract(payload,'$.segment_index')=? AND json_extract(payload,'$.run_id')=?
-        AND json_extract(payload,'$.generation_id')=? AND json_extract(payload,'$.event_seq')<?""",
-        (key[0], key[1]+1, end["run_id"], end["generation_id"], end.get("event_seq"))).fetchone()
-    interrupted = (end.get("interruption_reason") not in (None, "", end["reason"])
-                   or end.get("recovery_attempt_failed"))
-    verdict = ("aborted" if interrupted else "finished" if row["collection_complete"] and
-               (end.get("closed") is True or end.get("closed") is None and next_piece) else "review")
-    return path, end, verdict
+    path = row["archive_path"]
+    if path:
+        verdict = "finished" if event["closed"] and not event.get("interruption_reason") else "aborted"
+        if event.get("tail"):
+            verdict = "finished" if row["verdict"] == "finished" else "aborted"
+        return path, event, verdict
+    return
 
 
 def historical_source(row, old):

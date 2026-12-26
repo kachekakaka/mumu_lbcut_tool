@@ -187,6 +187,25 @@ def test_segment_times_quality_alerts_and_beijing_day(api):
         store.record_event(job, dict(event=kind, event_id=f'e{index}', segment_index=index, timestamp=ended, file_path=f'{index}.mp4', is_final=False), midnight + 40)
     store.record_event(job, dict(event='segment_quality_warning', event_id='quality', segment_index=3, timestamp=midnight, flag='future_flag', suspected_start_time=midnight-1), midnight+50)
     store.record_event(job, dict(event='segment_started', event_id='active', segment_index=4, timestamp=midnight+5, file_path='active.ts'), midnight+50)
+    with store.transaction() as db:
+        db.execute("""INSERT OR IGNORE INTO recording_sessions(
+            target_id,session_key,first_job_id,started_at,room_id,anchor_uid,nickname,web_rid)
+            VALUES(?,'room:1065',?,?, '1065','u1','主播甲','1065')""", (target, job, midnight - 100))
+        db.execute("""INSERT INTO simulator_volumes(
+            target_id,session_key,volume_index,recording_root,anchor_uid,room_id,batch_seq,kind,
+            file_name,file_path,source_manifest,source_count,state,sources_cleaned,published_at,created_at,updated_at)
+            VALUES(?,'room:1065',1,'/r','u1','1065',1,'normal','001.mp4','/r/001.mp4','[]',1,'published',1,?,?,?)""",
+            (target, midnight - 0.1, midnight - 10, midnight - 0.1))
+        db.execute("""INSERT INTO simulator_volumes(
+            target_id,session_key,volume_index,recording_root,anchor_uid,room_id,batch_seq,kind,
+            file_name,file_path,source_manifest,source_count,state,sources_cleaned,published_at,created_at,updated_at)
+            VALUES(?,'room:1065',2,'/r','u1','1065',1,'normal','002.mp4','/r/002.mp4','[]',1,'published',1,?,?,?)""",
+            (target, midnight, midnight - 10, midnight))
+        db.execute("""INSERT INTO simulator_volumes(
+            target_id,session_key,volume_index,recording_root,anchor_uid,room_id,batch_seq,kind,
+            file_name,file_path,source_manifest,source_count,state,sources_cleaned,published_at,created_at,updated_at)
+            VALUES(?,'room:1065',3,'/r','u1','1065',1,'review','003-待核对.mp4','/r/待核对/003-待核对.mp4','[]',1,'review_saved',1,?,?,?)""",
+            (target, midnight - 90000, midnight - 90000, midnight - 90000))
     query = Queries(store, clock=lambda: midnight + 60)
     overview = query.overview(limit=1)
     assert overview['today_finished_segments'] == 1
@@ -205,13 +224,14 @@ def test_segment_times_quality_alerts_and_beijing_day(api):
 
 
 @pytest.mark.parametrize('observations,stop,archive,final,expected', [
-    (('ended', 'ended'), 'anchor_offline', 'archived', True, True),
-    (('live',), None, 'archived', True, False),
-    (('ended',), 'anchor_offline', 'archived', True, False),
-    (('ended', 'unknown'), 'anchor_offline', 'archived', True, False),
-    (('ended', 'ended'), 'manual_stop', 'archived', True, False),
-    (('ended', 'ended'), 'anchor_offline', 'published', True, False),
-    (('ended', 'ended'), 'anchor_offline', 'archived', False, False),
+    (('ended', 'ended'), 'anchor_offline', 'staged', True, True),
+    (('ended', 'ended'), 'anchor_offline', 'published', True, True),
+    (('live',), None, 'staged', True, False),
+    (('ended',), 'anchor_offline', 'staged', True, False),
+    (('ended', 'unknown'), 'anchor_offline', 'staged', True, False),
+    (('ended', 'ended'), 'manual_stop', 'staged', True, False),
+    (('ended', 'ended'), 'anchor_offline', 'preparing', True, False),
+    (('ended', 'ended'), 'anchor_offline', 'staged', False, False),
 ])
 def test_saved_offline_tail_uses_job_confirmation_and_archive(api, observations, stop, archive, final, expected):
     client, store, _, _ = api

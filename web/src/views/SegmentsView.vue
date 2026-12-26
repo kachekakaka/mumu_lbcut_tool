@@ -1,29 +1,36 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { api } from '../api'
-import type { OriginVolume, OriginVolumeGroup, Segment, SegmentGroup, Target } from '../api/types'
+import type {
+  OriginVolume, OriginVolumeGroup, Segment, SimulatorVolume, SimulatorVolumeGroup, Target,
+} from '../api/types'
 import {
-  jobStatusLabel, jobStatusType, ORIGIN_VOLUME_STATE, originStateLabel, originStateType,
-  originVolumeStateLabel, originVolumeStateType, reasonLabel, SEGMENT_STATUS, TERMINAL_JOB_STATUSES,
+  ORIGIN_VOLUME_STATE, originStateLabel, originStateType, originVolumeStateLabel, originVolumeStateType,
+  reasonLabel, SIM_MERGE_STATE, SIM_VOLUME_STATE, simMergeStateLabel, simMergeStateType,
+  simVolumeStateLabel, simVolumeStateType,
 } from '../labels'
-import { fmtDuration, fmtSize, fmtTime, shortId } from '../format'
+import { fmtClock, fmtDuration, fmtSize, fmtTime, shortId } from '../format'
 import { boolParam, PAGE_SIZES, rangeParams, usePager } from '../pager'
-import { actionTick, connection, refreshNow, usePageLoader } from '../poller'
+import { actionTick, canControl, connection, refreshNow, usePageLoader } from '../poller'
+import { ops } from '../operations'
 import {
-  arrangementStatus, onLocalConsole, originVolumeKey, originVolumeUploads, segmentKey, segmentUploads,
+  arrangementStatus, onLocalConsole, originVolumeKey, originVolumeUploads,
+  simulatorVolumeKey, simulatorVolumeUploads,
 } from '../api/segmentUploads'
-import type { Arrangement, OriginVolumeTarget } from '../api/segmentUploads'
+import type { Arrangement, OriginVolumeTarget, SimulatorVolumeTarget } from '../api/segmentUploads'
+import QualityFlags from '../components/QualityFlags.vue'
 import SegmentTable from '../components/SegmentTable.vue'
 import SegmentUploadDialog from '../components/SegmentUploadDialog.vue'
 import { useMobile } from '../mobile'
 
 interface ActivePlayback {
   key: string
-  kind: 'simulator' | 'origin_stream'
+  kind: 'simulator_volume' | 'simulator_staged' | 'origin_stream'
   title: string
   subtitle: string
+  banner?: string
   src: string
 }
 
@@ -34,139 +41,49 @@ const tabTouched = ref(route.query.tab === 'origin')
 const filters = reactive({
   target_id: String(route.query.target_id ?? ''),
   job_id: String(route.query.job_id ?? ''),
-  status: '',
+  session_key: String(route.query.session_key ?? ''),
+  sim_state: '',
   origin_state: '',
   has_quality_flags: '',
   range: null as [Date, Date] | null,
 })
 const focusIndex = computed(() => (route.query.focus ? Number(route.query.focus) : null))
 const focusJob = computed(() => filters.job_id)
-const groups = ref<SegmentGroup[]>([])
-const expansion = reactive(new Map<string, boolean>())
-const groupSegments = reactive(new Map<string, Segment[]>())
-const groupLoading = reactive(new Map<string, boolean>())
-const groupLoaded = reactive(new Set<string>())
-let filterGen = 0
-
-function expanded(group: SegmentGroup) {
-  return expansion.get(group.job_id) ?? (
-    ['starting', 'running', 'stopping'].includes(group.status) ||
-    (focusJob.value === group.job_id && focusIndex.value !== null)
-  )
-}
-
-function itemsOf(group: SegmentGroup): Segment[] {
-  return groupSegments.get(group.job_id) ?? group.segments
-}
-
-function isGroupLoading(jobId: string): boolean {
-  return Boolean(groupLoading.get(jobId))
-}
-
-function groupCount(group: SegmentGroup): number {
-  return group.segment_count ?? itemsOf(group).length
-}
-
-function hasPendingWork(segments: Segment[]): boolean {
-  return segments.some((s) => (
-    ['started', 'handed_off', 'tail_pending'].includes(s.status)
-    || Boolean(s.verification && !['archived', 'held', 'historical'].includes(s.verification.state))
-  ))
-}
-
-function shouldPollGroup(group: SegmentGroup): boolean {
-  if (!TERMINAL_JOB_STATUSES.has(group.status)) return true
-  const loaded = groupSegments.get(group.job_id)
-  if (!loaded) return true
-  if (hasPendingWork(loaded)) return true
-  if (group.segment_count !== undefined && group.segment_count !== loaded.length) return true
-  if (group.finished_count !== undefined && group.finished_count !== loaded.filter((s) => s.status === 'finished').length) return true
-  if (group.aborted_count !== undefined && group.aborted_count !== loaded.filter((s) => s.status === 'aborted').length) return true
-  if (group.has_quality_flags !== undefined && group.has_quality_flags !== loaded.some((s) => s.quality_flags.length > 0)) return true
-  return false
-}
-
-const visibleSegments = computed(() => groups.value.filter(expanded).flatMap(itemsOf))
-
-async function fetchGroupSegments(jobId: string, gen: number): Promise<void> {
-  if (groupLoading.get(jobId)) return
-  groupLoading.set(jobId, true)
-  try {
-    const collected: Segment[] = []
-    let offset = 0
-    const pageSize = 200
-    while (true) {
-      const batch = await api.segments({
-        job_id: jobId,
-        target_id: filters.target_id || undefined,
-        status: filters.status || undefined,
-        has_quality_flags: boolParam(filters.has_quality_flags),
-        ...rangeParams(filters.range),
-        limit: pageSize,
-        offset,
-      })
-      if (gen !== filterGen) return
-      collected.push(...batch.items)
-      offset += batch.items.length
-      if (offset >= batch.total || batch.items.length < pageSize) break
-    }
-    collected.sort((a, b) => a.segment_index - b.segment_index)
-    groupSegments.set(jobId, collected)
-    groupLoaded.add(jobId)
-  } finally {
-    if (gen === filterGen) groupLoading.set(jobId, false)
-  }
-}
-
-async function ensureExpandedLoaded(forceAll = false) {
-  const gen = filterGen
-  const tasks: Promise<void>[] = []
-  for (const group of groups.value) {
-    if (group.segments.length > 0) {
-      groupSegments.set(group.job_id, group.segments)
-      groupLoaded.add(group.job_id)
-      continue
-    }
-    if (!expanded(group)) continue
-    if (forceAll || !groupLoaded.has(group.job_id) || shouldPollGroup(group)) {
-      tasks.push(fetchGroupSegments(group.job_id, gen))
-    }
-  }
-  if (tasks.length) {
-    await Promise.allSettled(tasks)
-  }
-}
-
-function toggle(group: SegmentGroup) {
-  const next = !expanded(group)
-  expansion.set(group.job_id, next)
-  if (next) {
-    const gen = filterGen
-    if (!groupLoaded.has(group.job_id) && group.segments.length === 0) {
-      void fetchGroupSegments(group.job_id, gen).then(() => loadUploads())
-      return
-    }
-  }
-  void loadUploads()
-}
 
 const targetOptions = ref<Target[]>([])
 const { page, size, total, query, fit } = usePager()
 const {
   page: originPage, size: originSize, total: originTotal, query: originQuery, fit: fitOrigin,
 } = usePager()
+
+const simGroups = ref<SimulatorVolumeGroup[]>([])
+const simUploads = ref<Record<string, Arrangement[]>>({})
 const originGroups = ref<OriginVolumeGroup[]>([])
 const originUploads = ref<Record<string, Arrangement[]>>({})
+
 const activePlayback = ref<ActivePlayback | null>(null)
 const playbackError = ref('')
-const openingOriginKey = ref<string>('')
+const pendingSeek = ref<number | null>(null)
+const videoEl = ref<HTMLVideoElement | null>(null)
+const openingKey = ref<string>('')
 const local = ref(onLocalConsole())
 const uploadDialog = ref<InstanceType<typeof SegmentUploadDialog>>()
-const uploads = ref<Record<string, Arrangement[]>>({})
-let lastUploadLoad = 0
+
+let lastSimUploadLoad = 0
 let lastOriginUploadLoad = 0
-let uploadGeneration = 0
+let simUploadGeneration = 0
 let originUploadGeneration = 0
+
+function simTargetOf(group: SimulatorVolumeGroup, row: SimulatorVolume): SimulatorVolumeTarget {
+  return {
+    asset_kind: 'simulator',
+    target_id: group.target_id,
+    session_key: group.session_key,
+    volume_index: row.volume_index,
+    file_name: row.file_name,
+    file_path: row.file_path,
+  }
+}
 
 function originTargetOf(group: OriginVolumeGroup, row: OriginVolume): OriginVolumeTarget {
   return {
@@ -179,9 +96,50 @@ function originTargetOf(group: OriginVolumeGroup, row: OriginVolume): OriginVolu
   }
 }
 
+const visibleSimTargets = computed(() =>
+  simGroups.value.flatMap(g => g.volumes.filter(v => v.state === 'published').map(v => simTargetOf(g, v))),
+)
 const visibleOriginTargets = computed(() =>
   originGroups.value.flatMap(g => g.volumes.map(v => originTargetOf(g, v))),
 )
+
+function fmtBytes(bytes: number | null | undefined): string {
+  if (bytes === null || bytes === undefined) return '—'
+  if (bytes >= 1073741824) return `${(bytes / 1073741824).toFixed(2)} GB`
+  return fmtSize(bytes / 1048576)
+}
+
+function fmtOffset(sec: number | null | undefined): string {
+  if (sec === null || sec === undefined || !Number.isFinite(sec) || sec < 0) return '00:00'
+  const totalSec = Math.floor(sec)
+  const h = Math.floor(totalSec / 3600)
+  const m = Math.floor((totalSec % 3600) / 60)
+  const s = totalSec % 60
+  if (h > 0) return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+}
+
+async function loadSimUploads() {
+  if (!local.value) return
+  lastSimUploadLoad = Date.now()
+  const generation = ++simUploadGeneration
+  const rows = visibleSimTargets.value
+  if (!rows.length) {
+    simUploads.value = {}
+    return
+  }
+  try {
+    const grouped: Record<string, Arrangement[]> = {}
+    for (let start = 0; start < rows.length; start += 100) {
+      const batch = await simulatorVolumeUploads.list(rows.slice(start, start + 100))
+      if (generation !== simUploadGeneration) return
+      for (const record of batch.items) (grouped[simulatorVolumeKey(record)] ??= []).push(record)
+    }
+    simUploads.value = grouped
+  } catch {
+    // 投递查询独立于成片列表，断线时保留最近结果。
+  }
+}
 
 async function loadOriginUploads() {
   if (!local.value) return
@@ -205,25 +163,54 @@ async function loadOriginUploads() {
   }
 }
 
+async function openSimFolder(group: SimulatorVolumeGroup, row: SimulatorVolume) {
+  const key = 'sim:' + simulatorVolumeKey(simTargetOf(group, row))
+  if (openingKey.value) return
+  openingKey.value = key
+  try {
+    const res = await api.openSimulatorVolumeFolder(group.target_id, group.session_key, row.volume_index)
+    ElMessage.success(res.revealed ? '已发送定位请求，请在本机桌面文件管理器查看' : '已发送打开目录请求，请在本机桌面查看')
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '打开成片目录失败')
+  } finally {
+    openingKey.value = ''
+  }
+}
+
 async function openOriginFolder(group: OriginVolumeGroup, row: OriginVolume) {
-  const key = originVolumeKey({ target_id: group.target_id, session_key: group.session_key, volume_index: row.volume_index })
-  if (openingOriginKey.value) return
-  openingOriginKey.value = key
+  const key = 'origin:' + originVolumeKey(originTargetOf(group, row))
+  if (openingKey.value) return
+  openingKey.value = key
   try {
     const res = await api.openOriginVolumeFolder(group.target_id, group.session_key, row.volume_index)
     ElMessage.success(res.revealed ? '已发送定位请求，请在本机桌面文件管理器查看' : '已发送打开目录请求，请在本机桌面查看')
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '打开原始流分卷目录失败')
   } finally {
-    openingOriginKey.value = ''
+    openingKey.value = ''
   }
+}
+
+function recheckSimVolume(group: SimulatorVolumeGroup, row: SimulatorVolume) {
+  if (!row.can_recheck || !canControl.value) return
+  const subject = row.recheck_job_id && row.recheck_segment_index
+    ? `${row.recheck_job_id}:${row.recheck_segment_index}`
+    : simulatorVolumeKey(simTargetOf(group, row))
+  if (ops.busy(subject)) return
+  ops.start('recheck', subject, `重新校验 ${row.file_name}`, (key) =>
+    api.recheckSimulatorVolume(group.target_id, group.session_key, row.volume_index, row.recheck_version ?? null, key),
+  )
+}
+
+function simVolumeMediaUrl(group: SimulatorVolumeGroup, row: SimulatorVolume): string {
+  return `/api/uploads/simulator-volumes/media/${encodeURIComponent(group.target_id)}/${encodeURIComponent(group.session_key)}/${row.volume_index}`
 }
 
 function originMediaUrl(group: OriginVolumeGroup, row: OriginVolume): string {
   return `/api/uploads/origin-volumes/media/${encodeURIComponent(group.target_id)}/${encodeURIComponent(group.session_key)}/${row.volume_index}`
 }
 
-function segmentMediaUrl(row: Segment): string {
+function stagedSegmentMediaUrl(row: Segment): string {
   return `/api/uploads/segment-uploads/media/${encodeURIComponent(row.job_id)}/${row.segment_index}`
 }
 
@@ -234,6 +221,77 @@ function canUploadOriginVolume(row: OriginVolume): boolean {
 function closePlayback() {
   activePlayback.value = null
   playbackError.value = ''
+  pendingSeek.value = null
+}
+
+function applySeek(offsetSec: number) {
+  const el = videoEl.value
+  if (el && el.readyState >= 1) {
+    el.currentTime = Math.max(0, offsetSec)
+    void el.play().catch(() => undefined)
+    pendingSeek.value = null
+  } else {
+    pendingSeek.value = Math.max(0, offsetSec)
+  }
+}
+
+function onVideoLoadedMetadata() {
+  if (pendingSeek.value !== null && videoEl.value) {
+    videoEl.value.currentTime = pendingSeek.value
+    void videoEl.value.play().catch(() => undefined)
+    pendingSeek.value = null
+  }
+}
+
+function toggleSimVolumePlay(group: SimulatorVolumeGroup, row: SimulatorVolume) {
+  const key = simulatorVolumeKey(simTargetOf(group, row))
+  if (activePlayback.value?.kind === 'simulator_volume' && activePlayback.value.key === key) {
+    closePlayback()
+    return
+  }
+  playbackError.value = ''
+  pendingSeek.value = null
+  const anchor = group.nickname || group.target_raw || group.target_id
+  activePlayback.value = {
+    key,
+    kind: 'simulator_volume',
+    title: `${anchor} · ${row.file_name}`,
+    subtitle: `${fmtDuration(row.duration_sec)} · ${fmtBytes(row.size_bytes)} · 来源 ${row.source_count} 段`,
+    src: simVolumeMediaUrl(group, row),
+  }
+}
+
+async function seekSimVolume(group: SimulatorVolumeGroup, row: SimulatorVolume, offsetSec: number) {
+  if (!local.value || !row.can_play) return
+  const key = simulatorVolumeKey(simTargetOf(group, row))
+  if (activePlayback.value?.kind === 'simulator_volume' && activePlayback.value.key === key) {
+    applySeek(offsetSec)
+    return
+  }
+  toggleSimVolumePlay(group, row)
+  pendingSeek.value = Math.max(0, offsetSec)
+  await nextTick()
+  applySeek(offsetSec)
+}
+
+function toggleStagedSegmentPlay(group: SimulatorVolumeGroup, row: Segment) {
+  const key = `${row.job_id}:${row.segment_index}`
+  if (activePlayback.value?.kind === 'simulator_staged' && activePlayback.value.key === key) {
+    closePlayback()
+    return
+  }
+  playbackError.value = ''
+  pendingSeek.value = null
+  const clipLabel = `暂存分段 ${String(row.segment_index).padStart(3, '0')}`
+  const anchor = group.nickname || group.target_raw || group.target_id
+  activePlayback.value = {
+    key,
+    kind: 'simulator_staged',
+    title: `${anchor} · ${clipLabel}`,
+    subtitle: `${fmtTime(row.started_at ?? row.created_at)} · ${fmtDuration(row.duration_sec)}`,
+    banner: '录中分段预览（停录合卷后生成标准 MP4）',
+    src: stagedSegmentMediaUrl(row),
+  }
 }
 
 function toggleOriginPlay(group: OriginVolumeGroup, row: OriginVolume) {
@@ -243,6 +301,7 @@ function toggleOriginPlay(group: OriginVolumeGroup, row: OriginVolume) {
     return
   }
   playbackError.value = ''
+  pendingSeek.value = null
   const volLabel = `原始流-${String(row.volume_index).padStart(3, '0')}`
   const anchor = group.nickname || group.target_raw || group.target_id
   activePlayback.value = {
@@ -254,46 +313,31 @@ function toggleOriginPlay(group: OriginVolumeGroup, row: OriginVolume) {
   }
 }
 
-function toggleSegmentPlay(group: SegmentGroup, row: Segment) {
-  const key = `${row.job_id}:${row.segment_index}`
-  if (activePlayback.value?.kind === 'simulator' && activePlayback.value.key === key) {
-    closePlayback()
-    return
-  }
-  playbackError.value = ''
-  const clipLabel = `切片 ${String(row.segment_index).padStart(3, '0')}`
-  const anchor = group.nickname || group.target_raw || group.target_id
-  activePlayback.value = {
-    key,
-    kind: 'simulator',
-    title: `${anchor} · ${clipLabel}`,
-    subtitle: `${fmtTime(row.started_at ?? row.created_at)} · ${fmtDuration(row.duration_sec)}`,
-    src: segmentMediaUrl(row),
-  }
-}
+onUnmounted(() => { simUploadGeneration++; originUploadGeneration++ })
 
-async function loadUploads() {
-  if (!local.value) return
-  lastUploadLoad = Date.now()
-  const generation = ++uploadGeneration
-  const rows = visibleSegments.value
-  if (!rows.length) {
-    uploads.value = {}
+async function loadSimPage() {
+  const p = await api.simulatorVolumes({
+    ...query(),
+    target_id: filters.target_id || undefined,
+    job_id: filters.job_id.trim() || undefined,
+    session_key: filters.session_key.trim() || undefined,
+    state: filters.sim_state || undefined,
+    has_quality_flags: boolParam(filters.has_quality_flags),
+    ...rangeParams(filters.range),
+  })
+  const oldKeys = visibleSimTargets.value.map(simulatorVolumeKey).join()
+  simGroups.value = p.items
+  fit(p)
+  if (!tabTouched.value && connection.system?.mumu_mode === 'bypass_only' && p.items.length === 0 && typeof api.originVolumes === 'function') {
+    activeTab.value = 'origin'
+    tabTouched.value = true
+    await loadOriginPage()
     return
   }
-  try {
-    const grouped: Record<string, Arrangement[]> = {}
-    for (let start = 0; start < rows.length; start += 100) {
-      const batch = await segmentUploads.list(rows.slice(start, start + 100))
-      if (generation !== uploadGeneration) return
-      for (const record of batch.items) (grouped[segmentKey(record)] ??= []).push(record)
-    }
-    uploads.value = grouped
-  } catch {
-    // 投递查询独立于公开切片列表，断线时保留最近结果。
+  if (oldKeys !== visibleSimTargets.value.map(simulatorVolumeKey).join() || Date.now() - lastSimUploadLoad >= 5000) {
+    void loadSimUploads()
   }
 }
-onUnmounted(() => { uploadGeneration++; originUploadGeneration++ })
 
 async function loadOriginPage() {
   if (typeof api.originVolumes !== 'function') return
@@ -316,33 +360,10 @@ usePageLoader(async () => {
     await loadOriginPage()
     return
   }
-  const p = await api.segmentGroups({
-    ...query(),
-    target_id: filters.target_id || undefined,
-    job_id: filters.job_id.trim() || undefined,
-    status: filters.status || undefined,
-    has_quality_flags: boolParam(filters.has_quality_flags),
-    ...rangeParams(filters.range),
-    include_segments: false,
-  })
-  const oldKeys = visibleSegments.value.map(segmentKey).join()
-  groups.value = p.items
-  fit(p)
-  if (!tabTouched.value && connection.system?.mumu_mode === 'bypass_only' && p.items.length === 0 && typeof api.originVolumes === 'function') {
-    activeTab.value = 'origin'
-    tabTouched.value = true
-    await loadOriginPage()
-    return
-  }
-  await ensureExpandedLoaded()
-  if (oldKeys !== visibleSegments.value.map(segmentKey).join() || Date.now() - lastUploadLoad >= 5000) void loadUploads()
+  await loadSimPage()
 })
 
 watch(filters, () => {
-  filterGen++
-  groupSegments.clear()
-  groupLoaded.clear()
-  groupLoading.clear()
   page.value = 1
   originPage.value = 1
   void refreshNow()
@@ -359,8 +380,7 @@ watch(actionTick, () => {
     void loadOriginPage().then(() => loadOriginUploads())
     return
   }
-  // 执行重新校验、安排上传等显式操作后，强制局部刷新当前已展开分组（含历史分组）与上传状态。
-  void ensureExpandedLoaded(true).then(() => loadUploads())
+  void loadSimPage().then(() => loadSimUploads())
 })
 
 function onUploadChanged() {
@@ -368,14 +388,14 @@ function onUploadChanged() {
     void loadOriginPage().then(() => loadOriginUploads())
     return
   }
-  void ensureExpandedLoaded(true).then(() => loadUploads())
+  void loadSimPage().then(() => loadSimUploads())
 }
 
 async function loadTargets() {
   try {
     targetOptions.value = (await api.targets({ limit: 200 })).items
   } catch {
-    // 下拉选项读取失败不影响切片列表
+    // 下拉选项读取失败不影响列表
   }
 }
 onMounted(loadTargets)
@@ -384,7 +404,7 @@ onMounted(loadTargets)
 <template>
   <div>
     <el-tabs v-model="activeTab" class="segment-tabs">
-      <el-tab-pane label="模拟器切片" name="simulator" />
+      <el-tab-pane label="模拟器成片" name="simulator" />
       <el-tab-pane label="原始流分卷" name="origin" />
     </el-tabs>
     <div class="toolbar">
@@ -392,11 +412,16 @@ onMounted(loadTargets)
         <el-option v-for="t in targetOptions" :key="t.id" :label="t.nickname || t.raw" :value="t.id" />
       </el-select>
       <template v-if="activeTab === 'simulator'">
-        <el-input v-model="filters.job_id" placeholder="任务 ID" clearable size="small" style="width: 200px" />
-        <el-select v-model="filters.status" placeholder="切片状态" clearable size="small" style="width: 110px">
-          <el-option v-for="(label, key) in SEGMENT_STATUS" :key="key" :label="label" :value="key" />
+        <el-input v-model="filters.job_id" placeholder="任务 ID" clearable size="small" style="width: 180px" />
+        <el-select v-model="filters.sim_state" placeholder="场次 / 成片状态" clearable size="small" style="width: 136px">
+          <el-option-group label="场次阶段">
+            <el-option v-for="(label, key) in SIM_MERGE_STATE" :key="'m-' + key" :label="label" :value="key" />
+          </el-option-group>
+          <el-option-group label="成片状态">
+            <el-option v-for="(label, key) in SIM_VOLUME_STATE" :key="'v-' + key" :label="label" :value="key" />
+          </el-option-group>
         </el-select>
-        <el-select v-model="filters.has_quality_flags" placeholder="质量标记" clearable size="small" style="width: 120px">
+        <el-select v-model="filters.has_quality_flags" placeholder="质量标记" clearable size="small" style="width: 118px">
           <el-option label="有质量标记" value="true" />
           <el-option label="无质量标记" value="false" />
         </el-select>
@@ -415,58 +440,162 @@ onMounted(loadTargets)
         style="width: 320px"
       />
     </div>
-    <el-alert v-if="!local" title="请在录制机打开 http://127.0.0.1:8000 安排上传" type="info" :closable="false" />
+    <el-alert v-if="!local" title="请在录制机打开 http://127.0.0.1:8000 安排上传或本机回看" type="info" :closable="false" />
     <div class="segments-workspace" :class="{ 'has-player': Boolean(activePlayback && !mobile) }">
       <div class="segments-main">
         <template v-if="activeTab === 'simulator'">
-          <el-empty v-if="!groups.length" description="暂无匹配的切片" />
-          <section v-for="group in groups" :key="group.job_id" class="segment-group">
+          <el-empty v-if="!simGroups.length" description="暂无匹配的模拟器场次或成片" />
+          <section v-for="group in simGroups" :key="group.target_id + '|' + group.session_key" class="segment-group">
             <div class="group-heading">
-              <button type="button" class="group-toggle" :aria-expanded="expanded(group)" @click="toggle(group)">
-                <span class="chevron" aria-hidden="true">›</span>
-                <strong>{{ group.nickname || group.target_raw || group.target_id }}</strong>
-                <el-tag :type="jobStatusType(group.status)" size="small">{{ jobStatusLabel(group.status) }}</el-tag>
-                <span>{{ groupCount(group) }} 个切片</span>
-                <span v-if="group.finished_count !== undefined && group.aborted_count !== undefined" class="muted">
-                  （完成 {{ group.finished_count }} / 中止 {{ group.aborted_count }}）
-                </span>
-                <el-tag v-if="group.has_quality_flags" type="warning" size="small" effect="plain">有质量标记</el-tag>
-              </button>
-              <span class="group-time">任务开始 {{ fmtTime(group.started_at) }}</span>
-              <router-link :to="{ path: '/jobs', query: { job: group.job_id } }">任务 {{ shortId(group.job_id) }}</router-link>
+              <strong>{{ group.nickname || group.target_raw || group.target_id }}</strong>
+              <el-tag :type="simMergeStateType(group.merge_state)" size="small">{{ simMergeStateLabel(group.merge_state) }}</el-tag>
+              <span v-if="group.merge_state === 'waiting_merge' && group.merge_due_at" class="muted">
+                预计 {{ fmtClock(group.merge_due_at) }} 开始合卷
+              </span>
+              <span v-if="group.volume_count > 0">
+                {{ group.volume_count }} 卷
+                <span class="muted">（已发布 {{ group.published_count }}<template v-if="group.review_count"> / 待核对 {{ group.review_count }}</template><template v-if="group.pending_volume_count"> / 合卷中 {{ group.pending_volume_count }}</template>）</span>
+              </span>
+              <span v-if="group.staged_segments.length > 0" class="muted">
+                录中暂存 {{ group.staged_segments.length }} 段<template v-if="group.staged_review_count">（<span class="warn-text">含 {{ group.staged_review_count }} 段待核对</span>）</template>
+              </span>
+              <el-tag v-if="group.degraded_count > 0" type="warning" size="small" effect="plain">降级直发 {{ group.degraded_count }}</el-tag>
+              <el-tag v-if="group.has_quality_flags" type="warning" size="small" effect="plain">有质量标记</el-tag>
+              <span class="group-time">开录 {{ fmtTime(group.started_at) }}</span>
+              <router-link :to="{ path: '/jobs', query: { target_id: group.target_id, session_key: group.session_key } }">
+                场次详情
+              </router-link>
             </div>
-            <div v-if="expanded(group) && isGroupLoading(group.job_id) && !itemsOf(group).length" class="group-loading muted">
-              正在加载切片明细…
-            </div>
-            <SegmentTable
-              v-else-if="expanded(group)"
-              :items="itemsOf(group)"
-              grouped
-              :compact="Boolean(activePlayback && !mobile)"
-              :show-job="false"
-              :upload-enabled="local"
-              :playback-enabled="local"
-              :playing-key="activePlayback?.kind === 'simulator' ? activePlayback.key : ''"
-              :focus-job="focusJob"
-              :focus-index="focusIndex"
-              @play="toggleSegmentPlay(group, $event)"
-            >
-              <template #upload="{ row }">
-                <template v-if="uploads[segmentKey(row)]?.length">
-                  <div v-for="record in uploads[segmentKey(row)]" :key="record.id">
-                    <span>{{ arrangementStatus(record) }}</span>
-                    <el-button link type="primary" size="small" @click="uploadDialog?.show(row, record)">{{ record.task_id ? '查看任务' : '查看原安排' }}</el-button>
+
+            <!-- 已规划／已发布的正式成片与待核对占位卷 -->
+            <el-table v-if="group.volumes.length > 0" :data="group.volumes" row-key="volume_index" size="small" stripe>
+              <el-table-column label="成片" min-width="126">
+                <template #default="{ row }">
+                  <div class="vol-name">
+                    <span>{{ row.file_name }}</span>
+                    <el-tag v-if="row.contains_interrupted && row.kind === 'normal'" type="warning" size="small" effect="plain">含中断续接</el-tag>
+                    <el-tag v-if="row.degraded_from_merge" type="warning" size="small" effect="plain">合卷降级直发</el-tag>
                   </div>
                 </template>
-                <el-button v-else-if="row.status === 'finished' && row.started_at !== null && row.file_path" link type="primary" size="small" @click="uploadDialog?.show(row)">安排上传</el-button>
-                <span v-else>—</span>
-              </template>
-            </SegmentTable>
+              </el-table-column>
+              <el-table-column label="状态" min-width="116">
+                <template #default="{ row }">
+                  <el-tag :type="simVolumeStateType(row.state)" size="small">{{ simVolumeStateLabel(row.state) }}</el-tag>
+                  <el-tag v-if="row.cleanup_warning" type="warning" size="small" effect="plain" style="margin-left: 6px">清理告警</el-tag>
+                  <div v-if="row.error && row.error_code !== 'degraded_from_merge'" class="warn-text">{{ reasonLabel(row.error) }}</div>
+                  <div v-if="row.recheck_reason" class="muted">{{ row.recheck_reason }}</div>
+                  <div v-if="row.can_recheck" class="vol-actions">
+                    <el-button
+                      link
+                      type="primary"
+                      size="small"
+                      :disabled="!canControl"
+                      @click="recheckSimVolume(group, row)"
+                    >重新校验</el-button>
+                  </div>
+                </template>
+              </el-table-column>
+              <el-table-column label="时长 / 大小" min-width="106">
+                <template #default="{ row }">
+                  <div>{{ fmtDuration(row.duration_sec) }}</div>
+                  <div class="muted">
+                    {{ fmtBytes(row.size_bytes) }}
+                    <span v-if="row.has_audio === true"> · 双轨</span>
+                    <span v-else-if="row.has_audio === false"> · 无音轨</span>
+                  </div>
+                </template>
+              </el-table-column>
+              <el-table-column v-if="!(activePlayback && !mobile)" label="质量标记" min-width="146">
+                <template #default="{ row }">
+                  <QualityFlags
+                    :flags="row.quality_flags"
+                    :seekable="local && row.can_play"
+                    @seek="seekSimVolume(group, row, $event)"
+                  />
+                </template>
+              </el-table-column>
+              <el-table-column v-if="!(activePlayback && !mobile)" label="来源分段" min-width="160">
+                <template #default="{ row }">
+                  <details v-if="row.source_segments.length" class="source-details">
+                    <summary>来源 {{ row.source_segments.length }} 段</summary>
+                    <div v-for="seg in row.source_segments" :key="seg.job_id + ':' + seg.segment_index" class="source-item">
+                      <span>任务 {{ shortId(seg.job_id) }} #{{ String(seg.segment_index).padStart(3, '0') }}</span>
+                      <span class="muted"> · 卷内 {{ fmtOffset(seg.media_offset) }} · {{ fmtDuration(seg.duration_sec) }}</span>
+                      <span v-if="seg.started_at" class="muted">（{{ fmtClock(seg.started_at) }}～{{ seg.ended_at ? fmtClock(seg.ended_at) : '—' }}）</span>
+                      <span v-if="seg.status === 'aborted'" class="warn-text"> [中断]</span>
+                      <span v-if="seg.audio_action" class="muted"> · {{ seg.audio_action }}</span>
+                      <span v-if="seg.reason" class="warn-text"> · {{ seg.reason }}</span>
+                    </div>
+                  </details>
+                  <span v-else class="muted">—</span>
+                </template>
+              </el-table-column>
+              <el-table-column v-if="local" label="本地操作" width="118">
+                <template #default="{ row }">
+                  <template v-if="row.can_play">
+                    <el-button
+                      link
+                      type="primary"
+                      size="small"
+                      :loading="openingKey === 'sim:' + simulatorVolumeKey(simTargetOf(group, row))"
+                      @click="openSimFolder(group, row)"
+                    >定位文件</el-button>
+                    <el-button
+                      link
+                      type="primary"
+                      size="small"
+                      @click="toggleSimVolumePlay(group, row)"
+                    >{{ activePlayback?.kind === 'simulator_volume' && activePlayback.key === simulatorVolumeKey(simTargetOf(group, row)) ? '关闭回看' : '回看' }}</el-button>
+                  </template>
+                  <span v-else>—</span>
+                </template>
+              </el-table-column>
+              <el-table-column v-if="local" label="B 站投稿" min-width="96">
+                <template #default="{ row }">
+                  <template v-if="simUploads[simulatorVolumeKey(simTargetOf(group, row))]?.length">
+                    <div v-for="record in simUploads[simulatorVolumeKey(simTargetOf(group, row))]" :key="record.id">
+                      <span>{{ arrangementStatus(record) }}</span>
+                      <el-button link type="primary" size="small" @click="uploadDialog?.show(simTargetOf(group, row), record)">
+                        {{ record.task_id ? '查看任务' : '查看原安排' }}
+                      </el-button>
+                    </div>
+                  </template>
+                  <el-button
+                    v-else-if="row.can_upload"
+                    link
+                    type="primary"
+                    size="small"
+                    @click="uploadDialog?.show(simTargetOf(group, row))"
+                  >安排上传</el-button>
+                  <span v-else>—</span>
+                </template>
+              </el-table-column>
+            </el-table>
+
+            <!-- 录中暂存分段（合卷前只读预览与坏片告警，不开放录中单传与录中重验） -->
+            <div v-if="group.staged_segments.length > 0" class="staged-block">
+              <div class="staged-notice muted">
+                录中暂存分段（停录合卷后自动封装为标准 MP4 发布；录中仅支持只读预览与告警查看，不开放手动单传或重新校验）
+              </div>
+              <SegmentTable
+                :items="group.staged_segments"
+                grouped
+                :compact="Boolean(activePlayback && !mobile)"
+                :show-job="false"
+                :upload-enabled="false"
+                :playback-enabled="local"
+                :playing-key="activePlayback?.kind === 'simulator_staged' ? activePlayback.key : ''"
+                :focus-job="focusJob"
+                :focus-index="focusIndex"
+                @play="toggleStagedSegmentPlay(group, $event)"
+              />
+            </div>
           </section>
           <el-pagination v-model:current-page="page" v-model:page-size="size" :total="total" :page-sizes="PAGE_SIZES" layout="slot, sizes, prev, pager, next" size="small">
-            <span>共 {{ total }} 个任务</span>
+            <span>共 {{ total }} 场</span>
           </el-pagination>
         </template>
+
         <template v-else>
           <el-empty v-if="!originGroups.length" description="暂无匹配的原始流分卷" />
           <section v-for="group in originGroups" :key="group.target_id + '|' + group.session_key" class="segment-group">
@@ -516,7 +645,7 @@ onMounted(loadTargets)
                       link
                       type="primary"
                       size="small"
-                      :loading="openingOriginKey === originVolumeKey(originTargetOf(group, row))"
+                      :loading="openingKey === 'origin:' + originVolumeKey(originTargetOf(group, row))"
                       @click="openOriginFolder(group, row)"
                     >定位文件</el-button>
                     <el-button
@@ -565,13 +694,16 @@ onMounted(loadTargets)
           </div>
           <el-button size="small" link aria-label="关闭回看" @click="closePlayback">关闭</el-button>
         </div>
+        <el-alert v-if="activePlayback.banner" :title="activePlayback.banner" type="info" :closable="false" style="margin-bottom: 8px" />
         <el-alert v-if="playbackError" :title="playbackError" type="warning" :closable="false" style="margin-bottom: 8px" />
         <video
+          ref="videoEl"
           :key="activePlayback.key"
           controls
           preload="metadata"
           :src="activePlayback.src"
           class="portrait-video"
+          @loadedmetadata="onVideoLoadedMetadata"
           @error="playbackError = '录像回放失败，文件可能尚未归档或已变化'"
         />
       </aside>
@@ -586,13 +718,16 @@ onMounted(loadTargets)
     >
       <div v-if="activePlayback">
         <div class="muted player-aside-sub" style="margin-bottom: 8px">{{ activePlayback.subtitle }}</div>
+        <el-alert v-if="activePlayback.banner" :title="activePlayback.banner" type="info" :closable="false" style="margin-bottom: 8px" />
         <el-alert v-if="playbackError" :title="playbackError" type="warning" :closable="false" style="margin-bottom: 8px" />
         <video
+          ref="videoEl"
           :key="activePlayback.key"
           controls
           preload="metadata"
           :src="activePlayback.src"
           class="portrait-video"
+          @loadedmetadata="onVideoLoadedMetadata"
           @error="playbackError = '录像回放失败，文件可能尚未归档或已变化'"
         />
       </div>
@@ -609,26 +744,39 @@ onMounted(loadTargets)
   border: 1px solid var(--el-border-color-light);
   border-radius: 4px;
 }
-.group-heading, .group-toggle {
+.group-heading {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
+  padding: 8px 12px;
+  font-size: 14px;
 }
-.group-heading { padding: 8px 12px; font-size: 14px; }
-.group-toggle {
-  padding: 4px;
-  border: 0;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  cursor: pointer;
-}
-.group-toggle:hover { color: var(--el-color-primary); }
-.chevron { font-size: 20px; line-height: 1; }
-.group-toggle[aria-expanded="true"] .chevron { transform: rotate(90deg); }
 .group-time { color: var(--el-text-color-secondary); }
-.group-loading { padding: 12px 16px; }
+.vol-name {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.vol-actions { margin-top: 4px; }
+.source-details summary {
+  cursor: pointer;
+  color: var(--el-color-primary);
+}
+.source-item {
+  font-size: 12px;
+  line-height: 1.5;
+  margin-top: 2px;
+}
+.staged-block {
+  border-top: 1px dashed var(--el-border-color);
+}
+.staged-notice {
+  padding: 6px 12px;
+  font-size: 12px;
+  background: var(--el-fill-color-lighter);
+}
 .segments-workspace {
   display: flex;
   align-items: flex-start;

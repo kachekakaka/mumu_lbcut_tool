@@ -29,7 +29,7 @@ const emit = defineEmits<{ play: [row: Segment] }>()
 function canPlaySegment(row: Segment): boolean {
   if (!props.playbackEnabled || !row.file_path || row.verification?.unavailable) return false
   if (row.status !== 'finished' && row.status !== 'aborted') return false
-  if (row.verification && !['archived', 'held', 'historical'].includes(row.verification.state)) return false
+  if (row.verification && !['staged', 'archived', 'held', 'historical'].includes(row.verification.state)) return false
   return true
 }
 
