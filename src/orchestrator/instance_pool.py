@@ -5,7 +5,7 @@
 import logging
 
 from src.mvp.config import detect_mumu_environment
-from src.mvp.mumu_client import MuMuClient
+from src.mvp.mumu_client import InstanceProcessMetrics, MuMuClient, query_instance_process_metrics
 from src.orchestrator.models import InstanceSlot, InstanceStatus
 from src.worker.naming_lock import LockAcquisitionError, WorkerInstanceLock
 
@@ -46,6 +46,10 @@ class InstancePool:
                                       status=InstanceStatus.IDLE if started else InstanceStatus.OFFLINE,
                                       raw_info=inst.get("raw_info", {})))
         return slots
+
+    def get_instance_metrics(self, vmindex: int) -> InstanceProcessMetrics | None:
+        """零 ADB 开销查询指定实例宿主机进程的物理内存与开机时间戳；失败静默返回 None。"""
+        return query_instance_process_metrics(vmindex)
 
     def prepare_recording_preset(
         self,

@@ -136,13 +136,46 @@ def gate(db, row, now):
         WHERE j.target_id=? AND j.session_key=?""", key).fetchone()
     has_jobs = db.execute(f"""SELECT 1 FROM jobs j WHERE target_id=? AND session_key=?
         AND NOT {baidu_ledger.EMPTY_CANCEL} LIMIT 1""", key).fetchone()
+    origin_manual_disabled = bool(origin and origin.get("manual_disabled"))
+    origin_clean_natural = bool(
+        origin
+        and published is not None
+        and not origin_manual_disabled
+        and origin.get("clean")
+    )
+    has_sim_disabled = bool(db.execute(f"""SELECT 1 FROM jobs j WHERE target_id=? AND session_key=?
+        AND j.stop_reason='simulator_disabled' AND NOT {baidu_ledger.EMPTY_CANCEL} LIMIT 1""", key).fetchone())
+    # T164：与 B 站双源口径对齐——双开中途仅手动关闭其中一路、另一路正常录至自然下播且关前产物全部合格时放行。
+    allow_sim_disable = bool(has_sim_disabled and origin_clean_natural)
+    sim_disabled_empty = bool(
+        allow_sim_disable
+        and summary["n"] == 0
+        and not session["first_job_id"]
+        and not db.execute(f"""SELECT 1 FROM jobs j WHERE target_id=? AND session_key=?
+            AND NOT {baidu_ledger.EMPTY_CANCEL}
+            AND NOT (j.stop_reason='simulator_disabled' AND j.exit_code=0
+                     AND j.status IN ('finished','finished_with_warnings','cancelled')) LIMIT 1""", key).fetchone()
+    )
     pure = not (session["first_job_id"] or has_jobs or summary["n"])
     clips = []
-    if not pure:
+    if not pure and not sim_disabled_empty:
         require(0 < summary["n"] == summary["archived"], "没有正式成片或归档时间不全")
-        clips, issue = session_ledger.gather_evidence(db, session, posting=False)
+        clips, issue = session_ledger.gather_evidence(
+            db, session, posting=False, allow_manual_disable=allow_sim_disable
+        )
         require(not issue and len(clips) == summary["n"] and clips[0]["job_id"] == session["first_job_id"] and all(
             c["session_index"] == i for i, c in enumerate(clips, 1)), issue or "本场片号或归档不完整")
+        if has_sim_disabled:
+            require(all(c["phase"] == "archived" for c in clips), "模拟器关闭前存在未通过核验的坏片，请人工核对")
+    if origin_manual_disabled:
+        require(
+            not pure
+            and not has_sim_disabled
+            and bool(clips)
+            and all(c["phase"] == "archived" for c in clips)
+            and bool(origin.get("clean")),
+            "原始流已在本场中途手动关闭，请人工核对",
+        )
     require(published or any(c["phase"] == "archived" for c in clips), "本场没有选中的合格视频（no_media）")
     deadline = max(summary["latest"] or 0, published or 0, session["ended_at"]) + session["grace_sec"]
     if now < deadline:
@@ -161,7 +194,9 @@ def gate(db, row, now):
          session["recording_directory"], *key)).fetchone(), baidu_ledger.SPLIT)
     with_companion = baidu_ledger.includes_companion(row)
     companion = _companion(db, key, session) if with_companion else None
-    rounds, history = baidu_rounds.collect(db, key, session, clips, origin, include_companion=with_companion)
+    rounds, history = baidu_rounds.collect(
+        db, key, session, clips, origin, include_companion=with_companion, allow_sim_disable=allow_sim_disable
+    )
     return dict(root=session["recording_directory"], recording_root=session["recording_root"], started=session["started_at"],
                 uid=session["anchor_uid"], room=session["room_id"], ended=session["ended_at"], deadline=deadline,
                 latest=summary["latest"], count=summary["n"], check=session_ledger.check_version(db, key),
@@ -356,6 +391,8 @@ def inspect(store, row, now):
                 warnings.append(f"第 {i} 轮无可用录像，{reason}")
         if any(entry.get("saw_shutdown") for entry in info["rounds"]):
             warnings.append("模拟器录制期间主控曾关闭或重启，已同场续录")
+        if any(entry.get("sim_disabled") for entry in info["rounds"]):
+            warnings.append("模拟器录制已在本场中途手动关闭，已备份关前合格切片与原始流")
         videos = _videos(root, info["clips"], warnings)
         origin = baidu_origin.inspect(info["origin"], root)
         if info["origin"]:

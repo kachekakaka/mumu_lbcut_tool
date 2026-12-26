@@ -6,7 +6,7 @@ from . import baidu_ledger
 from .baidu_evidence import positive, require
 
 
-def collect(db, key, session, clips, stream, *, include_companion=True):
+def collect(db, key, session, clips, stream, *, include_companion=True, allow_sim_disable=False):
     # 未勾选伴随时仅读取视频/原始流相关列，避免伴随异步补写 resumed_at 扰动纯视频交付的 gate 比较。
     columns = "*" if include_companion else "target_id,session_key,seq,room_id,anchor_uid,job_id,reason,ended_at,reopened_at,origin_epoch"
     history = [dict(h) for h in db.execute(f"""SELECT {columns} FROM baidu_reopen_history
@@ -25,7 +25,7 @@ def collect(db, key, session, clips, stream, *, include_companion=True):
     require(positive(session["ended_at"]) and (not boundaries or session["ended_at"] > boundaries[-1]),
             "最后一轮缺少自然下播依据")
     ends.append(session["ended_at"])
-    rounds = [dict(ended=end, job=None, epoch=None, start=None, queued=None, usable=False, saw_shutdown=False) for end in ends]
+    rounds = [dict(ended=end, job=None, epoch=None, start=None, queued=None, usable=False, saw_shutdown=False, sim_disabled=False) for end in ends]
     jobs = {}
     job_by_id = {}
     cancelled = [[] for _ in ends]
@@ -81,6 +81,16 @@ def collect(db, key, session, clips, stream, *, include_companion=True):
             entry["usable"] |= p["state"] == "published"
     for i, entry in enumerate(rounds):
         job_id = entry["job"]["id"] if entry["job"] else None
+        if entry["job"] is not None and entry["job"]["stop_reason"] == "simulator_disabled":
+            # T164：双开中途手动关闭模拟器时，要求同轮由原始流正常覆盖至自然下播且模拟器正常退出。
+            require(
+                allow_sim_disable
+                and entry["epoch"] is not None
+                and entry["job"]["exit_code"] == 0
+                and entry["job"]["status"] in ("finished", "finished_with_warnings", "cancelled"),
+                "模拟器录制已在本场中途手动关闭，请人工核对",
+            )
+            entry["sim_disabled"] = True
         if entry["start"] is None:
             require(i > 0 and len(cancelled[i]) == 1, "该轮缺少可信的起录或排队依据")
             job = cancelled[i][0]

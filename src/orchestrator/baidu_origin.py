@@ -143,14 +143,28 @@ def selection(db, row, session, key):
     if stream["disk_stopped"]:
         warnings.append("原始流曾因低盘停拉")
         causes.add("disk_space_stopped")
-    if not any(v["state"] == "published" for v in volumes):
+    has_published = any(v["state"] == "published" for v in volumes)
+    code = stream["permanent_error_code"]
+    manual_disabled = code == "stopped_by_user"
+    clean = (
+        not stream["disk_stopped"]
+        and not any(v["state"] != "published" for v in volumes)
+        and not any(p["state"] in ("failed", "manual_cleaned") and p["volume_index"] is None for p in parts)
+    )
+    if not has_published and not manual_disabled:
         warnings.append("原始流无可用成片（no_media）")
         causes.add("no_media")
-    code = stream["permanent_error_code"]
-    require(not code or code in causes or code == "no_media", "原始流存在无法解释的异常：" + str(code))
+    if manual_disabled:
+        if has_published:
+            warnings.append("原始流录制已在本场中途手动关闭，已备份关前合格分卷与模拟器成片")
+        else:
+            warnings.append("原始流录制已在本场中途手动关闭，已备份模拟器成片")
+    else:
+        require(not code or code in causes or code == "no_media", "原始流存在无法解释的异常：" + str(code))
     if code == "no_media" and "no_media" not in causes:
         warnings.append("原始流曾无成片（no_media）")
-    return dict(session=dict(stream), parts=parts, volumes=volumes, warnings=warnings)
+    return dict(session=dict(stream), parts=parts, volumes=volumes, warnings=warnings,
+                manual_disabled=manual_disabled, clean=clean)
 
 
 def inspect(stream, root):

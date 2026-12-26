@@ -16,6 +16,7 @@ import uuid
 
 import psutil
 from . import recording_archive, recording_tail, instance_priority, session_ledger
+from src.mvp.mumu_client import resolve_prelaunch_reboot_thresholds
 from src.mvp.room_resolver import ResolvedRoom, RoomStatus
 from src.orchestrator.emulator_config import (
     in_idle_shutdown_window,
@@ -46,6 +47,7 @@ INSTANCE_STARTUP_RETRY_SEC = 5.0
 INSTANCE_STARTUP_BACKOFF = (5.0, 10.0, 30.0)
 LOGIN_CHECK_WINDOW_SEC = 120.0
 LOGIN_REASONS = {"login_prompt_detected", "login_blocked"}
+PREFLIGHT_PROBE_REASONS = frozenset({"picture_probe_unavailable", "page_probe_unavailable"})
 EVENT_BATCH_SIZE = 200
 LOCK_PROBE_COOLDOWN_SEC = 1.5
 IDLE_SHUTDOWN_CHECK_INTERVAL_SEC = 5.0
@@ -181,7 +183,9 @@ class Scheduler:
                  ended_interval_sec: float = 10.0, auto_scan: bool = True,
                  segment_duration_sec: int = 1800, navigation_timeout_sec: float = 300.0,
                  require_local_tools: bool = False, daily_console=None, daily_lock_dir=None,
-                 local_time_fn=time.localtime):
+                 local_time_fn=time.localtime,
+                 prelaunch_reboot_memory_bytes: int | None = None,
+                 prelaunch_reboot_uptime_sec: float | None = None):
         from src.worker.room_locator import validate_navigation_timeout
         validate_navigation_timeout(navigation_timeout_sec)
         self.navigation_timeout = navigation_timeout_sec
@@ -232,6 +236,14 @@ class Scheduler:
         self._preset_inits = {}
         self._idle_since: dict[int, float] = {}
         self._shutdown_retry_at: dict[int, float] = {}
+        self._vm_preflight_probe_failures: dict[int, int] = {}
+        default_mem_bytes, default_uptime_sec = resolve_prelaunch_reboot_thresholds()
+        self._prelaunch_reboot_memory_bytes = (
+            default_mem_bytes if prelaunch_reboot_memory_bytes is None else int(prelaunch_reboot_memory_bytes)
+        )
+        self._prelaunch_reboot_uptime_sec = (
+            default_uptime_sec if prelaunch_reboot_uptime_sec is None else float(prelaunch_reboot_uptime_sec)
+        )
         self._next_idle_check = 0.0
         self._needs_idle_instance = False
         self._boot_stop = threading.Event()
@@ -300,7 +312,7 @@ class Scheduler:
                 control_revision=control_revision+1,updated_at=? WHERE session_key IS NOT NULL""", (now,))
             jobs = list(db.execute("SELECT id FROM jobs WHERE status IN ('pending','starting','running','stopping')"))
             for job, in jobs:
-                self.store.request_stop(job, "test_yielded")
+                self.store.request_stop(job, "test_yielded", now=now)
             # 即使没有活跃 Worker，也可能在等旧片复验或下一次派发。
             sessions = list(db.execute("""SELECT target_id,session_key FROM recording_sessions
                 WHERE status IN ('recording','waiting_archive') AND arrangement_id IS NULL
@@ -336,11 +348,18 @@ class Scheduler:
         kind = event["event"]
         if kind == "segment_started":
             self._next_title_check = 0.0
+            if owner := self.store.row("SELECT vmindex FROM jobs WHERE id=?", (job_id,)):
+                if owner["vmindex"] is not None:
+                    self._vm_preflight_probe_failures.pop(int(owner["vmindex"]), None)
+        if kind == "instance_reboot" and event.get("action") == "succeeded":
+            vm_ev = event.get("vmindex")
+            if vm_ev is not None:
+                self._vm_preflight_probe_failures.pop(int(vm_ev), None)
         if kind == "instance_lock" and self.observer:
             self._daily_ready(force=True)
         if kind in ("worker_failed", "worker_stopped") and event.get("reason") == "recording_write_failed":
             self._admissions.pop(job_id, None)
-            self.store.request_stop(job_id, "recording_write_failed")
+            self.store.request_stop(job_id, "recording_write_failed", now=self.clock())
         if kind == "stall_detected" and event.get("reason") in recording_tail.TAIL_STALL_REASONS:
             if owner := self.store.row("SELECT target_id FROM jobs WHERE id=?", (job_id,)):
                 if owner["target_id"] not in self._scan_requested:
@@ -467,7 +486,7 @@ class Scheduler:
             if job_id in self._closing:
                 continue
             if handle.event_errors:
-                self.store.request_stop(job_id, "event_receiver_failed")
+                self.store.request_stop(job_id, "event_receiver_failed", now=self.clock())
                 self._closing[job_id] = self._stoppers.submit(handle.stop, 60.0)
             elif not handle.is_alive():
                 self._closing[job_id] = self._stoppers.submit(handle.wait, 10.0)
@@ -484,7 +503,7 @@ class Scheduler:
 
     def _stop_job(self, job_id: str, reason: str):
         self._admissions.pop(job_id, None)
-        self.store.request_stop(job_id, reason)
+        self.store.request_stop(job_id, reason, now=self.clock())
         if job_id in self._handles and job_id not in self._closing:
             self._closing[job_id] = self._stoppers.submit(self._handles[job_id].stop, 60.0)
 
@@ -566,7 +585,7 @@ class Scheduler:
                 continue
             target = self.store.row("SELECT * FROM targets WHERE id=?", (meta["target_id"],))
             if not target["enabled"] or target["session_key"] != job["session_key"]:
-                self.store.request_stop(subject, "live_session_changed")
+                self.store.request_stop(subject, "live_session_changed", now=self.clock())
             elif result.room.status != RoomStatus.LIVE:
                 self.store.defer_start(subject, self.clock(), "prelaunch_not_confirmed_live")
             else:
@@ -814,6 +833,11 @@ class Scheduler:
     def is_bypass_only(self) -> bool:
         return self.mumu_mode == "bypass_only"
 
+    def _finish_boot_instance(self, vmindex: int, ok: bool, now: float):
+        if ok:
+            self._vm_preflight_probe_failures.pop(int(vmindex), None)
+        self.store.finish_boot(vmindex, ok, now)
+
     def _instances(self):
         """收取实例刷新和自动开机结果，按需刷新掉线实例状态。"""
         from .instance_pool import MumuConfigInvalidError, MumuNotInstalledError
@@ -861,7 +885,7 @@ class Scheduler:
                                           skip_vms=self._shutdowns)
                 self.discovered_instance_count = len(slots)
             self._refresh_future = None
-        self._collect_instance_futures(self._boots, self.store.finish_boot, "自动开机")
+        self._collect_instance_futures(self._boots, self._finish_boot_instance, "自动开机")
         self._collect_idle_shutdowns()
         self._collect_preset_inits()
         if self._shutdown or self.test_ended or self._refresh_future is not None:
@@ -933,6 +957,7 @@ class Scheduler:
             if ok:
                 self._idle_since.pop(vmindex, None)
                 self._shutdown_retry_at.pop(vmindex, None)
+                self._vm_preflight_probe_failures.pop(int(vmindex), None)
                 self.store.finish_idle_shutdown(vmindex, now)
                 logger.info("实例 %s 已完成闲时自动关机", vmindex)
             elif reason != "cancelled":
@@ -1468,6 +1493,44 @@ class Scheduler:
                     self.pool.boot_instance, vmindex, self._boot_stop, enabled_vmindices=enabled_vms
                 )
 
+    def _prelaunch_reboot_decision(self, job: dict) -> tuple[str, bool]:
+        """T167：判断本次启动是否需要在换新主播前持锁原地洗内存，或标记为连续准入探针重试。"""
+        vm = int(job["vmindex"])
+        preflight_probe_retry = self._vm_preflight_probe_failures.get(vm, 0) >= 1
+        prelaunch_reason = ""
+        prev = self.store.row(
+            """SELECT target_id FROM jobs
+               WHERE vmindex=? AND id<>? AND (pid IS NOT NULL OR event_log_path IS NOT NULL)
+               ORDER BY COALESCE(ended_at, started_at, created_at) DESC, rowid DESC
+               LIMIT 1""",
+            (vm, job["id"]),
+        )
+        if prev is not None and prev["target_id"] != job["target_id"]:
+            getter = getattr(self.pool, "get_instance_metrics", None)
+            metrics = None
+            if callable(getter):
+                try:
+                    metrics = getter(vm)
+                except Exception:
+                    metrics = None
+            if metrics is not None:
+                rss = int(getattr(metrics, "rss_bytes", 0) or 0)
+                created = float(getattr(metrics, "create_time", 0.0) or 0.0)
+                uptime = max(0.0, self.clock() - created) if created > 0 else 0.0
+                if self._prelaunch_reboot_memory_bytes > 0 and rss >= self._prelaunch_reboot_memory_bytes:
+                    prelaunch_reason = "switch_streamer_high_memory"
+                    logger.info(
+                        "实例 %s 切换新主播前物理内存达 %.2f GiB（阈值 %.2f GiB），排期持锁原地重启洗内存",
+                        vm, rss / (1024 ** 3), self._prelaunch_reboot_memory_bytes / (1024 ** 3),
+                    )
+                elif self._prelaunch_reboot_uptime_sec > 0 and uptime >= self._prelaunch_reboot_uptime_sec:
+                    prelaunch_reason = "switch_streamer_long_uptime"
+                    logger.info(
+                        "实例 %s 切换新主播前已连续运行 %.2f 小时（阈值 %.2f 小时），排期持锁原地重启洗内存",
+                        vm, uptime / 3600.0, self._prelaunch_reboot_uptime_sec / 3600.0,
+                    )
+        return prelaunch_reason, preflight_probe_retry
+
     def _launch(self, job: dict, target: dict, room: ResolvedRoom, observed_at=None):
         if self._shutdown or not self._daily_ready(force=True):
             return
@@ -1507,6 +1570,7 @@ class Scheduler:
         _, capture_max_size, capture_bit_rate, capture_max_fps = resolve_capture_settings(
             load_emulator_config(self.store.path.parent), job["target_id"]
         )
+        prelaunch_reboot_reason, preflight_probe_retry = self._prelaunch_reboot_decision(job)
         spec = WorkerLaunchSpec(vmindex=job["vmindex"], target=room.room_id,
             output_dir=staging / job_id, target_kind="room_id",
             web_rid=room.web_rid, expected_anchor_uid=getattr(room, "anchor_uid", None),
@@ -1514,7 +1578,10 @@ class Scheduler:
             event_log_path=journal, log_path=journal.with_suffix(".log"), segment_duration_sec=self.segment_duration,
             navigation_timeout_sec=self.navigation_timeout, require_local_tools=self.require_local_tools,
             session_key=job["session_key"], capture_max_size=capture_max_size,
-            capture_bit_rate=capture_bit_rate, capture_max_fps=capture_max_fps)
+            capture_bit_rate=capture_bit_rate, capture_max_fps=capture_max_fps,
+            audio_only_room=bool(getattr(room, "is_audio_only", False)),
+            prelaunch_reboot_reason=prelaunch_reboot_reason,
+            preflight_probe_retry=preflight_probe_retry)
         # 先保存启动意图和产物关联，覆盖 Popen 后写 PID 前的异常窗口。
         with self.store.transaction() as db:
             saved = db.execute("""UPDATE jobs SET room_id=?,event_log_path=?,launch_intent_at=?,recording_root=?
@@ -1761,6 +1828,18 @@ class Scheduler:
                         self._recover_files, job_id, self.clock()), code, context)
                     return
             self.store.finish_worker(job_id, self.clock(), code, context)
+            finished = self.store.row(
+                "SELECT vmindex, exit_code, error_reason, worker_reason FROM jobs WHERE id=?", (job_id,)
+            )
+            if finished and finished["vmindex"] is not None:
+                vm = int(finished["vmindex"])
+                if finished["exit_code"] == 16 and (
+                    finished["error_reason"] in PREFLIGHT_PROBE_REASONS
+                    or finished["worker_reason"] in PREFLIGHT_PROBE_REASONS
+                ):
+                    self._vm_preflight_probe_failures[vm] = self._vm_preflight_probe_failures.get(vm, 0) + 1
+                else:
+                    self._vm_preflight_probe_failures.pop(vm, None)
             self._next_title_check = 0.0
         except sqlite3.Error:
             raise  # 存储故障仍由主控保护事务和事件日志。
@@ -1882,7 +1961,7 @@ class Scheduler:
         self._verifying.clear()
         for job_id in unlaunched:
             try:
-                self.store.request_stop(job_id, "scheduler_shutdown")
+                self.store.request_stop(job_id, "scheduler_shutdown", now=self.clock())
                 self.store.finish_job(job_id, 0, self.clock(), True, "cancelled_before_launch")
             except Exception as exc:
                 shutdown_errors.append(str(exc))

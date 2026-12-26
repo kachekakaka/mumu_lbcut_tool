@@ -68,17 +68,28 @@ class SessionClosed(Exception):
 
 class MediaHTTP:
     """直接用传输层，跳转时也只构造无 Cookie、无登录态的全新请求。"""
-    def __init__(self):
-        self.transport = httpx.AsyncHTTPTransport(retries=0)
+    def __init__(self, transport=None):
+        # T162：懒加载复用全局共享 SSL 证书上下文，且禁用系统环境变量代理。
+        self.transport = transport
+
+    async def _get_transport(self):
+        if self.transport is not None:
+            return self.transport
+        from src.companion.http_context import shared_context
+        ctx = await shared_context()
+        if self.transport is None:
+            self.transport = httpx.AsyncHTTPTransport(retries=0, verify=ctx, trust_env=False)
+        return self.transport
 
     @asynccontextmanager
     async def open(self, url):
+        transport = await self._get_transport()
         for _ in range(5):
             if not media_url(url):
                 raise InvalidStream("媒体地址无效")
             req = httpx.Request("GET", url, headers={"Referer": LIVE_ORIGIN + "/", "User-Agent": USER_AGENT,
                                 "Accept-Encoding": "identity"}, extensions={"timeout": httpx.Timeout(30).as_dict()})
-            response = await self.transport.handle_async_request(req)
+            response = await transport.handle_async_request(req)
             try:
                 if response.is_redirect and "location" in response.headers:
                     url = urljoin(url, response.headers["location"])
@@ -104,7 +115,10 @@ class MediaHTTP:
             return actual, content
 
     async def close(self):
-        await self.transport.aclose()
+        transport = self.transport
+        self.transport = None
+        if transport is not None:
+            await transport.aclose()
 
 
 async def _disk_call(func, *args):

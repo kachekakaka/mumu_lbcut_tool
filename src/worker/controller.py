@@ -13,7 +13,11 @@ from queue import Empty, Queue
 from collections import deque
 
 from src.mvp.dep_manager import DependencyManager
-from src.mvp.mumu_client import MuMuClient
+from src.mvp.mumu_client import (
+    MuMuClient,
+    query_instance_process_metrics,
+    resolve_prelaunch_reboot_thresholds,
+)
 from src.worker.events import (
     WorkerEventEmitter,
     WorkerStartedEvent, InstanceLockEvent,
@@ -45,6 +49,7 @@ EXIT_INSTANCE_BUSY = 21
 EXIT_LOCK_ERROR = 22
 EXIT_RECORDING_FAILED = 30        # 录制崩溃或产物校验失败无法自愈
 ADMISSION_DEVICE_TIMEOUT_SEC = 45.0
+PREFLIGHT_PROBE_REASONS = frozenset({"picture_probe_unavailable", "page_probe_unavailable"})
 
 
 @dataclass
@@ -74,6 +79,9 @@ class WorkerConfig:
     capture_max_size: int = 1280
     capture_bit_rate: str = "2M"
     capture_max_fps: int = 30
+    audio_only_room: bool = False
+    prelaunch_reboot_reason: str = ""
+    preflight_probe_retry: bool = False
 
 
 class WorkerController:
@@ -230,6 +238,15 @@ class WorkerController:
 
             mumu = MuMuClient(adb_exe=adb_exe)
             self._device_manager = mumu
+            if self.config.session_key and self.config.prelaunch_reboot_reason:
+                # T167：换新主播前高内存／长开机时长持锁原地洗内存（不消耗运行期故障原地重启额度）。
+                if not self.reboot_instance_in_place(
+                    mumu, self.config.prelaunch_reboot_reason, consume_fault_budget=False
+                ):
+                    if self.stop_requested:
+                        return EXIT_SUCCESS
+                    self._failure_reason = "instance_reboot_failed"
+                    return EXIT_DEVICE_UNAVAILABLE
             if self.config.session_key:
                 serial = self._wait_for_admission(mumu, adb_exe)
             else:
@@ -261,6 +278,39 @@ class WorkerController:
             self._bind_device(serial, adb_exe)
             mumu.check_stop(self.stop_event)
             landing = self._locate_target_room()
+            if (
+                not self.stop_requested
+                and not landing.success
+                and self.config.session_key
+                and landing.reason in PREFLIGHT_PROBE_REASONS
+                and not self._in_place_rebooted
+            ):
+                # T167：连续第 2 次开录准入探针超时（或首次命中时实例内存已达高水位），立即持锁原地重启自愈。
+                should_reboot = bool(self.config.preflight_probe_retry)
+                if not should_reboot:
+                    mem_threshold, _ = resolve_prelaunch_reboot_thresholds()
+                    metrics = query_instance_process_metrics(self.config.vmindex)
+                    if metrics is not None and metrics.rss_bytes >= mem_threshold:
+                        should_reboot = True
+                if should_reboot:
+                    reboot_reason = f"preflight_{landing.reason}"
+                    if not self.reboot_instance_in_place(mumu, reboot_reason):
+                        if self.stop_requested:
+                            return EXIT_SUCCESS
+                        self._failure_reason = "instance_reboot_failed"
+                        return EXIT_DEVICE_UNAVAILABLE
+                    serial = self._wait_for_admission(mumu, adb_exe)
+                    if self.stop_requested:
+                        return EXIT_SUCCESS
+                    self._apply_recording_environment(mumu)
+                    mumu.check_stop(self.stop_event)
+                    try:
+                        mumu.verify_serial(self.config.vmindex, serial, stop_event=self.stop_event)
+                    except (ValueError, RuntimeError, subprocess.TimeoutExpired):
+                        serial = self._wait_for_admission(mumu, adb_exe)
+                    self._bind_device(serial, adb_exe)
+                    mumu.check_stop(self.stop_event)
+                    landing = self._locate_target_room(force_reset=True)
             if self.stop_requested:
                 return EXIT_SUCCESS
             if not landing.success:
@@ -401,11 +451,12 @@ class WorkerController:
         except Exception:
             return False
 
-    def reboot_instance_in_place(self, mumu, reason: str) -> bool:
+    def reboot_instance_in_place(self, mumu, reason: str, *, consume_fault_budget: bool = True) -> bool:
         """受调度任务持共享实例锁原地重启当前 MuMu 实例 1 次，保住该实例抖音登录态并恢复静默窗口模式。"""
         if not self.config.session_key or not mumu or self.stop_requested:
             return False
-        self._in_place_rebooted = True
+        if consume_fault_budget:
+            self._in_place_rebooted = True
         self._instance_reboot_count += 1
         vmindex = self.config.vmindex
         logger.warning("实例 %s 触发原任务持锁原地重启保号（reason=%s）", vmindex, reason)

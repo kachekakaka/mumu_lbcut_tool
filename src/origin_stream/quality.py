@@ -49,6 +49,14 @@ def _is_audio_only_url(url):
     return False
 
 
+def _is_audio_only_meta(*values):
+    for obj in values:
+        for k, v in obj.items():
+            if k.lower() in ("audio_only", "only_audio") and str(v).lower() not in ("false", "0", "", "none"):
+                return True
+    return False
+
+
 def _blocked(*values):
     for obj in values:
         for k, v in obj.items():
@@ -77,18 +85,27 @@ def _lines(group):
                     yield from _lines(value)
 
 
-def extract_candidates(stream):
+def extract_stream_info(stream):
+    """一次解析返回 (有效视频流候选列表, 是否确认全部有效拉流地址均为纯音频流)。"""
     stream = _object(stream)
     pull = _object(_object(stream.get("live_core_sdk_data")).get("pull_data"))
     qualities = {str(q.get("sdk_key", "")).lower(): q
                  for q in _object(pull.get("options")).get("qualities") or [] if isinstance(q, dict)}
     blocked, seen, best = set(), set(), {}
     records = []
+    found_audio_only = False
+    found_non_audio_media = False
 
-    def collect(name, proto, url, meta, params, rejected):
+    def collect(name, proto, url, meta, params, rejected, audio_only_meta=False):
+        nonlocal found_audio_only, found_non_audio_media
         if not media_url(url):
             return
-        if rejected or name in ("ao", "audio_only") or _is_audio_only_url(url):
+        if name in ("ao", "audio_only") or _is_audio_only_url(url) or audio_only_meta:
+            found_audio_only = True
+            blocked.add(url)
+            return
+        found_non_audio_media = True
+        if rejected:
             blocked.add(url)
             return
         tier = TIERS.get(name) or TIERS.get(str(meta.get("name", "")).lower())
@@ -104,11 +121,13 @@ def extract_candidates(stream):
     for name, group in data.items():
         name = name.lower()
         meta = qualities.get(name, {})
+        group_obj = _object(group)
         for line in _lines(group):
             params = _object(line.get("sdk_params"))
-            rejected = _blocked(meta, _object(group), line, params)
+            rejected = _blocked(meta, group_obj, line, params)
+            audio_meta = _is_audio_only_meta(meta, group_obj, line, params)
             for proto in PROTOCOLS:
-                collect(name, proto, line.get(proto), meta, params, rejected)
+                collect(name, proto, line.get(proto), meta, params, rejected, audio_meta)
 
     # 先收齐全局禁用名单，旧字段不能把 SDK 已禁用的地址加回来。
     for proto, field in (("flv", "flv_pull_url"), ("hls", "hls_pull_url_map"),
@@ -119,14 +138,20 @@ def extract_candidates(stream):
         for name, url in _object(mapping).items():
             name = name.lower()
             meta = qualities.get(name, {})
-            collect(name, proto, url, meta, {}, _blocked(meta))
+            collect(name, proto, url, meta, {}, _blocked(meta), _is_audio_only_meta(meta))
 
     for row in sorted(records, key=lambda x: (x["level"], x["bitrate"]), reverse=True):
         bucket = row["tier"], row["protocol"]
         if bucket not in best and row["url"] not in blocked and row["url"] not in seen:
             best[bucket] = row
             seen.add(row["url"])
-    return ordered(best.values(), 1, 5)
+    candidates = ordered(best.values(), 1, 5)
+    stream_audio_only = bool(not candidates and found_audio_only and not found_non_audio_media)
+    return candidates, stream_audio_only
+
+
+def extract_candidates(stream):
+    return extract_stream_info(stream)[0]
 
 
 def tier_rank(row, min_tier, max_tier):

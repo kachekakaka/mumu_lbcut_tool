@@ -125,7 +125,7 @@ def force_owned(proc, owned):
             errors.append('Worker 未在回收期限内退出')
     return errors
 
-def run_worker(args, batch, target, uid, web_rid, tools, scrcpy):
+def run_worker(args, batch, target, uid, web_rid, tools, scrcpy, *, audio_only_room=False):
     from scripts._common import ROOT
     from src.mvp.mumu_client import LAUNCH_BUDGET_SEC, CONNECT_BUDGET_SEC, SETTINGS_BUDGET_SEC
     # 工具检查20、前后查询15、开录复核30与采集25、父进程余量15。
@@ -137,6 +137,7 @@ def run_worker(args, batch, target, uid, web_rid, tools, scrcpy):
     if uid: cmd += ['--expected-anchor-uid', uid]
     if web_rid: cmd += ['--web-rid', web_rid]
     if args.allow_unconfirmed_identity: cmd += ['--allow-unconfirmed-identity']
+    if audio_only_room: cmd += ['--audio-only-room']
     env = dict(os.environ, PYTHONPATH=str(ROOT), PYTHONUNBUFFERED='1',
                SCRCPY_SERVER_PATH=str(scrcpy.parent/'scrcpy-server'))
     events, errors, owned = [], [], {}
@@ -250,6 +251,7 @@ def main(argv=None):
     p.add_argument('--record-seconds', type=positive, default=50)
     p.add_argument('--navigation-timeout', type=positive, default=300)
     p.add_argument('--allow-unconfirmed-identity', action='store_true')
+    p.add_argument('--audio-only-room', action='store_true')
     p.add_argument('--execute', action='store_true')
     args = p.parse_args(argv)
     if args.segment_duration < 5 or not 2*args.segment_duration+10 <= args.record_seconds <= 600:
@@ -266,6 +268,7 @@ def main(argv=None):
     tools = dependency.get_media_tools()
     scrcpy = dependency.require_scrcpy()
     target, uid, web_rid = args.target.strip(), args.expected_anchor_uid, args.web_rid
+    audio_only_room = bool(args.audio_only_room)
     if args.target_kind == 'web_rid':
         from src.mvp.room_resolver import RoomResolver, RoomStatus
         resolver = RoomResolver(timeout=4)
@@ -278,11 +281,12 @@ def main(argv=None):
         if uid and uid != resolved.anchor_uid:
             raise ValueError('指定 UID 与独立查询冲突')
         target, uid, web_rid = resolved.room_id, resolved.anchor_uid, resolved.web_rid
+        audio_only_room = audio_only_room or bool(resolved.is_audio_only)
         args.target_kind = 'room_id'
     batch = new_batch(parent, 'worker-e2e')
     print(f'本次材料：{batch}', flush=True)
     try:
-        return run_worker(args, batch, target, uid, web_rid, tools, scrcpy)
+        return run_worker(args, batch, target, uid, web_rid, tools, scrcpy, audio_only_room=audio_only_room)
     except BaseException as exc:
         write_json(batch/'failure.json', dict(error=str(exc)))
         raise

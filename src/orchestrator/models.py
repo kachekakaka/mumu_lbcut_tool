@@ -71,3 +71,6 @@ class WorkerLaunchSpec:
     capture_max_size: int = 1280
     capture_bit_rate: str = "2M"
     capture_max_fps: int = 30
+    audio_only_room: bool = False
+    prelaunch_reboot_reason: str = ""
+    preflight_probe_retry: bool = False

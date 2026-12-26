@@ -80,6 +80,10 @@ class WorkerProcessHandle:
             cmd += ["--allow-unconfirmed-identity"]
         if self.spec.require_local_tools:
             cmd.append("--require-local-tools")
+        if self.spec.audio_only_room:
+            cmd.append("--audio-only-room")
+        if self.spec.preflight_probe_retry:
+            cmd.append("--preflight-probe-retry")
         for flag, value in (("--window-pos-x", self.spec.window_pos_x),
                             ("--session-key", self.spec.session_key),
                             ("--window-pos-y", self.spec.window_pos_y),
@@ -88,7 +92,8 @@ class WorkerProcessHandle:
                             ("--expected-anchor-uid", self.spec.expected_anchor_uid),
                             ("--job-id", self.spec.job_id),
                             ("--event-log", self.spec.event_log_path),
-                            ("--log-file", self.spec.log_path)):
+                            ("--log-file", self.spec.log_path),
+                            ("--prelaunch-reboot-reason", self.spec.prelaunch_reboot_reason)):
             if value is not None and value != "":
                 cmd += [flag, str(value)]
         if self.spec.event_log_path:

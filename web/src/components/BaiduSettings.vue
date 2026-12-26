@@ -68,15 +68,15 @@ const previewSummary = computed(() => {
     parts.push(p.origin_volumes > 0 ? `原始流已出 ${p.origin_volumes} 卷` : '原始流录制中')
   }
   const detail = parts.length ? `（${parts.join('，')}）` : ''
-  return `当前正在直播${detail}，保存后将立即作用于当前在录场次及后续新场次。`
+  return `当前正在直播${detail}，保存后将立即作用于当前在录场次及后续新场次（按「父目录 / 主播目录 / 场次目录」归档，末尾已含主播名时不重复嵌套）。`
 })
 
 const scopeRuleTip = computed(() => (
-  '自然下播后按原编号备份可用视频与伴随原文件，零复制直传（不再复制伴随副本，也不设 1 GiB / 1,000 文件上限）；'
+  '自然下播后按「父目录 / 主播目录 / 场次目录」整块零复制直传可用视频与伴随原文件（父目录末尾已含主播名时不重复嵌套，不再复制伴随副本，也不设 1 GiB / 1,000 文件上限）；'
   + (include.value
     ? `含伴随时会原样上传互动消息、榜单、游客标识${includeRaw.value ? '及压缩原始报文' : ''}，采集中有断线仍上传已封口档案，确认缺失或损坏时整套伴随不上传；`
     : '不含伴随时仅上传视频，不受伴随异常阻断；')
-  + '缺项会在最近场次提示，身份或授权冲突时整场待核对。'
+  + '按原编号备份，缺项会在最近场次提示，身份或授权冲突时整场待核对。'
 ))
 
 async function refresh(preserveError = false) {
@@ -174,7 +174,7 @@ defineExpose({ refresh })
           <el-form-item>
             <template #label>
               <span>网盘父目录</span>
-              <HelpTip content="下设原场次目录，同名冲突时停止。" />
+              <HelpTip content="自动按 /父目录/主播目录/场次目录 整块归档（父目录末尾已含同名主播目录时自动不重复嵌套），同名冲突时停止。" />
             </template>
             <el-input v-model="parent" placeholder="/直播回放" />
           </el-form-item>

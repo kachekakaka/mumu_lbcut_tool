@@ -68,6 +68,10 @@ SETTLED_STOPS = (
     "target_removed", "anchor_offline", "live_session_changed", "scheduler_shutdown",
     "test_yielded", "preempted", "rebind_switch", "simulator_disabled",
 )
+# 这些停录原因代表整场结束或停播终态，排队任务取消后须直接以此原因推进场次台账收口（T163）。
+SESSION_TERMINAL_STOPS = (
+    "anchor_offline", "live_session_changed", "test_yielded", "target_removed", "manual_stop",
+)
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS targets (
  id TEXT PRIMARY KEY, raw TEXT UNIQUE NOT NULL, canonical TEXT UNIQUE NOT NULL,
@@ -1063,7 +1067,8 @@ class Store:
             db.execute("UPDATE launch_attempts SET pid=?,created=? WHERE job_id=? AND journal=?",
                        (handle.proc.pid, handle.created_at, job_id, event_log_path))
 
-    def request_stop(self, job_id: str, reason: str):
+    def request_stop(self, job_id: str, reason: str, now: float | None = None):
+        now_ts = time.time() if now is None else now
         with self.transaction() as db:
             job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
             if not job or job["status"] not in ACTIVE:
@@ -1072,20 +1077,27 @@ class Store:
                 db.execute("""UPDATE targets SET suppressed_session=?,record_session_key=NULL,updated_at=?,
                     control_revision=control_revision+1 WHERE id=? AND session_key=?
                     AND (suppressed_session IS NOT session_key OR record_session_key IS NOT NULL)""",
-                           (job["session_key"], time.time(), job["target_id"], job["session_key"]))
+                           (job["session_key"], now_ts, job["target_id"], job["session_key"]))
             if job["status"] == "needs_reconcile":
                 if reason == "manual_stop":
                     session_ledger.close_session(db, job["target_id"], job["session_key"], reason,
-                                             bypass_only=self.bypass_only)
+                                                 now=now_ts, merge_grace_sec=self.merge_grace_sec(),
+                                                 bypass_only=self.bypass_only)
                 return
             if job["status"] == "pending":
                 db.execute("DELETE FROM instance_demand WHERE job_id=?", (job_id,))
-                db.execute("UPDATE jobs SET status='cancelled',stop_reason=?,ended_at=? WHERE id=?", (reason, time.time(), job_id))
+                db.execute("UPDATE jobs SET status='cancelled',stop_reason=?,ended_at=? WHERE id=?", (reason, now_ts, job_id))
+                # T163：排队任务取消后立即推进场次收口判定（终态原因直接写入，其余原因仅在场次已有结束原因时重算）。
+                close_reason = reason if reason in SESSION_TERMINAL_STOPS else None
+                session_ledger.close_session(db, job["target_id"], job["session_key"], close_reason,
+                                             now=now_ts, merge_grace_sec=self.merge_grace_sec(),
+                                             bypass_only=self.bypass_only)
             else:
                 db.execute("UPDATE jobs SET status='stopping',stop_reason=COALESCE(stop_reason,?) WHERE id=?", (reason, job_id))
-            if reason == "manual_stop":
-                session_ledger.close_session(db, job["target_id"], job["session_key"], reason,
-                                             bypass_only=self.bypass_only)
+                if reason == "manual_stop":
+                    session_ledger.close_session(db, job["target_id"], job["session_key"], reason,
+                                                 now=now_ts, merge_grace_sec=self.merge_grace_sec(),
+                                                 bypass_only=self.bypass_only)
 
     def record_event(self, job_id: str, event: dict, now: float, *, replay=False):
         with self.transaction() as db:
@@ -1702,7 +1714,7 @@ class Store:
                         "SELECT id FROM jobs WHERE target_id=? AND status IN ('pending','starting','running')",
                         (subject,),
                     ):
-                        self.request_stop(job["id"], "simulator_disabled")
+                        self.request_stop(job["id"], "simulator_disabled", now=now)
                 else:
                     self._accept_recording(db, subject, now)
             if "priority" in payload and payload["priority"] is not None:
@@ -1719,7 +1731,7 @@ class Store:
                         (subject,),
                     ):
                         if job["vmindex"] != bound_vm:
-                            self.request_stop(job["id"], "rebind_switch")
+                            self.request_stop(job["id"], "rebind_switch", now=now)
             if "companion_enabled" in payload and payload["companion_enabled"] is not None:
                 db.execute("""INSERT INTO companion_settings(target_id,enabled,updated_at) VALUES(?,?,?)
                     ON CONFLICT(target_id) DO UPDATE SET enabled=excluded.enabled,updated_at=excluded.updated_at""",
@@ -1799,7 +1811,7 @@ class Store:
             db.execute("UPDATE targets SET enabled=0,record_session_key=NULL,updated_at=?,control_revision=control_revision+1 WHERE id=?", (now, subject))
             jobs = self.rows("SELECT * FROM jobs WHERE target_id=? AND status IN ('pending','starting','running','stopping')", (subject,))
             for job in jobs:
-                self.request_stop(job["id"], "target_removed")
+                self.request_stop(job["id"], "target_removed", now=now)
             data_dir = self.path.parent
             def _prune_target_overrides(d=data_dir, tid=subject):
                 try:
@@ -1819,7 +1831,7 @@ class Store:
             outcome = ("already_terminal" if job["status"] not in ACTIVE else "already_stopping" if job["status"] == "stopping" else
                        "cancelled" if job["status"] == "pending" else "stop_requested")
             if job["status"] in ACTIVE:
-                self.request_stop(subject, "manual_stop")
+                self.request_stop(subject, "manual_stop", now=now)
             return dict(job_id=subject, outcome=outcome)
         if kind == "stop_target":
             t = self.row("SELECT * FROM targets WHERE id=?", (subject,))
@@ -1835,7 +1847,7 @@ class Store:
                 AND (suppressed_session IS NOT session_key OR record_session_key IS NOT NULL)""", (session, now, subject))
             for job in jobs:
                 if job["status"] != "needs_reconcile":
-                    self.request_stop(job["id"], "manual_stop")
+                    self.request_stop(job["id"], "manual_stop", now=now)
             session_ledger.close_session(db, subject, session, "manual_stop", now=now,
                                          bypass_only=self.bypass_only)
             return dict(target_id=subject, session_key=session, outcome="already_stopped" if already else "stop_requested" if affected else "intent_cancelled", affected_job_ids=affected, reconcile_job_ids=reconcile)

@@ -268,7 +268,7 @@ def split(db, old, new):
         withdraw(db, row, "review", SPLIT)
 
 
-EMPTY_CANCEL = """(j.status='cancelled' AND COALESCE(j.stop_reason,'') IN ('anchor_offline','preempted','rebind_switch','scheduler_shutdown')
+EMPTY_CANCEL = """(j.status='cancelled' AND COALESCE(j.stop_reason,'') IN ('anchor_offline','preempted','rebind_switch','scheduler_shutdown','simulator_disabled')
     AND j.pid IS NULL AND j.event_log_path IS NULL
     AND NOT EXISTS (SELECT 1 FROM segments WHERE job_id=j.id)
     AND NOT EXISTS (SELECT 1 FROM events WHERE job_id=j.id))"""

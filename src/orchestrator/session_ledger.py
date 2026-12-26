@@ -311,7 +311,11 @@ def gather_evidence(db, session, *, selection=False, posting=True, allow_manual_
                 stop_label = "主控关闭停录" if job["stop_reason"] == "scheduler_shutdown" else "抢占或换机停录"
                 issues.append(f"任务 {job_id} {stop_label}异常退出")
         effective_jobs.append(job)
-        allowed_stop = job["stop_reason"] in ("anchor_offline", "preempted", "rebind_switch", "scheduler_shutdown")
+        allowed_stop = job["stop_reason"] in (
+            ("anchor_offline", "preempted", "rebind_switch", "scheduler_shutdown", "simulator_disabled")
+            if allow_manual_disable
+            else ("anchor_offline", "preempted", "rebind_switch", "scheduler_shutdown")
+        )
         if not posting and (job["status"] not in ("finished", "finished_with_warnings") or not job["ended_at"]
                             or not allowed_stop or job["exit_code"] != 0 or not segments
                             or job["room_id"] != session["room_id"]
@@ -399,7 +403,12 @@ def gather_evidence(db, session, *, selection=False, posting=True, allow_manual_
         issues.append("本场中途已手动关闭模拟器录制，请人工核对")
     if not clips:
         issues.append('本场没有正式成片')
-    elif unresumed_prior_round or (saw_preempt and (not effective_jobs or effective_jobs[-1]["stop_reason"] != "anchor_offline")):
+    elif unresumed_prior_round or (saw_preempt and (
+            not effective_jobs
+            or effective_jobs[-1]["stop_reason"] not in (
+                ("anchor_offline", "simulator_disabled") if allow_manual_disable else ("anchor_offline",)
+            )
+    )):
         issues.append("本场因抢占、换机或主控关闭中断后未续录至自然下播，请人工核对")
     numbers = [c["session_index"] for c in clips]
     if any(n is not None for n in numbers) and (any(type(n) is not int or n < 1 for n in numbers)

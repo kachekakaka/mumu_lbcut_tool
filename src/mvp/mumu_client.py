@@ -1,5 +1,6 @@
 """MuMu 模拟器管理与命令行客户端。"""
 import ctypes
+from dataclasses import dataclass
 from pathlib import Path
 import json
 import logging
@@ -10,6 +11,8 @@ import time
 import re
 import threading
 from typing import Callable, Iterable, NamedTuple
+
+import psutil
 
 from src.mvp.config import get_mumu_manager_exe, get_adb_exe
 from src.mvp.command import run_client
@@ -55,6 +58,89 @@ _WINDOW_FRAME_W = 8
 _WINDOW_FRAME_H = 44
 _WINDOW_MIN_W = 200
 _WINDOW_MIN_H = 360
+
+# T167：场间换新主播按高内存／长开机时长主动洗内存默认阈值（5.0 GiB 物理内存 / 连续运行 4 小时）。
+PRELAUNCH_REBOOT_MEMORY_BYTES = int(5.0 * 1024 * 1024 * 1024)
+PRELAUNCH_REBOOT_UPTIME_SEC = 4.0 * 3600.0
+_MUMU_DEVICE_PROCESS_NAMES = ("mumunxdevice.exe", "mumuvmmheadless.exe")
+
+
+@dataclass(frozen=True)
+class InstanceProcessMetrics:
+    """宿主机层零 ADB 开销观测到的模拟器实例主进程指标。"""
+
+    pid: int
+    rss_bytes: int
+    create_time: float
+
+
+def resolve_prelaunch_reboot_thresholds() -> tuple[int, float]:
+    """返回换新主播前高内存／长开机时长原地重启阈值（默认 5.0 GiB / 4 小时）。"""
+    mem_bytes = PRELAUNCH_REBOOT_MEMORY_BYTES
+    uptime_sec = PRELAUNCH_REBOOT_UPTIME_SEC
+    raw_mib = os.environ.get("MUMU_PRELAUNCH_REBOOT_MEM_MIB", "").strip()
+    if raw_mib:
+        try:
+            mib = float(raw_mib)
+            if mib > 0:
+                mem_bytes = int(mib * 1024 * 1024)
+        except ValueError:
+            pass
+    raw_uptime = os.environ.get("MUMU_PRELAUNCH_REBOOT_UPTIME_SEC", "").strip()
+    if raw_uptime:
+        try:
+            sec = float(raw_uptime)
+            if sec > 0:
+                uptime_sec = sec
+        except ValueError:
+            pass
+    return mem_bytes, uptime_sec
+
+
+def _cmdline_matches_vmindex(cmdline: list[str] | None, vmindex: int) -> bool:
+    if not cmdline:
+        return False
+    idx_str = str(int(vmindex))
+    pattern = re.compile(rf"(?:^|[\\/])MuMuPlayer-[0-9.]+-{re.escape(idx_str)}(?:$|[\\/])", re.IGNORECASE)
+    for i, arg in enumerate(cmdline):
+        if not isinstance(arg, str):
+            continue
+        if pattern.search(arg):
+            return True
+        low = arg.lower()
+        if low in ("-v", "--vmindex") and i + 1 < len(cmdline) and str(cmdline[i + 1]).strip() == idx_str:
+            return True
+        if low in (f"-v={idx_str}", f"--vmindex={idx_str}"):
+            return True
+    return False
+
+
+def query_instance_process_metrics(vmindex: int) -> InstanceProcessMetrics | None:
+    """毫秒级从宿主机进程表查询指定 MuMu 实例的物理内存与启动时间；查不到或失败静默返回 None。"""
+    if vmindex < 0:
+        return None
+    best: tuple[int, InstanceProcessMetrics] | None = None
+    try:
+        for proc in psutil.process_iter(["pid", "name"]):
+            name = (proc.info.get("name") or "").lower()
+            if name not in _MUMU_DEVICE_PROCESS_NAMES:
+                continue
+            try:
+                cmd = proc.cmdline()
+                if not _cmdline_matches_vmindex(cmd, vmindex):
+                    continue
+                mem = proc.memory_info()
+                created = float(proc.create_time())
+                rss = int(mem.rss)
+            except (psutil.Error, OSError, ValueError, TypeError):
+                continue
+            priority = 1 if name == "mumunxdevice.exe" else 0
+            metric = InstanceProcessMetrics(pid=int(proc.info["pid"]), rss_bytes=rss, create_time=created)
+            if best is None or (priority, metric.rss_bytes) > (best[0], best[1].rss_bytes):
+                best = (priority, metric)
+    except Exception:
+        return None
+    return best[1] if best is not None else None
 
 
 class WorkArea(NamedTuple):

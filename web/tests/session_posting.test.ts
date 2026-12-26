@@ -34,6 +34,8 @@ it('百度只预填就绪账号的目录，默认含伴随，须显式确认且�
   expect(tipsText).toContain('原样上传互动消息')
   expect(tipsText).toContain('按原编号备份')
   expect(tipsText).toContain('整套伴随不上传')
+  expect(tipsText).toContain('/父目录/主播目录/场次目录')
+  expect(tipsText).toContain('不重复嵌套')
   expect(panel.get('input[placeholder="/直播回放"]').element).toHaveProperty('value', '/直播')
   const checkboxes = panel.findAll('.el-checkbox__original')
   expect(checkboxes).toHaveLength(4)

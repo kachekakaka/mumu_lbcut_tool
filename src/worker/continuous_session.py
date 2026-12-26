@@ -227,6 +227,10 @@ class ContinuousSession:
         self.video_stall_suspected_since = None
 
     def _seed_video_layer_baseline(self, observation, now):
+        # T165：公网查房确认为无视频源流的纯语音直播间时，不启用 SurfaceView 视频层停播基线。
+        if getattr(self.c.config, 'audio_only_room', False):
+            self._reset_video_layer_tracking()
+            return
         layers = observation.get('video_layers') if isinstance(observation, dict) else None
         if isinstance(layers, dict) and layers:
             self.video_layers_baseline = dict(layers)
@@ -236,6 +240,9 @@ class ContinuousSession:
 
     def _observe_video_layers(self, observation, now):
         """追踪纯视频层 SurfaceView 帧号；连续 20s 零增长后 5s 复查仍不动则确认播放器停播。"""
+        if getattr(self.c.config, 'audio_only_room', False):
+            self._reset_video_layer_tracking()
+            return False
         layers = observation.get('video_layers') if isinstance(observation, dict) else None
         if not isinstance(layers, dict) or not layers:
             self._reset_video_layer_tracking()
@@ -697,7 +704,9 @@ class ContinuousSession:
             if not c._pipeline_wait_tick():
                 raise InterruptedError('开录准备期间收到停止请求')
             activity, reason, detail, observation = self._probe_startup_surface(
-                include_video_surface=(phase == 'before_recording'))
+                include_video_surface=(
+                    phase == 'before_recording' and not getattr(c.config, 'audio_only_room', False)
+                ))
             if c.stop_requested:
                 raise InterruptedError('开录准备期间收到停止请求')
             if reason != 'surface_probe_unavailable' or probe_index >= max_probes:
@@ -1714,7 +1723,10 @@ class ContinuousSession:
             if self.surface_admitted:
                 self.home_admission = None
             self.last_surface=now;self.surface_gen=c.current_generation_id
-            self.surface_future=self.probes.submit(c._navigator.inspect_live_surface, include_video_surface=True)
+            self.surface_future=self.probes.submit(
+                c._navigator.inspect_live_surface,
+                include_video_surface=not getattr(c.config, 'audio_only_room', False),
+            )
 
     def run(self):
         c=self.c

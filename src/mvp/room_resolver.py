@@ -41,6 +41,25 @@ class ResolvedRoom:
     anchor_uid: str | None = None  # 主播稳定 UID，与场次 room_id 分开
     nickname_owner_uid: str | None = None  # 展示资料可单独返回，不用作本场录制凭据
     stream_candidates: list[dict] = field(default_factory=list, repr=False, compare=False)
+    is_audio_only: bool = False  # T165：公网查房确认本场无视频源流的纯语音直播间
+
+
+def _is_truthy_flag(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes")
+    return False
+
+
+def _has_audio_room_flag(room: dict) -> bool:
+    """检查直播间元数据是否显式携带纯语音／语音聊天室真值标记。"""
+    for key in ("live_type_audio", "live_type_voice", "is_audio_live", "audio_only"):
+        if _is_truthy_flag(room.get(key)):
+            return True
+    return False
 
 
 def _user_id(user):
@@ -201,10 +220,14 @@ class RoomResolver:
             nickname, nickname_owner_uid = _owner_nickname(room, user)
             room_id = room.get("id_str") or room.get("id")
             candidates = []
+            is_audio_only = False
             if status == RoomStatus.LIVE:
                 try:
-                    from src.origin_stream.quality import extract_candidates
-                    candidates = extract_candidates(room.get("stream_url"))
+                    from src.origin_stream.quality import extract_stream_info
+                    candidates, stream_audio_only = extract_stream_info(room.get("stream_url"))
+                    # T165：仅在有效视频流候选数为 0 且（全部拉流地址均为纯音频流 或 房间显式标记语音房）时判定纯语音房。
+                    if not candidates and (stream_audio_only or _has_audio_room_flag(room)):
+                        is_audio_only = True
                 except Exception as exc:
                     logger.warning("流候选不可用，保留直播间观测（%s）", type(exc).__name__)
             return ResolvedRoom(
@@ -216,6 +239,7 @@ class RoomResolver:
                 anchor_uid=_user_id(owner) if code == 0 else None,
                 nickname_owner_uid=nickname_owner_uid,
                 stream_candidates=candidates,
+                is_audio_only=is_audio_only,
             )
         except Exception as e:
             logger.error("查询直播间失败（%s）", type(e).__name__)

@@ -95,6 +95,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help="scrcpy 视频采集码率（如 2M、2500K、8M），默认 2M")
     parser.add_argument("--max-fps", type=int, default=30,
                         help="scrcpy 视频采集帧率上限（15～60），默认 30")
+    parser.add_argument("--audio-only-room", action="store_true", default=False,
+                        help="声明本场为公网查房确认的无视频源流纯语音直播间，豁免视频层帧号停播检测")
+    parser.add_argument("--prelaunch-reboot-reason", type=str, default="",
+                        help="换新主播前高内存／长开机时长触发的持锁预重启原因（不消耗运行期故障重启额度）")
+    parser.add_argument("--preflight-probe-retry", action="store_true", default=False,
+                        help="标记本实例连续命中开录准入探针超时，本次再命中时直接持锁原地重启自愈")
     return parser
 
 
@@ -183,6 +189,9 @@ def main(argv: list[str] | None = None) -> int:
         capture_max_size=args.max_size,
         capture_bit_rate=args.bit_rate.strip(),
         capture_max_fps=args.max_fps,
+        audio_only_room=args.audio_only_room,
+        prelaunch_reboot_reason=(args.prelaunch_reboot_reason or "").strip(),
+        preflight_probe_retry=args.preflight_probe_retry,
     )
 
     controller = WorkerController(config=config)

@@ -55,9 +55,39 @@ def baidu_path(raw):
     return "/" + "/".join(parts)
 
 
-def baidu_manifest(root, work_id, binding, videos, companions, origin=(), companion_raw=()):
-    parent = baidu_path(binding["parent"])
-    remote = baidu_path(parent.rstrip("/") + "/" + root.name)
+def _baidu_safe_segment(raw: str) -> str:
+    """过滤百度网盘远端 mkdir 不兼容的 4 字节增补平面字符（如 🎤/🐷）及孤立变体选择符。"""
+    text = unicodedata.normalize("NFC", raw)
+    cleaned = "".join(
+        ch for ch in text
+        if ord(ch) <= 0xFFFF and ch not in ("\ufe0e", "\ufe0f", "\u200d")
+    ).strip().rstrip(" .")
+    return cleaned
+
+
+def baidu_remote_directory(root: Path, parent_raw: str, *, recording_root: Path | None = None) -> str:
+    """T168：按 /<父目录>/<本地主播固定目录>/<场次目录> 拼接远端目录；过滤 4 字节表情并在父目录末尾同名时防套娃。"""
+    parent = baidu_path(parent_raw)
+    raw_streamer = unicodedata.normalize("NFC", root.parent.name).strip()
+    valid_streamer = bool(
+        raw_streamer
+        and raw_streamer not in (".", "..")
+        and raw_streamer.casefold() != "_录制中"
+        and (recording_root is None or root.parent.resolve() != Path(recording_root).resolve())
+    )
+    if valid_streamer:
+        streamer_dir = _baidu_safe_segment(raw_streamer) or "主播"
+        if streamer_dir in (".", "..") or streamer_dir.casefold() == "_录制中":
+            streamer_dir = "主播"
+        parent_tail = parent.rsplit("/", 1)[-1] if parent != "/" else ""
+        if parent_tail.casefold() != streamer_dir.casefold():
+            parent = baidu_path(parent.rstrip("/") + "/" + streamer_dir)
+    session_name = _baidu_safe_segment(root.name) or root.name
+    return baidu_path(parent.rstrip("/") + "/" + session_name)
+
+
+def baidu_manifest(root, work_id, binding, videos, companions, origin=(), companion_raw=(), *, recording_root=None):
+    remote = baidu_remote_directory(Path(root), binding["parent"], recording_root=recording_root)
     paths = [remote]
     directories = []
     if companions or companion_raw:

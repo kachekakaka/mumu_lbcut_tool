@@ -594,6 +594,9 @@ class DefaultCompanionTransport:
             "max_queue": 64,
             "max_size": None,
         }
+        # T162：wss:// 建连与边缘节点回退复用全局共享 SSL 证书上下文；本地 ws:// 替身保持无 SSL。
+        if urlsplit(request.url).scheme.lower() == "wss":
+            kwargs["ssl"] = await shared_context()
         sig = inspect.signature(websockets.connect)
         if "additional_headers" in sig.parameters:
             kwargs["additional_headers"] = request.headers

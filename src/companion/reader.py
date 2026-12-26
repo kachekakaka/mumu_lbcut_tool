@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from array import array
 from bisect import bisect_left
-from collections import Counter, OrderedDict
+from collections import Counter, OrderedDict, deque
 from contextlib import closing, contextmanager, ExitStack
 from functools import wraps
 import heapq
@@ -567,6 +567,10 @@ class _Full(Exception):
 BLOCK = 512
 MAX_LINE = 512 * 1024
 READ_SCRATCH = 10 * 1024 * 1024  # 单请求临时计算上限（轻槽 4 并发 + 重槽 1 并发）
+# T166：超长在播热房消息 ID 去重有界滑动窗口（零 SHA-256）与完结连击封存瘦身阈值。
+MAX_SEEN_MSG_IDS = 32768
+COMBO_COMPACT_AGE_SEC = 900.0
+COMBO_COMPACT_THRESHOLD = 4096
 
 
 @dataclass(slots=True)
@@ -681,6 +685,7 @@ class _ParsedRoomCache:
         self.last_use = 0
         self.busy = 0
         self.live = False
+        self.idle_trimmed = False
         self.ranks = {}
         self.rank_bytes = {}
         self.latest_ranks: dict[str, tuple[tuple[int, int, int], dict[str, Any] | None]] = {}
@@ -762,8 +767,11 @@ class _ParsedRoomCache:
         self.sequences, self.times = array("I"), array("d")
         self.blocks = []
         self.type_counts = dict.fromkeys(ALL_EVENT_TYPES, 0)
-        self.seen_ids, self.member_user_keys, self.gift_sender_keys = set(), set(), set()
+        self.seen_ids, self.seen_ids_order = set(), deque()
+        self.member_user_keys, self.gift_sender_keys = set(), set()
         self.combo_groups, self.representatives = {}, {}
+        self.archived_combo_count = 0
+        self.idle_trimmed = False
         self.givers, self.top = {}, None
         self.light_gift_count = self.light_gift_diamonds = self.std_diamonds = 0
         self.first_msg_ts = self.last_msg_ts = None
@@ -833,7 +841,7 @@ class _ParsedRoomCache:
 
     def size(self):
         return (sum(sys.getsizeof(o) for o in (self.offsets, self.types, self.times, self.sequences, self.hits,
-                self.seen_ids, self.member_user_keys, self.gift_sender_keys, self.combo_groups,
+                self.seen_ids, self.seen_ids_order, self.member_user_keys, self.gift_sender_keys, self.combo_groups,
                 self.representatives, self.givers, self.search_dirty)) + self.key_bytes + self.other_bytes + self.page_bytes
                 + len(self.blocks) * 768 + sum(map(len, self.trend.values())) * 640
                 + sum(self.rank_bytes.values()) + sum(self.latest_rank_bytes.values())
@@ -844,9 +852,32 @@ class _ParsedRoomCache:
                 + self.pk_bytes + self.projecting + 8192
                 + sum(len(rows) * 384 for rows, _ in self.cached_trend.values()))
 
+    def compact_finished_combos(self) -> int:
+        """T166：将已完结（repeat_end=1）且超过安全窗口的历史连击移出活跃连击表，保留代表行偏移与送礼人统计。"""
+        if not self.combo_groups or self.last_msg_ts is None:
+            return 0
+        cutoff = self.last_msg_ts - COMBO_COMPACT_AGE_SEC
+        removed = 0
+        for group, combo in list(self.combo_groups.items()):
+            if combo.end_count <= 0 or self.times[combo.index] > cutoff:
+                continue
+            self.combo_groups.pop(group, None)
+            self.archived_combo_count += 1
+            self.other_bytes = max(0, self.other_bytes - 640)
+            if isinstance(group, tuple) and group:
+                giver = self.givers.get(group[0])
+                if giver is not None:
+                    giver["gifts"].pop(group, None)
+                    if combo.diamonds > giver.get("best_gift_diamonds", -1):
+                        giver["best_gift_diamonds"] = combo.diamonds
+                        giver["best_gift_name"] = combo.gift
+            removed += 1
+        return removed
+
     def trim_idle(self):
         """调用方已持读层总锁且本场无在用请求。只释放可按页重建的展示数据。"""
         self.trim_unpinned(1 << 60)
+        self.compact_finished_combos()
         for rank in self.ranks.values():
             rank.stopped_at = None
         self.reserved = self.size()
@@ -1082,9 +1113,9 @@ class _ParsedRoomCache:
         member_or_gift_keys = self.member_user_keys if etype == "member" else self.gift_sender_keys
         new_key = bool(key and person not in member_or_gift_keys)
 
-        # T148：用常数步长估算替代逐行多次 sys.getsizeof 反射；依赖 _charge 的 64KB allowance 批扣
-        # 在修改任何容器前先完成扣费，预算不足时精准在当前行边界抛出 _Full。
-        charge = (96 if isinstance(mid, tuple) else 40) if mid is not None else 0
+        # T148/T166：用常数步长估算替代逐行多次 sys.getsizeof 反射；seen_ids 满窗后 FIFO 替换零新增占费。
+        mid_evicting = mid is not None and len(self.seen_ids_order) >= MAX_SEEN_MSG_IDS
+        charge = 0 if (mid is None or mid_evicting) else (96 if isinstance(mid, tuple) else 40)
         if new_key:
             charge += 40 if isinstance(person, int) else 96
         i = len(self.offsets)
@@ -1120,7 +1151,10 @@ class _ParsedRoomCache:
         self.key_bytes += charge
         self.other_bytes += extra
         if mid is not None:
+            if len(self.seen_ids_order) >= MAX_SEEN_MSG_IDS:
+                self.seen_ids.discard(self.seen_ids_order.popleft())
             self.seen_ids.add(mid)
+            self.seen_ids_order.append(mid)
         if new_key:
             member_or_gift_keys.add(person)
         self.sequences.append(self.collected_count)
@@ -1187,7 +1221,9 @@ class _ParsedRoomCache:
             self.combo_groups[group] = combo
             if key:
                 if not giver:
-                    giver = self.givers[key] = dict(estimated_diamonds=0, gift_count=0, gifts={})
+                    giver = self.givers[key] = dict(
+                        estimated_diamonds=0, gift_count=0, gifts={}, best_gift_diamonds=-1, best_gift_name="",
+                    )
                 giver["gift_count"] += 1
         else:
             previous_index = combo.index
@@ -1225,9 +1261,21 @@ class _ParsedRoomCache:
             giver["gifts"][group] = combo
             giver["user"] = sender
             self.top = None
+        if len(self.combo_groups) >= COMBO_COMPACT_THRESHOLD and len(self.combo_groups) % 1024 == 0:
+            self.compact_finished_combos()
 
     def standard_gift_diamonds(self):
         return self.std_diamonds
+
+    @staticmethod
+    def _giver_top_gift_name(g: dict[str, Any]) -> str:
+        best_d = int(g.get("best_gift_diamonds", -1))
+        best_name = str(g.get("best_gift_name") or "")
+        for combo in g["gifts"].values():
+            if combo.diamonds > best_d:
+                best_d = combo.diamonds
+                best_name = combo.gift
+        return best_name
 
     def build_top_gifters(self, limit=20):
         if self.top is None:
@@ -1235,7 +1283,7 @@ class _ParsedRoomCache:
                 pair[1]["estimated_diamonds"], pair[1]["gift_count"], pair[1]["user"].get("nickname") or ""))
             self.top = [dict(public_user(g["user"]), rank=idx + 1, user_key=key,
                              estimated_diamonds=g["estimated_diamonds"], gift_count=g["gift_count"],
-                             top_gift_name=max(g["gifts"].values(), key=lambda combo: combo.diamonds).gift)
+                             top_gift_name=self._giver_top_gift_name(g))
                         for idx, (key, g) in enumerate(winners)]
         return self.top
 
@@ -1314,6 +1362,23 @@ class _ParsedRoomCache:
                 is_tuple,
                 list(group) if is_tuple else group,
             ])
+        for idx, combo in self.representatives.items():
+            if id(combo) in cid_by_obj:
+                continue
+            cid = len(combos_out)
+            cid_by_obj[id(combo)] = cid
+            combos_out.append([
+                combo.index,
+                combo.effective_count,
+                combo.diamond_unit,
+                combo.webcast_uid,
+                combo.gift,
+                combo.end_count,
+                combo.frames,
+                combo.webcast_conflict,
+                False,
+                idx,
+            ])
         givers_out: list[list[Any]] = []
         for gkey, ginfo in self.givers.items():
             cids = [cid_by_obj[id(c)] for c in ginfo["gifts"].values() if id(c) in cid_by_obj]
@@ -1323,6 +1388,8 @@ class _ParsedRoomCache:
                 ginfo["gift_count"],
                 ginfo.get("user") or {},
                 cids,
+                int(ginfo.get("best_gift_diamonds", -1)),
+                str(ginfo.get("best_gift_name") or ""),
             ])
         compact_slots: list[list[Any]] = []
         compact_keys: list[list[str]] = []
@@ -1396,7 +1463,10 @@ class _ParsedRoomCache:
             self.combo_groups[group] = combo
             self.representatives[combo.index] = combo
             combos_by_cid.append((group, combo))
-        for gkey, est_d, gcnt, user_obj, cids in body.get("givers") or ():
+        for row in body.get("givers") or ():
+            gkey, est_d, gcnt, user_obj, cids = row[:5]
+            best_d = int(row[5]) if len(row) > 5 else -1
+            best_name = str(row[6] or "") if len(row) > 6 else ""
             gifts_map = {}
             for cid in cids:
                 if 0 <= cid < len(combos_by_cid):
@@ -1407,6 +1477,8 @@ class _ParsedRoomCache:
                 "gift_count": int(gcnt),
                 "gifts": gifts_map,
                 "user": user_obj,
+                "best_gift_diamonds": best_d,
+                "best_gift_name": best_name,
             }
         self.other_bytes = len(self.combo_groups) * 960 + len(self.givers) * 1600
         self.light_gift_count = int(body.get("light_gift_count") or 0)
@@ -2330,9 +2402,11 @@ class CompanionRoomReader:
         SHARED_READONLY_POOL.evict_path(path)
         with self._lock:
             item = self._cache.get(key)
-            if item and item.busy:
-                item.retired.add(path)
-                return
+            if item is not None:
+                item.live = False
+                if item.busy:
+                    item.retired.add(path)
+                    return
             remove_book(path)
 
     @staticmethod
@@ -2352,14 +2426,61 @@ class CompanionRoomReader:
             entry.active_book_path = None
         self._release_books(entry)
 
+    def _check_still_live(self, keys: list[tuple[str, str]]) -> set[tuple[str, str]]:
+        store = getattr(self.runtime, "store", None)
+        if store is None or not keys:
+            return set(keys)
+        still_live: set[tuple[str, str]] = set()
+        try:
+            with store.read_snapshot() as db:
+                for target_id, room_id in keys:
+                    row = db.execute(
+                        """SELECT cs.state, cs.session_key, t.enabled, t.trusted_status, t.room_id, t.session_key AS target_session
+                           FROM companion_sessions cs LEFT JOIN targets t ON t.id = cs.target_id
+                           WHERE cs.target_id=? AND cs.room_id=?
+                           ORDER BY cs.updated_at DESC, cs.rowid DESC LIMIT 1""",
+                        (target_id, room_id),
+                    ).fetchone()
+                    if row and (
+                        row["enabled"]
+                        and row["trusted_status"] == "live"
+                        and row["room_id"] == room_id
+                        and row["session_key"] == row["target_session"]
+                        and row["state"] in LIVE_STATES
+                    ):
+                        still_live.add((target_id, room_id))
+        except Exception:
+            return set(keys)
+        return still_live
+
     def release_idle(self):
+        live_to_check: list[tuple[str, str]] = []
         with self._lock:
             now = self.clock()
             if now - self._last_list >= 300:
                 self._history.clear()
             for key, item in list(self._cache.items()):
                 if not item.busy and now - item.last_use >= 300:
-                    self._drop(key)
+                    if item.live:
+                        live_to_check.append(key)
+                    else:
+                        self._drop(key)
+        if live_to_check:
+            # T166：仍在播的房间闲置满 5 分钟仅释放可重建展示缓存、保留增量游标；已下播封口则整槽回收。
+            still_live = self._check_still_live(live_to_check)
+            with self._lock:
+                now = self.clock()
+                for key in live_to_check:
+                    item = self._cache.get(key)
+                    if item is None or item.busy or now - item.last_use < 300:
+                        continue
+                    if key in still_live:
+                        if not item.idle_trimmed:
+                            item.trim_idle()
+                            item.idle_trimmed = True
+                    else:
+                        item.live = False
+                        self._drop(key)
         SHARED_READONLY_POOL.prune_idle()
 
     def _reserve(self, owner, needed):
@@ -2431,6 +2552,7 @@ class CompanionRoomReader:
             self._cache.move_to_end(key)
             entry.last_use = self.clock()
             entry.live = live
+            entry.idle_trimmed = False
             if entry not in self._request.pinned:
                 entry.busy += 1
                 self._request.pinned.append(entry)
@@ -4595,7 +4717,7 @@ class CompanionRoomReader:
                 type_counts = dict(parsed.type_counts)
                 std_diamonds = parsed.standard_gift_diamonds()
                 light_diamonds = parsed.light_gift_diamonds
-                std_groups = len(parsed.combo_groups)
+                std_groups = len(parsed.combo_groups) + parsed.archived_combo_count
                 light_cnt = parsed.light_gift_count
                 gift_senders = len(parsed.gift_sender_keys)
                 unique_members = len(parsed.member_user_keys)

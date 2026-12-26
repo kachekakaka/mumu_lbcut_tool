@@ -98,7 +98,10 @@ def prepare(store, row, proof, now, stop):
     root = Path(info["root"])
     work_id = row["work_id"] or str(uuid4())
     binding = json.loads(row["binding"])
-    content, paths = baidu_manifest(root, work_id, binding, proof["videos"], files, proof["origin"], raw_files)
+    content, paths = baidu_manifest(
+        root, work_id, binding, proof["videos"], files, proof["origin"], raw_files,
+        recording_root=info.get("recording_root"),
+    )
     check_space(store, root, len(content))
     snapshot = register(store, row, info, now, work_id)
     if stop.is_set():
